@@ -25,13 +25,16 @@
 //! tolerate running twice - the `hybrid_auto` contract. Every
 //! failure lands on the CPU impl.
 
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::backend::{Backend, BackendError, KernelArg, KernelHandle, backend_by_id};
-use crate::sched::hazard::HazardDomain;
-use crate::sched::call_site::{Placement, caller_site};
+use crate::backend::{
+    Backend, BackendError, KernelArg, KernelHandle, backend_by_id, with_backend_by_id,
+};
+use crate::sched::hazard::{HazardDomain, HazardGuard, ReaderLease, ReaderSlot};
+use crate::sched::call_site::{CallSiteState, Placement, caller_site, warm_mark};
 use crate::sched::plan::JobPlan;
 
 /// Multiple of the backend's reported launch latency that the
@@ -41,15 +44,22 @@ use crate::sched::plan::JobPlan;
 pub const LAUNCH_AMORTIZATION_FACTOR: u64 = 4;
 
 /// Identifier for a registered accelerator-routable op. Returned by
-/// [`register_accel_op`]; stable for the process lifetime.
+/// [`register_accel_op`]; names that op until [`unregister_accel_op`]
+/// removes it, and never names another one after that, because it
+/// carries the generation of the slot it was issued for.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct AccelOpId(u32);
+pub struct AccelOpId {
+    index: u32,
+    generation: u32,
+}
 
 /// CPU implementation of a registered op: invoked with the dispatch
 /// `count` and the caller's `cpu_args` view.
 type CpuImpl = Arc<dyn Fn(u32, &[KernelArg<'_>]) + Send + Sync>;
 
 struct AccelOp {
+    /// The slot generation its id carries.
+    generation: u32,
     /// Diagnostic name; also the uniqueness key is NOT enforced,
     /// two registrations with one name are two distinct ops.
     name: String,
@@ -69,54 +79,175 @@ struct AccelOp {
 
 type Bindings = Vec<(Backend, KernelHandle)>;
 
-/// Registered ops the table can hold. Ops are registered at startup
-/// and never removed, and an [`AccelOpId`] IS the index, so there is
-/// no hashing and no probing here.
-const MAX_OPS: usize = 1024;
-
-/// Threads that may route a dispatch, and replaced binding lists
-/// awaiting a sweep.
-const READERS: usize = 256;
-const RETIRED: usize = 64;
-
-static OPS: [AtomicPtr<AccelOp>; MAX_OPS] =
-    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_OPS];
-static NEXT_OP: AtomicU32 = AtomicU32::new(0);
-static BINDINGS: HazardDomain<Bindings, READERS, RETIRED> = HazardDomain::new();
-
-fn binding_reader() -> usize {
-    thread_local! {
-        static READER: core::cell::Cell<usize> = const { core::cell::Cell::new(usize::MAX) };
-    }
-    READER.with(|cell| {
-        let held = cell.get();
-        if held != usize::MAX {
-            return held;
+impl Drop for AccelOp {
+    fn drop(&mut self) {
+        // The last reference to the op is going, and a reader protects
+        // the list only while it holds one, so nothing can be reading
+        // it.
+        let list = *self.kernels.get_mut();
+        if !list.is_null() {
+            // SAFETY: the list came from Box::into_raw and only this op
+            // reaches it.
+            drop(unsafe { Box::from_raw(list) });
         }
-        let fresh = BINDINGS.claim_reader();
-        cell.set(fresh);
-        fresh
-    })
+    }
 }
 
-fn op_by_id(op: AccelOpId) -> &'static AccelOp {
-    let slot = OPS
-        .get(op.0 as usize)
-        .expect("AccelOpId not issued by register_accel_op");
-    let published = slot.load(Ordering::Acquire);
-    assert!(
-        !published.is_null(),
-        "AccelOpId {} was not issued by register_accel_op",
-        op.0
-    );
-    // SAFETY: a published slot holds a leaked AccelOp that is never
-    // freed or moved.
-    unsafe { &*published }
+/// Ops the table holds at once. A slot an unregistered op left is used
+/// again, so this bounds the ops live together rather than the ops a
+/// process ever registers. An [`AccelOpId`] carries its slot, so there
+/// is no hashing and no probing here.
+const MAX_OPS: usize = 1024;
+
+/// Reads that may be in flight at once: one for each thread that has
+/// read the table, held until it exits.
+const READERS: usize = 256;
+/// Unlinked ops and replaced binding lists awaiting a sweep.
+const RETIRED: usize = 64;
+
+/// One table slot: the op it holds, the generation its next occupant
+/// takes, and its link while it waits on the free list.
+struct Slot {
+    op: AtomicPtr<Arc<AccelOp>>,
+    generation: AtomicU32,
+    next_free: AtomicU32,
+}
+
+static SLOTS: [Slot; MAX_OPS] = [const {
+    Slot {
+        op: AtomicPtr::new(core::ptr::null_mut()),
+        generation: AtomicU32::new(0),
+        next_free: AtomicU32::new(0),
+    }
+}; MAX_OPS];
+/// Slots handed out at least once; the ones past it have never held an
+/// op.
+static HIGH_WATER: AtomicU32 = AtomicU32::new(0);
+/// The free list's head: a tag in the high half that every change
+/// moves, so a head seen twice is never mistaken for one unchanged, and
+/// the slot's index plus one in the low half, zero when empty.
+static FREE: AtomicU64 = AtomicU64::new(0);
+static OPS: HazardDomain<Arc<AccelOp>, READERS, RETIRED> = HazardDomain::new();
+static BINDINGS: HazardDomain<Bindings, READERS, RETIRED> = HazardDomain::new();
+
+thread_local! {
+    /// Where this thread publishes in each domain, read on every lookup.
+    static OP_SLOT: ReaderSlot<Arc<AccelOp>> = const { ReaderSlot::new() };
+    static BINDING_SLOT: ReaderSlot<Bindings> = const { ReaderSlot::new() };
+    /// This thread's reader slot in each domain, claimed on its first
+    /// read there and handed back when the thread exits.
+    static OP_READER: ReaderLease<Arc<AccelOp>, READERS, RETIRED> = OPS.lease_with(&OP_SLOT);
+    static BINDING_READER: ReaderLease<Bindings, READERS, RETIRED> = BINDINGS.lease_with(&BINDING_SLOT);
+    /// Whether a dispatch is running on this thread, holding the op
+    /// lease's slot published.
+    static IN_DISPATCH: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What `slot` holds, protected until the guard drops: through this
+/// thread's lease, or through a slot of the guard's own when a dispatch
+/// on this thread already holds the lease's slot or the lease is gone at
+/// thread exit. A CPU implementation or kernel that reaches the table
+/// would otherwise overwrite the slot its own op is published in.
+fn protect_slot(slot: &Slot) -> HazardGuard<'static, Arc<AccelOp>, READERS, RETIRED> {
+    if IN_DISPATCH.with(Cell::get) {
+        return OPS.protect_any(&slot.op);
+    }
+    OPS.protect_local(&OP_SLOT, &OP_READER, &slot.op)
+}
+
+/// Marks a dispatch running on this thread until dropped, and puts back
+/// what was there before, so a nested dispatch leaves the outer mark set.
+struct DispatchMark(bool);
+
+impl DispatchMark {
+    fn enter() -> Self {
+        Self(IN_DISPATCH.with(|flag| flag.replace(true)))
+    }
+}
+
+impl Drop for DispatchMark {
+    fn drop(&mut self) {
+        let outer = self.0;
+        IN_DISPATCH.with(|flag| flag.set(outer));
+    }
+}
+
+/// `op`'s binding list, protected the same way.
+fn protect_bindings(op: &AccelOp) -> HazardGuard<'static, Bindings, READERS, RETIRED> {
+    BINDINGS.protect_local(&BINDING_SLOT, &BINDING_READER, &op.kernels)
+}
+
+/// The op `op` names, while it is registered.
+fn live_op(op: AccelOpId) -> Option<Arc<AccelOp>> {
+    let slot = SLOTS.get(op.index as usize)?;
+    let guard = protect_slot(slot);
+    let found = guard
+        .get()
+        .filter(|held| held.generation == op.generation)
+        .map(Arc::clone);
+    guard.release_from(&slot.op);
+    found
+}
+
+fn op_by_id(op: AccelOpId) -> Arc<AccelOp> {
+    live_op(op).unwrap_or_else(|| unregistered(op))
+}
+
+/// The op `op` names, published until the guard drops, and the slot it
+/// was read from, while it is registered.
+fn live_guard(
+    op: AccelOpId,
+) -> Option<(&'static Slot, HazardGuard<'static, Arc<AccelOp>, READERS, RETIRED>)> {
+    let slot = SLOTS.get(op.index as usize)?;
+    let guard = protect_slot(slot);
+    let current = guard.get()?.generation == op.generation;
+    current.then_some((slot, guard))
+}
+
+fn unregistered(op: AccelOpId) -> ! {
+    panic!(
+        "AccelOpId {}.{} names no registered op: never issued by register_accel_op, or \
+         unregistered since",
+        op.index, op.generation
+    )
+}
+
+/// A free slot's index, if any slot is waiting on the free list.
+fn pop_free() -> Option<u32> {
+    let mut head = FREE.load(Ordering::Acquire);
+    loop {
+        let top = head as u32;
+        if top == 0 {
+            return None;
+        }
+        let index = top - 1;
+        let next = SLOTS[index as usize].next_free.load(Ordering::Relaxed);
+        let moved = ((head >> 32).wrapping_add(1) << 32) | u64::from(next);
+        match FREE.compare_exchange_weak(head, moved, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(index),
+            Err(seen) => head = seen,
+        }
+    }
+}
+
+/// Put `index` on the free list. Its slot holds no op.
+fn push_free(index: u32) {
+    let mut head = FREE.load(Ordering::Acquire);
+    loop {
+        SLOTS[index as usize]
+            .next_free
+            .store(head as u32, Ordering::Relaxed);
+        let moved = ((head >> 32).wrapping_add(1) << 32) | u64::from(index + 1);
+        match FREE.compare_exchange_weak(head, moved, Ordering::Release, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(seen) => head = seen,
+        }
+    }
 }
 
 /// Replace `op`'s binding list by applying `edit` to a copy, retrying
 /// when a concurrent binding wins the swap.
-fn update_bindings(op: &'static AccelOp, edit: impl Fn(&mut Bindings)) {
+fn update_bindings(op: &AccelOp, edit: impl Fn(&mut Bindings)) {
     loop {
         let current = op.kernels.load(Ordering::Acquire);
         // SAFETY: the list is published before the pointer and is
@@ -154,25 +285,83 @@ fn update_bindings(op: &'static AccelOp, edit: impl Fn(&mut Bindings)) {
 /// attach afterward via [`bind_accel_kernel`] /
 /// [`bind_accel_kernel_handle`]; until one is bound, every dispatch
 /// of this op runs the CPU implementation.
+///
+/// # Panics
+///
+/// When `MAX_OPS` ops are registered at once.
 pub fn register_accel_op<F>(name: &str, bytes_per_item: u32, cpu: F) -> AccelOpId
 where
     F: Fn(u32, &[KernelArg<'_>]) + Send + Sync + 'static,
 {
-    let index = NEXT_OP.fetch_add(1, Ordering::AcqRel) as usize;
-    assert!(
-        index < MAX_OPS,
-        "accel op table sized for {MAX_OPS} ops, {name:?} asked to be the {index}th"
-    );
-    let op: &'static AccelOp = Box::leak(Box::new(AccelOp {
+    let index = pop_free().unwrap_or_else(|| {
+        let fresh = HIGH_WATER.fetch_add(1, Ordering::AcqRel);
+        assert!(
+            (fresh as usize) < MAX_OPS,
+            "accel op table holds {MAX_OPS} ops at once, all registered, and {name:?} asked \
+             for one more"
+        );
+        fresh
+    });
+    let slot = &SLOTS[index as usize];
+    let generation = slot.generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let op = Arc::new(AccelOp {
+        generation,
         name: name.to_string(),
         bytes_per_item,
         cpu: Arc::new(cpu),
         kernels: AtomicPtr::new(Box::into_raw(Box::new(Bindings::new()))),
-    }));
+    });
     // The op is complete before the pointer that publishes it, so a
-    // reader that sees a non-null slot sees a whole op.
-    OPS[index].store(op as *const AccelOp as *mut AccelOp, Ordering::Release);
-    AccelOpId(index as u32)
+    // reader that sees a non-null slot sees a whole op. The slot came off
+    // the free list or past the high-water mark, so it holds none.
+    slot.op
+        .store(Box::into_raw(Box::new(op)), Ordering::Release);
+    AccelOpId { index, generation }
+}
+
+/// Remove the op `op` names. Answers whether it was removed: false when
+/// it was never issued or is already gone.
+///
+/// Its slot is free for the next registration, and `op` never names that
+/// one. A dispatch already running keeps the op it started with until
+/// it returns; the CPU implementation and every binding are dropped once
+/// nothing holds the op.
+pub fn unregister_accel_op(op: AccelOpId) -> bool {
+    let Some(slot) = SLOTS.get(op.index as usize) else {
+        return false;
+    };
+    let guard = protect_slot(slot);
+    let Some(held) = guard.get() else {
+        return false;
+    };
+    if held.generation != op.generation {
+        guard.release_from(&slot.op);
+        return false;
+    }
+    let expected = held as *const Arc<AccelOp> as *mut Arc<AccelOp>;
+    // The guard stays held across the exchange so `expected` cannot be
+    // freed and its address taken by a later registration in this slot.
+    // SeqCst because this unlink is one of the four operations in the
+    // hazard domain's Dekker pair; see HazardDomain::retire.
+    let exchanged =
+        slot.op
+            .compare_exchange(expected, core::ptr::null_mut(), Ordering::SeqCst, Ordering::Acquire);
+    match exchanged {
+        Ok(removed) => {
+            drop(guard);
+            // SAFETY: the exchange removed it from the only source a
+            // reader reaches, and it is retired once.
+            unsafe { OPS.retire(removed) };
+            push_free(op.index);
+            true
+        }
+        // Another unregister unlinked it first, and that one's sweep may
+        // have found it published here.
+        Err(_moved_on) => {
+            guard.release_from(&slot.op);
+            false
+        }
+    }
 }
 
 /// Compile-and-bind: register `source` (backend-native kernel text,
@@ -198,7 +387,7 @@ pub fn bind_accel_kernel(
 /// replaces the previous handle.
 pub fn bind_accel_kernel_handle(op: AccelOpId, backend: Backend, handle: KernelHandle) {
     let op = op_by_id(op);
-    update_bindings(op, |bindings| {
+    update_bindings(&op, |bindings| {
         match bindings.iter_mut().find(|(b, _)| *b == backend) {
             Some(slot) => slot.1 = handle,
             None => bindings.push((backend, handle)),
@@ -212,15 +401,19 @@ pub fn bind_accel_kernel_handle(op: AccelOpId, backend: Backend, handle: KernelH
 /// plan hint wins, then the process-global active backend, then the
 /// first bound-and-registered backend.
 pub fn accel_target(plan: &JobPlan, op: AccelOpId) -> Option<(Backend, KernelHandle)> {
-    let op = op_by_id(op);
-    let guard = BINDINGS.protect(binding_reader(), &op.kernels);
+    target_of(plan, &op_by_id(op))
+}
+
+/// [`accel_target`] for an op already in hand.
+fn target_of(plan: &JobPlan, op: &AccelOp) -> Option<(Backend, KernelHandle)> {
+    let guard = protect_bindings(op);
     // The list is installed when the op is registered, so an absent
     // one is unreachable rather than an empty binding set, and either
     // way it routes to the CPU.
     let bound = guard.get()?;
     let bound_and_registered = |b: Backend| -> Option<(Backend, KernelHandle)> {
         let handle = bound.iter().find(|(k, _)| *k == b).map(|(_, h)| *h)?;
-        backend_by_id(&b)?;
+        with_backend_by_id(&b, |_| ())?;
         Some((b, handle))
     };
     if let Some(hint) = plan.backend_hint
@@ -236,7 +429,7 @@ pub fn accel_target(plan: &JobPlan, op: AccelOpId) -> Option<(Backend, KernelHan
     }
     bound
         .iter()
-        .find(|(b, _)| backend_by_id(b).is_some())
+        .find(|(b, _)| with_backend_by_id(b, |_| ()).is_some())
         .map(|(b, h)| (*b, *h))
 }
 
@@ -305,7 +498,8 @@ pub struct AccelReport {
 ///
 /// # Panics
 ///
-/// Panics on an `op` id that [`register_accel_op`] never issued.
+/// Panics on an `op` id that [`register_accel_op`] never issued, or
+/// one [`unregister_accel_op`] has removed.
 #[track_caller]
 pub fn dispatch_accel(
     plan: &JobPlan,
@@ -314,82 +508,100 @@ pub fn dispatch_accel(
     cpu_args: &[KernelArg<'_>],
     kernel_args: &[KernelArg<'_>],
 ) -> AccelReport {
-    let op_arc = op_by_id(op);
-    let site_ref = plan.site.unwrap_or_else(caller_site);
-    let site = site_ref.get();
+    // The op stays published for the whole dispatch, so dispatching
+    // threads write no line they share.
+    let (slot, guard) = live_guard(op).unwrap_or_else(|| unregistered(op));
+    let held_op = guard
+        .get()
+        .expect("live_guard answers only a guard holding the op");
+    let held: *const Arc<AccelOp> = held_op;
+    let site = match plan.site {
+        Some(site) => site,
+        None => caller_site(),
+    }
+    .get();
+    let report = {
+        // A CPU implementation or kernel that reaches the op table from
+        // here goes through a slot of its own, so this op stays published
+        // until the dispatch returns.
+        let _dispatching = DispatchMark::enter();
+        dispatch_op(plan, held_op, site, count, cpu_args, kernel_args)
+    };
+    drop(guard);
+    // An unregister while this ran left the op to a later sweep, since
+    // this dispatch had it published; sweeping here drops its CPU
+    // implementation and bindings once the last dispatch returns. The
+    // reader fence orders the guard's clear before this load against the
+    // unregister's SeqCst unlink and sweep: either this load sees the
+    // unlink, or that sweep saw the slot already clear.
+    crate::sched::hazard::reader_fence();
+    if !core::ptr::eq(slot.op.load(Ordering::SeqCst), held) {
+        OPS.sweep();
+    }
+    report
+}
 
+/// One dispatch of an op held published, routed as [`dispatch_accel`]
+/// documents.
+fn dispatch_op(
+    plan: &JobPlan,
+    op: &AccelOp,
+    site: &'static CallSiteState,
+    count: u32,
+    cpu_args: &[KernelArg<'_>],
+    kernel_args: &[KernelArg<'_>],
+) -> AccelReport {
     let run_cpu = |record: bool| -> u64 {
+        let mark = warm_mark();
         let t0 = Instant::now();
-        (op_arc.cpu)(count, cpu_args);
+        (op.cpu)(count, cpu_args);
         let ns = t0.elapsed().as_nanos() as u64;
         if record {
-            site.record_placement(count, Some(ns), None);
+            site.record_placement_warm(mark, count, Some(ns), None);
         }
         ns
     };
 
-    let Some((backend_id, handle)) = accel_target(plan, op) else {
-        let cpu_ns = run_cpu(true);
-        return AccelReport {
-            placement: Placement::Cpu,
-            backend: None,
-            cpu_ns: Some(cpu_ns),
-            backend_ns: None,
-            gate_blocked: false,
-            fell_back: false,
-            fallback_error: None,
-        };
+    let unrouted = || AccelReport {
+        placement: Placement::Cpu,
+        backend: None,
+        cpu_ns: Some(run_cpu(true)),
+        backend_ns: None,
+        gate_blocked: false,
+        fell_back: false,
+        fallback_error: None,
     };
-    let backend = backend_by_id(&backend_id).expect("accel_target checked registration");
-
-    if cost_gate_pass(plan, &backend.capabilities(), count, op_arc.bytes_per_item)
-        == Some(false)
-    {
-        let cpu_ns = run_cpu(true);
-        return AccelReport {
-            placement: Placement::Cpu,
-            backend: Some(backend_id),
-            cpu_ns: Some(cpu_ns),
-            backend_ns: None,
-            gate_blocked: true,
-            fell_back: false,
-            fallback_error: None,
-        };
-    }
-
-    let run_kernel = || -> Result<u64, BackendError> {
-        let t0 = Instant::now();
-        backend.dispatch_kernel_sync(handle, count, kernel_args)?;
-        Ok(t0.elapsed().as_nanos() as u64)
+    let Some((backend_id, handle)) = target_of(plan, op) else {
+        return unrouted();
     };
-
-    match site.choose_placement(count) {
-        Placement::Cpu => {
+    // The backend is lent for the whole dispatch, so dispatching threads
+    // write no count they share. One unregistered since target_of found it
+    // leaves the dispatch to the CPU, as an op with no target does.
+    with_backend_by_id(&backend_id, |backend| {
+        if cost_gate_pass(plan, &backend.capabilities(), count, op.bytes_per_item)
+            == Some(false)
+        {
             let cpu_ns = run_cpu(true);
-            AccelReport {
+            return AccelReport {
                 placement: Placement::Cpu,
                 backend: Some(backend_id),
                 cpu_ns: Some(cpu_ns),
                 backend_ns: None,
-                gate_blocked: false,
+                gate_blocked: true,
                 fell_back: false,
                 fallback_error: None,
-            }
+            };
         }
-        Placement::Backend => match run_kernel() {
-            Ok(ns) => {
-                site.record_placement(count, None, Some(ns));
-                AccelReport {
-                    placement: Placement::Backend,
-                    backend: Some(backend_id),
-                    cpu_ns: None,
-                    backend_ns: Some(ns),
-                    gate_blocked: false,
-                    fell_back: false,
-                    fallback_error: None,
-                }
-            }
-            Err(e) => {
+
+        let run_kernel = || -> Result<u64, BackendError> {
+            let t0 = Instant::now();
+            backend.dispatch_kernel_sync(handle, count, kernel_args)?;
+            Ok(t0.elapsed().as_nanos() as u64)
+        };
+
+        let device = || crate::sched::call_site::device_key(backend_id);
+        match site.choose_placement_on(count, device) {
+            Placement::Cpu => {
                 let cpu_ns = run_cpu(true);
                 AccelReport {
                     placement: Placement::Cpu,
@@ -397,47 +609,78 @@ pub fn dispatch_accel(
                     cpu_ns: Some(cpu_ns),
                     backend_ns: None,
                     gate_blocked: false,
-                    fell_back: true,
-                    fallback_error: Some(format!("{e:?}")),
+                    fell_back: false,
+                    fallback_error: None,
                 }
             }
-        },
-        Placement::Race => {
-            // Sequential on purpose: the two sides may share logical
-            // state through their argument views, and sequencing
-            // (kernel, then CPU) keeps the race sound under the
-            // idempotency contract without demanding disjoint
-            // buffers from every op.
-            let kernel_outcome = run_kernel();
-            let cpu_ns = run_cpu(false);
-            match kernel_outcome {
-                Ok(dev_ns) => {
-                    site.record_placement(count, Some(cpu_ns), Some(dev_ns));
-                    AccelReport {
-                        placement: Placement::Race,
-                        backend: Some(backend_id),
-                        cpu_ns: Some(cpu_ns),
-                        backend_ns: Some(dev_ns),
-                        gate_blocked: false,
-                        fell_back: false,
-                        fallback_error: None,
+            Placement::Backend => {
+                let mark = warm_mark();
+                match run_kernel() {
+                    Ok(ns) => {
+                        site.record_placement_warm(mark, count, None, Some(ns));
+                        AccelReport {
+                            placement: Placement::Backend,
+                            backend: Some(backend_id),
+                            cpu_ns: None,
+                            backend_ns: Some(ns),
+                            gate_blocked: false,
+                            fell_back: false,
+                            fallback_error: None,
+                        }
+                    }
+                    Err(e) => {
+                        let cpu_ns = run_cpu(true);
+                        AccelReport {
+                            placement: Placement::Cpu,
+                            backend: Some(backend_id),
+                            cpu_ns: Some(cpu_ns),
+                            backend_ns: None,
+                            gate_blocked: false,
+                            fell_back: true,
+                            fallback_error: Some(format!("{e:?}")),
+                        }
                     }
                 }
-                Err(e) => {
-                    site.record_placement(count, Some(cpu_ns), None);
-                    AccelReport {
-                        placement: Placement::Cpu,
-                        backend: Some(backend_id),
-                        cpu_ns: Some(cpu_ns),
-                        backend_ns: None,
-                        gate_blocked: false,
-                        fell_back: true,
-                        fallback_error: Some(format!("{e:?}")),
+            }
+            Placement::Race => {
+                // Sequential on purpose: the two sides may share logical
+                // state through their argument views, and sequencing
+                // (kernel, then CPU) keeps the race sound under the
+                // idempotency contract without demanding disjoint
+                // buffers from every op.
+                let mark = warm_mark();
+                let kernel_outcome = run_kernel();
+                let cpu_ns = run_cpu(false);
+                match kernel_outcome {
+                    Ok(dev_ns) => {
+                        site.record_placement_warm_on(mark, count, Some(cpu_ns), Some(dev_ns), device);
+                        AccelReport {
+                            placement: Placement::Race,
+                            backend: Some(backend_id),
+                            cpu_ns: Some(cpu_ns),
+                            backend_ns: Some(dev_ns),
+                            gate_blocked: false,
+                            fell_back: false,
+                            fallback_error: None,
+                        }
+                    }
+                    Err(e) => {
+                        site.record_placement_warm(mark, count, Some(cpu_ns), None);
+                        AccelReport {
+                            placement: Placement::Cpu,
+                            backend: Some(backend_id),
+                            cpu_ns: Some(cpu_ns),
+                            backend_ns: None,
+                            gate_blocked: false,
+                            fell_back: true,
+                            fallback_error: Some(format!("{e:?}")),
+                        }
                     }
                 }
             }
         }
-    }
+    })
+    .unwrap_or_else(unrouted)
 }
 
 /// Diagnostic name of a registered op.
@@ -448,7 +691,8 @@ pub fn accel_op_name(op: AccelOpId) -> String {
 /// One registered op, as [`registered_accel_ops`] answers it.
 #[derive(Clone, Debug)]
 pub struct RegisteredAccelOp {
-    /// The id, usable with [`accel_target`] and [`dispatch_accel`].
+    /// The id, usable with [`accel_target`] and [`dispatch_accel`] while
+    /// the op stays registered.
     pub op: AccelOpId,
     /// The name it registered under.
     pub name: String,
@@ -470,27 +714,30 @@ pub struct RegisteredAccelOp {
 ///
 /// It copies as it walks and holds nothing a dispatch might want. Not
 /// on any dispatch path: the routing in [`dispatch_accel`] reaches an
-/// op by index and never enumerates.
+/// op by its slot and never enumerates.
 ///
-/// An op registered while the walk is past its index is not in the
-/// result. Ops are never removed, so one that is reported is real.
+/// An op registered in a slot the walk has passed is not in the result,
+/// nor is one unregistered before the walk reaches it. An op the walk
+/// reports was registered when it was read.
 pub fn registered_accel_ops() -> Vec<RegisteredAccelOp> {
-    let reader = binding_reader();
+    let seen = (HIGH_WATER.load(Ordering::Acquire) as usize).min(MAX_OPS);
     let mut out = Vec::new();
-    for (index, slot) in OPS.iter().enumerate() {
-        let published = slot.load(Ordering::Acquire);
-        if published.is_null() {
+    for (index, slot) in SLOTS[..seen].iter().enumerate() {
+        let guard = protect_slot(slot);
+        let found = guard.get().map(Arc::clone);
+        guard.release_from(&slot.op);
+        let Some(op) = found else {
             continue;
-        }
-        // SAFETY: as in op_by_id.
-        let op = unsafe { &*published };
-        let guard = BINDINGS.protect(reader, &op.kernels);
-        let kernels = match guard.get() {
+        };
+        let kernels = match protect_bindings(&op).get() {
             Some(bindings) => bindings.iter().map(|(backend, _)| *backend).collect(),
             None => Vec::new(),
         };
         out.push(RegisteredAccelOp {
-            op: AccelOpId(index as u32),
+            op: AccelOpId {
+                index: index as u32,
+                generation: op.generation,
+            },
             name: op.name.clone(),
             bytes_per_item: op.bytes_per_item,
             kernels,
@@ -590,17 +837,72 @@ mod tests {
             .expect("stub registers any kernel");
         let plan = JobPlan::bare(0, 4096).with_backend(Backend::Custom(0x7001));
 
-        let first = dispatch_accel(&plan, op, 4096, &[], &[]);
-        assert_eq!(first.placement, Placement::Race, "cold bucket races");
-        assert_eq!(cpu_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(stub.kernel_calls.load(Ordering::SeqCst), 1);
-
-        for _ in 0..8 {
-            let r = dispatch_accel(&plan, op, 4096, &[], &[]);
-            assert_eq!(r.placement, Placement::Backend, "warm bucket exploits");
+        // A cold bucket races until each side has two learned samples; a
+        // race timed across the pool's start or a calibration draw in
+        // this process is not learned and races again.
+        // One call expression, so every dispatch below learns at one site.
+        let dispatch = || dispatch_accel(&plan, op, 4096, &[], &[]);
+        let mut races = 0u32;
+        let mut report = dispatch();
+        assert_eq!(report.placement, Placement::Race, "cold bucket races");
+        while report.placement == Placement::Race {
+            races += 1;
+            report = dispatch();
         }
-        assert_eq!(cpu_calls.load(Ordering::SeqCst), 1, "CPU stays cold");
-        assert_eq!(stub.kernel_calls.load(Ordering::SeqCst), 9);
+        assert!(races >= 2, "two samples a side before an estimate; raced {races}");
+        assert_eq!(report.placement, Placement::Backend, "warm bucket exploits");
+        // The races above count toward the re-probe ticks, one every 32nd
+        // call, and a tick races once in the sides' ratio of them, which is
+        // far above one here, so these seven calls reach at most one race.
+        let mut reprobes = 0u32;
+        for _ in 0..7 {
+            let r = dispatch();
+            match r.placement {
+                Placement::Backend => {}
+                Placement::Race => reprobes += 1,
+                other => panic!("warm bucket exploits, and this one placed {other:?}"),
+            }
+        }
+        assert!(reprobes <= 1, "at most one re-probe race in these seven calls, and they had {reprobes}");
+        assert_eq!(cpu_calls.load(Ordering::SeqCst), races + reprobes, "CPU ran only in the races");
+        assert_eq!(stub.kernel_calls.load(Ordering::SeqCst), races + 8);
+    }
+
+    #[test]
+    fn each_call_line_learns_at_a_site_of_its_own() {
+        let stub = Arc::new(StubAccel {
+            id: Backend::Custom(0x7006),
+            caps: fast_caps(),
+            kernel_calls: AtomicU32::new(0),
+            fail: false,
+        });
+        register_backend(Arc::clone(&stub) as _);
+        let op = register_accel_op("site_per_line", 4, |_n, _a| {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        });
+        bind_accel_kernel(op, Backend::Custom(0x7006), "k", b"").expect("stub binds");
+        let plan = JobPlan::bare(0, 2048).with_backend(Backend::Custom(0x7006));
+
+        // Every call through this one expression reaches the same site, so
+        // its bucket races until it is warm and then exploits.
+        let mut placements = Vec::new();
+        for _ in 0..64 {
+            let placement = dispatch_accel(&plan, op, 2048, &[], &[]).placement;
+            placements.push(placement);
+            if placement == Placement::Backend {
+                break;
+            }
+        }
+        assert_eq!(placements[0], Placement::Race, "a line's first call races");
+        assert_eq!(
+            placements.last(),
+            Some(&Placement::Backend),
+            "the line's bucket warms: {placements:?}"
+        );
+
+        // A call on another line reaches a site of its own, cold at that bucket.
+        let other = dispatch_accel(&plan, op, 2048, &[], &[]).placement;
+        assert_eq!(other, Placement::Race, "another line's first call races at a site of its own");
     }
 
     #[test]
@@ -770,20 +1072,91 @@ mod tests {
     }
 
     #[test]
+    fn an_unregistered_op_is_gone_and_its_id_names_nothing() {
+        let op = register_accel_op("unregistered_op", 0, |_n, _a| {});
+        assert!(unregister_accel_op(op));
+        assert!(!unregister_accel_op(op), "a second removal finds nothing");
+        assert!(!registered_accel_ops().iter().any(|r| r.op == op));
+        let stale = std::panic::catch_unwind(|| accel_op_name(op));
+        assert!(stale.is_err(), "a removed id is refused, never answered for another op");
+    }
+
+    #[test]
+    fn a_reused_slot_never_answers_for_the_id_it_held_before() {
+        let first = register_accel_op("reuse_first", 0, |_n, _a| {});
+        assert!(unregister_accel_op(first));
+        let second = register_accel_op("reuse_second", 0, |_n, _a| {});
+        assert!(live_op(first).is_none());
+        assert_eq!(accel_op_name(second), "reuse_second");
+        if second.index == first.index {
+            assert_ne!(second.generation, first.generation);
+        }
+        assert!(unregister_accel_op(second));
+    }
+
+    #[test]
+    fn a_dispatch_in_flight_keeps_its_op_while_it_is_unregistered() {
+        let mine = Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX));
+        let slot = Arc::clone(&mine);
+        let ran = Arc::new(AtomicU32::new(0));
+        let count = Arc::clone(&ran);
+        let op = register_accel_op("self_removing", 0, move |_n, _a| {
+            let me = AccelOpId {
+                index: (slot.load(Ordering::SeqCst) >> 32) as u32,
+                generation: slot.load(Ordering::SeqCst) as u32,
+            };
+            assert!(unregister_accel_op(me), "the op removes itself mid-dispatch");
+            // The closure and what it captured are still alive here,
+            // because the dispatch holds the op.
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        mine.store((u64::from(op.index) << 32) | u64::from(op.generation), Ordering::SeqCst);
+        let report = dispatch_accel(&JobPlan::bare(0, 1), op, 1, &[], &[]);
+        assert_eq!(report.placement, Placement::Cpu);
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert!(live_op(op).is_none());
+    }
+
+    #[test]
+    fn a_dispatch_inside_a_dispatch_leaves_the_outer_mark_set() {
+        let inner = register_accel_op("nested_inner", 0, |_n, _a| {});
+        let outer = register_accel_op("nested_outer", 0, move |_n, _a| {
+            let report = dispatch_accel(&JobPlan::bare(0, 1), inner, 1, &[], &[]);
+            assert_eq!(report.placement, Placement::Cpu);
+            // The inner dispatch read through a slot of its own, so this
+            // dispatch's mark is still set and its op still published.
+            assert!(IN_DISPATCH.with(Cell::get));
+        });
+        let report = dispatch_accel(&JobPlan::bare(0, 1), outer, 1, &[], &[]);
+        assert_eq!(report.placement, Placement::Cpu);
+        assert!(
+            !IN_DISPATCH.with(Cell::get),
+            "the mark is cleared once the outer dispatch returns"
+        );
+        assert!(unregister_accel_op(outer));
+        assert!(unregister_accel_op(inner));
+    }
+
+    #[test]
     fn every_listed_id_resolves_to_the_name_it_was_listed_under() {
         // The id is an index into a private vector, so a listing that
         // paired the wrong id with a name would be undetectable from
         // outside and would send every later accel_target and
         // dispatch_accel at the wrong op.
-        register_accel_op("paired_a", 1, |_n, _a| {});
-        register_accel_op("paired_b", 2, |_n, _a| {});
-        for row in registered_accel_ops() {
-            assert_eq!(
-                accel_op_name(row.op),
-                row.name,
-                "the id listed for {} resolves to a different op",
-                row.name
-            );
+        let a = register_accel_op("paired_a", 1, |_n, _a| {});
+        let b = register_accel_op("paired_b", 2, |_n, _a| {});
+        let listed = registered_accel_ops();
+        assert!(listed.iter().any(|r| r.op == a) && listed.iter().any(|r| r.op == b));
+        for row in listed {
+            // Tests beside this one unregister their own ops, and an op
+            // removed after the listing rightly resolves to nothing.
+            if let Some(op) = live_op(row.op) {
+                assert_eq!(
+                    op.name, row.name,
+                    "the id listed for {} resolves to a different op",
+                    row.name
+                );
+            }
         }
     }
 }

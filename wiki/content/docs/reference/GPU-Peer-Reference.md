@@ -20,7 +20,7 @@ its header documents the regeneration command.
 
 ## Host calibration - the constants are measured, never baked
 
-`GpuPeer::init` measures, on the RUNNING host, everything the
+`GpuPeer::init` measures, on the running host, everything the
 substrate depends on, then stores the results in the region header so
 attaching processes inherit them (`PeerCalibration`):
 
@@ -29,27 +29,41 @@ attaching processes inherit them (`PeerCalibration`):
 | `rtt_min/median/p99_ns` | doorbell ping-pong against a resident kernel |
 | `clock_err_ns` | paired QPC/globaltimer sampling, integer-domain differencing, best-RTT-quartile spread |
 | `one_way_ns` | `rtt_p99 / 2 + clock_err` (the visibility bound) |
-| `delta_ns` | `clamp(10 x one_way, 5us..=100us)`, then VALIDATED by a live CPU-vs-GPU Fischer self-test with CONTENTION EVIDENCE: the CPU contends only after the GPU contender is resident, both sides must log contended rounds above a floor (a zero-violation run without interleaving is inconclusive, never a pass), a violation escalates Delta x2, and the grant needs two consecutive contended clean runs. The granting run's contended counts are exposed as `lock_cpu_contended` / `lock_gpu_contended` |
 | `launch_ns` | kernel launch + synchronize median (the wake-from-idle cost) |
-| `sys_atomics_ok` | forced-contention `atomicCAS_system` vs CPU CAS conservation probe; granted only on two consecutive fully-contended conserving runs |
 
-Capability flags (`doorbell_ok`, `timed_lock_ok`, `sys_atomics_ok`)
-gate every protocol at runtime: a host with a coherent CPU-GPU link
-measures tighter constants and unlocks more, a PCIe host without
-native cross-device atomics keeps the timed protocols. No
+`doorbell_ok` records that the ping-pong completed. Every lane signals
+through the doorbell, so `GpuPeer::init` refuses a device whose
+doorbell did not answer, with `GpuPeerError::Unavailable`. No
 compile-time platform assumptions exist anywhere in the module.
+
+With `persisted-calibration` on, the host's calibration store keeps one
+record per device. An init that finds one probes first: one untimed
+launch, then 8 timed launches and a 32-round ping-pong. The record
+serves when the probe's launch median is within 27x of the record's
+and its round-trip median within 500 per mille; otherwise the full
+calibration runs, reusing the probe's launches, and the store keeps the
+cheaper record. `GpuPeer::calibration_origin` reports which happened and
+the figures compared. On Windows 11 Pro on an AMD Ryzen 9 7900X with an
+RTX 5070, 30 of 30 idle inits served; beside a process keeping the
+device busy, 24 of 30 served and 6 measured.
 
 ## API surface
 
 ```rust
 pub struct GpuPeerConfig { region_path, lanes, slot_bytes, slots_per_lane,
-                           quantum_ns, barrier_deadline_ns, idle_exit_ns,
+                           quantum_ns, barrier_deadline_ns, pause_cutoff_ns, idle_exit_ns,
                            device_ordinal, vram_block_bytes, vram_blocks,
-                           blocks_per_lane, user_ops_cuda }
+                           compress_large_pool, blocks_per_lane, lane_teams,
+                           user_ops_cuda, user_ops_nvrtc_options, user_ops_ptx,
+                           user_ops_native }
+pub fn device_memory_in_use() -> Option<(u64, u64)>;
 pub struct GpuPeer;
 impl GpuPeer {
     pub fn init(config: GpuPeerConfig) -> Result<Self, GpuPeerError>;
     pub fn calibration(&self) -> PeerCalibration;
+    pub fn calibration_origin(&self) -> CalibrationOrigin;
+    pub fn geometry(&self) -> Geometry;
+    pub fn region(&self) -> &PeerRegion;
     pub fn submit(&mut self, op: u32, payload: &[u8]) -> Result<Ticket, GpuPeerError>;
     pub fn is_done(&self, ticket: Ticket) -> bool;
     pub fn wait(&mut self, ticket: Ticket, timeout: Duration) -> Result<u32, GpuPeerError>;
@@ -58,18 +72,38 @@ impl GpuPeer {
     pub fn reap(&mut self, ticket: Ticket) -> Result<(), GpuPeerError>;
     pub fn barrier_stalls(&self) -> (u32, u32);
     pub fn barrier_wait_max_ns(&self) -> u32;
+    pub fn barrier_pauses(&self) -> u32;
     pub fn team_size(&self) -> u32;
+    pub fn lane_team_size(&self, lane: u32) -> Option<u32>;
+    pub fn user_ops_compiles() -> u64;
     pub fn displaced_foreign_context(&self) -> bool;
-    pub fn timed_lock_acquire(&self, timeout: Duration) -> Result<(), GpuPeerError>;
-    pub fn timed_lock_release(&self);
     // Resident blocks and wide ops (detailed in the sections below):
     pub fn pin(&mut self, data: &[u8]) -> Result<ResidentHandle, GpuPeerError>;
     pub fn pin_bulk(&mut self, data: &[u8]) -> Result<ResidentHandle, GpuPeerError>;
+    pub fn pin_bulk_on_lane(&mut self, data: &[u8], lane: u32) -> Result<ResidentHandle, GpuPeerError>;
+    pub fn pin_shared(&mut self, data: &[u8]) -> Result<ResidentHandle, GpuPeerError>;
+    pub fn pin_bulk_shared(&mut self, data: &[u8]) -> Result<ResidentHandle, GpuPeerError>;
+    pub fn register_recipe<F>(&mut self, op: u32, host: F) -> Result<(), GpuPeerError>
+        where F: Fn(&[&[u8]], &[u8], &mut [u8]) + Send + Sync + 'static;
+    pub fn declare_recipe(&mut self, op: u32) -> Result<(), GpuPeerError>;
+    pub fn forget_recipe(&mut self, op: u32) -> bool;
+    pub fn pin_recipe(&mut self, op: u32, inputs: &[&ResidentHandle], params: &[u8], bytes: usize) -> Result<RecipePin, GpuPeerError>;
+    pub fn begin_recipe(&mut self, op: u32, inputs: &[&ResidentHandle], params: &[u8], bytes: usize) -> Result<RecipeStep, GpuPeerError>;
+    pub fn finish_recipe(&mut self, work: RecipeHostWork, output: &[u8]) -> Result<RecipePin, GpuPeerError>;
+    pub fn abandon_recipe(&mut self, work: RecipeHostWork) -> Result<Option<RecipePin>, GpuPeerError>;
+    pub fn recipe_residual(&self, op: u32) -> Option<u64>;
+    pub fn recipe_rates(&self, op: u32, bytes: usize) -> Option<RecipeRates>;
+    pub fn user_ops_composed(&self) -> bool;
     pub fn pin_prefetch(&mut self, data: &[u8]) -> Result<(ResidentHandle, Ticket), GpuPeerError>;
+    pub fn write_resident(&mut self, handle: &ResidentHandle, data: &[u8]) -> Result<(), GpuPeerError>;
     pub fn write_resident_bulk(&mut self, handle: &ResidentHandle, data: &[u8]) -> Result<(), GpuPeerError>;
+    pub fn write_resident_bulk_at(&mut self, handle: &ResidentHandle, offset: usize, data: &[u8]) -> Result<(), GpuPeerError>;
     pub fn fetch(&mut self, handle: &ResidentHandle, out: &mut [u8]) -> Result<(), GpuPeerError>;
     pub fn fetch_bulk(&mut self, handle: &ResidentHandle, out: &mut [u8]) -> Result<(), GpuPeerError>;
+    pub fn fetch_bulk_at(&mut self, handle: &ResidentHandle, offset: usize, out: &mut [u8]) -> Result<(), GpuPeerError>;
     pub fn unpin(&mut self, handle: ResidentHandle) -> Result<(), GpuPeerError>;
+    pub fn pool_stats(&self) -> (usize, u32);
+    pub fn pool_compressed(&self) -> bool;
     pub fn resident_ptr(&self, handle: &ResidentHandle) -> Result<(u64, usize), GpuPeerError>;
     pub fn submit_resident(&mut self, op: u32, handle: &ResidentHandle) -> Result<Ticket, GpuPeerError>;
     pub fn submit_user(&mut self, op: u32, handle: Option<&ResidentHandle>, args: &[u8]) -> Result<Ticket, GpuPeerError>;
@@ -80,13 +114,30 @@ impl GpuPeer {
     pub fn launch_wide_async(&self, ..same..) -> Result<(), GpuPeerError>;
     pub fn sync_wide(&self) -> Result<(), GpuPeerError>;
     pub fn pause_poller(&mut self) -> Result<(), GpuPeerError>;
-    pub fn resume_poller(&mut self) -> Result<(), GpuPeerError>;
+    pub fn resume_poller(&mut self);
+    pub fn poller_paused(&self) -> bool;
     pub fn context(&self) -> &Arc<CudaContext>;
     pub fn wide_stream(&self) -> &Arc<CudaStream>;
+    pub fn l2_capability(&self) -> Result<L2Capability, GpuPeerError>;
+    pub fn l2_benchmark(&self, hot_bytes: usize, pol_bytes: usize, iters: u32, runs: u32) -> Result<L2BenchReport, GpuPeerError>;
+    // Buffers and semaphores another API exported (see "Buffers and
+    // semaphores from other APIs" below):
+    pub fn import_external_buffer(&mut self, desc: ExternalBufferDesc<'_>) -> Result<ResidentHandle, GpuPeerError>;
+    pub fn submit_copy(&mut self, src: &ResidentHandle, dst: &ResidentHandle, offset: u64) -> Result<Ticket, GpuPeerError>;
+    pub fn import_external_semaphore(&self, handle: ExternalSemaphoreHandle<'_>) -> Result<ExternalSemaphore, GpuPeerError>;
+    pub fn signal_external(&self, semaphore: &ExternalSemaphore, value: u64) -> Result<(), GpuPeerError>;
+    pub fn device_luid(&self) -> Option<[u8; 8]>;
+    pub fn device_uuid(&self) -> Option<[u8; 16]>;
     // Segmented waves (see "Segmented waves" below):
     pub fn create_wave(&mut self, spec: &WaveSpec) -> Result<Wave, GpuPeerError>;
+    pub fn create_wave_on_lane(&mut self, spec: &WaveSpec, lane: u32) -> Result<Wave, GpuPeerError>;
     pub fn submit_wave(&mut self, wave: &Wave, op: u32, args: &[u8]) -> Result<Ticket, GpuPeerError>;
     pub fn wave_stats(&mut self, wave: &Wave) -> Result<WaveStats, GpuPeerError>;
+    pub fn wave_rows(&mut self, wave: &Wave) -> Result<Vec<RowState>, GpuPeerError>;
+    pub fn push_wave_segments(&mut self, wave: &Wave, children: &[(u32, u32)]) -> Result<(), GpuPeerError>;
+    pub fn report_wave_segments(&mut self, wave: &Wave, reports: &[(u32, SegmentReport)]) -> Result<(), GpuPeerError>;
+    pub fn wave_costs(&self) -> Option<WaveCosts>;
+    pub fn calibrate_waves(&mut self) -> Result<WaveCosts, GpuPeerError>;
     pub fn release_wave(&mut self, wave: Wave) -> Result<(), GpuPeerError>;
 }
 ```
@@ -131,12 +182,6 @@ the ring tail advances only at retirement. `GpuPeerConfig::lanes` is
 capped at `MAX_POLLER_LANES` (64), the lanes the per-lane header
 words address.
 
-The Fischer timed lock provides cross-device mutual exclusion from
-plain stores + the calibrated `delta_ns` - the mechanism that
-replaces the cross-device CAS the hardware does not reliably provide
-over PCIe. It is available only when the init self-test passed
-(`timed_lock_ok`).
-
 ## Device-resident blocks (the pool the scheduler owns by index)
 
 `GpuPeerConfig::vram_blocks x vram_block_bytes` of device memory back
@@ -148,6 +193,141 @@ moves only an 8-byte param header across the bus while the payload
 stays in VRAM; `fetch` downloads on demand; `unpin` returns the
 block. The pool never evicts silently - placement is the scheduler's
 decision.
+
+**Shared pins.** `pin_shared` and `pin_bulk_shared` are `pin` and
+`pin_bulk` for bytes more than one holder pins, such as an operand a
+pipeline ships again every iteration. They take xxh3-128 over the bytes
+on the calling thread; when a live shared pin holds the same bytes (the
+same length and hash, on the same path) its handle comes back with one
+more holder and nothing is uploaded, and otherwise the bytes are pinned
+as `pin` or `pin_bulk` pins them. Each holder calls `unpin` once, and the
+block returns to the pool with the last. While the block has more than
+one holder, `write_resident`, `write_resident_bulk` and
+`write_resident_bulk_at` refuse it; a sole holder's write lands and the
+block stops being shared, since its hash no longer names its bytes. A
+device op that writes a shared block is the caller's to keep off a block
+other holders read, and the hash is not cryptographic, so two buffers
+built to collide would share a block. `pin` and `pin_bulk` never hash.
+On Windows 11 Pro on an AMD Ryzen 9 7900X, xxh3-128 hashed one buffer at
+44.9 to 59.3 GB/s on one thread, against 28.8 GB/s measured for a pinned
+host-to-device copy on the RTX 5070. `examples/gpu_shared_pins.rs` pins a conjugate-gradient
+loop's operands every iteration, the 2048 by 2048 f64 matrix, its
+right-hand side and four fresh vectors over 40 iterations, holding every
+handle: shared pins for the matrix and right-hand side ship 36,192,256
+bytes against 1,345,454,080 (97.31 percent less), hold 202 MB of pool
+against 1.55 GB, and take 0.815 of the loop's wall time (median of 6
+rounds), with every handle reading back the bytes pinned into it.
+
+**Precision ladders.** A quantity kept at several precisions needs only
+its top precision resident: pin it once with `pin_bulk_shared`, read the
+byte range a lower precision needs with `fetch_bulk_at`, and round it to
+that precision in the caller, which owns the number format. Flynnel
+encodes no number format. For a BigFloat accuracy sweep (log 2,
+log 3, e, sqrt 2, sin 1 and cos 1 at 64 to 1024 limbs), rounding each
+1024-limb value half to even to 64, 128, 256 and 512 limbs reproduced the
+directly computed value in all 24 pairs, and the top precision alone holds
+24,576 bytes against the 47,616 every precision holds, 48.39 percent less.
+When both precisions are correctly rounded, re-rounding can differ from a
+direct computation only where the dropped bits sit exactly on a rounding
+boundary, which none of the 24 did; a caller that finds one stores that
+precision outright.
+
+**Recipe pins.** `pin_recipe` pins bytes that a registered
+[user op](#writing-a-user-op) computes on the device from resident
+inputs, so none of them cross the bus, and returns an ordinary handle
+that `unpin` releases. `register_recipe(op, host)` pairs the op with a
+host implementation doing the same IEEE add, multiply, divide and square
+root in the same order, and `--fmad=false` in `user_ops_nvrtc_options`
+keeps the op's multiply-adds unfused, as a host computes them. An op's
+first call runs on the device, then on the host, and compares every
+byte. On any difference the op is refused from then on, the call returns
+an error with the output's blocks back in the pool, and `recipe_residual`
+says how many bytes differed. Later calls are not compared. That first
+call costs a host run and a read-back of its own size, so make it small;
+it reaps its own ticket, so its lane must have none unreaped, and it
+returns none.
+
+The op receives the output's first block as `block`, the output's length
+as `count`, and these arguments at `payload`, little-endian, which it
+reads on one thread as any user op does:
+
+| Offset | Type | Contents |
+|---|---|---|
+| 0 | `u32` | how many inputs |
+| 4 | `u32` | how many bytes of params |
+| 8, then every 16 | `i64` | an input's first byte, as an offset from `block` |
+| 16, then every 16 | `u64` | that input's length |
+| after the inputs | | the call's params |
+
+Every input must have finished, so a pin must have returned and a ticket
+must have completed. An imported buffer is refused as an input, and a call
+is refused while the poller is paused. The output rides the first input's
+lane, so that lane's team runs the op.
+
+Later calls route per op and per power of two of `bytes`, and
+`recipe_rates` reports what a size routes by. The first three calls of a
+size wait for the device and time it, from submit to done, and so does
+every 256th. The first call of a size also ships into its output twice,
+at most 64 MiB each time, to measure the bus. A device at that rate or
+better keeps the calls, because the host route ships the same bytes after
+computing them. Below it, the third call also times the host route once:
+fetch the inputs, run the host implementation, ship the output. The
+faster route then takes the calls, each route's rate being the best of
+its newest three timed runs, and a call that takes the host route records
+its time. A call on the device that is not timed returns without waiting
+and its ticket is reaped in the lane's order; a call on the host returns
+with its bytes in place and no ticket. A caller already holding the bytes
+ships them with `pin_bulk`.
+
+A caller whose host implementation cannot be a Rust closure drives the call
+in two steps. `declare_recipe(op)` makes the op a recipe with no closure, and
+`begin_recipe` returns either the pin or a `RecipeHostWork` holding the
+inputs' bytes. The peer is free for other calls while the caller computes the
+output, and `finish_recipe(work, &output)` takes it; that time counts as the
+host route's. `abandon_recipe(work)` gives the call up when the computing
+failed, and an op's first call given up leaves the op unproven.
+`forget_recipe(op)` drops what was measured for an op, a refusal included. The
+module's `New-FlynnelGpuRecipe` runs its script block this way.
+
+`examples/gpu_recipe_pins.rs` on Windows 11 Pro on an AMD Ryzen 9 7900X
+with an RTX 5070, composed with `--fmad=false` on one lane with a team of
+48 blocks, as many as the device has multiprocessors; 8 calls at each
+size, every output compared with the host's bytes on the first and last
+of them, and none differing. The sine is a degree-15 polynomial, and the
+product multiplies two f32 matrices one output element to a thread.
+
+| Op | Output | `pin_recipe`, median of 8 | Host route | `pin_bulk`, best of 3 |
+|---|---|---|---|---|
+| f64 sine | 64 KiB | 1.78 GB/s | 1.72 GB/s | 5.55 GB/s |
+| f64 sine | 1 MiB | 21.75 GB/s | not timed | 10.62 GB/s |
+| f64 sine | 16 MiB | 86.75 GB/s | not timed | 18.54 GB/s |
+| f64 sine | 64 MiB | 105.62 GB/s | not timed | 18.79 GB/s |
+| f64 sine | 512 MiB | 110.90 GB/s | not timed | 16.64 GB/s |
+| f64 square | 1 MiB | 27.09 GB/s | not timed | 10.71 GB/s |
+| f64 square | 16 MiB | 247.09 GB/s | not timed | 19.45 GB/s |
+| f64 square | 64 MiB | 190.33 GB/s | not timed | 19.11 GB/s |
+| f64 square | 512 MiB | 209.37 GB/s | not timed | 16.53 GB/s |
+| f32 product, 512 by 512 | 1 MiB | 1.82 GB/s | 0.16 GB/s | 9.75 GB/s |
+| f32 product, 1024 by 1024 | 4 MiB | 1.05 GB/s | 0.09 GB/s | 14.48 GB/s |
+| f32 product, 2048 by 2048 | 16 MiB | 0.35 GB/s | 0.05 GB/s | 19.15 GB/s |
+
+All of those sizes stayed on the device: the elementwise ops above the bus
+rate from 256 KiB, and the product below it and above the host route.
+At 4 and 16 KiB a call took 30 to 37 us on either route and went to
+whichever had read faster. The product's 16 MiB call took 47.5 ms on the
+device, and the third call there, which also timed the host route, took
+380 ms. The longest wait at a team barrier in the run was 60 us.
+
+On a device that reports generic compression (device attribute 107),
+a pool of at most 256 MiB, or a larger one with `compress_large_pool`
+set, is allocated as generic compressible memory, rounded up to the
+allocation granularity, and `pool_compressed()` reports it. Anywhere a
+step of that allocation fails, the pool is plain memory and a notice
+says which step. On Windows 11 Pro on an AMD Ryzen 9 7900X with an RTX
+5070, compressible memory read random contents as fast as plain memory
+up to 256 MiB and 5.3 to 6.5 percent slower at 384 and 512 MiB; it read
+zero contents 1.46 to 2.44 times faster and filled with zeros 3.2 to
+3.6 times faster at every size from 64 to 512 MiB.
 
 Dependencies come from lane affinity: every task touching one handle
 rides the handle's lane, so same-handle ordering (read-after-write,
@@ -178,7 +358,9 @@ The **wide op** (`launch_wide`) is the answer for that case: a
 caller-authored `__global__` launched across a full grid over a
 resident block, so every SM works the op while the data stays
 resident. `compile_wide_kernel(src, entry)` NVRTC-compiles the
-kernel; `resident_ptr(&handle)` hands back the block's device
+kernel, and returns `GpuPeerError::Driver` on a host without NVRTC,
+where `load_wide_kernel_ptx` takes the kernel as PTX built ahead of
+time; `resident_ptr(&handle)` hands back the block's device
 address; `launch_wide(kernel, grid, block, ptrs, scalars)` launches
 it (pointer arguments first, then u32 scalars, matching the kernel
 signature) and blocks until done. Measured on the RTX 3070 with a
@@ -255,6 +437,36 @@ its barrier. On an RTX 5070 with 48 SMs, the barrier probe
 - Teams of up to 32 blocks: no expiry, incomplete slot or stall in
   either pass.
 
+#### How a team takes a slot
+
+Rank 0 alone reads the lane's ring, which is in host memory: one round
+trip for the stop flag, the lane's generation and `head`, and one for
+the slot's descriptor. It runs every built-in op by itself. For a user
+op it writes the descriptor into the lane's team record, in device
+memory, and the other ranks take the slot from there; each fences its
+writes at system scope when the op returns and records its arrival in
+the same record. Rank 0 waits for every arrival, for at most
+`barrier_deadline_ns`, then writes the slot's status and the ring's
+tail. When rank 0 leaves its quantum it says so in the record, and the
+rest of the team leaves with it.
+
+Measured on Windows 11 Pro on an AMD Ryzen 9 7900X with an RTX 5070,
+with 3.5 to 3.9 cores of the host busy and the GPU idle at both ends: a
+user op that does nothing, submitted, waited on and reaped one at a time
+on one resident lane, 2,000 timed ops a team. Median host round trip:
+
+| team | round trip |
+|---:|---:|
+| 1 | 3.9 us |
+| 2 | 5.6 us |
+| 4 | 5.6 us |
+| 8 | 5.6 us |
+| 16 | 5.7 us |
+| 32 | 5.6 us |
+
+The built-in NOP, which rank 0 runs alone, took 3.7 us on one block and
+3.8 us on 16, on a peer with no user ops.
+
 #### When a team does not assemble
 
 Rank 0 does not wait forever. `GpuPeerConfig::barrier_deadline_ns`
@@ -263,6 +475,23 @@ with `STATUS_TEAM_INCOMPLETE`, which is distinct from the `STATUS_ERR`
 a user op sets by returning non-zero. A caller that tests only for
 `STATUS_DONE` needs no change; one that reports why a slot failed can
 now tell a lost rank from a refused op.
+
+Rank 0 counts that wait in its own running time. When the device's time
+slice goes to the display or to another process, every block of the
+peer stops at once while the device timer runs on, so a gap between two
+of rank 0's clock reads that is `GpuPeerConfig::pause_cutoff_ns` or
+longer (default 64 us) is taken for such a pause and left out of the
+deadline, and `GpuPeer::barrier_pauses` counts the gaps left out. A
+cutoff of zero counts every gap, which makes the deadline wall time.
+
+Measured on Windows 11 Pro on an AMD Ryzen 9 7900X with an RTX 5070: a
+waiter's own steps between clock reads took 128 ns to 33 us and every
+pause 65 us or more, up to 0.70 ms with the GPU otherwise idle and
+4.94 ms beside a process holding every multiprocessor in 20 ms kernels.
+Beside that process, at a 1 ms team deadline, a run of 12,384 do-nothing
+ops across teams of 1 to 32 blocks retired 3 to 7 of them incomplete
+with a cutoff of zero, and none with the default, which left 5 to 8
+pauses out of the waits.
 
 The payload of such a slot has holes in it - the ranks that did not
 arrive wrote nothing - so it is not an answer, and the status is the
@@ -292,8 +521,10 @@ be most of it.
 `GpuPeerConfig::user_ops_cuda` is composed into one NVRTC module after
 the poller kernel and the wave helpers (`kernels/gpu_peer_wave.cu`), so
 the op can call `gtimer()`, return `FLYNNEL_USER_YIELD`, and use the
-`flw_` helpers. The poller calls it on every thread of every block of
-the lane's team. What the kernel requires of it:
+`flw_` helpers. On a host without NVRTC init returns
+`GpuPeerError::Driver`; [user ops as PTX](#user-ops-as-ptx) need only
+the driver. The poller calls it on every thread of every block of the
+lane's team. What the kernel requires of it:
 
 - **Sync scope.** `__syncthreads` synchronizes the 256 threads of one
   block. The blocks of a team meet only at atomic barriers: the kernel's
@@ -305,6 +536,15 @@ the lane's team. What the kernel requires of it:
   the slot `STATUS_DONE`, `USER_OP_YIELD` keeps it, and anything else
   retires it `STATUS_ERR`. A failure on another thread, or in another
   block, must be carried to that thread through shared device memory.
+- **Reading arguments.** The payload is host memory. Every warp that
+  loads a word of it makes its own round trip over the bus, and on an
+  RTX 5070 those round trips queue one behind another across the device.
+  Read the arguments on one thread and share them through shared memory.
+  The sparse example's scatter op on a team of 16, at 64 KiB, took 190 to
+  209 us when every thread read its four argument words and 34 to 51 us
+  when thread 0 read them once for the block. The barrier probe's
+  generation-0 wait at 16 blocks was 204 to 211 us with every thread
+  reading its arguments and 24 us with thread 0 reading them.
 - **`atomicAdd`.** `atomicAdd(p, v)` returns `*p` from before the addition,
   like `fetch_add`. A multi-producer position is the returned value, and
   an arrival that counts itself adds one to it.
@@ -319,6 +559,108 @@ the lane's team. What the kernel requires of it:
   module is compiled once per process for each source and set of options,
   and a later init with the same pair loads it.
   `GpuPeer::user_ops_compiles()` counts the compilations.
+
+#### User ops as PTX
+
+`GpuPeerConfig::user_ops_ptx` takes the ops as PTX built ahead of time,
+for a host that has a CUDA driver and no NVRTC. Each text is one module
+compiled with `-rdc=true`, and together they define `flynnel_user_op`
+with the signature and the contract above. The driver's linker joins
+them with Flynnel's poller, built the same way
+(`kernels/gpu_peer_linked.ptx`), so init compiles no source. An op that
+runs a segmented wave includes `kernels/flynnel_wave.cuh`, which brings
+`gtimer()`, `FLYNNEL_USER_YIELD` and the `flw_` helpers into the op's
+own module, where they inline as they do for `user_ops_cuda`:
+
+```
+nvcc -ptx -rdc=true -arch=compute_75 -I <flynnel>/kernels my_ops.cu -o my_ops.ptx
+```
+
+```rust
+let peer = GpuPeer::init(GpuPeerConfig {
+    user_ops_ptx: vec![std::fs::read_to_string("my_ops.ptx")?],
+    ..GpuPeerConfig::default()
+})?;
+```
+
+- `user_ops_ptx` and `user_ops_cuda` are exclusive; init refuses both
+  together.
+- The driver's linker compiles the poller and the ops under a cap of 80
+  registers a thread, so an SM holds three of the poller's 256-thread
+  blocks, as it does for a poller composed from source at 72 to 80.
+  Measured on an RTX 5070 with the CUDA 13.3 toolchain, over the user ops
+  of Flynnel's tests and examples: an op that runs no wave links at 74
+  registers with no stack, where its composed poller takes 56 to 78; a
+  wave op links at 80 with a stack of 192 to 240 bytes a thread, where
+  its composed poller takes 62 to 80 and no stack.
+- A round trip through the linked poller, measured quiet on the same
+  card with each poller's cells run alone, three runs: a NOP 8.5 µs
+  against 8.2 µs through the composed poller, and the doorbell bench's
+  user op 4.6 µs against 4.5 µs (`cargo bench --bench gpu_peer_doorbell`,
+  the `doorbell_linked_*` cells beside `doorbell_*`).
+- A link that fails returns `GpuPeerError::Driver` with the linker's
+  log. PTX that defines no `flynnel_user_op` fails this way, and the log
+  names it as an undefined reference.
+- A driver older than the toolchain that made `gpu_peer_linked.ptx`
+  refuses that file. Init then compiles the poller's source with NVRTC
+  and links that in its place, as the default path does with
+  `gpu_peer.ptx`, so such a host needs NVRTC; where it has none, init
+  returns `GpuPeerError::Driver` with the driver's refusal. The caller's
+  own PTX must still be one its driver reads.
+- The header carries the wave region's layout version, `FLW_VERSION`. A
+  wave op built against a header whose version differs from the
+  library's gets `wave::STATUS_BAD_SPAN` from `flw_slice_begin`, and its
+  slices retire `STATUS_ERR`. Rebuild the PTX against each release's
+  header.
+
+#### User ops as native code
+
+`GpuPeerConfig::user_ops_native` takes the ops as relocatable native code
+built ahead of time, so that nothing compiles them at run time: NVRTC
+does not run, and the driver compiles only the poller's PTX. Each entry
+is one object compiled with `-rdc=true`, a cubin or a fatbinary of
+cubins, and together they define `flynnel_user_op` with the signature and
+contract above. The driver's linker takes from a fatbinary the cubin for
+the device's architecture and links it with `kernels/gpu_peer_linked.ptx`.
+A wave op includes `kernels/flynnel_wave.cuh`, as for PTX:
+
+```
+nvcc -fatbin -rdc=true -maxrregcount=80 -I <flynnel>/kernels \
+     -gencode arch=compute_75,code=sm_75 -gencode arch=compute_120,code=sm_120 \
+     my_ops.cu -o my_ops.fatbin
+```
+
+```rust
+let peer = GpuPeer::init(GpuPeerConfig {
+    user_ops_native: vec![std::fs::read("my_ops.fatbin")?],
+    ..GpuPeerConfig::default()
+})?;
+```
+
+- `user_ops_native`, `user_ops_ptx` and `user_ops_cuda` are exclusive;
+  init refuses any two together.
+- The link keeps the poller and the ops under 80 registers a thread, and
+  a cubin is linked as it was built, so build the ops with
+  `-maxrregcount=80`. Measured on an RTX 5070 with NVRTC 13.3 and driver
+  621.14: an op that needed 254 registers was refused with the linker's
+  log, "entry function 'flynnel_peer_poller' with max regcount of 80
+  calls function 'flynnel_user_op' with regcount of 254". The same op
+  built with `-maxrregcount=80` linked at 80 registers with a stack of
+  872 bytes a thread, and a small op linked at 74 registers with none.
+- A link that finds no code for the device returns `GpuPeerError::Driver`
+  naming the device's `sm_XY`, with the linker's log. A cubin for another
+  architecture is refused as `CUDA_ERROR_NO_BINARY_FOR_GPU`, and a
+  fatbinary with no cubin for the device leaves `flynnel_user_op`
+  undefined.
+- A driver that refuses `gpu_peer_linked.ptx` gets the poller compiled by
+  NVRTC, as for `user_ops_ptx`, so such a host needs NVRTC for the poller.
+- Rebuild the objects against each release's `flynnel_wave.cuh`, as for
+  PTX. A crate's build script finds the header of the Flynnel it links in
+  `DEP_FLYNNEL_KERNELS`, the path of Flynnel's `kernels` folder, which
+  Flynnel's build script exports because its manifest declares
+  `links = "flynnel"`. It passes that path to nvcc with `-I`, and emits
+  `cargo::rerun-if-changed` on the header so that a new header rebuilds
+  the objects.
 
 #### Yielding a slot
 
@@ -409,6 +751,16 @@ measured times the generations to the next decision point, reaches the
 budget. `SliceBudget::Detected` derives the budget from the device's
 watchdog delay less the poller quantum and the kernel barrier deadline,
 and gives no budget when no watchdog applies.
+
+A wave's barriers, block 0's wait for the other blocks and the slice
+end's wait count their deadlines in the waiter's running time the same
+way as a team's: the span carries the peer's `pause_cutoff_ns`, and
+`WaveStats::barrier_pauses` counts the gaps left out. Beside a process
+holding every multiprocessor in 20 ms kernels, at a 1 ms barrier
+deadline, runs of 200 waves of 500 generations on 16 blocks completed 20
+to 34 of them with a cutoff of zero and all 200 with the default, which
+left 8,583 to 9,056 pauses out; with the GPU otherwise idle, a cutoff of
+zero lost 1 wave of 200 to the display's pauses.
 
 Every thread of a block reaches the same number of `__syncthreads`, and
 a thread acts only on words its block's thread 0 wrote before the last
@@ -501,25 +853,30 @@ How the model works:
   every generation, the plan is a global frontier, which also meets
   every generation but copies nothing.
 
-Measured with the barrier probe on an RTX 5070 with 48 SMs (medians,
-forward and reverse passes, counters in VRAM, 64 generations):
+Measured with the barrier probe on Windows 11 Pro on an AMD Ryzen 9
+7900X with an RTX 5070, 48 SMs, with 1.6 to 2.4 cores of the host busy
+(medians, forward and reverse passes, counters in VRAM, 64 generations):
 
 | team | steady wait, no work | steady wait, 250 us work | period, 250 us work | generation-0 wait |
 |---|---|---|---|---|
-| 2 | 0.35 us | 0.35 us | 250.7 / 255.7 us | 17 us |
-| 8 | 0.38 us | 0.38 / 1.25 us | 251.2 / 253.2 us | 88 / 101 us |
-| 16 | 0.35 us | 0.51 / 2.59 us | 251.6 / 257.0 us | 233 / 240 us |
-| 32 | 0.48 us | 2.11 / 2.72 us | 251.6 / 252.3 us | 489 / 493 us |
+| 2 | 0.35 us | 0.35 us | 261.6 / 261.0 us | 1.5 / 1.7 us |
+| 4 | 0.35 us | 2.43 us | 263.2 / 264.2 us | 4.5 us |
+| 8 | 0.35 us | 3.62 / 3.14 us | 262.6 / 263.6 us | 10.8 us |
+| 16 | 0.38 us | 3.87 / 3.84 us | 263.3 / 263.5 us | 24.2 / 24.3 us |
+| 32 | 0.35 us | 6.94 / 5.41 us | 264.4 / 266.5 us | 54.4 / 51.7 us |
 
 What the measurements show:
 - **Imbalance dominates.** With the slowest rank at 500 us the period is
-  500 to 510 us at every width, so the team's time follows its slowest
-  block.
+  518 to 523 us at every width from 2 blocks, so the team's time follows
+  its slowest block.
 - **The barrier itself is small.**
-- **Start skew is once per wave.** The generation-0 wait is paid once per
-  wave, as the blocks pick up the slot.
+- **The generation-0 wait is the blocks' first reads of host memory.**
+  Each block's thread 0 reads the probe's five argument words from the
+  slot's payload before generation 0, and those reads queue across the
+  device. With every thread reading them, the wait was 17 us at 2 blocks,
+  204 to 211 us at 16 and 434 to 441 us at 32. It is paid once per wave.
 - **Counters belong in VRAM.** In the host-mapped slot payload they cost
-  about 2.5 us per block per generation (81 us at 32 blocks).
+  2.3 to 3.3 us per block per generation (106 us at 32 blocks).
 
 #### Calibrating the costs
 
@@ -535,14 +892,15 @@ rebalances every generation. The medians are kept.
 |---|---|
 | `fixed_ns`, `segment_ps` | least-squares line through the global frontier's host round trip against its segment count |
 | `barrier_ns` | global frontier's device time above the non-rebalancing partition's, summed over every depth, per generation |
-| `start_skew_ns` | median first-barrier wait of the global frontier, as its blocks pick up the slot |
+| `start_skew_ns` | median first-barrier wait of the global frontier, as its blocks pick up the slot; 0 for a team of one, which enters no barrier there |
 | `rebalance_fixed_ns`, `copy_ps_per_id` | non-negative least-squares fit of block 0's time in rebalances against the rebalances run and the ids they moved, over every depth of the partition that rebalances every generation |
 | `generation_ns` | longest generation any run measured |
 
 Device time is the slice time block 0 sums in the span. A difference
-that comes out negative is kept as zero. The op is composed with the
-wave helpers, so calibration needs `user_ops_cuda` set, and it returns
-an error without it.
+that comes out negative is kept as zero. The op is built with the wave
+helpers into the module that carries user ops, so calibration needs
+`user_ops_cuda` or `user_ops_ptx` set, and it returns an error with
+neither.
 
 The costs are written to the device's record in the calibration table,
 next to the doorbell timings. A peer started later on the same device
@@ -621,8 +979,9 @@ covers the data, whatever order earlier blocks were released in, and
 
 Four op families as house-owned f64 kernels in
 `kernels/linalg_f64.ptx` (driver-JIT'd; NVRTC fallback from the
-embedded `.cu` when a driver rejects the PTX; no cuBLAS / cuSOLVER at
-build or run time), over resident blocks:
+embedded `.cu` when a driver rejects the PTX, and `GpuPeerError::Driver`
+carrying the refusal where the host has no NVRTC; no cuBLAS / cuSOLVER
+at build or run time), over resident blocks:
 
 | Op | Kernel | Contract |
 |---|---|---|
@@ -755,7 +1114,7 @@ integers).
 
 ### Measured: kernels against the CPU
 
-`benches/gpu_linalg.rs`, 2026-09-02. Two hosts: an RTX 3070 with a
+`benches/gpu_linalg.rs`. Two hosts: an RTX 3070 with a
 Ryzen 7 2700 (16 threads) and an RTX 5070 with a Ryzen 9 7900X (24
 threads). Every contender computes the same result from the same
 inputs. GPU columns are kernel wall per call (one launch, one stream
@@ -766,10 +1125,9 @@ CPU-par is the CPU reference run through Flynnel `collect_indexed`
 with 64 matrices per item under the default adaptive plan; serial is
 the same reference on one thread. Batches of 65536 at n=64 exceed the
 bench's 1.5 GiB resident pool and are not measured. The 3070 columns
-come from one run of the whole bench at commit `f068879` plus the
-ramp; the 5070 columns from two runs on an idle machine at `a3fa53f`
-(Jacobi sections, then GEMM and einsum), whose sub-millisecond cells
-were already at boost.
+come from one run of the whole bench plus the ramp; the 5070 columns
+from two runs on an idle machine (Jacobi sections, then GEMM and
+einsum), whose sub-millisecond cells were already at boost.
 
 #### Tandem: device alone, CPU pool alone, both
 
@@ -786,8 +1144,8 @@ call from another line starts at 500 per mille. `share` is the CPU share in per
 mille the site had learned, `cpu-side` and `dev-side` the two halves'
 own wall times on one more call. Eigen and SVD rows request vectors.
 Cells whose pins would exceed half the 1.5 GiB pool are skipped
-(n = 64 at batch 8192). 2026-09-04, RTX 3070 with the Ryzen 7 2700
-(16 threads), idle machine.
+(n = 64 at batch 8192). RTX 3070 with the Ryzen 7 2700 (16 threads),
+idle machine.
 
 | op | n | batch | 3070 GPU ms | 3070 CPU-par ms | 3070 tandem ms | 3070 GPU/tan | 3070 par/tan | 3070 share | 3070 cpu-side ms | 3070 dev-side ms |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -807,9 +1165,8 @@ Cells whose pins would exceed half the 1.5 GiB pool are skipped
 | syev | 64 | 1024 | 144.415 | 1380.074 | 191.191 | 0.76x | 7.22x | 166 | 180.995 | 189.477 |
 | gesvd | 64 | 1024 | 234.260 | 1321.027 | 305.610 | 0.77x | 4.32x | 281 | 287.879 | 292.405 |
 
-The same section on the RTX 5070 with the Ryzen 9 7900X (24 threads),
-2026-09-05 at 02:15, at commit 13ebee5; another process's accuracy
-pass was running on one thread, the host's load sampled 1 percent
+The same section on the RTX 5070 with the Ryzen 9 7900X (24 threads);
+another process's accuracy pass was running on one thread, the host's load sampled 1 percent
 before the section and 0 percent after it.
 
 | op | n | batch | 5070 GPU ms | 5070 CPU-par ms | 5070 tandem ms | 5070 GPU/tan | 5070 par/tan | 5070 share | 5070 cpu-side ms | 5070 dev-side ms |
@@ -833,7 +1190,7 @@ before the section and 0 percent after it.
 
 #### Batched LU: factor, solve (nrhs = 1), inverse
 
-`benches/gpu_linalg.rs` section `lu`, 2026-09-04, RTX 3070 with the
+`benches/gpu_linalg.rs` section `lu`, RTX 3070 with the
 Ryzen 7 2700, same method as the tables below: GPU is kernel wall with
 the operands resident (the factor refactors its resident copy in
 place each launch; the work per launch does not depend on the data),
@@ -1088,13 +1445,16 @@ Same run, singular values only, square `m = n`.
 `GpuPeerConfig::user_ops_cuda` carries a caller-authored CUDA device
 function - `flynnel_user_op(op, block, count, payload, team_rank,
 team_size)` - that NVRTC
-composes with the poller at init. Ops at or above `OP_USER_BASE`
+composes with the poller at init, and `user_ops_ptx` carries the same
+function as PTX, which the driver links with the poller (see
+[User ops as PTX](#user-ops-as-ptx)). Ops at or above `OP_USER_BASE`
 dispatch through it by doorbell, so the GPU is a programmable peer,
 not a fixed-function one. `submit_user(op, handle, args)` sends one;
 with a handle it rides the handle's lane (ordered with its other
 tasks) and the hook receives the resident block, without one it
-round-robins and the hook receives a null block. The precompiled-PTX
-build (no NVRTC needed) rejects user ops cleanly. These are
+round-robins and the hook receives a null block. A peer started with
+neither field loads the precompiled poller and rejects user ops cleanly.
+These are
 block-cooperative like every doorbell op; a large user op belongs on
 `launch_wide` instead.
 
@@ -1158,6 +1518,67 @@ of the end of the result. `read_result` refuses a `dst` longer than
 the payload with `PayloadTooLarge`, so the slot has to be sized for
 the prefix too.
 
+## Buffers and semaphores from other APIs
+
+`import_external_buffer` maps memory that D3D12 or Vulkan exported:
+a D3D12 heap or committed resource shared through an NT handle
+(`ExternalMemoryHandle::D3D12Heap`, `D3D12Resource`), or Vulkan memory
+exported as an opaque Win32 handle (`OpaqueWin32`) or file descriptor
+(`OpaqueFd`). `ExternalBufferDesc` names the whole object's `size` and
+the buffer's `offset` and `len` in it. A Windows handle stays the
+caller's, who may close it once the import returns; a descriptor is
+duplicated for the import. `device_for_luid` and `device_for_uuid` give
+the ordinal of the device the exporter allocated on, for
+`GpuPeerConfig::device_ordinal`.
+
+The import is a `ResidentHandle`, and it is reached the way a pinned
+span is:
+
+- `submit_user` hands a user op the buffer's device address as its
+  `block` and its length as its `count`, which is 32-bit, so a buffer a
+  doorbell op reaches is at most `u32::MAX` bytes;
+- `resident_ptr` gives the address to a wide kernel;
+- the bulk copies write and read it, and refuse a copy longer than it;
+- `submit_copy` copies a pool span into it as a built-in op on the span's
+  lane, after every op submitted on that lane before it.
+
+The slot path (`write_resident`, `fetch`, `submit_resident`) refuses an
+imported handle, and so does a raw `submit` whose params would reach
+one. `unpin` releases the import: it is refused while a task submitted
+on the buffer has not finished, and otherwise drains the wide stream,
+clears the slot entries that named the buffer's address and destroys
+the import. Imports carry ids unique in the process, so a handle that
+was released, or that belongs to another peer, is refused.
+
+`import_external_semaphore` takes a shared D3D12 fence or a Vulkan
+timeline semaphore, and `signal_external` queues a signal of a value on
+the wide stream, after the wide launches queued there before it. A
+doorbell op's writes are covered once its ticket has been waited on, so
+the signal is sent after `wait`. The values must rise past any the other
+API has already queued a signal of on the same fence: on an RTX 5070
+under Windows 11, with a D3D12 queue told to signal 11 on a fence, a
+signal of 10 on it was refused with `CUDA_ERROR_INVALID_VALUE`, and the
+queue's wait held until the test set the fence from the CPU. The tests
+have the other API report its own progress on a second fence.
+
+Run on an RTX 5070 under Windows 11 against a CUDA allocation exported
+as an opaque Win32 handle, a committed D3D12 resource, a buffer placed
+in a shared D3D12 heap, a shared D3D12 fence, and Vulkan host-visible
+memory with a timeline semaphore (`tests/gpu_peer_external.rs`,
+`tests/gpu_peer_external_d3d12.rs`, `tests/gpu_peer_external_vulkan.rs`).
+In each test the D3D12 or Vulkan objects were made before the GPU peer.
+The other way round, a D3D12 device made on the peer's adapter in a
+process already holding a live peer returned in 10 of 10 fresh
+processes, in 166 to 262 ms: with a user op yielding on the poller
+through the call, with the poller parked, after five peers had each
+imported, filled and released a CUDA allocation, and after the eight
+tests of `tests/gpu_peer_external.rs`. One test process, which made its
+device after five GPU tests with a peer live, never returned from
+`D3D12CreateDevice`: its thread waited in the kernel in
+`NtGdiDdDDIDestroyHwQueue`, under NVIDIA's D3D12 driver, and stayed in
+that wait after the process was ended. The file descriptor forms
+compile on Linux and have not run on a device.
+
 ## Zero-synchronization prefetch
 
 `pin_prefetch(data)` uploads a block WITHOUT waiting and returns the
@@ -1193,12 +1614,145 @@ execution together and sticky residence emerges from measurement
 rather than from a residency planner. E2E:
 [`examples/gpu_peer_hybrid_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/gpu_peer_hybrid_demo.rs).
 
+A multi-step program prices whole runs instead: `ProgramSite::begin`
+chooses one placement for the run, `ProgramRun::step` runs each step
+there (both sides on a race), and `ProgramRun::finish` records the run's
+totals, transfers included, as one sample of the site's model.
+
+## One dependent chain on one block
+
+[`examples/gpu_peer_serial_slowdown.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/gpu_peer_serial_slowdown.rs)
+runs one dependent chain, x <- x * m mod 2^(32K) by low-half
+schoolbook multiplication over K `u32` words, for 1000 steps, three
+ways: on the calling thread; as one doorbell user op on a single block,
+whose 256 threads share each step's column sums while thread 0 carries;
+and as a segmented wave of one segment per step, resumed on the device.
+Both device figures come from the device's global timer around the
+whole chain, so no round trip is in them, and every device result is
+checked against the CPU's before its time is used.
+
+Measured on Windows 11 Pro on an AMD Ryzen 9 7900X with an RTX 5070,
+three runs, with 3.1 to 3.9 cores of the host busy and the GPU idle at
+both ends of each. Nanoseconds per step, the median of the three runs,
+and the range of the device-over-CPU ratio:
+
+| K | CPU | one block | wave | block / CPU | wave / CPU |
+|---:|---:|---:|---:|---:|---:|
+| 4 | 12.0 | 359.5 | 4,371 | 27.9 - 38.7 | 339 - 470 |
+| 8 | 42.0 | 516.8 | 5,422 | 12.2 - 12.4 | 126 - 135 |
+| 16 | 132.8 | 806.8 | 7,877 | 4.7 - 7.1 | 45 - 62 |
+| 32 | 573.1 | 1,368.1 | 16,718 | 2.4 - 2.6 | 27 - 32 |
+| 64 | 2,101.4 | 2,471.7 | 49,319 | 1.16 - 1.19 | 23.5 - 24.3 |
+| 128 | 8,523.1 | 4,906.4 | 180,432 | 0.56 - 0.60 | 20.1 - 21.3 |
+| 256 | 34,906.2 | 10,723.0 | 655,811 | 0.30 - 0.32 | 18.7 - 19.6 |
+| 512 | 156,673.8 | 25,978.2 | 2,615,513 | 0.17 - 0.18 | 16.5 - 17.9 |
+
+Up to K = 64 the in-op step costs less than one doorbell round trip for
+a user op that does nothing, 3.9 us on one block of the same host (see
+"How a team takes a slot" above), and from K = 128 the single block's
+step is shorter than the CPU's. A wave generation
+with almost no work in it costs about 4.4 us, the K = 4 row's wave
+figure.
+
+## A convergence loop on the device
+
+[`examples/gpu_peer_converge.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/gpu_peer_converge.rs)
+solves a dense n x n system by Jacobi iteration until the largest change
+in a sweep is at most 1e-5: on the calling thread; as one doorbell op
+per sweep, the host reading each sweep's largest change and deciding
+whether to submit another; as one op holding the whole loop on a single
+block; and as a wave of one segment per row on a lane of one block and
+on a lane of four, whose next generation reads the reduced change and
+stops by pushing nothing. Every operation is rounded as the host rounds
+it, and every device solve is checked bit for bit against the CPU's x
+and sweep count before its time is used.
+
+Measured on Windows 11 Pro on an AMD Ryzen 9 7900X with an RTX 5070,
+one run of 21 rounds, with 3.4 to 7.3 cores of the host busy and the GPU
+idle at both ends. Host wall time in microseconds, medians:
+
+| n | sweeps | CPU | host loop | one op | wave, 1 block | wave, 4 blocks |
+|---:|---:|---:|---:|---:|---:|---:|
+| 32 | 51 | 22.3 | 702.1 | 100.1 | 350.8 | 520.4 |
+| 64 | 53 | 83.6 | 787.3 | 168.6 | 435.0 | 609.1 |
+| 128 | 54 | 433.0 | 949.4 | 308.0 | 578.7 | 746.1 |
+| 256 | 54 | 1,740.6 | 1,258.3 | 586.5 | 898.7 | 1,057.1 |
+| 512 | 54 | 7,427.0 | 3,107.7 | 2,228.3 | 2,750.3 | 1,768.3 |
+| 1024 | 54 | 30,883.9 | 10,493.0 | 9,666.3 | 11,039.3 | 3,409.9 |
+
+In one op the loop beat the host-walked loop at every n, 7.01 times
+faster at n = 32 and 1.09 at n = 1024. The one-block wave was 2.00 times
+faster at n = 32, falling to 1.13 at n = 512, and 0.95 of the host loop's
+speed at n = 1024; the four-block wave 1.19 to 1.35 up to n = 256, 1.76
+at n = 512 and 3.08 at n = 1024. The host-walked loop paid about 13.8 us
+a sweep at n = 32. The shortest device solve was the loop in one op at
+n = 32, 100.1 us (90.5 us on the device), where the CPU took 22.3 us. The
+CPU was faster up to n = 64; the loop in one op was faster from n = 128
+(1.41 times, then 2.97 to 3.33) and the four-block wave from n = 256
+(1.65 times, 9.06 at n = 1024). A wave generation cost 6.3 us on one
+block at n = 32, where the same sweep inside one op cost 1.8 us.
+
+## Shipping a sparse block
+
+[`examples/gpu_peer_sparse_ship.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/gpu_peer_sparse_ship.rs)
+ships a block of `f32` with a given share of nonzeros to the device two
+ways: the whole block with `write_resident_bulk`, or its nonzeros as
+(index, value) pairs written to a staging span and then one op that
+zeroes the destination and scatters the pairs, on a lane of one block
+and on a lane of 16. Pairs that fit one slot also go in the slot's
+payload. Each block's thread 0 reads the op's four argument words from
+the slot and shares them through shared memory. The destination is
+filled with `0xFF` bytes before every arm and compared with the dense
+block after it.
+
+Measured on Windows 11 Pro on an AMD Ryzen 9 7900X with an RTX 5070,
+one run of 15 rounds, with 2.8 to 4.9 cores of the host busy and the GPU
+idle at both ends. The fastest pairs arm's host wall time over the whole
+block's, medians:
+
+| nonzeros | 64 KiB | 1 MiB | 16 MiB |
+|---:|---:|---:|---:|
+| 0.1% | 1.18 | 0.44 | 0.09 |
+| 0.2% | 1.24 | 0.46 | 0.09 |
+| 0.5% | 1.94 | 0.47 | 0.10 |
+| 1% | 1.63 | 0.50 | 0.11 |
+| 2% | 1.77 | 0.51 | 0.15 |
+| 5% | 1.75 | 0.81 | 0.21 |
+| 10% | 1.91 | 0.86 | 0.36 |
+| 20% | 2.08 | 0.93 | 0.54 |
+| 30% | 2.28 | 1.08 | 0.68 |
+| 40% | 3.04 | 1.25 | 0.93 |
+| 50% | 2.54 | 1.42 | 1.21 |
+
+The whole block took 8.7 to 25.2 us at 64 KiB, 67 to 89 us at 1 MiB and
+0.78 to 0.98 ms at 16 MiB. Pairs never won at 64 KiB, stopped winning
+between 20 and 30 percent at 1 MiB and between 40 and 50 percent at
+16 MiB. An op on the 16-block lane cost 34 to 51 us at 64 KiB, where the
+one-block lane's cost 16 to 38 us; the 16-block lane was the faster from
+5 percent at 1 MiB and at every density at 16 MiB. Reading the pairs
+from the slot's payload was the fastest pairs arm only at 64 KiB and 0.1
+and 0.2 percent, where the whole block was faster still, and on the
+one-block lane it was slower than staging them at every other density
+that fit. With the host's scalar scan that builds the pairs from the
+dense block added, pairs won at no size and density measured.
+
 ## Examples
 
 - `examples/gpu_peer_demo.rs` - calibration printout, 8192 verified
   ADD1 blocks serial and through a 32-deep submission window
-  (latency-hiding demonstrated by the amortized per-message cost),
-  GPU-side reduction, timed-lock cycles.
+  (latency-hiding demonstrated by the amortized per-message cost), and
+  a GPU-side reduction.
+- `examples/gpu_peer_serial_slowdown.rs` - one dependent chain on one
+  CPU core, one doorbell op on a single block and a one-segment-per-step
+  wave, with the device result checked against the CPU's (see "One
+  dependent chain on one block" above).
+- `examples/gpu_peer_converge.rs` - a Jacobi solve run until it
+  converges, on the CPU, one doorbell op per sweep, inside one op and as
+  a wave, every device solve checked bit for bit against the CPU's (see
+  "A convergence loop on the device" above).
+- `examples/gpu_peer_sparse_ship.rs` - a sparse block shipped as
+  index-value pairs and scattered on the device, against the whole
+  block, by density (see "Shipping a sparse block" above).
 - `examples/gpu_peer_tandem_demo.rs` - MIMT tandem: CPU
   `for_each_chunk` half + GPU peer half of one buffer, split share
   learned from measured per-side throughput, full-buffer verification
@@ -1211,6 +1765,12 @@ rather than from a residency planner. E2E:
 - `examples/gpu_peer_user_ops_demo.rs` - a caller-authored kernel run
   as a doorbell opcode against prefetched resident data, ordered by
   the transport with zero waits.
+- `examples/gpu_recipe_pins.rs` - recipe pins at sizes from 4 KiB to
+  512 MiB against shipping the same bytes, every op's bytes compared with
+  its host implementation's (see "Device-resident blocks" above).
+- `examples/gpu_shared_pins.rs` - a conjugate-gradient loop's operands
+  pinned as shared against pinned every iteration, with every handle read
+  back.
 - `examples/gpu_peer_group_demo.rs` - one handle namespace over N
   peers: unified placement, routing, and host-bridge migration with
   byte-exact data survival.

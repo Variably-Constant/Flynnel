@@ -47,7 +47,7 @@ Every `JobPlan::new` call runs a static classifier on `(K, batch)` that picks a 
 
 Three adaptive surfaces compose without user coordination:
 
-- **K_gating** - every worker's per-tier deque backing (KHL per-slot Vyukov vs Fcl counter-only Chase-Lev) swaps via `AtomicU32::Release-store`. Calibrated at startup by the host probe; swappable at runtime via `migrate_all_workers_k_gating`.
+- **K_gating** - every worker's per-tier deque backing (KHL per-slot Vyukov vs Fcl counter-only Chase-Lev) swaps via `AtomicU32::Release-store`. Calibrated at startup by the host probe; at runtime `migrate_all_workers_k_gating` asks every worker to swap, which each does at its next idle.
 - **WorkloadClass** - process-global atomic that drives the default `DispatchProfile` for `AdaptiveDispatcher` plans. `set_profile(...)` and `with_workload_class(...)` override it per-call.
 - **Backend** - `migrate_backend(Backend::Cuda { device_id: 0 })` re-points dispatch through a different registered backend; `resolve_active_backend()` falls back to CPU when the requested backend is not registered.
 

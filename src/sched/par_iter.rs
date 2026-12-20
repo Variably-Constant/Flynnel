@@ -53,11 +53,11 @@ const HEARTBEAT_CYCLES: u64 = 60_000;
 /// The heartbeat quantum in [`read_tsc`] ticks on this host.
 ///
 /// On x86_64 the counter's rate is read as [`tsc_per_ns_16`] stored it
-/// and never measured from here, because the first measurement in a
-/// process spins for three milliseconds and a fill must not pay that.
-/// Until a leaf flush or a span with a site has measured it, the
-/// quantum is `HEARTBEAT_CYCLES`. Off x86_64 the counter is a
-/// nanosecond clock and the quantum is [`HEARTBEAT_NS`] exactly.
+/// and never measured from here, because a measurement can spin and a
+/// fill must not pay that. Until a pool's start or a first read has
+/// installed it, the quantum is `HEARTBEAT_CYCLES`. Off x86_64 the
+/// counter is a nanosecond clock and the quantum is [`HEARTBEAT_NS`]
+/// exactly.
 #[inline(always)]
 fn heartbeat_ticks() -> u64 {
     #[cfg(target_arch = "x86_64")]
@@ -115,97 +115,169 @@ fn read_tsc() -> u64 {
         // differ by the time between them. Timing an Instant created in
         // the same expression measures the call itself, which is a few
         // nanoseconds of noise around zero however long the leaf took.
-        static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        static ORIGIN: crate::sched::set_once::SetOnce<std::time::Instant> =
+            crate::sched::set_once::SetOnce::new();
         ORIGIN
-            .get_or_init(std::time::Instant::now)
+            .get_or_build(std::time::Instant::now)
             .elapsed()
             .as_nanos() as u64
     }
 }
 
 /// Timestamp-counter ticks per nanosecond on this host, in
-/// sixteenths, or zero before the probe has run.
+/// sixteenths, or zero until a pool's start or a first read installs
+/// it.
 ///
 /// Sixteenths rather than a float so the conversion at a flush is an
 /// integer multiply and shift, and so the stored value is exact for
 /// the tick rates this runs on: a 3.6 GHz counter is 57.6 sixteenths.
 static TSC_PER_NS_16: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-// The rate needs no exclusion to install. Two callers arriving before
-// it is measured both measure and both store, and they store the same
-// thing: the counter's rate is a property of the machine and does not
-// depend on who asked. So the race is benign and costs one extra
-// measurement, once in a process, against an acquire on every caller
-// forever.
-
-/// Ticks per nanosecond in sixteenths, measured once per process.
+/// Ticks per nanosecond in sixteenths, installed once per process.
 ///
 /// [`read_tsc`] returns raw counter ticks on x86_64, and every
 /// consumer of a leaf time works in nanoseconds, so the two flushes in
 /// [`LocalLeafBuffer`] convert with this. The counter advances at a
 /// fixed rate independent of the core's current frequency, so one
-/// measurement describes the process's whole life.
+/// reading describes the process's whole life.
+///
+/// A pool's start installs the rate, so a dispatch and its workers only
+/// load it. A first read with no pool behind it spins for the shortest
+/// span a rate is read over.
 ///
 /// Off x86_64 the counter is already a nanosecond clock, so this is
 /// one sixteenth-per-nanosecond times sixteen and the conversion is
 /// the identity.
 pub(crate) fn tsc_per_ns_16() -> u64 {
-    use std::sync::atomic::Ordering;
-    let installed = TSC_PER_NS_16.load(Ordering::Relaxed);
+    let installed = TSC_PER_NS_16.load(std::sync::atomic::Ordering::Relaxed);
     if installed != 0 {
         return installed;
     }
-    let rate = measure_tsc_per_ns_16();
-    TSC_PER_NS_16.store(rate, Ordering::Relaxed);
-    rate
+    install_tsc_rate(measure_tsc_per_ns_16())
 }
 
-/// Time a fixed spin against both clocks and report the ratio.
+/// Stores `rate` unless a rate stands, and answers the one that stands.
+fn install_tsc_rate(rate: u64) -> u64 {
+    use std::sync::atomic::Ordering;
+    match TSC_PER_NS_16.compare_exchange(0, rate, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => rate,
+        Err(standing) => standing,
+    }
+}
+
+/// The counter's rate, read here and now.
+fn measure_tsc_per_ns_16() -> u64 {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        // The fallback in `read_tsc` already returns nanoseconds.
+        16
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        tsc_rate_since(ClockStamp::now())
+    }
+}
+
+/// The shortest span a rate is read over. Two reads of a 100 ns clock
+/// are off by at most 0.2 percent of it, under the 1.7 percent one
+/// sixteenth is at 3.6 GHz.
+#[cfg(target_arch = "x86_64")]
+const RATE_SPAN: std::time::Duration = std::time::Duration::from_micros(100);
+
+/// The longest span a stamp serves for. A longer one could hold a
+/// suspend, which the two clocks need not count alike.
+#[cfg(target_arch = "x86_64")]
+const RATE_SPAN_LONGEST: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// One moment read on both clocks.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct ClockStamp {
+    ticks: u64,
+    at: std::time::Instant,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl ClockStamp {
+    /// The narrowest of three reads of the monotonic clock bracketed by
+    /// the counter, with the counter taken at the bracket's middle. A
+    /// read interrupted inside its bracket is the wider one and drops
+    /// out.
+    fn now() -> Self {
+        let bracketed = || {
+            let before = read_tsc();
+            let at = std::time::Instant::now();
+            let width = read_tsc().wrapping_sub(before);
+            (width, Self { ticks: before.wrapping_add(width >> 1), at })
+        };
+        let mut narrowest = bracketed();
+        for _ in 0..2 {
+            let next = bracketed();
+            if next.0 < narrowest.0 {
+                narrowest = next;
+            }
+        }
+        narrowest.1
+    }
+}
+
+/// The counter's rate since `from`, on this thread's reads of both
+/// clocks.
 ///
-/// The spin runs for a millisecond, which is four orders of magnitude
-/// above the pair of reads bracketing it, and the fastest of three is
-/// taken because interference only ever adds wall time and so only
-/// ever lowers the apparent rate.
+/// Both clocks run through whatever the thread does between the two
+/// stamps, so only the stamps matter. A span under [`RATE_SPAN`] is
+/// spun out, and a stamp older than [`RATE_SPAN_LONGEST`] is replaced
+/// by a fresh one.
 ///
 /// A reading outside 1 to 16 ticks per nanosecond is refused and the
 /// nanosecond clock's own rate is installed instead: no counter this
 /// runs on is below 1 GHz or above 16 GHz, and a rate that wrong would
 /// move every classifier boundary.
-fn measure_tsc_per_ns_16() -> u64 {
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        // The fallback in `read_tsc` already returns nanoseconds.
+#[cfg(target_arch = "x86_64")]
+fn tsc_rate_since(from: ClockStamp) -> u64 {
+    let from = if from.at.elapsed() > RATE_SPAN_LONGEST { ClockStamp::now() } else { from };
+    let mut here = ClockStamp::now();
+    while here.at.duration_since(from.at) < RATE_SPAN {
+        std::hint::spin_loop();
+        here = ClockStamp::now();
+    }
+    let ticks = here.ticks.wrapping_sub(from.ticks);
+    let nanos = here.at.duration_since(from.at).as_nanos() as u64;
+    let rate = ticks.saturating_mul(16) / nanos;
+    if !(16..=256).contains(&rate) {
+        notice!(
+            "flynnel: the timestamp counter measured {} ticks per nanosecond in sixteenths, \
+             which is outside 1 to 16 per nanosecond; leaf times are read as nanoseconds \
+             instead",
+            rate
+        );
         return 16;
     }
+    rate
+}
+
+/// The span of a pool's start, which the starting thread reads the
+/// counter's rate over, so no worker reads it inside a first dispatch.
+pub(crate) struct ClockSpan {
     #[cfg(target_arch = "x86_64")]
-    {
-        let mut best = 0u64;
-        for _ in 0..3 {
-            let wall_start = std::time::Instant::now();
-            let tsc_start = read_tsc();
-            while wall_start.elapsed() < std::time::Duration::from_millis(1) {
-                std::hint::spin_loop();
-            }
-            let ticks = read_tsc().wrapping_sub(tsc_start);
-            let nanos = wall_start.elapsed().as_nanos() as u64;
-            if nanos == 0 {
-                continue;
-            }
-            let per_ns_16 = ticks.saturating_mul(16) / nanos;
-            if per_ns_16 > best {
-                best = per_ns_16;
-            }
+    from: ClockStamp,
+}
+
+impl ClockSpan {
+    /// Opens the span here.
+    pub(crate) fn begin() -> Self {
+        Self {
+            #[cfg(target_arch = "x86_64")]
+            from: ClockStamp::now(),
         }
-        if !(16..=256).contains(&best) {
-            notice!(
-                "flynnel: the timestamp counter measured {} ticks per nanosecond in sixteenths, \
-                 which is outside 1 to 16 per nanosecond; leaf times are read as nanoseconds \
-                 instead",
-                best
-            );
-            return 16;
+    }
+
+    /// Installs the rate over the span unless a rate stands.
+    pub(crate) fn install_rate(self) {
+        #[cfg(target_arch = "x86_64")]
+        if TSC_PER_NS_16.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            install_tsc_rate(tsc_rate_since(self.from));
         }
-        best
     }
 }
 
@@ -418,6 +490,10 @@ struct LocalLeafBuffer {
     /// concurrently-running dispatches), so the batching
     /// amortization survives keying.
     site: *const crate::sched::call_site::CallSiteState,
+    /// Set by a background leaf that a stop cut short, so that leaf's
+    /// record, the next one this thread adds, is dropped: its time covers
+    /// fewer items than it carries.
+    cut: bool,
 }
 
 impl LocalLeafBuffer {
@@ -451,6 +527,7 @@ impl LocalLeafBuffer {
             site_oncore_sumsq_per_item: 0,
             site_oncore_items: 0,
             site: core::ptr::null(),
+            cut: false,
         }
     }
 
@@ -462,6 +539,10 @@ impl LocalLeafBuffer {
         items: u64,
         oncore: Option<u64>,
     ) {
+        if self.cut {
+            self.cut = false;
+            return;
+        }
         let scaled = nanos >> 8;
         let sq = scaled.saturating_mul(scaled);
         let per_item_sq = per_item_square(nanos, items);
@@ -662,6 +743,12 @@ impl RecordRoutingArm {
     ) -> Self {
         Self { site, arm, started: std::time::Instant::now() }
     }
+
+    /// Record nothing for this dispatch, which stopped before every leaf
+    /// ran, so its wall time is not what its arm costs.
+    fn discard(&mut self) {
+        self.arm = None;
+    }
 }
 
 impl Drop for RecordRoutingArm {
@@ -672,6 +759,11 @@ impl Drop for RecordRoutingArm {
         let Some(arm) = self.arm else {
             return;
         };
+        // A dispatch unwinding through here, for a stopped background scope
+        // or a panic, did not run what its arm runs.
+        if std::thread::panicking() {
+            return;
+        }
         site.get()
             .record_routing_arm(arm, self.started.elapsed().as_nanos() as u64);
     }
@@ -722,20 +814,22 @@ const LEAF_SAMPLE_STRIDE: u32 = 8;
 /// chunk-size target more closely.
 const TARGET_LEAF_WORK_NS: u64 = 1_000_000;
 
-/// On unless `FLYNNEL_SEED_HYSTERESIS=0` turns it off, then settable.
-static SEED_HYSTERESIS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(true);
-/// Reads the environment once, before the setting is answered.
-static STABILIZERS_FROM_ENV: std::sync::Once = std::sync::Once::new();
+/// [`SEED_HYSTERESIS`] before the environment or a caller has set it.
+const HYSTERESIS_UNSET: u8 = 2;
 
-fn stabilizers_from_env() {
-    STABILIZERS_FROM_ENV.call_once(|| {
-        let off = matches!(
-            std::env::var_os("FLYNNEL_SEED_HYSTERESIS").as_deref(),
-            Some(v) if v == "0"
-        );
-        SEED_HYSTERESIS.store(!off, std::sync::atomic::Ordering::Relaxed);
-    });
+/// Seed-depth hysteresis: 1 on, 0 off, or [`HYSTERESIS_UNSET`] until the
+/// first read takes `FLYNNEL_SEED_HYSTERESIS` or a caller sets it,
+/// whichever comes first.
+static SEED_HYSTERESIS: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(HYSTERESIS_UNSET);
+
+/// What `FLYNNEL_SEED_HYSTERESIS` asks for: on unless it is `0`.
+fn hysteresis_from_env() -> u8 {
+    let off = matches!(
+        std::env::var_os("FLYNNEL_SEED_HYSTERESIS").as_deref(),
+        Some(v) if v == "0"
+    );
+    u8::from(!off)
 }
 
 /// Whether a change of seed depth needs corroboration before it takes
@@ -747,8 +841,22 @@ fn stabilizers_from_env() {
 /// read-modify-writes on a line every dispatch reads, so a caller
 /// polling it in a loop charges the scheduler rather than only itself.
 pub fn seed_hysteresis() -> bool {
-    stabilizers_from_env();
-    SEED_HYSTERESIS.load(std::sync::atomic::Ordering::Relaxed)
+    match SEED_HYSTERESIS.load(std::sync::atomic::Ordering::Relaxed) {
+        HYSTERESIS_UNSET => {
+            let from_env = hysteresis_from_env();
+            // A caller's set or another first read that lands first stands.
+            match SEED_HYSTERESIS.compare_exchange(
+                HYSTERESIS_UNSET,
+                from_env,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => from_env == 1,
+                Err(first) => first == 1,
+            }
+        }
+        held => held == 1,
+    }
 }
 
 /// Whether `FLYNNEL_SEED_DEPTH` reporting is on, read once.
@@ -757,8 +865,8 @@ pub fn seed_hysteresis() -> bool {
 /// environment lock and allocates a string on each read, so reading it
 /// per call would charge the hot path for a switch that is off.
 fn seed_depth_reporting() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLYNNEL_SEED_DEPTH").is_some())
+    static ON: crate::sched::set_once::FlagOnce = crate::sched::set_once::FlagOnce::new();
+    ON.get_or_find(|| std::env::var_os("FLYNNEL_SEED_DEPTH").is_some())
 }
 
 /// Turn seed-depth hysteresis on or off, returning what it was.
@@ -769,8 +877,10 @@ fn seed_depth_reporting() -> bool {
 /// which for a decision driven by a measured estimate is the thing
 /// being measured.
 pub fn set_seed_hysteresis(on: bool) -> bool {
-    stabilizers_from_env();
-    SEED_HYSTERESIS.swap(on, std::sync::atomic::Ordering::Relaxed)
+    match SEED_HYSTERESIS.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) {
+        HYSTERESIS_UNSET => hysteresis_from_env() == 1,
+        held => held == 1,
+    }
 }
 
 /// Compute the eager seed-split depth for bisect_lazy_steal_driven.
@@ -911,7 +1021,7 @@ fn adaptive_seed_depth(plan: &JobPlan, items: usize, workers: usize) -> usize {
 /// per-leaf amortization.
 ///
 /// With an authoritative estimate a leaf carries about one dispatch's
-/// worth of work: `pool_dispatch_cost_ns() / per_item_ns`, floored at
+/// worth of work: the routed dispatch cost over `per_item_ns`, floored at
 /// one item. The numerator is measured on the running host and cached,
 /// so this floor is only as steady as that measurement was; it is a
 /// figure this process holds, not a constant of the machine, and the
@@ -933,7 +1043,7 @@ fn adaptive_min_leaf(plan: &JobPlan, caller_floor: usize) -> usize {
             && let Some(per_item_ns) = site.get().per_item_ns()
             && per_item_ns > 0
         {
-            let from_cost = (pool_dispatch_cost_ns() / per_item_ns).max(1) as usize;
+            let from_cost = (routing_dispatch_profile().dispatch_cost_ns / per_item_ns).max(1) as usize;
             return from_cost.min(caller_floor);
         }
         // No authoritative ns hint and nothing measured, but the static
@@ -968,7 +1078,7 @@ fn adaptive_min_leaf(plan: &JobPlan, caller_floor: usize) -> usize {
     // floor.
     match plan.estimated_per_item_ns {
         Some(ns) if ns > 0 => {
-            let raw = (pool_dispatch_cost_ns() / ns as u64).max(1) as usize;
+            let raw = (routing_dispatch_profile().dispatch_cost_ns / ns as u64).max(1) as usize;
             raw.min(caller_floor)
         }
         _ => caller_floor,
@@ -1011,6 +1121,14 @@ static HOST_JEC_WAKE_THRESHOLD_NS: std::sync::atomic::AtomicU64 = std::sync::ato
 // calibrations each publish a whole triple and the later one wins; a
 // reader sees one of them entire or neither.
 
+/// The profile a dispatch routes on while a draw is in flight, zero
+/// until the drawing thread publishes it: the stored record's figures
+/// when the table holds one that does not serve. Published as the
+/// measured profile is, the collapse threshold last.
+static PROVISIONAL_DISPATCH_COST_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PROVISIONAL_COLLAPSE_THRESHOLD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PROVISIONAL_JEC_WAKE_THRESHOLD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The published dispatch cost in nanoseconds, or zero while nothing is
 /// published. Never measures and never waits, so a pool worker can read
 /// it from its idle loop; [`host_dispatch_profile`] is the query that
@@ -1023,113 +1141,292 @@ pub(crate) fn installed_dispatch_cost_ns() -> u64 {
     HOST_DISPATCH_COST_NS.load(Ordering::Relaxed)
 }
 
-/// This host's dispatch profile, measured once per process by the
-/// first query (10-40 ms on the bench hosts) or earlier by
-/// [`calibrate_host_dispatch`] at start-up. Measured on this host
-/// unless `FLYNNEL_HOST_PROFILE_NS` pins it, which a comparison
-/// against a non-adaptive scheduler needs so both sides face the same
-/// dispatch cost.
-///
-/// A first query from one of the pool's own workers is measured on a
-/// thread outside the pool while that worker runs pool jobs, so the
-/// figure is an outside caller's dispatch whichever thread asks.
+/// This host's dispatch profile as measured, waiting for a calibration
+/// in flight, and running on this thread one nobody has claimed or a
+/// draw a reader left. Measured once per process unless
+/// `FLYNNEL_HOST_PROFILE_NS` pins it, which a comparison against a
+/// non-adaptive scheduler needs so both sides face the same dispatch
+/// cost. A pool worker cannot wait for a draw, which dispatches into the
+/// pool, so on a worker this answers [`routing_dispatch_profile`] until
+/// the measured profile is published.
 pub fn host_dispatch_profile() -> HostDispatchProfile {
     use std::sync::atomic::Ordering;
-    // Acquire, and first: it pairs with the Release in
-    // calibrate_host_dispatch, so a non-zero read here is what makes
-    // the other two safe to read relaxed.
-    let collapse = HOST_COLLAPSE_THRESHOLD_NS.load(Ordering::Acquire);
-    if collapse != 0 {
-        return HostDispatchProfile {
-            dispatch_cost_ns: HOST_DISPATCH_COST_NS.load(Ordering::Relaxed),
-            collapse_threshold_ns: collapse,
-            jec_wake_threshold_ns: HOST_JEC_WAKE_THRESHOLD_NS.load(Ordering::Relaxed),
-        };
-    }
-    // Nobody has published yet, and only one caller may go and
-    // measure. Calibrating dispatches into the pool and waits, and a
-    // worker helping inside that wait can pick up an outside job that
-    // arrives here, reads the same zero, and starts a second
-    // calibration on its own stack, whose waits pick up more. Nothing
-    // stores until the innermost one finishes, so the nesting is
-    // bounded only by how many dispatchers arrive during the window,
-    // and a worker's stack is not.
-    if CALIBRATING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        let _in_flight = CalibrationInFlight;
-        return calibrate_host_dispatch();
-    }
-    // Somebody else is measuring. Who this caller is decides what it
-    // gets, and the two cases must not be merged: the mutex this
-    // replaced made every second arrival wait, and handing every
-    // second arrival zeros instead broke the tests that expect a small
-    // job to collapse inline, because they arrived during another
-    // test's calibration and routed on a threshold of zero.
-    //
-    // A pool worker cannot wait. The calibration is waiting on the
-    // pool, possibly on this very worker, so a worker that blocked
-    // here would deadlock it. It takes zeros, which route
-    // conservatively for the one job it is running: nothing collapses
-    // inline, every leaf sizes from one item, the dispatch takes the
-    // wake path. That is the whole cost of breaking the recursion.
-    if !crate::sched::arena_local::current_worker_ctx().is_null() {
-        return HostDispatchProfile {
-            dispatch_cost_ns: 0,
-            collapse_threshold_ns: 0,
-            jec_wake_threshold_ns: 0,
-        };
-    }
-    // Anyone else waits for the real figures, as it always did. The
-    // wait is the tens of milliseconds one calibration takes, once per
-    // process, and it spins first because the publish is usually a
-    // few microseconds away, then yields so a preempted calibrator gets
-    // its core back.
-    //
-    // A calibrator that panics drops the flag without publishing. A
-    // waiter that only watched the threshold would then spin for the
-    // life of the process, so when the flag is down and nothing is
-    // published the waiter takes the flag and measures itself.
     let mut spins = 0u32;
     loop {
-        let collapse = HOST_COLLAPSE_THRESHOLD_NS.load(Ordering::Acquire);
-        if collapse != 0 {
-            return HostDispatchProfile {
-                dispatch_cost_ns: HOST_DISPATCH_COST_NS.load(Ordering::Relaxed),
-                collapse_threshold_ns: collapse,
-                jec_wake_threshold_ns: HOST_JEC_WAKE_THRESHOLD_NS.load(Ordering::Relaxed),
-            };
+        if let Some(measured) = published_profile() {
+            return measured;
         }
-        if CALIBRATING
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            let _in_flight = CalibrationInFlight;
-            return calibrate_host_dispatch();
+        if !crate::sched::arena_local::current_worker_ctx().is_null() {
+            return routing_dispatch_profile();
         }
-        if spins < 1_000 {
-            spins += 1;
-            std::hint::spin_loop();
-        } else {
-            std::thread::yield_now();
+        match CALIBRATION.load(Ordering::Acquire) {
+            // This caller waits for the measured figures in any case, so it
+            // runs what nobody holds itself rather than wait for a thread
+            // the OS may not schedule for a time slice.
+            CAL_IDLE | CAL_DRAW_WANTED => {
+                if claim_calibration() {
+                    return run_calibration();
+                }
+            }
+            CAL_FAILED => {
+                // Measured here, so a calibration that panics again
+                // reaches this caller.
+                if CALIBRATION
+                    .compare_exchange(CAL_FAILED, CAL_READING, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return run_calibration();
+                }
+            }
+            _ => back_off(&mut spins),
         }
     }
 }
 
-/// Set for as long as a calibration started from
-/// [`host_dispatch_profile`] is measuring, so a second arrival in
-/// that window does not start another.
-static CALIBRATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The profile a dispatch routes on now, never waiting for a draw: the
+/// measured profile once it is published, and while a draw is in flight
+/// the stored record's figures when the table holds one, zeros when it
+/// does not. A calibration still reading the pin or the stored record is
+/// waited for. One nobody has started is read here by a caller outside
+/// the pool, which leaves any draw to a thread of its own, and is left to
+/// that thread by a worker.
+pub fn routing_dispatch_profile() -> HostDispatchProfile {
+    use std::sync::atomic::Ordering;
+    let mut spins = 0u32;
+    loop {
+        if let Some(measured) = published_profile() {
+            return measured;
+        }
+        match CALIBRATION.load(Ordering::Acquire) {
+            CAL_DRAWING | CAL_DRAW_WANTED | CAL_FAILED => return provisional_profile(),
+            CAL_IDLE => {
+                if crate::sched::arena_local::current_worker_ctx().is_null()
+                    && CALIBRATION
+                        .compare_exchange(
+                            CAL_IDLE,
+                            CAL_READING,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                {
+                    return read_calibration();
+                }
+                calibrate_in_background();
+                back_off(&mut spins);
+            }
+            _ => back_off(&mut spins),
+        }
+    }
+}
 
-/// Clears [`CALIBRATING`] when the measuring caller leaves, by any
-/// path. A calibration that panics must not leave the flag set, or
-/// every later caller would read zeros for the life of the process.
-struct CalibrationInFlight;
+/// The measured profile once published, `None` before. The collapse
+/// threshold is read first, with Acquire, pairing with the Release that
+/// publishes it last.
+fn published_profile() -> Option<HostDispatchProfile> {
+    use std::sync::atomic::Ordering;
+    let collapse = HOST_COLLAPSE_THRESHOLD_NS.load(Ordering::Acquire);
+    if collapse == 0 {
+        return None;
+    }
+    Some(HostDispatchProfile {
+        dispatch_cost_ns: HOST_DISPATCH_COST_NS.load(Ordering::Relaxed),
+        collapse_threshold_ns: collapse,
+        jec_wake_threshold_ns: HOST_JEC_WAKE_THRESHOLD_NS.load(Ordering::Relaxed),
+    })
+}
+
+/// The provisional profile: all three figures, or zeros while none is
+/// published.
+fn provisional_profile() -> HostDispatchProfile {
+    use std::sync::atomic::Ordering;
+    let collapse = PROVISIONAL_COLLAPSE_THRESHOLD_NS.load(Ordering::Acquire);
+    if collapse == 0 {
+        return UNMEASURED_PROFILE;
+    }
+    HostDispatchProfile {
+        dispatch_cost_ns: PROVISIONAL_DISPATCH_COST_NS.load(Ordering::Relaxed),
+        collapse_threshold_ns: collapse,
+        jec_wake_threshold_ns: PROVISIONAL_JEC_WAKE_THRESHOLD_NS.load(Ordering::Relaxed),
+    }
+}
+
+/// All three figures zero: nothing collapses inline, every leaf sizes
+/// from one item, and a dispatch takes the wake path.
+const UNMEASURED_PROFILE: HostDispatchProfile = HostDispatchProfile {
+    dispatch_cost_ns: 0,
+    collapse_threshold_ns: 0,
+    jec_wake_threshold_ns: 0,
+};
+
+/// One step of a wait on the calibration: spins first, then yields so a
+/// preempted calibrator gets its core back.
+fn back_off(spins: &mut u32) {
+    if *spins < 1_000 {
+        *spins += 1;
+        std::hint::spin_loop();
+    } else {
+        std::thread::yield_now();
+    }
+}
+
+/// Starts a thread for this process's dispatch calibration unless one has
+/// been started or the profile is published, so no dispatch draws on its
+/// own stack. The pool calls this as it starts. The thread claims the
+/// calibration when it runs, so a caller that arrives first reads the pin
+/// or stored record itself rather than wait for the thread to be
+/// scheduled, and the thread draws when that reader leaves it the draw.
+/// A thread that cannot be started leaves the calibration to this caller.
+pub(crate) fn calibrate_in_background() {
+    use std::sync::atomic::Ordering;
+    if published_profile().is_some() || CAL_THREAD_SPAWNED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("flynnel-calibration-start".to_string())
+        .spawn(|| {
+            let mut spins = 0u32;
+            loop {
+                let state = CALIBRATION.load(Ordering::Acquire);
+                if published_profile().is_some() {
+                    return;
+                }
+                match state {
+                    CAL_IDLE | CAL_DRAW_WANTED => {
+                        if claim_calibration() {
+                            run_calibration();
+                            return;
+                        }
+                    }
+                    // A caller is reading, and may leave the draw here.
+                    CAL_READING => back_off(&mut spins),
+                    _ => return,
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        notice!(
+            "flynnel: could not start the calibration thread ({e}); this caller measures \
+             the dispatch profile instead"
+        );
+        if claim_calibration() {
+            run_calibration();
+        }
+    }
+}
+
+/// Claims the calibration for this thread: the read when nobody has
+/// started one, or the draw a reader left. Answers whether it claimed.
+fn claim_calibration() -> bool {
+    use std::sync::atomic::Ordering;
+    CALIBRATION
+        .compare_exchange(CAL_IDLE, CAL_READING, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+        || CALIBRATION
+            .compare_exchange(
+                CAL_DRAW_WANTED,
+                CAL_DRAWING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+}
+
+/// Whether [`calibrate_in_background`] has started its thread, so a caller
+/// waiting at idle does not start another.
+static CAL_THREAD_SPAWNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The calibration a [`CALIBRATION`] claim runs: installs the pinned or
+/// stored profile, or publishes the provisional one and draws.
+fn run_calibration() -> HostDispatchProfile {
+    let _in_flight = CalibrationInFlight { leaves: CAL_IDLE };
+    install_host_dispatch(|provisional| {
+        begin_draw(provisional);
+        true
+    })
+    .expect("a calibration that draws on its own thread installs what it draws")
+}
+
+/// The calibration a caller that must not wait for a draw runs once it
+/// has claimed the read: installs the pinned or stored profile, or, when
+/// neither serves, publishes the provisional one and leaves the draw to
+/// the start thread, answering the provisional profile.
+fn read_calibration() -> HostDispatchProfile {
+    let mut in_flight = CalibrationInFlight { leaves: CAL_IDLE };
+    match install_host_dispatch(|provisional| {
+        publish_provisional(provisional);
+        false
+    }) {
+        Some(installed) => installed,
+        None => {
+            in_flight.leaves = CAL_DRAW_WANTED;
+            drop(in_flight);
+            calibrate_in_background();
+            provisional_profile()
+        }
+    }
+}
+
+/// Where this process's calibration stands.
+static CALIBRATION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(CAL_IDLE);
+/// [`CALIBRATION`]: none in flight.
+const CAL_IDLE: u8 = 0;
+/// [`CALIBRATION`]: reading the pin or the stored record.
+const CAL_READING: u8 = 1;
+/// [`CALIBRATION`]: measuring, with the provisional profile published.
+const CAL_DRAWING: u8 = 2;
+/// [`CALIBRATION`]: a calibration panicked before publishing.
+const CAL_FAILED: u8 = 3;
+/// [`CALIBRATION`]: a reader found no pin or stored record that serves,
+/// published the provisional profile, and left the draw to whichever
+/// thread claims it next.
+const CAL_DRAW_WANTED: u8 = 4;
+
+/// Publishes `provisional` for dispatches to route on while a draw runs.
+/// The collapse threshold is stored last, with Release, pairing with the
+/// Acquire that reads it first.
+fn publish_provisional(provisional: HostDispatchProfile) {
+    use std::sync::atomic::Ordering;
+    PROVISIONAL_DISPATCH_COST_NS.store(provisional.dispatch_cost_ns, Ordering::Relaxed);
+    PROVISIONAL_JEC_WAKE_THRESHOLD_NS.store(provisional.jec_wake_threshold_ns, Ordering::Relaxed);
+    PROVISIONAL_COLLAPSE_THRESHOLD_NS.store(provisional.collapse_threshold_ns, Ordering::Release);
+}
+
+/// Publishes `provisional` for dispatches to route on, then marks the
+/// calibration as drawing.
+fn begin_draw(provisional: HostDispatchProfile) {
+    use std::sync::atomic::Ordering;
+    publish_provisional(provisional);
+    CALIBRATION.store(CAL_DRAWING, Ordering::Release);
+    #[cfg(test)]
+    while HOLD_DRAW.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+}
+
+/// Holds a draw once [`begin_draw`] has published the provisional profile,
+/// until a test releases it, so the test routes while the draw is in
+/// flight.
+#[cfg(test)]
+static HOLD_DRAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ends a [`CALIBRATION`] claim when the calibrating thread leaves by any
+/// path: `leaves`, or [`CAL_FAILED`] when it leaves by a panic, so
+/// dispatches go on routing on the provisional profile instead of
+/// starting a calibration that panics again.
+struct CalibrationInFlight {
+    leaves: u8,
+}
 
 impl Drop for CalibrationInFlight {
     fn drop(&mut self) {
-        CALIBRATING.store(false, std::sync::atomic::Ordering::Release);
+        let next = if std::thread::panicking() {
+            CAL_FAILED
+        } else {
+            self.leaves
+        };
+        CALIBRATION.store(next, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1216,8 +1513,8 @@ pub fn jec_wake_threshold_ns() -> u64 {
 /// host collapses more work inline and wakes later, never the
 /// reverse.
 ///
-/// Callers arriving while one calibration runs wait for its values; a
-/// call after it re-measures and replaces them.
+/// Each call measures, whatever else is calibrating, and replaces what
+/// is installed.
 ///
 /// # Installing is the side effect, not the return
 ///
@@ -1233,17 +1530,28 @@ pub fn jec_wake_threshold_ns() -> u64 {
 /// measured profile is a per-run variable, and one taken on a loaded
 /// host differs from one taken on an idle host.
 pub fn calibrate_host_dispatch() -> HostDispatchProfile {
+    install_host_dispatch(|_| true)
+        .expect("a calibration that draws on its own thread installs what it draws")
+}
+
+/// Installs the pinned profile, or the stored or measured one, handing
+/// `on_draw` the provisional profile just before a draw starts. The draw
+/// runs on this thread when `on_draw` answers true; otherwise nothing is
+/// installed and this answers `None`.
+fn install_host_dispatch(
+    on_draw: impl FnOnce(HostDispatchProfile) -> bool,
+) -> Option<HostDispatchProfile> {
     use std::sync::atomic::Ordering;
     let p = match pinned_host_profile() {
         Some(pinned) => pinned,
-        None => stored_or_measured(),
+        None => stored_or_measured(on_draw)?,
     };
     HOST_DISPATCH_COST_NS.store(p.dispatch_cost_ns, Ordering::Relaxed);
     HOST_JEC_WAKE_THRESHOLD_NS.store(p.jec_wake_threshold_ns, Ordering::Relaxed);
     // Last, and Release: this is the one the reader tests, so it is
     // what makes the other two visible.
     HOST_COLLAPSE_THRESHOLD_NS.store(p.collapse_threshold_ns, Ordering::Release);
-    p
+    Some(p)
 }
 
 /// The host's profile from the persisted table when one is there and
@@ -1259,14 +1567,21 @@ pub fn calibrate_host_dispatch() -> HostDispatchProfile {
 /// A stored record whose samples spread like a loaded host is passed
 /// over and measured again. Persisting a measurement taken under load
 /// would hand every later process on the machine that load's numbers.
+///
+/// `None` when `on_draw` declines a draw, which then measures nothing.
 #[cfg(feature = "persisted-calibration")]
-fn stored_or_measured() -> HostDispatchProfile {
+fn stored_or_measured(
+    on_draw: impl FnOnce(HostDispatchProfile) -> bool,
+) -> Option<HostDispatchProfile> {
     use crate::sched::calibration_store::{
         CalibrationStore, CpuCalibration, HostStamp, StoreError, calibration_dir,
     };
     let Some(dir) = calibration_dir() else {
         // No cache location on this platform; nothing to report.
-        return draw_host_dispatch().profile;
+        if !on_draw(UNMEASURED_PROFILE) {
+            return None;
+        }
+        return Some(draw_host_dispatch().profile);
     };
     let stamp = HostStamp::detect();
     let store = match CalibrationStore::open_or_create(&dir, &stamp) {
@@ -1277,11 +1592,15 @@ fn stored_or_measured() -> HostDispatchProfile {
                  this process measures its own dispatch profile",
                 dir.display()
             );
-            return draw_host_dispatch().profile;
+            if !on_draw(UNMEASURED_PROFILE) {
+                return None;
+            }
+            return Some(draw_host_dispatch().profile);
         }
     };
-    if let Some((cpu, _accel)) = store.read()
-        && stored_record_serves(&cpu, configured_max_age_s(), now_unix_s())
+    let stored = store.read();
+    if let Some((cpu, _accel)) = &stored
+        && stored_record_serves(cpu, configured_max_age_s(), now_unix_s())
     {
         // A read and a measurement produce the same three numbers and
         // nothing else distinguished them, so a stale record looked
@@ -1305,11 +1624,23 @@ fn stored_or_measured() -> HostDispatchProfile {
                 cpu.spread_per_mille,
             );
         }
-        return HostDispatchProfile {
+        return Some(HostDispatchProfile {
             dispatch_cost_ns: cpu.dispatch_cost_ns,
             collapse_threshold_ns: cpu.collapse_threshold_ns,
             jec_wake_threshold_ns: cpu.jec_wake_threshold_ns,
-        };
+        });
+    }
+    // While this draw runs, dispatches route on the record it may replace.
+    let draws_here = on_draw(match &stored {
+        Some((cpu, _accel)) if cpu.samples > 0 => HostDispatchProfile {
+            dispatch_cost_ns: cpu.dispatch_cost_ns,
+            collapse_threshold_ns: cpu.collapse_threshold_ns,
+            jec_wake_threshold_ns: cpu.jec_wake_threshold_ns,
+        },
+        _ => UNMEASURED_PROFILE,
+    });
+    if !draws_here {
+        return None;
     }
     // Occupancy is reported beside the draw and gates nothing: what
     // figure marks a contended measurement is not known, and a threshold
@@ -1351,7 +1682,7 @@ fn stored_or_measured() -> HostDispatchProfile {
             "flynnel: this draw was taken on a pool worker, whose joins time its own inline \
              pass rather than a dispatch, so it routes this process and is not stored"
         );
-        return profile;
+        return Some(profile);
     }
     match store.try_acquire_writer() {
         Ok(writer) => {
@@ -1364,8 +1695,8 @@ fn stored_or_measured() -> HostDispatchProfile {
                     spread,
                     SAMPLES as u32,
                     drawn_at,
-                ),
-                &[],
+                )
+                .with_gating(crate::sched::k_gating::KGating::Auto.resolved()),
             );
             // This process still runs on what it measured; only the
             // table keeps the older record. Said rather than passed
@@ -1381,12 +1712,20 @@ fn stored_or_measured() -> HostDispatchProfile {
                          process uses what it measured. It carries {confirmations} \
                          agreeing draw(s){}",
                         if confirmations == 0 {
-                            ", so it stays provisional and the next start measures again"
+                            ", so it stays provisional; it was drawn with at least as much \
+                             core time, and this draw is kept beside it, so a later start \
+                             that agrees with this draw replaces it"
                         } else {
                             " and serves the next start"
                         }
                     );
                 }
+                PublishOutcome::Reproduced { displaced, kept, confirmations } => notice!(
+                    "flynnel: this draw agreed with the one this host's stored calibration \
+                     last refused, so that pair replaces the record of {displaced} ns, which \
+                     nothing had agreed with; {kept} ns is stored with {confirmations} \
+                     agreeing draw(s) and serves the next start"
+                ),
                 PublishOutcome::Published { confirmations: 0 } => notice!(
                     "flynnel: this draw is stored and provisional; nothing has agreed \
                      with it yet, so the next start measures again and the two are \
@@ -1408,7 +1747,7 @@ fn stored_or_measured() -> HostDispatchProfile {
              the next process measures again"
         ),
     }
-    profile
+    Some(profile)
 }
 
 /// Whether a stored record is returned to the caller, or the host is
@@ -1512,10 +1851,16 @@ fn now_unix_s() -> u64 {
     }
 }
 
-/// The measured profile, with nothing persisted.
+/// The measured profile, with nothing persisted; `None` when `on_draw`
+/// declines the draw.
 #[cfg(not(feature = "persisted-calibration"))]
-fn stored_or_measured() -> HostDispatchProfile {
-    draw_host_dispatch().profile
+fn stored_or_measured(
+    on_draw: impl FnOnce(HostDispatchProfile) -> bool,
+) -> Option<HostDispatchProfile> {
+    if !on_draw(UNMEASURED_PROFILE) {
+        return None;
+    }
+    Some(draw_host_dispatch().profile)
 }
 
 /// One draw of this host's dispatch profile.
@@ -1543,7 +1888,8 @@ struct Draw {
 /// pushes the right half to its own deque, runs the one-item left half
 /// and pops the right half back before a parked peer can take it, so the
 /// median times an inline pass: 100 ns on a 24-thread Windows host and
-/// 170 to 181 ns on a 16-vCPU Linux guest, where an outside caller's
+/// 170 to 181 ns on Ubuntu 24.04 in a 16-processor virtual machine on a
+/// Ryzen 7 5700G, where an outside caller's
 /// draw reads 1300 to 4800 and 1300 to 2200. So a worker hands the draw
 /// to a thread outside the pool and runs pool jobs until it ends. That
 /// is also what keeps a pool of one worker from waiting on itself: the
@@ -1554,6 +1900,7 @@ struct Draw {
 /// and that draw routes its own process but is not stored.
 fn draw_host_dispatch() -> Draw {
     use std::sync::atomic::{AtomicBool, Ordering};
+    let _cold = crate::sched::call_site::ColdEvent::begin();
     let ctx_ptr = crate::sched::arena_local::current_worker_ctx();
     if ctx_ptr.is_null() {
         return draw_on_this_thread(true);
@@ -1999,7 +2346,8 @@ pub fn sample_spread_per_mille(sorted: &[u64]) -> u32 {
 /// keeps is chosen precisely because it survives that sample. Judging
 /// the one by the other refuses records whose medians are reproducible.
 ///
-/// Measured on a 99.9-percent idle guest: five independent draws agreed
+/// Measured on a 99.9-percent idle virtual machine on a Ryzen 7 5700G:
+/// five independent draws agreed
 /// on their medians to within 8 percent while each reported a range of
 /// 160 to 272 percent. Those cannot both describe the same dispersion.
 ///
@@ -2008,7 +2356,7 @@ pub fn sample_spread_per_mille(sorted: &[u64]) -> u32 {
 /// exactly as the range does: under saturation every sample is slowed
 /// by about the same factor, so the samples agree with each other
 /// while the medians independent draws produce scatter by thousands of
-/// parts per thousand. On a Zen3 guest this read 128 quiet against 86
+/// parts per thousand. On that virtual machine this read 128 quiet against 86
 /// saturated while the medians went 83 to 432,299. The property a
 /// bound wants is whether the median reproduces, and that is a
 /// statement about two draws rather than about nine samples.
@@ -2066,7 +2414,7 @@ fn collapses_inline(plan: &JobPlan, n: usize) -> bool {
     }
     plan.estimated_per_item_ns_explicit
         && plan.effective_ns_per_elem().is_some_and(|per| {
-            (per as u64).saturating_mul(n as u64) < inline_collapse_threshold_ns()
+            (per as u64).saturating_mul(n as u64) < routing_dispatch_profile().collapse_threshold_ns
         })
 }
 
@@ -2086,7 +2434,10 @@ fn run_on_caller<R>(plan: &JobPlan, items: usize, body: impl FnOnce() -> R) -> R
         && let Some(site) = plan.site
     {
         site.get()
-            .note_collapsed_body(t0.elapsed().as_nanos() as u64, inline_collapse_threshold_ns());
+            .note_collapsed_body(
+                t0.elapsed().as_nanos() as u64,
+                routing_dispatch_profile().collapse_threshold_ns,
+            );
     }
     out
 }
@@ -2217,7 +2568,7 @@ where
         // (safe default - JEC is correct for any size, just
         // higher overhead on small).
         .unwrap_or(u64::MAX);
-    let use_jec_wake = estimated_total_ns >= jec_wake_threshold_ns();
+    let use_jec_wake = estimated_total_ns >= routing_dispatch_profile().jec_wake_threshold_ns;
     let _jec_scope = crate::sched::arena_local::DispatchScope::new_if_change(use_jec_wake);
 
     // Inline-collapse fast path: when the caller has supplied an
@@ -2248,7 +2599,7 @@ where
     //
     // With an authoritative per-item estimate `adaptive_min_leaf`
     // sizes a leaf to carry about one dispatch's worth of work,
-    // `pool_dispatch_cost_ns() / per_item_ns`, floored at one item;
+    // the routed dispatch cost over `per_item_ns`, floored at one item;
     // without one it takes the floor passed in here. Either way the
     // result is capped at that floor, so a caller passing 1 gets 1.
     //
@@ -2300,7 +2651,7 @@ where
     //   * otherwise -> bisect the tail with the observed cost as the
     //     leaves_per_worker driver.
     //
-    // That crossover is `inline_collapse_threshold_ns()`, measured on
+    // That crossover is the routed collapse threshold, measured on
     // the running host and cached for the process, and the comparison
     // is against the whole tail rather than a per-worker share.
     //
@@ -2401,7 +2752,7 @@ where
         // The tail dispatches when its measured work is past this
         // host's collapse crossover, the same question the explicit
         // estimate answers at entry.
-        let dispatch_floor_ns = inline_collapse_threshold_ns();
+        let dispatch_floor_ns = routing_dispatch_profile().collapse_threshold_ns;
         // Confirmation probe: a probe preempted by the OS
         // mid-measurement overstates per-item cost by orders of
         // magnitude and would misroute a trivial workload to the
@@ -2482,7 +2833,8 @@ where
         // above). per_elem_ns came from the probe measurement so
         // it's authoritative for this workload's actual cost on
         // this host.
-        let probe_min_leaf = pool_dispatch_cost_ns()
+        let probe_min_leaf = routing_dispatch_profile()
+            .dispatch_cost_ns
             .checked_div(per_elem_ns)
             .map(|raw| (raw.max(1) as usize).min(MIN_LEAF_ITEMS))
             .unwrap_or(MIN_LEAF_ITEMS);
@@ -2984,8 +3336,8 @@ fn report_unreachable_model(plan: &JobPlan, n: usize) {
 /// Off unless `FLYNNEL_MODEL_REPORT` is set, because a plan that never
 /// asked for the model is the common case and is not a defect.
 fn model_reporting() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLYNNEL_MODEL_REPORT").is_some())
+    static ON: crate::sched::set_once::FlagOnce = crate::sched::set_once::FlagOnce::new();
+    ON.get_or_find(|| std::env::var_os("FLYNNEL_MODEL_REPORT").is_some())
 }
 
 /// Same as [`for_each_chunk_triple`] but the recursion floor is
@@ -3115,8 +3467,8 @@ where
 /// clocks run ~20-40 ns). Measured at first use: 4096 empty
 /// brackets, ~0.4 ms once per process.
 fn timer_bracket_ns() -> u64 {
-    static BRACKET_NS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *BRACKET_NS.get_or_init(|| {
+    static BRACKET_NS: crate::sched::set_once::WordOnce = crate::sched::set_once::WordOnce::new();
+    BRACKET_NS.get_or_find(|| {
         let iters = 4_096u32;
         let t0 = std::time::Instant::now();
         for _ in 0..iters {
@@ -3148,6 +3500,338 @@ const PROBE_MIN_N: usize = 64;
 /// n=3 heavy 3.80ms vs 5.06ms, n=8 heavy 4.0ms vs 13.4ms at gate
 /// 16. Light items cost 4-16us at every gate on both hosts.
 const PROBE_SMALL_MIN_N: usize = 2;
+
+/// What one of [`for_each_chunk_indexed_min_leaf`]'s leaves runs, and
+/// whether its dispatch goes on past a leaf boundary.
+trait LeafOp<T>: Sync {
+    /// Whether the next leaf or split may go ahead.
+    fn admits(&self) -> bool;
+    /// Run the leaf over `items`, whose first is item `start`.
+    fn run(&self, start: usize, items: &mut [T]);
+}
+
+/// A foreground dispatch's leaf body. Every boundary admits it, so the
+/// dispatch's code is the body's own.
+#[repr(transparent)]
+struct Ungated<F>(F);
+
+impl<T, F: Fn(usize, &mut [T]) + Sync> LeafOp<T> for Ungated<F> {
+    #[inline(always)]
+    fn admits(&self) -> bool {
+        true
+    }
+
+    #[inline(always)]
+    fn run(&self, start: usize, items: &mut [T]) {
+        (self.0)(start, items)
+    }
+}
+
+/// A background dispatch's leaf body, behind its dispatch's gate. A leaf
+/// runs in pieces of `piece` items, the dispatch's least leaf, with the
+/// gate read between pieces, so a stop lands within one piece of any leaf.
+struct Gated<'a, F> {
+    op: &'a F,
+    gate: &'a BackgroundGate<'a>,
+    piece: usize,
+}
+
+impl<T, F: Fn(usize, &mut [T]) + Sync> LeafOp<T> for Gated<'_, F> {
+    #[inline]
+    fn admits(&self) -> bool {
+        self.gate.admits()
+    }
+
+    /// Runs the leaf a piece at a time. The last piece takes the remainder,
+    /// so no call has fewer than `piece` items, and a leaf the gate stops
+    /// partway marks itself cut, so its record is dropped.
+    #[inline]
+    fn run(&self, start: usize, items: &mut [T]) {
+        let piece = self.piece;
+        let mut at = start;
+        let mut rest = items;
+        loop {
+            let take = if rest.len() / 2 < piece { rest.len() } else { piece };
+            let (head, tail) = std::mem::take(&mut rest).split_at_mut(take);
+            (self.op)(at, head);
+            if tail.is_empty() {
+                return;
+            }
+            if !self.gate.admits() {
+                LOCAL_LEAF_BUFFER.with(|cell| cell.borrow_mut().cut = true);
+                return;
+            }
+            at += take;
+            rest = tail;
+        }
+    }
+}
+
+/// One background dispatch's stop: open until the first boundary that
+/// finds a foreground dispatch on the pool, or finds the stop condition
+/// of the scope the dispatch runs in true, and shut from then on, so no
+/// leaf of the dispatch starts after that whatever either does next.
+struct BackgroundGate<'a> {
+    stopped: std::sync::atomic::AtomicBool,
+    /// What a boundary asks: whether a foreground dispatch is running,
+    /// which is [`crate::sched::foreground_waiting`] outside the tests.
+    foreground: fn() -> bool,
+    /// What a boundary asks after that: the stop condition of the
+    /// [`in_background_scope_until`] the dispatch runs in, if any.
+    until: Option<Until<'a>>,
+}
+
+impl<'a> BackgroundGate<'a> {
+    fn new(foreground: fn() -> bool, until: Option<Until<'a>>) -> Self {
+        Self { stopped: std::sync::atomic::AtomicBool::new(false), foreground, until }
+    }
+
+    /// Whether the dispatch goes on past this boundary.
+    #[inline]
+    fn admits(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.stopped.load(Relaxed) {
+            return false;
+        }
+        if !(self.foreground)() && !self.until.is_some_and(|until| until()) {
+            return true;
+        }
+        self.stopped.store(true, Relaxed);
+        false
+    }
+
+    /// Whether a boundary stopped the dispatch. Read once the dispatch
+    /// has returned, which every leaf's latch orders after its read.
+    fn stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+thread_local! {
+    static LAST_BACKGROUND_STOPPED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Whether the most recent background dispatch
+/// ([`JobPlan::in_background`]) this thread made through
+/// [`for_each_chunk_indexed_min_leaf`] or an entry built on it stopped
+/// before every leaf had run, because a foreground dispatch was running
+/// on the pool ([`crate::sched::foreground_waiting`]). False until this
+/// thread makes one; a dispatch whose plan is not in the background
+/// leaves the answer as it was.
+///
+/// A stopped dispatch ran some of its leaves and not others, so a caller
+/// that keeps or times what it did discards that. A leaf body that
+/// returned early on its own read of `foreground_waiting` is not a stop
+/// here, since the dispatch ran that leaf; its skipped items are the
+/// body's to account for.
+pub fn last_background_stopped() -> bool {
+    LAST_BACKGROUND_STOPPED.with(|cell| cell.get())
+}
+
+/// Why [`in_background_scope`] or [`in_background_scope_until`] answered no
+/// value: a dispatch made in it stopped because a foreground dispatch was
+/// running on the pool, or because the scope's stop condition held.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct BackgroundStopped;
+
+impl std::fmt::Display for BackgroundStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "a background dispatch stopped because a foreground dispatch was running on the pool, \
+             or its scope's stop condition held",
+        )
+    }
+}
+
+impl std::error::Error for BackgroundStopped {}
+
+thread_local! {
+    /// How many [`in_background_scope`] calls are open on this thread.
+    static OPEN_BACKGROUND_SCOPES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The stop condition the innermost open scope reads, as the address of
+    /// an [`Until`] on the frame of the [`in_background_scope_until`] call
+    /// that set it, or null when no open scope has one.
+    static SCOPE_UNTIL: std::cell::Cell<*const ()> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// A background scope's stop condition, read at every boundary of every
+/// dispatch the scope covers, on whichever thread reaches the boundary.
+type Until<'a> = &'a (dyn Fn() -> bool + Sync);
+
+/// The stop condition of the scope open on this thread, if it has one. It
+/// lives as long as that scope, which outlives every dispatch made in it, so
+/// a caller holds it for no longer than one dispatch.
+fn scope_until<'a>() -> Option<Until<'a>> {
+    let at = SCOPE_UNTIL.with(std::cell::Cell::get);
+    // SAFETY: a non-null address is that of an `Until` on the frame of an
+    // `in_background_scope_until` call still running on this thread, which
+    // restores the enclosing scope's address before that frame ends.
+    unsafe { at.cast::<Until<'a>>().as_ref().copied() }
+}
+
+/// Whether a dispatch this thread makes now is background work because an
+/// [`in_background_scope`] is open on it: one is open and the thread is not
+/// running a pool job, since a dispatch from inside one belongs to that job.
+#[inline]
+pub(crate) fn background_scope_open() -> bool {
+    OPEN_BACKGROUND_SCOPES.with(|open| open.get() != 0)
+        && crate::sched::arena_local::current_worker_ctx().is_null()
+}
+
+/// The payload a stopped dispatch unwinds to its scope with.
+#[cfg(panic = "unwind")]
+struct ScopeStop;
+
+/// An open [`in_background_scope`] on this thread, counted from `open` and
+/// closed on drop, whether its work returned or unwound. Dropping it also
+/// gives back the stop condition of the scope around it.
+#[cfg(panic = "unwind")]
+struct OpenScope {
+    outer_until: *const (),
+}
+
+#[cfg(panic = "unwind")]
+impl OpenScope {
+    /// Opens a scope whose stop condition is the [`Until`] at `until`, or the
+    /// enclosing scope's when `until` is null.
+    fn open(until: *const ()) -> Self {
+        OPEN_BACKGROUND_SCOPES.with(|open| open.set(open.get() + 1));
+        let outer_until = SCOPE_UNTIL.with(std::cell::Cell::get);
+        if !until.is_null() {
+            SCOPE_UNTIL.with(|cell| cell.set(until));
+        }
+        OpenScope { outer_until }
+    }
+}
+
+#[cfg(panic = "unwind")]
+impl Drop for OpenScope {
+    fn drop(&mut self) {
+        SCOPE_UNTIL.with(|cell| cell.set(self.outer_until));
+        OPEN_BACKGROUND_SCOPES.with(|open| open.set(open.get() - 1));
+    }
+}
+
+/// Runs `work` with every dispatch this thread makes in it as background
+/// work, as [`JobPlan::in_background`] makes one, and answers what `work`
+/// answers, or [`BackgroundStopped`] when one of those dispatches stopped
+/// because a foreground dispatch was running on the pool
+/// ([`crate::sched::foreground_waiting`]).
+///
+/// A dispatch that stops does not return into `work`. Once the leaves it had
+/// started have finished, it unwinds from the dispatch to this call with a
+/// payload of this crate's, so the code of `work` after it does not run.
+/// Every frame between this call and the dispatch must be safe to unwind
+/// through: state the caller updates in steps between two dispatches is left
+/// as its last completed step left it. A panic of any other kind passes
+/// through this call unchanged, and a dispatch of this crate's that either
+/// kind unwinds through records nothing at its call site.
+///
+/// The dispatches it covers are those this thread makes outside the pool
+/// while `work` runs, at any depth. A dispatch made from a leaf running on a
+/// pool worker, or on this thread as part of a pool job, belongs to that job
+/// and runs as it would outside a scope, and so does every dispatch of a
+/// scope opened there. [`for_each_chunk_indexed_min_leaf`] and the entries
+/// built on it stop. Every other entry runs every leaf of its dispatch, which
+/// still does not count as foreground work, so it does not stop another
+/// thread's background dispatch. Scopes nest, and a stop ends the innermost.
+///
+/// A dispatch the crate makes that must run every item runs as foreground
+/// work inside a scope, as it does outside one: the CPU backend's
+/// [`crate::backend::DispatchBackend::dispatch_parallel_for`], and the CPU
+/// runs of the tandem linear-algebra forms, which run beside device work in
+/// flight.
+///
+/// Built only where panics unwind (`panic = "unwind"`), since the stop is an
+/// unwind.
+#[cfg(panic = "unwind")]
+pub fn in_background_scope<R>(work: impl FnOnce() -> R) -> Result<R, BackgroundStopped> {
+    run_scope(std::ptr::null(), work)
+}
+
+/// As [`in_background_scope`], with `stop` read beside
+/// [`crate::sched::foreground_waiting`] at every boundary of every dispatch
+/// the scope covers: each leaf, probe unit and split. The first boundary at
+/// which either answers true stops its dispatch, and the scope answers
+/// [`BackgroundStopped`] as it does for a foreground dispatch.
+///
+/// It is for foreground work the pool cannot see, such as a caller's own
+/// work on its own thread that makes no dispatch. `stop` runs on whichever
+/// thread reaches a boundary, pool workers included, once per boundary, so
+/// it suits a cheap read of state the caller sets, such as a flag raised
+/// while that work runs. A scope opened inside this one reads `stop` as
+/// well as its own condition, if it has one.
+#[cfg(panic = "unwind")]
+pub fn in_background_scope_until<R>(
+    stop: impl Fn() -> bool + Sync,
+    work: impl FnOnce() -> R,
+) -> Result<R, BackgroundStopped> {
+    let outer = scope_until();
+    let either = move || stop() || outer.is_some_and(|outer| outer());
+    let until: Until<'_> = &either;
+    run_scope((&until as *const Until<'_>).cast(), work)
+}
+
+/// Opens a scope whose stop condition is the [`Until`] at `until`, or the
+/// enclosing scope's when `until` is null, and runs `work` in it.
+#[cfg(panic = "unwind")]
+fn run_scope<R>(until: *const (), work: impl FnOnce() -> R) -> Result<R, BackgroundStopped> {
+    let ran = {
+        let _open = OpenScope::open(until);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+    };
+    match ran {
+        Ok(value) => Ok(value),
+        Err(payload) if payload.is::<ScopeStop>() => Err(BackgroundStopped),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+/// Ends the innermost [`in_background_scope`] open on this thread, if one
+/// is, for a dispatch that has stopped: unwinds to it with [`ScopeStop`].
+#[cfg(panic = "unwind")]
+#[cold]
+#[inline(never)]
+fn end_scope_at_stop() {
+    if background_scope_open() {
+        std::panic::resume_unwind(Box::new(ScopeStop));
+    }
+}
+
+/// No scope opens where panics abort, so a stop has none to end.
+#[cfg(not(panic = "unwind"))]
+#[inline(always)]
+fn end_scope_at_stop() {}
+
+/// This thread's open background scopes, held shut while it lives, for a
+/// dispatch of the crate's own that must run every item: a backend's
+/// primitive, or CPU work beside device work in flight, which an unwind
+/// from a stop would leave half-run. Inside it a dispatch is foreground
+/// work, as it is outside a scope; dropping it opens the scopes again.
+pub(crate) struct ScopesHeldShut {
+    open: u32,
+    until: *const (),
+}
+
+impl ScopesHeldShut {
+    /// Holds this thread's scopes shut, with their stop condition, when one
+    /// is open, the only case in which there is anything to hold.
+    #[inline]
+    pub(crate) fn if_open() -> Option<Self> {
+        background_scope_open().then(|| Self {
+            open: OPEN_BACKGROUND_SCOPES.with(|open| open.replace(0)),
+            until: SCOPE_UNTIL.with(|cell| cell.replace(std::ptr::null())),
+        })
+    }
+}
+
+impl Drop for ScopesHeldShut {
+    fn drop(&mut self) {
+        SCOPE_UNTIL.with(|cell| cell.set(self.until));
+        OPEN_BACKGROUND_SCOPES.with(|open| open.set(self.open));
+    }
+}
 
 /// Same as [`for_each_chunk_indexed`] but the recursion floor is
 /// supplied by the caller instead of [`MIN_LEAF_ITEMS`]. Use this
@@ -3182,6 +3866,20 @@ const PROBE_SMALL_MIN_N: usize = 2;
 /// min_leaf contract and leaves a non-empty tail. Heavy measured
 /// cost promotes the tail to the pool; light measured cost
 /// reclassifies to FineGrain and the tail runs inline.
+///
+/// A plan [`JobPlan::in_background`] makes this a background dispatch,
+/// which reads [`crate::sched::foreground_waiting`] before each leaf,
+/// probe unit and split, and between the pieces of `min_leaf` items each
+/// leaf runs in (the last piece taking the remainder), starts nothing more
+/// once it answers true, and leaves whether it stopped for
+/// [`last_background_stopped`]. An
+/// [`in_background_scope`] open on the calling thread makes any plan's
+/// dispatch one, and a stop then also ends the scope.
+///
+/// The dispatch is compiled once for the whole program, not once for each
+/// call site: this function passes each leaf's first item and count to the
+/// caller's closure through one function that is not generic over the
+/// item type or the closure.
 #[track_caller]
 pub fn for_each_chunk_indexed_min_leaf<T, F>(
     plan: &JobPlan,
@@ -3193,23 +3891,125 @@ where
     T: Send,
     F: Fn(usize, &mut [T]) + Sync,
 {
-    let n = items.len();
-    if n == 0 {
+    if items.is_empty() {
         return;
     }
+    let n = items.len();
+    let slots = SlotsApart { first: items.as_mut_ptr(), len: n };
+    indexed_min_leaf_erased(plan, n, min_leaf, &|first, len| {
+        // SAFETY: each leaf of the erased dispatch is given a range of one
+        // slice of `n` units the scheduler cut, so no two leaves' ranges
+        // meet, and each is inside `items`, which stays borrowed by this
+        // call until the dispatch returns.
+        op(first, unsafe { slots.range(first, len) })
+    });
+}
+
+/// The items of a dispatch through [`indexed_min_leaf_erased`], each leaf
+/// reaching its own range of them.
+struct SlotsApart<T> {
+    first: *mut T,
+    len: usize,
+}
+
+// SAFETY: a leaf reaches only the items of its own range, and the ranges of
+// one dispatch's leaves are parts of one slice the scheduler cut, so no item
+// is reached from two threads at once; an item moves between threads, which
+// `T: Send` allows.
+unsafe impl<T: Send> Sync for SlotsApart<T> {}
+
+impl<T> SlotsApart<T> {
+    /// The items `from..from + len`.
+    ///
+    /// # Safety
+    ///
+    /// No other leaf reaches those items while the returned slice lives.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn range(&self, from: usize, len: usize) -> &mut [T] {
+        assert!(from <= self.len && len <= self.len - from, "a leaf's range is inside the items");
+        // SAFETY: the range is inside the items, and by this function's
+        // contract nothing else reaches it while the slice lives.
+        unsafe { core::slice::from_raw_parts_mut(self.first.add(from), len) }
+    }
+}
+
+/// [`for_each_chunk_indexed_min_leaf`]'s dispatch over `n` items, compiled
+/// once for every caller: the scheduler cuts a slice of `n` units, which
+/// takes no memory, and each leaf reaches its work through `op`, given its
+/// first item and its count.
+#[track_caller]
+#[inline(never)]
+fn indexed_min_leaf_erased(
+    plan: &JobPlan,
+    n: usize,
+    min_leaf: usize,
+    op: &(dyn Fn(usize, usize) + Sync),
+) {
+    let mut units = vec![(); n];
+    let items: &mut [()] = &mut units;
+    let op = |first: usize, part: &mut [()]| op(first, part.len());
     // Per-call-site identity from the caller's source location
     // (track_caller chain); an outer attachment wins.
     let (plan_owned, routing_arm) = plan
         .with_site_if_none(crate::sched::call_site::caller_site())
         .apply_site_class_measured();
-    let _routing = RecordRoutingArm::start(plan_owned.site, routing_arm);
-    let plan = &plan_owned;
+    let mut routing = RecordRoutingArm::start(plan_owned.site, routing_arm);
     let _flush_on_exit = FlushLeafStatsOnExit;
+    if plan_owned.background || background_scope_open() {
+        let foreground = crate::sched::arena::foreground_waiting;
+        if run_in_background(&plan_owned, items, min_leaf, &op, foreground) {
+            routing.discard();
+            end_scope_at_stop();
+        }
+        return;
+    }
+    indexed_min_leaf(&plan_owned, items, min_leaf, &Ungated(op));
+}
+
+/// [`for_each_chunk_indexed_min_leaf`]'s dispatch of a plan in the
+/// background, behind a gate of its own that asks `foreground` at each
+/// boundary, and then the stop condition of the background scope open on
+/// this thread, when it has one. Answers whether the gate stopped it, and
+/// leaves the same answer for [`last_background_stopped`].
+#[cold]
+#[inline(never)]
+fn run_in_background<T, F>(
+    plan: &JobPlan,
+    items: &mut [T],
+    min_leaf: usize,
+    op: &F,
+    foreground: fn() -> bool,
+) -> bool
+where
+    T: Send,
+    F: Fn(usize, &mut [T]) + Sync,
+{
+    let until = if background_scope_open() { scope_until() } else { None };
+    let gate = BackgroundGate::new(foreground, until);
+    indexed_min_leaf(plan, items, min_leaf, &Gated { op, gate: &gate, piece: min_leaf.max(1) });
+    let stopped = gate.stopped();
+    LAST_BACKGROUND_STOPPED.with(|cell| cell.set(stopped));
+    stopped
+}
+
+/// The body of [`for_each_chunk_indexed_min_leaf`] past its site and
+/// routing record, over a leaf body that says at each boundary whether
+/// the dispatch goes on. A foreground body always does, so its instance
+/// is the dispatch it always was.
+#[inline(always)]
+fn indexed_min_leaf<T, O>(plan: &JobPlan, items: &mut [T], min_leaf: usize, op: &O)
+where
+    T: Send,
+    O: LeafOp<T>,
+{
+    let n = items.len();
     // Capped to one worker, or under the dispatch floor by the
     // caller's own estimate: the body runs here, as in
     // for_each_chunk.
     if runs_on_caller(plan, n) {
-        run_on_caller(plan, items.len(), || op(0, items));
+        if op.admits() {
+            run_on_caller(plan, n, || op.run(0, items));
+        }
         return;
     }
     let leaf = min_leaf.max(1);
@@ -3264,8 +4064,11 @@ where
             // quota is probed for a reliable average.
             let (first, rest) = items.split_at_mut(leaf.min(probe_quota));
             let first_n = first.len();
+            if !op.admits() {
+                return;
+            }
             let t0 = std::time::Instant::now();
-            record_leaf(plan.site, first_n, || op(0, first));
+            record_leaf(plan.site, first_n, || op.run(0, first));
             let first_ns = t0.elapsed().as_nanos() as u64;
             let (probe_ns, probed, tail): (u64, usize, &mut [T]) =
                 if first_ns >= probe_trust_floor_ns() || probe_quota <= first_n {
@@ -3276,8 +4079,11 @@ where
                         (first_ns, first_n, rest)
                     } else {
                         let (more, rest2) = rest.split_at_mut(extra);
+                        if !op.admits() {
+                            return;
+                        }
                         let t2 = std::time::Instant::now();
-                        record_leaf(plan.site, more.len(), || op(first_n, more));
+                        record_leaf(plan.site, more.len(), || op.run(first_n, more));
                         let more_ns = t2.elapsed().as_nanos() as u64;
                         (first_ns + more_ns, first_n + extra, rest2)
                     }
@@ -3306,7 +4112,7 @@ where
     if effective_plan.bisect_variant.is_none() {
         let seed_depth = adaptive_seed_depth(effective_plan, items_to_dispatch.len(), workers);
         bisect_lazy_steal_driven_indexed(
-            effective_plan, items_to_dispatch, start_offset, &op, dispatch_leaf, seed_depth, 0,
+            effective_plan, items_to_dispatch, start_offset, op, dispatch_leaf, seed_depth, 0,
         );
         return;
     }
@@ -3320,7 +4126,7 @@ where
         effective_plan,
         items_to_dispatch,
         start_offset,
-        &op,
+        op,
         dispatch_leaf,
         max_budget,
         max_budget,
@@ -3399,21 +4205,26 @@ where
 /// offset through so leaves know their absolute slot in the
 /// original input. Used by [`for_each_chunk_indexed_min_leaf`] as
 /// the default path; closes the per-dispatch overhead gap between
-/// the indexed and non-indexed paths at fine-grain leaves.
+/// the indexed and non-indexed paths at fine-grain leaves. Each call
+/// asks `op` first whether its dispatch goes on, which a foreground
+/// body always answers yes to.
 #[allow(clippy::too_many_arguments)]
-fn bisect_lazy_steal_driven_indexed<T, F>(
+fn bisect_lazy_steal_driven_indexed<T, O>(
     plan: &JobPlan,
     items: &mut [T],
     start: usize,
-    op: &F,
+    op: &O,
     min_leaf: usize,
     seed_splits_remaining: usize,
     last_seen_steals: u64,
 )
 where
     T: Send,
-    F: Fn(usize, &mut [T]) + Sync,
+    O: LeafOp<T>,
 {
+    if !op.admits() {
+        return;
+    }
     if items.len() <= min_leaf {
         // Every leaf is wall-timed here: the closing-loop auto-classifier
         // observer converges on the workload's shape (mean_ns + cv^2)
@@ -3422,7 +4233,7 @@ where
         // never accumulates enough flushes for auto-migration to fire.
         // The on-core bracket rides a stride of its own inside the
         // recorder, which that requirement does not constrain.
-        record_leaf_bracket_sampled(plan.site, items.len(), || op(start, items));
+        record_leaf_bracket_sampled(plan.site, items.len(), || op.run(start, items));
         return;
     }
     let ctx_ptr = crate::sched::arena_local::current_worker_ctx();
@@ -3452,7 +4263,7 @@ where
         // No steal pressure observed, so the entire remaining slice
         // runs inline as one leaf rather than splitting further. This is the rayon continuation-stealing
         // pattern: only fork further when somebody is starving.
-        record_leaf_bracket_sampled(plan.site, items.len(), || op(start, items));
+        record_leaf_bracket_sampled(plan.site, items.len(), || op.run(start, items));
         return;
     }
     let mid = items.len() / 2;
@@ -3466,12 +4277,15 @@ where
     );
 }
 
+/// The pinned-variant bisect behind [`for_each_chunk_indexed_min_leaf`],
+/// split all the way to the budget. Each call asks `op` first whether
+/// its dispatch goes on, as the lazy bisect does.
 #[allow(clippy::too_many_arguments)]
-fn bisect_indexed<T, F>(
+fn bisect_indexed<T, O>(
     plan: &JobPlan,
     items: &mut [T],
     start: usize,
-    op: &F,
+    op: &O,
     min_leaf: usize,
     splits: usize,
     max_budget: usize,
@@ -3479,16 +4293,19 @@ fn bisect_indexed<T, F>(
 )
 where
     T: Send,
-    F: Fn(usize, &mut [T]) + Sync,
+    O: LeafOp<T>,
 {
+    if !op.admits() {
+        return;
+    }
     if items.len() <= min_leaf {
-        record_leaf_bracket_sampled(plan.site, items.len(), || op(start, items));
+        record_leaf_bracket_sampled(plan.site, items.len(), || op.run(start, items));
         return;
     }
     let cur_splits = if migrated { max_budget } else { splits };
     // Leaf at `<= 1` (see `bisect` for the doubling-bug rationale).
     if cur_splits <= 1 {
-        record_leaf_bracket_sampled(plan.site, items.len(), || op(start, items));
+        record_leaf_bracket_sampled(plan.site, items.len(), || op.run(start, items));
         return;
     }
     let mid = items.len() >> 1;
@@ -3576,10 +4393,10 @@ where
     // [`for_each_chunk_indexed_min_leaf`]: measures per-item cost
     // when the caller supplied none so the bulk dispatch routes on
     // a measurement instead of a classifier guess.
-    // Same use_smt gate as the for_each_chunk probes: a
-    // classifier-signaled heavy plan skips the serial probe so
-    // every item starts concurrently (race_any / race_quorum
-    // dispatch through here).
+    // Same use_smt gate as the for_each_chunk probes: a plan with
+    // use_smt set skips the serial probe so every item starts
+    // concurrently. The races in race.rs set it on their arms'
+    // plan (JobPlan::for_race_arms) for that reason.
     let cost_authoritative = plan.estimated_per_item_ns_explicit;
     let probe_quota: usize = if cost_authoritative || plan.use_smt {
         0
@@ -5240,7 +6057,7 @@ mod tests {
         // That the bracket is gated by the switch rather than taken
         // unconditionally is asserted by
         // `one_call_in_the_stride_takes_the_bracket_and_the_rest_do_not` over
-        // `advance_bracket_tick`. The switch is a process-wide OnceLock, so a
+        // `advance_bracket_tick`. The switch is read once per process, so a
         // test binary sees one arm of it and cannot drive both.
         assert!(SITE.per_item_oncore_cv2_per_mille().is_some());
     }
@@ -5324,6 +6141,190 @@ mod tests {
             "host dispatch profile: dispatch cost {} ns, collapse threshold {} ns, wake threshold {} ns (measured in {cost:?})",
             p.dispatch_cost_ns, p.collapse_threshold_ns, p.jec_wake_threshold_ns
         );
+    }
+
+    /// Set in the environment of the processes
+    /// [`a_dispatch_during_a_draw_routes_on_the_stored_record_or_zeros`]
+    /// starts: `first` against an empty calibration directory, `second`
+    /// against the record the first left there.
+    const DRAW_ROUTING_ROLE: &str = "FLYNNEL_DRAW_ROUTING_ROLE";
+
+    /// The calibration is one per process, so each case runs in a child
+    /// of this binary, both against one fresh calibration directory.
+    #[test]
+    fn a_dispatch_during_a_draw_routes_on_the_stored_record_or_zeros() {
+        let dir = std::env::temp_dir().join(format!("flynnel-draw-routing-{}", std::process::id()));
+        remove_test_dir(&dir);
+        std::fs::create_dir_all(&dir).expect("this test's calibration directory can be made");
+        for role in ["first", "second"] {
+            let output = std::process::Command::new(std::env::current_exe().expect("this test binary's path"))
+                .args([
+                    "sched::par_iter::tests::a_dispatch_during_a_draw_routes_on_the_stored_record_or_zeros_child",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(DRAW_ROUTING_ROLE, role)
+                .env("FLYNNEL_CALIBRATION_DIR", &dir)
+                .env_remove("FLYNNEL_HOST_PROFILE_NS")
+                .env_remove("FLYNNEL_SERVE_POLICY")
+                .output()
+                .expect("the child starts");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "the {role} child failed:\n{stdout}\n{stderr}");
+            assert!(stdout.contains("1 passed"), "the {role} child ran its one test:\n{stdout}");
+        }
+        remove_test_dir(&dir);
+    }
+
+    /// The body the test above runs in its children; anywhere else it
+    /// returns at once. The draw is held once it has published the
+    /// provisional profile, so every read below is made while it is in
+    /// flight.
+    #[test]
+    fn a_dispatch_during_a_draw_routes_on_the_stored_record_or_zeros_child() {
+        let Some(role) = std::env::var_os(DRAW_ROUTING_ROLE) else {
+            return;
+        };
+        HOLD_DRAW.store(true, Ordering::Release);
+        let expected = if role == "first" { UNMEASURED_PROFILE } else { stored_record_figures() };
+        crate::sched::arena::global_local_arena();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while CALIBRATION.load(Ordering::Acquire) != CAL_DRAWING {
+            assert!(std::time::Instant::now() < deadline, "the pool's start began no draw");
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            routing_dispatch_profile(),
+            expected,
+            "a dispatch routes on the provisional profile while the draw is in flight"
+        );
+        let n = 4096usize;
+        let mut v: Vec<u32> = (0..n as u32).collect();
+        let counter = Arc::new(AtomicU64::new(0));
+        for_each_chunk(&JobPlan::new(6, n as u32), &mut v, |slice| {
+            counter.fetch_add(slice.iter().map(|&x| u64::from(x)).sum::<u64>(), Ordering::Relaxed);
+        });
+        assert_eq!(
+            counter.load(Ordering::Relaxed),
+            (0..n as u64).sum::<u64>(),
+            "a dispatch made while the draw is in flight runs to its end"
+        );
+        let onto_a_worker = JobPlan::new(0, 8).with_leaf_shape(crate::LeafShape::PortCompute);
+        let (on_worker, ()) = crate::join(&onto_a_worker, host_dispatch_profile, || ());
+        assert_eq!(on_worker, expected, "a worker asking for the profile mid-draw gets the provisional one");
+        HOLD_DRAW.store(false, Ordering::Release);
+        let measured = host_dispatch_profile();
+        assert!(measured.collapse_threshold_ns > 0, "the draw publishes once released");
+        println!("DRAW_ROUTING {role:?} routed {expected:?} measured {measured:?}");
+    }
+
+    /// Set in the environment of the process
+    /// [`a_reader_that_finds_no_record_leaves_the_draw_to_the_start_thread`]
+    /// starts against an empty calibration directory.
+    const DRAW_HAND_OFF_ROLE: &str = "FLYNNEL_DRAW_HAND_OFF_ROLE";
+
+    /// The calibration is one per process, so the case runs in a child of
+    /// this binary against an empty calibration directory.
+    #[test]
+    fn a_reader_that_finds_no_record_leaves_the_draw_to_the_start_thread() {
+        let dir =
+            std::env::temp_dir().join(format!("flynnel-draw-hand-off-{}", std::process::id()));
+        remove_test_dir(&dir);
+        std::fs::create_dir_all(&dir).expect("this test's calibration directory can be made");
+        let output = std::process::Command::new(std::env::current_exe().expect("this test binary's path"))
+            .args([
+                "sched::par_iter::tests::a_reader_that_finds_no_record_leaves_the_draw_to_the_start_thread_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(DRAW_HAND_OFF_ROLE, "reader")
+            .env("FLYNNEL_CALIBRATION_DIR", &dir)
+            .env_remove("FLYNNEL_HOST_PROFILE_NS")
+            .env_remove("FLYNNEL_SERVE_POLICY")
+            .output()
+            .expect("the child starts");
+        remove_test_dir(&dir);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "the child failed:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "the child ran its one test:\n{stdout}"
+        );
+    }
+
+    /// The body the test above runs in its child; anywhere else it
+    /// returns at once. Every draw is held once it has published the
+    /// provisional profile, so a caller that drew on its own thread would
+    /// not return.
+    #[test]
+    fn a_reader_that_finds_no_record_leaves_the_draw_to_the_start_thread_child() {
+        if std::env::var_os(DRAW_HAND_OFF_ROLE).is_none() {
+            return;
+        }
+        HOLD_DRAW.store(true, Ordering::Release);
+        let (routed, reading) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            routed
+                .send(routing_dispatch_profile())
+                .expect("the test waits for what the reader routed on");
+        });
+        let first = reading
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a caller that found no record routed without waiting for the draw");
+        assert_eq!(
+            first, UNMEASURED_PROFILE,
+            "with no record the caller routes on zeros"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while CALIBRATION.load(Ordering::Acquire) != CAL_DRAWING {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the start thread took no draw"
+            );
+            std::thread::yield_now();
+        }
+        reader.join().expect("the reader ended");
+        HOLD_DRAW.store(false, Ordering::Release);
+        let measured = host_dispatch_profile();
+        assert!(
+            measured.collapse_threshold_ns > 0,
+            "the draw publishes once released"
+        );
+    }
+
+    /// The figures of the record in this process's calibration table.
+    #[cfg(feature = "persisted-calibration")]
+    fn stored_record_figures() -> HostDispatchProfile {
+        use crate::sched::calibration_store::{CalibrationStore, HostStamp, calibration_dir};
+        let dir = calibration_dir().expect("the child's calibration directory");
+        let store = CalibrationStore::open_or_create(&dir, &HostStamp::detect()).expect("the table opens");
+        let (cpu, _accel) = store.read().expect("the first child left a record");
+        HostDispatchProfile {
+            dispatch_cost_ns: cpu.dispatch_cost_ns,
+            collapse_threshold_ns: cpu.collapse_threshold_ns,
+            jec_wake_threshold_ns: cpu.jec_wake_threshold_ns,
+        }
+    }
+
+    /// Without a persisted table there is no record to route on.
+    #[cfg(not(feature = "persisted-calibration"))]
+    fn stored_record_figures() -> HostDispatchProfile {
+        UNMEASURED_PROFILE
+    }
+
+    fn remove_test_dir(dir: &std::path::Path) {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("the draw-routing test left {} behind: {e}", dir.display()),
+        }
     }
 
     #[test]
@@ -5785,6 +6786,44 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn a_rate_read_over_the_shortest_span_agrees_with_timed_spins() {
+        let read = tsc_rate_since(ClockStamp::now());
+        // Interference only adds wall time and so only lowers the rate
+        // a spin reads, which makes the highest of three the reference.
+        let mut timed = 0u64;
+        for _ in 0..3 {
+            let wall_start = std::time::Instant::now();
+            let tsc_start = read_tsc();
+            while wall_start.elapsed() < std::time::Duration::from_millis(1) {
+                std::hint::spin_loop();
+            }
+            let ticks = read_tsc().wrapping_sub(tsc_start);
+            let nanos = wall_start.elapsed().as_nanos() as u64;
+            timed = timed.max(ticks.saturating_mul(16) / nanos);
+        }
+        assert!(
+            read.abs_diff(timed) <= 2,
+            "the stamps read {read} sixteenths and timed spins {timed}, more than rounding apart"
+        );
+    }
+
+    #[test]
+    fn a_pool_start_leaves_the_counters_rate_installed() {
+        let arena = crate::sched::arena_local::LocalArena::new(1);
+        let installed = TSC_PER_NS_16.load(std::sync::atomic::Ordering::Relaxed);
+        assert_ne!(installed, 0, "a dispatch into this pool must find the rate stored");
+        drop(arena);
+    }
+
+    #[test]
+    fn the_first_rate_stored_stands() {
+        let standing = tsc_per_ns_16();
+        assert_eq!(install_tsc_rate(standing + 1), standing);
+        assert_eq!(tsc_per_ns_16(), standing);
+    }
+
+    #[test]
     fn a_heartbeat_span_reaches_its_site_in_nanoseconds() {
         use std::sync::atomic::{AtomicU64, Ordering};
         // Twice MIN_LEAF_ITEMS, so fewer than that remain after the
@@ -5794,8 +6833,8 @@ mod tests {
             crate::sched::call_site::CallSiteState::new();
         let site = crate::sched::call_site::SiteRef::new(&SITE);
         let plan = JobPlan::new(6, 1).with_site(site);
-        // The first read of the rate measures it with a spin, which would
-        // otherwise land inside the wall time below.
+        // A first read of the rate can spin, which would otherwise land
+        // inside the wall time below.
         let rate_16 = tsc_per_ns_16();
         let n = 2 * MIN_LEAF_ITEMS;
         let mut buf: Vec<std::mem::MaybeUninit<u64>> = Vec::with_capacity(n);
@@ -6584,5 +7623,267 @@ mod tests {
         )
         .expect("both hints are set");
         assert_eq!(per_item, 1);
+    }
+
+    #[test]
+    fn a_background_dispatch_starts_nothing_while_a_foreground_dispatch_runs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let node = global_local_arena().node_arc(None);
+        let ran = AtomicUsize::new(0);
+        let count = |_: usize, chunk: &mut [u32]| {
+            ran.fetch_add(chunk.len(), Ordering::Relaxed);
+        };
+        let mut items = vec![0u32; 256];
+        let _foreground = node.sleep.note_unslotted_foreground();
+        for_each_chunk_indexed_min_leaf(&JobPlan::new(0, 256).in_background(), &mut items, 1, count);
+        assert_eq!(ran.load(Ordering::Relaxed), 0, "no leaf starts while a foreground dispatch runs");
+        assert!(last_background_stopped(), "the stop is reported to the caller");
+        // A plan not in the background runs every leaf beside the same
+        // count and leaves the background answer as it was.
+        for_each_chunk_indexed_min_leaf(&JobPlan::new(0, 256), &mut items, 1, count);
+        assert_eq!(ran.load(Ordering::Relaxed), 256, "a foreground dispatch runs every item");
+        assert!(last_background_stopped(), "a foreground dispatch leaves the answer alone");
+    }
+
+    #[test]
+    fn a_background_gate_once_shut_stays_shut() {
+        let node = global_local_arena().node_arc(None);
+        let gate = BackgroundGate::new(crate::sched::arena::foreground_waiting, None);
+        {
+            let _foreground = node.sleep.note_unslotted_foreground();
+            assert!(!gate.admits(), "a boundary that sees a foreground dispatch stops the dispatch");
+        }
+        assert!(!gate.admits(), "a stopped dispatch starts nothing once the foreground has ended");
+        assert!(gate.stopped());
+    }
+
+    /// Runs `n` items through a background dispatch whose boundaries ask
+    /// `foreground`, and answers whether it stopped with each item's run
+    /// count.
+    fn background_run(n: usize, foreground: fn() -> bool) -> (bool, Vec<u32>) {
+        let mut items = vec![0u32; n];
+        let plan = JobPlan::new(0, n as u32).in_background();
+        let stopped = run_in_background(&plan, &mut items, 1, &|_, chunk: &mut [u32]| {
+            for item in chunk {
+                *item += 1;
+            }
+        }, foreground);
+        (stopped, items)
+    }
+
+    #[test]
+    fn a_background_dispatch_no_foreground_reaches_runs_every_item_once() {
+        let (stopped, items) = background_run(1_000, || false);
+        assert!(!stopped, "nothing stopped the dispatch");
+        assert!(items.iter().all(|&runs| runs == 1), "every item ran once");
+        assert!(!last_background_stopped(), "the caller is told it ran through");
+    }
+
+    #[test]
+    fn a_background_dispatch_stops_at_the_first_boundary_that_sees_a_foreground() {
+        static BOUNDARIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        // Two boundaries go ahead, and every one after them sees a
+        // foreground dispatch.
+        let after_two = || BOUNDARIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2;
+        let (stopped, items) = background_run(1_000, after_two);
+        assert!(stopped, "the boundary that saw the foreground stopped the dispatch");
+        assert!(items.iter().all(|&runs| runs <= 1), "no item ran twice");
+        let ran = items.iter().filter(|&&runs| runs == 1).count();
+        assert!(ran < items.len(), "the stop left items unrun, {ran} of {} ran", items.len());
+        assert!(last_background_stopped(), "the caller is told it stopped");
+    }
+
+    /// [`for_each_chunk_indexed_min_leaf`]'s background path over `n` items
+    /// of a plain plan, with boundaries that ask `foreground`, ending an open
+    /// scope at a stop as the entry does. Answers how many items ran.
+    fn scoped_background_run(n: usize, foreground: fn() -> bool) -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let ran = AtomicUsize::new(0);
+        let mut items = vec![0u32; n];
+        let count = |_: usize, chunk: &mut [u32]| {
+            ran.fetch_add(chunk.len(), Ordering::Relaxed);
+        };
+        if run_in_background(&JobPlan::new(0, n as u32), &mut items, 1, &count, foreground) {
+            end_scope_at_stop();
+        }
+        ran.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn a_scope_no_foreground_reaches_answers_what_its_work_answers() {
+        let answer = in_background_scope(|| scoped_background_run(1_000, || false));
+        assert_eq!(answer, Ok(1_000), "every item ran and the scope answers the work's value");
+        assert!(!background_scope_open(), "the scope is closed once it has answered");
+    }
+
+    #[test]
+    fn a_stop_ends_the_scope_and_the_work_after_it_does_not_run() {
+        static BOUNDARIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let after_two = || BOUNDARIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2;
+        let mut reached = false;
+        let answer = in_background_scope(|| {
+            scoped_background_run(1_000, after_two);
+            reached = true;
+        });
+        assert_eq!(answer, Err(BackgroundStopped), "the stop ends the scope");
+        assert!(!reached, "the work after the stopped dispatch did not run");
+        assert!(last_background_stopped(), "the stopped dispatch reported its stop");
+        assert!(!background_scope_open(), "the scope is closed once it has answered");
+    }
+
+    #[test]
+    fn a_plain_plan_in_a_scope_is_background_work_and_a_plan_after_it_is_not() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let node = global_local_arena().node_arc(None);
+        let ran = AtomicUsize::new(0);
+        let count = |_: usize, chunk: &mut [u32]| {
+            ran.fetch_add(chunk.len(), Ordering::Relaxed);
+        };
+        let mut items = vec![0u32; 256];
+        let _foreground = node.sleep.note_unslotted_foreground();
+        let answer = in_background_scope(|| {
+            for_each_chunk_indexed_min_leaf(&JobPlan::new(0, 256), &mut items, 1, count);
+        });
+        assert_eq!(answer, Err(BackgroundStopped), "the dispatch stopped and ended the scope");
+        assert_eq!(ran.load(Ordering::Relaxed), 0, "no leaf starts while a foreground dispatch runs");
+        for_each_chunk_indexed_min_leaf(&JobPlan::new(0, 256), &mut items, 1, count);
+        assert_eq!(ran.load(Ordering::Relaxed), 256, "the pool runs a plain plan's every item after the stop");
+    }
+
+    #[test]
+    fn a_panic_that_is_not_a_stop_passes_through_the_scope() {
+        let caught = std::panic::catch_unwind(|| {
+            in_background_scope(|| -> u32 { std::panic::resume_unwind(Box::new("not a stop")) })
+        });
+        let payload = caught.expect_err("the panic leaves the scope");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"not a stop"));
+        assert!(!background_scope_open(), "the scope closed as the panic left it");
+    }
+
+    #[test]
+    fn a_stop_ends_the_innermost_scope() {
+        static BOUNDARIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let after_two = || BOUNDARIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2;
+        let outer = in_background_scope(|| {
+            let inner = in_background_scope(|| scoped_background_run(1_000, after_two));
+            (inner, background_scope_open())
+        });
+        assert_eq!(outer, Ok((Err(BackgroundStopped), true)), "the outer scope runs on past the inner stop, still open");
+    }
+
+    #[test]
+    fn a_dispatch_with_the_scopes_held_shut_runs_every_item_inside_a_scope() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let node = global_local_arena().node_arc(None);
+        let ran = AtomicUsize::new(0);
+        let count = |_: usize, chunk: &mut [u32]| {
+            ran.fetch_add(chunk.len(), Ordering::Relaxed);
+        };
+        let mut items = vec![0u32; 256];
+        let _foreground = node.sleep.note_unslotted_foreground();
+        let answer = in_background_scope(|| {
+            let held = ScopesHeldShut::if_open();
+            assert!(held.is_some(), "an open scope is held shut");
+            assert!(!background_scope_open(), "held shut, the scope reaches no dispatch");
+            for_each_chunk_indexed_min_leaf(&JobPlan::new(0, 256), &mut items, 1, count);
+            drop(held);
+            background_scope_open()
+        });
+        assert_eq!(answer, Ok(true), "the scope opens again once the hold is dropped, and nothing stopped");
+        assert_eq!(ran.load(Ordering::Relaxed), 256, "the held dispatch ran every item beside a foreground");
+        assert!(ScopesHeldShut::if_open().is_none(), "outside a scope there is nothing to hold");
+    }
+
+    #[test]
+    fn a_scope_until_stops_its_dispatch_at_the_first_boundary_its_condition_holds() {
+        static BOUNDARIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let mut ran = usize::MAX;
+        let answer = in_background_scope_until(
+            || BOUNDARIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2,
+            || {
+                ran = scoped_background_run(1_000, || false);
+            },
+        );
+        assert_eq!(answer, Err(BackgroundStopped), "the condition stopped the dispatch and ended the scope");
+        assert_eq!(ran, usize::MAX, "the work after the stopped dispatch did not run");
+        assert!(last_background_stopped(), "the stopped dispatch reported its stop");
+        assert!(scope_until().is_none(), "the condition goes with its scope");
+    }
+
+    #[test]
+    fn a_scope_until_whose_condition_never_holds_answers_its_work() {
+        let ran = in_background_scope_until(|| false, || scoped_background_run(1_000, || false))
+            .expect("nothing stopped the dispatch");
+        assert_eq!(ran, 1_000, "every item ran");
+    }
+
+    #[test]
+    fn a_scope_inside_a_scope_until_reads_the_outer_condition() {
+        let inner = in_background_scope_until(
+            || true,
+            || in_background_scope(|| scoped_background_run(1_000, || false)),
+        )
+        .expect("the inner scope caught its own stop");
+        assert_eq!(inner, Err(BackgroundStopped), "the outer condition stopped the inner scope's dispatch");
+    }
+
+    #[test]
+    fn scopes_held_shut_hide_their_condition() {
+        let ran = in_background_scope_until(
+            || true,
+            || {
+                let _held = ScopesHeldShut::if_open();
+                assert!(scope_until().is_none(), "held shut, no condition is read");
+                scoped_background_run(1_000, || false)
+            },
+        )
+        .expect("a dispatch with the scopes held shut does not stop");
+        assert_eq!(ran, 1_000, "every item ran with the scope held shut");
+    }
+
+    /// Runs one gated leaf of `n` items starting at item 10 in pieces of 3,
+    /// behind a gate that asks `foreground`, and answers each call's start
+    /// and length, in call order.
+    fn pieces_of(n: usize, foreground: fn() -> bool) -> Vec<(usize, usize)> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let starts: [AtomicUsize; 8] = std::array::from_fn(|_| AtomicUsize::new(0));
+        let lens: [AtomicUsize; 8] = std::array::from_fn(|_| AtomicUsize::new(0));
+        let op = |start: usize, chunk: &mut [u32]| {
+            let call = calls.fetch_add(1, Ordering::Relaxed);
+            starts[call].store(start, Ordering::Relaxed);
+            lens[call].store(chunk.len(), Ordering::Relaxed);
+        };
+        let gate = BackgroundGate::new(foreground, None);
+        let mut items = vec![0u32; n];
+        Gated { op: &op, gate: &gate, piece: 3 }.run(10, &mut items);
+        (0..calls.load(Ordering::Relaxed))
+            .map(|call| (starts[call].load(Ordering::Relaxed), lens[call].load(Ordering::Relaxed)))
+            .collect()
+    }
+
+    #[test]
+    fn a_background_leaf_runs_in_pieces_of_its_least_leaf_with_the_remainder_in_the_last() {
+        assert_eq!(pieces_of(8, || false), vec![(10, 3), (13, 5)], "no call has fewer than the least leaf");
+        assert_eq!(pieces_of(5, || false), vec![(10, 5)], "a leaf under two pieces runs whole");
+        assert!(!LOCAL_LEAF_BUFFER.with(|cell| cell.borrow().cut), "a leaf run to its end is not cut");
+    }
+
+    #[test]
+    fn a_stop_between_pieces_cuts_the_leaf_and_marks_it_cut() {
+        assert_eq!(pieces_of(12, || true), vec![(10, 3)], "the stop lands after the first piece");
+        let cut = LOCAL_LEAF_BUFFER.with(|cell| std::mem::replace(&mut cell.borrow_mut().cut, false));
+        assert!(cut, "the cut leaf marks itself so its record is dropped");
+    }
+
+    #[test]
+    fn the_buffer_drops_the_record_of_a_cut_leaf_and_only_that_one() {
+        let mut buf = LocalLeafBuffer::new();
+        buf.cut = true;
+        buf.add(None, 1_000, 4, None);
+        assert_eq!(buf.global_count, 0, "the cut leaf's record is dropped");
+        assert!(!buf.cut, "the mark goes with the record it dropped");
+        buf.add(None, 1_000, 4, None);
+        assert_eq!(buf.global_count, 1, "the next leaf records as before");
     }
 }

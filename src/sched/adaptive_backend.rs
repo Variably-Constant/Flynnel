@@ -41,7 +41,7 @@ use crate::backend::{Backend, BackendRef, backend_by_id, cpu_backend};
 /// Encoded active-backend tag. Backend enum is variable-shaped
 /// (some variants carry device_id), so we encode as:
 /// - top 8 bits: variant tag (0=Cpu, 1=Cuda, 2=Rocm, 3=Metal,
-///   4=Tpu, 5=Ane, 6=Wasm, 7=SharedMemoryWorker, 8=Custom)
+///   4=Tpu, 5=Ane, 6=Wasm, 7=SharedMemoryWorker, 8=Custom, 9=Wgpu)
 /// - bottom 24 bits: device_id / backend_id / custom_id
 const fn encode_backend(b: Backend) -> u32 {
     match b {
@@ -56,6 +56,7 @@ const fn encode_backend(b: Backend) -> u32 {
             (7u32 << 24) | (backend_id & 0x00FF_FFFF)
         }
         Backend::Custom(id) => (8u32 << 24) | (id & 0x00FF_FFFF),
+        Backend::Wgpu { device_id } => (9u32 << 24) | (device_id & 0x00FF_FFFF),
     }
 }
 
@@ -71,6 +72,7 @@ fn decode_backend(tag: u32) -> Backend {
         5 => Backend::Ane,
         6 => Backend::Wasm { device_id },
         7 => Backend::SharedMemoryWorker { backend_id: device_id },
+        9 => Backend::Wgpu { device_id },
         _ => Backend::Custom(device_id),
     }
 }
@@ -82,8 +84,10 @@ static ACTIVE_BACKEND_TAG: AtomicU32 = AtomicU32::new(0);
 /// Linkage confirmation marker. When the binary links this
 /// module, `nm <bin> | grep __flynnel_marker` returns this
 /// symbol, confirming the adaptive backend routing code path is
-/// present in the build.
-#[unsafe(no_mangle)]
+/// present in the build. It has that symbol name only with the
+/// `link-markers` feature, which is on by default.
+#[cfg_attr(feature = "link-markers", unsafe(no_mangle))]
+#[allow(dead_code, non_upper_case_globals)]
 pub static __flynnel_marker_adaptive_backend: u8 = 0;
 
 /// Read the active backend id via one AtomicU32 Acquire-load.
@@ -164,6 +168,7 @@ mod tests {
             Backend::Ane,
             Backend::Wasm { device_id: 4 },
             Backend::SharedMemoryWorker { backend_id: 5 },
+            Backend::Wgpu { device_id: 6 },
             Backend::Custom(12345),
         ];
         for b in cases {

@@ -16,7 +16,7 @@
 //! matrix (relative integers, not nanoseconds).
 
 use core_affinity::CoreId;
-use std::sync::OnceLock;
+use crate::sched::set_once::SetOnce;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -347,7 +347,7 @@ pub const CALIBRATION_BUDGET: Duration = Duration::from_millis(500);
 /// Process-wide cached table. First call to
 /// [`topology_latency_table`] runs the calibration; subsequent
 /// calls return the cached snapshot.
-static GLOBAL_TABLE: OnceLock<TopologyLatencyTable> = OnceLock::new();
+static GLOBAL_TABLE: SetOnce<TopologyLatencyTable> = SetOnce::new();
 
 /// Return a reference to the process-wide latency table. First
 /// call calibrates (typ ~5-50 ms). Subsequent calls are
@@ -363,8 +363,9 @@ pub fn topology_latency_table() -> Option<&'static TopologyLatencyTable> {
         return Some(t);
     }
     let table = calibrate_table(DEFAULT_PING_PONG_ITERS)?;
-    let _ = GLOBAL_TABLE.set(table);
-    GLOBAL_TABLE.get()
+    // A table another caller published meanwhile stands, and this one is
+    // dropped unused.
+    Some(GLOBAL_TABLE.get_or_build(|| table))
 }
 
 /// Force a fresh calibration. Useful for tests that exercise

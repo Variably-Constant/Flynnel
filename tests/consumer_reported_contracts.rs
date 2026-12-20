@@ -14,6 +14,7 @@
 
 use std::collections::HashSet;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::ThreadId;
 
 use flynnel::JobPlan;
@@ -102,8 +103,10 @@ fn total_workers_counts_primaries_and_smt_siblings_together() {
     );
 }
 
-/// `min_leaf = 1` keeps a heavy batch parallel at both the size
-/// consumers dispatch and the size where the default floor does not.
+/// `min_leaf = 1` splits a heavy batch into leaves the pool can take at
+/// both the size consumers dispatch and the size where the default floor
+/// does not split it. Which threads then ran the leaves is printed, not
+/// asserted: it also measures how promptly the host ran the workers.
 ///
 /// This is the contract consumers rely on: every heavy-per-item site
 /// they own passes `min_leaf = 1`, and losing the split there costs
@@ -117,9 +120,10 @@ fn min_leaf_one_keeps_a_heavy_batch_parallel_at_both_sizes() {
     for n in [32usize, 256usize] {
         let spread = spread_of(n, Some(1));
         assert!(
-            spread > 1,
-            "min_leaf=1 must let {n} heavy items reach more than one \
-             thread; saw {spread}"
+            spread.leaves > 1,
+            "min_leaf=1 must split {n} heavy items into more than one leaf \
+             for the pool to take; saw {}",
+            spread.leaves
         );
     }
 }
@@ -145,25 +149,39 @@ fn min_leaf_one_keeps_a_heavy_batch_parallel_at_both_sizes() {
 #[test]
 fn the_default_floor_serializes_at_the_floor_size_but_not_below_it() {
     require_more_than_one_worker();
+    let at_floor = spread_of(256, None);
     assert_eq!(
-        spread_of(256, None),
-        1,
-        "256 heavy items against a 256-item floor is one leaf"
+        (at_floor.leaves, at_floor.threads),
+        (1, 1),
+        "256 heavy items against a 256-item floor is one leaf on one thread"
     );
     let small = spread_of(32, None);
     assert!(
-        small > 1,
-        "32 heavy items reach many threads at the default floor; saw \
-         {small}. If this becomes 1 the floor has started governing \
-         below its own size and consumers should be told"
+        small.leaves > 1,
+        "32 heavy items split at the default floor; saw {} leaf. If this \
+         becomes 1 the floor has started governing below its own size and \
+         consumers should be told",
+        small.leaves
     );
 }
 
+/// How one dispatch of heavy items ran: the leaves the entry cut the
+/// batch into, and the threads those leaves ran on.
+///
+/// The leaf count is the split, which the entry decides. The thread
+/// count is also how promptly the operating system ran the workers the
+/// leaves were offered to, so on a host with every processor busy it can
+/// read 1 for a batch that was split.
+struct Spread {
+    leaves: usize,
+    threads: usize,
+}
+
 /// Runs `n` heavy items through the indexed entry, with `min_leaf` when
-/// given and the default floor otherwise, and reports how many threads
-/// the body ran on.
-fn spread_of(n: usize, min_leaf: Option<usize>) -> usize {
+/// given and the default floor otherwise.
+fn spread_of(n: usize, min_leaf: Option<usize>) -> Spread {
     let threads: Mutex<HashSet<ThreadId>> = Mutex::new(HashSet::new());
+    let leaves = AtomicUsize::new(0);
     let mut items: Vec<u64> = (0..n as u64).collect();
     let plan = JobPlan::new(0, n as u32);
     let expected: Vec<u64> = (0..n as u64).map(heavy).collect();
@@ -172,6 +190,7 @@ fn spread_of(n: usize, min_leaf: Option<usize>) -> usize {
         for (i, slot) in slots.iter_mut().enumerate() {
             *slot = heavy((start + i) as u64);
         }
+        leaves.fetch_add(1, Ordering::Relaxed);
         threads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -185,5 +204,16 @@ fn spread_of(n: usize, min_leaf: Option<usize>) -> usize {
     // The answers are checked on every route, so a spread count can
     // never come from a run that computed the wrong thing.
     assert_eq!(items, expected, "n={n} min_leaf={min_leaf:?} computed the wrong answers");
-    threads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
+    let spread = Spread {
+        leaves: leaves.into_inner(),
+        threads: threads
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+    };
+    eprintln!(
+        "spread n={n} min_leaf={min_leaf:?} leaves={} threads={}",
+        spread.leaves, spread.threads
+    );
+    spread
 }

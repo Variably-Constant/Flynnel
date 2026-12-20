@@ -12,11 +12,65 @@
 // are one-dimensional; each kernel decodes batch and tile from
 // blockIdx.x.
 
-#include <cstdint>
-#include <math.h>
-#include <mma.h>
+// No header is included: NVRTC compiles this source with no include
+// path. The int8 tensor-core products are written as the PTX wmma
+// instructions, which need compute_72 or later.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 720
+#error "the Ozaki kernels use int8 tensor cores: compile for compute_72 or later"
+#endif
 
-using namespace nvcuda;
+typedef signed char int8_t;
+typedef int int32_t;
+
+// Operands of one 16 x 16 x 16 int8 tensor-core product, in the
+// registers the wmma instructions name: a and b two words of four int8
+// each, the int32 accumulator eight words.
+struct FragA { unsigned w[2]; };
+struct FragB { unsigned w[2]; };
+struct FragC { int w[8]; };
+
+__device__ __forceinline__ unsigned shared_address(const void* p) {
+    return (unsigned)__cvta_generic_to_shared(p);
+}
+
+// The 16 x 16 row-major int8 tile at `p` in shared memory, rows `ldm`
+// elements apart.
+__device__ __forceinline__ void load_a(FragA& f, const int8_t* p, unsigned ldm) {
+    asm volatile("wmma.load.a.sync.aligned.row.m16n16k16.shared.s8 {%0, %1}, [%2], %3;"
+                 : "=r"(f.w[0]), "=r"(f.w[1])
+                 : "r"(shared_address(p)), "r"(ldm)
+                 : "memory");
+}
+
+// The 16 x 16 column-major int8 tile at `p` in shared memory, columns
+// `ldm` elements apart.
+__device__ __forceinline__ void load_b(FragB& f, const int8_t* p, unsigned ldm) {
+    asm volatile("wmma.load.b.sync.aligned.col.m16n16k16.shared.s8 {%0, %1}, [%2], %3;"
+                 : "=r"(f.w[0]), "=r"(f.w[1])
+                 : "r"(shared_address(p)), "r"(ldm)
+                 : "memory");
+}
+
+// c += a * b, exact in int32.
+__device__ __forceinline__ void mma(FragC& c, const FragA& a, const FragB& b) {
+    asm volatile("wmma.mma.sync.aligned.row.col.m16n16k16.s32.s8.s8.s32 "
+                 "{%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, {%10, %11}, "
+                 "{%0, %1, %2, %3, %4, %5, %6, %7};"
+                 : "+r"(c.w[0]), "+r"(c.w[1]), "+r"(c.w[2]), "+r"(c.w[3]),
+                   "+r"(c.w[4]), "+r"(c.w[5]), "+r"(c.w[6]), "+r"(c.w[7])
+                 : "r"(a.w[0]), "r"(a.w[1]), "r"(b.w[0]), "r"(b.w[1]));
+}
+
+// The accumulator as the 16 x 16 row-major int32 tile at `p` in shared
+// memory, rows `ldm` elements apart.
+__device__ __forceinline__ void store_c(int32_t* p, const FragC& c, unsigned ldm) {
+    asm volatile("wmma.store.d.sync.aligned.row.m16n16k16.shared.s32 "
+                 "[%0], {%1, %2, %3, %4, %5, %6, %7, %8}, %9;"
+                 :
+                 : "r"(shared_address(p)), "r"(c.w[0]), "r"(c.w[1]), "r"(c.w[2]), "r"(c.w[3]),
+                   "r"(c.w[4]), "r"(c.w[5]), "r"(c.w[6]), "r"(c.w[7]), "r"(ldm)
+                 : "memory");
+}
 
 namespace {
 constexpr int SLICES = 8;
@@ -208,12 +262,7 @@ flynnel_ozaki_gemm_f64(
         acc_lo[e] = 0.0;
     }
 
-    using FragA = wmma::fragment<wmma::matrix_a, 16, 16, 16, signed char, wmma::row_major>;
-    using FragB = wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::col_major>;
-    using FragC = wmma::fragment<wmma::accumulator, 16, 16, 16, int>;
-    FragC cd[SLICES];
-#pragma unroll
-    for (int d = 0; d < SLICES; ++d) wmma::fill_fragment(cd[d], 0);
+    FragC cd[SLICES] = {};
 
     for (unsigned k0 = 0; k0 < k; k0 += KSTEP) {
         __syncthreads();                              // previous step's tiles consumed
@@ -240,13 +289,13 @@ flynnel_ozaki_gemm_f64(
         for (int h = 0; h < 2; ++h) {
             FragA af[SLICES];
 #pragma unroll
-            for (int i = 0; i < SLICES; ++i) wmma::load_matrix_sync(af[i], &sa[i][wr][h][0][0], 16);
+            for (int i = 0; i < SLICES; ++i) load_a(af[i], &sa[i][wr][h][0][0], 16);
 #pragma unroll
             for (int j = 0; j < SLICES; ++j) {
                 FragB bf;
-                wmma::load_matrix_sync(bf, &sb[j][wc][h][0][0], 16);
+                load_b(bf, &sb[j][wc][h][0][0], 16);
 #pragma unroll
-                for (int i = 0; i + j < SLICES; ++i) wmma::mma_sync(cd[i + j], af[i], bf, cd[i + j]);
+                for (int i = 0; i + j < SLICES; ++i) mma(cd[i + j], af[i], bf);
             }
         }
     }
@@ -255,7 +304,7 @@ flynnel_ozaki_gemm_f64(
     for (int d = SLICES - 1; d >= 0; --d) {
         const double weight = ldexp(1.0, -BITS_PER_SLICE * d);
         __syncthreads();                              // previous diagonal folded
-        wmma::store_matrix_sync(tile + wr * 16 * TILE + wc * 16, cd[d], TILE, wmma::mem_row_major);
+        store_c(tile + wr * 16 * TILE + wc * 16, cd[d], TILE);
         __syncthreads();
         for (unsigned e = t; e < TILE * TILE; e += THREADS) {
             two_sum_add(acc_hi[e], acc_lo[e], (double)tile[e] * weight);

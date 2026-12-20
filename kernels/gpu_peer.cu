@@ -15,16 +15,19 @@
 // the Rust side pin these values.
 //
 // Concurrency contract (mirrors the Rust side):
-//   - Lane indices are single-writer: `head` is written ONLY by the CPU
-//     producer, `tail` ONLY by the consuming GPU block. Release order
+//   - Lane indices are single-writer: `head` is written only by the CPU
+//     producer, `tail` only by the consuming GPU block. Release order
 //     is store-payload, __threadfence_system(), store-index.
-//   - NO system-scope atomics anywhere: measured unsafe over PCIe hosts
-//     without native atomics (double-claims observed). Cross-device
-//     arbitration that cannot be single-writer uses the Fischer timed
-//     protocol with the host-calibrated Delta.
-//   - DEVICE-scope atomics on the mapped region are exact among GPU
+//   - No system-scope atomics anywhere: they lose claims over PCIe hosts
+//     without native atomics, so every word the CPU and the GPU share
+//     has one writer.
+//   - Device-scope atomics on the mapped region are exact among GPU
 //     threads and are used only off the per-message hot path (the
 //     kernel-exit counter).
+//   - A lane served by a block team keeps its team's words in device
+//     memory. Rank 0 alone reads the ring and retires slots; the other
+//     ranks take each slot from rank 0's hand-off and report their
+//     arrival there, and write to host memory only what their op writes.
 
 // No standard-header includes: this source is ALSO compiled by NVRTC
 // at runtime (header-less) when user opcodes are registered.
@@ -44,15 +47,10 @@ typedef unsigned long long u64;
 #define HDR_ACTIVE_GEN_OFF   0x060ULL
 #define HDR_CALIB_PING_OFF   0x064ULL
 #define HDR_CALIB_PONG_OFF   0x068ULL
-#define HDR_FISCHER_X_OFF    0x080ULL
-#define HDR_FISCHER_CS_OFF   0x0C0ULL
-#define HDR_FISCHER_VIOL_OFF 0x100ULL
-#define HDR_FISCHER_ACQS_OFF 0x140ULL
-#define HDR_FISCHER_STARTED_OFF 0x148ULL
-#define HDR_FISCHER_GPU_CONT_OFF 0x14CULL
 #define HDR_STALL_COUNT_OFF      0x150ULL
 #define HDR_STALL_MAX_DEPTH_OFF  0x154ULL
 #define HDR_BARRIER_WAIT_MAX_OFF 0x158ULL
+#define HDR_BARRIER_PAUSES_OFF   0x15CULL
 #define HDR_GTS_OFF          0x180ULL   // u64[400]
 #define HDR_LANE_EXITS_OFF   0xE00ULL   // u32[64], one per lane
 #define HDR_LANE_GEN_OFF     0xF00ULL   // u32[64], one per lane
@@ -61,17 +59,28 @@ typedef unsigned long long u64;
 #define LANE_STRIDE          0x100ULL
 #define LANE_HEAD_OFF        0x00ULL
 #define LANE_TAIL_OFF        0x40ULL
-// Team barrier for lanes served by more than one block: arrivals for
-// the slot in flight, and the generation that distinguishes one slot's
-// barrier from the next. Their own cache lines, clear of head/tail.
-#define LANE_TEAM_ARRIVE_OFF 0x80ULL
-#define LANE_TEAM_GEN_OFF    0xC0ULL
+
+// Team record: device memory, one record of team_stride bytes per lane
+// from team_base, zeroed before the first launch. Used by lanes served by
+// more than one block.
+#define TEAM_HANDOFF_OFF     0x00ULL  // u64: generation (low word), hand-off count (high word)
+#define TEAM_HALT_OFF        0x08ULL  // u32: a generation whose rank 0 has left its quantum
+#define TEAM_FILL_OFF        0x10ULL  // u64: the hand-off the descriptor below belongs to
+#define TEAM_DESC_OFF        0x18ULL  // u32 slot, op, length, param0, param1 of the hand-off
+#define TEAM_EXT_OFF         0x30ULL  // u64 address, u64 byte count of an imported target
+#define TEAM_ARRIVE_OFF      0x40ULL  // u64 per rank: the last hand-off that rank finished
 
 #define SLOT_OP_OFF          0x00
 #define SLOT_LEN_OFF         0x04
 #define SLOT_SEQ_OFF         0x08
 #define SLOT_STATUS_OFF      0x0C
 #define SLOT_PAYLOAD_OFF     0x10
+
+// One entry per slot in the side array, which follows every lane's slab
+// at the next 16-byte boundary: the u64 device address and u64 length
+// of a target outside the resident pool, written by the host before it
+// publishes a slot whose params name EXTERNAL_BLOCK.
+#define SIDE_ENTRY_BYTES     16ULL
 
 #define OP_NOP       0u
 #define OP_ADD1_F32  1u
@@ -84,6 +93,14 @@ typedef unsigned long long u64;
 #define OP_V2H         4u
 #define OP_ADD1_F32_V  5u
 #define OP_SUM_U32_V   6u
+// Copy a resident span into the target the slot's side entry names.
+// Params as above (u32 first block, u32 byte count), then at payload+8
+// the u64 byte offset into the target, low word first.
+#define OP_V2X         7u
+
+// A block index naming the target in the slot's side entry instead of
+// a pool block. ~0u names no block at all.
+#define EXTERNAL_BLOCK 0xFFFFFFFEu
 
 #define STATUS_DONE  1u
 #define STATUS_ERR   2u
@@ -98,7 +115,8 @@ typedef unsigned long long u64;
 // and the poller routes op >= OP_USER_BASE through the hook below.
 // The hook is called by ALL threads of the lane's block
 // (cooperative; __syncthreads is allowed inside). `block` is the
-// resident VRAM block (0 when the descriptor named no valid block),
+// resident VRAM block, or the imported buffer when the params name
+// EXTERNAL_BLOCK (0 when the descriptor named no valid block),
 // `count` the param-declared byte count, `payload` the slot payload
 // AFTER the 8-byte param header (user argument/result space).
 // Return 0 for success, nonzero to mark the slot STATUS_ERR.
@@ -147,14 +165,53 @@ __device__ __forceinline__ u64 gtimer() {
 __device__ __forceinline__ u32 ld_vol(const volatile u32* p) { return *p; }
 __device__ __forceinline__ void st_vol(volatile u32* p, u32 v) { *p = v; }
 
+// A wait's clock in the waiter's own running time. The step since the
+// waiter's previous read counts only when it is shorter than the pause
+// cutoff; a longer one is a pause of the whole context (the display's or
+// another process's time slice), during which no awaited block could run
+// either, and is counted in `pauses` instead.
+struct wait_clock {
+    u64 last;    // the waiter's previous clock read
+    u64 spent;   // the steps shorter than the cutoff, summed
+    u32 pauses;  // the steps left out
+};
+
+__device__ __forceinline__ void wait_start(wait_clock* c, u64 now)
+{
+    c->last = now;
+    c->spent = 0ULL;
+    c->pauses = 0u;
+}
+
+// The wait so far in the waiter's running time, with the clock read at
+// `now`. A `pause_ns` of zero counts every step.
+__device__ __forceinline__ u64 wait_step(wait_clock* c, u64 now, u64 pause_ns)
+{
+    const u64 step = now - c->last;
+    c->last = now;
+    if (pause_ns == 0ULL || step < pause_ns) {
+        c->spent += step;
+    } else {
+        c->pauses += 1u;
+    }
+    return c->spent;
+}
+
+// The wait so far in the waiter's running time, read at the global timer.
+__device__ __forceinline__ u64 wait_spent(wait_clock* c, u64 pause_ns)
+{
+    return wait_step(c, gtimer(), pause_ns);
+}
+
 // ---------------------------------------------------------------- poller
 //
-// Bounded-quantum persistent consumer. One block per lane; thread 0
-// owns the lane's `tail`, the whole block cooperates on payloads.
-// Exits when: stop flag set, generation superseded, quantum elapsed,
-// or idle for longer than idle_exit_ns. The host relaunches while a
-// backlog exists; an exit is counted so the host can distinguish
-// "parked" from "running" without stream queries.
+// Bounded-quantum persistent consumer. One block per lane, or a team of
+// blocks; thread 0 of rank 0 owns the lane's `tail`, the whole block
+// cooperates on payloads. Rank 0 exits when: stop flag set, generation
+// superseded, quantum elapsed, or idle for longer than idle_exit_ns, and
+// the rest of its team exits with it. The host relaunches while a backlog
+// exists; an exit is counted so the host can distinguish "parked" from
+// "running" without stream queries.
 extern "C" __global__ void flynnel_peer_poller(
     unsigned char* base,
     u32 lanes,
@@ -168,7 +225,10 @@ extern "C" __global__ void flynnel_peer_poller(
     u32 vram_blocks,
     u64 barrier_deadline_ns,       // how long rank 0 waits for its team
     u32 blocks_per_lane,           // >1 gives each lane a block team
-    u32 lane_base)                 // first lane this grid serves
+    u32 lane_base,                 // first lane this grid serves
+    unsigned char* team_base,      // team records in device memory, 0 when no lane has a team
+    u64 team_stride,               // bytes from one lane's team record to the next
+    u64 pause_cutoff_ns)           // a step of rank 0's team wait this long or longer is a pause
 {
     if (blocks_per_lane == 0u) blocks_per_lane = 1u;
     // Consecutive blocks form one lane's team: rank 0 owns the
@@ -184,40 +244,150 @@ extern "C" __global__ void flynnel_peer_poller(
     volatile u32* tail = (volatile u32*)(base + HDR_BYTES + my_lane * LANE_STRIDE + LANE_TAIL_OFF);
     unsigned char* slab = base + HDR_BYTES + (u64)lanes * LANE_STRIDE
                         + (u64)my_lane * slots_per_lane * slot_bytes;
+    // This lane's side entries, one per slot, in the array after every
+    // lane's slab.
+    unsigned char* side = base + ((HDR_BYTES + (u64)lanes * LANE_STRIDE
+                                   + (u64)lanes * slots_per_lane * slot_bytes + 15ULL) & ~15ULL)
+                        + (u64)my_lane * slots_per_lane * SIDE_ENTRY_BYTES;
 
-    volatile u32* team_arrive = (volatile u32*)(base + HDR_BYTES
-                              + my_lane * LANE_STRIDE + LANE_TEAM_ARRIVE_OFF);
-    volatile u32* team_gen = (volatile u32*)(base + HDR_BYTES
-                           + my_lane * LANE_STRIDE + LANE_TEAM_GEN_OFF);
+    const bool on_team = blocks_per_lane > 1u;
+    unsigned char* team = on_team ? team_base + (u64)my_lane * team_stride : (unsigned char*)0;
+    volatile u64* handoff = (volatile u64*)(team + TEAM_HANDOFF_OFF);
+    volatile u32* team_halt = (volatile u32*)(team + TEAM_HALT_OFF);
+    volatile u64* team_fill = (volatile u64*)(team + TEAM_FILL_OFF);
+    volatile u32* team_desc = (volatile u32*)(team + TEAM_DESC_OFF);
+    volatile u64* team_ext = (volatile u64*)(team + TEAM_EXT_OFF);
+    volatile u64* arrive = (volatile u64*)(team + TEAM_ARRIVE_OFF);
     __shared__ u32 s_run;      // 0 keep running, 1 exit
     __shared__ u32 s_slot;     // slot index to process this round, ~0u = none
-    u32 my_gen_local = (blocks_per_lane > 1u) ? ld_vol(team_gen) : 0u;
-    u64 t_start = gtimer();
+    __shared__ u32 s_desc[4];  // the slot's op, length, param0 and param1
+    __shared__ u64 s_ext[2];   // address and byte count of an imported target
+    __shared__ u32 s_solo;     // 1 when rank 0 runs the slot without its team
+    __shared__ u64 s_handoff;  // the hand-off that carried the slot to the team
+    __shared__ u32 s_expired;  // rank 0's wait for its team passed the deadline
+    // The pause cutoff for rank 0's team wait, read from shared memory so
+    // the wait holds no register for it across the poll loop.
+    __shared__ u64 s_pause_cutoff;
+    if (threadIdx.x == 0) s_pause_cutoff = pause_cutoff_ns;
+    const u64 t_start = gtimer();
     u64 t_last_work = t_start;
+    // Thread 0 of rank 0 is the only writer of tail while this launch
+    // runs, so it reads tail once and counts from there.
+    u32 ring_tail = (team_rank == 0u && threadIdx.x == 0) ? ld_vol(tail) : 0u;
+    u32 handoffs = 0u;         // rank 0: slots handed to the team in this launch
+    u64 last_handoff = 0ULL;   // ranks above 0: the last hand-off taken
+    u32 wait_reported = 0u;    // rank 0: the longest barrier wait it has published
+    // The other ranks end their quantum a barrier deadline after rank 0
+    // does, so rank 0, which tells them when it leaves, leaves first.
+    const u64 late_quantum_ns = quantum_ns + barrier_deadline_ns;
+    const u64 my_quantum_ns = team_rank == 0u ? quantum_ns
+                            : (late_quantum_ns < quantum_ns ? ~0ULL : late_quantum_ns);
 
     for (;;) {
         if (threadIdx.x == 0) {
-            s_run = 0;
+            s_run = 0u;
             s_slot = ~0u;
-            u64 now = gtimer();
+            const u64 now = gtimer();
             // Every rank ends its own quantum. The host counts a lane's
             // quantum complete only when that lane's exit counter
             // reaches its team size (Poller::completed_launches divides
             // HDR_LANE_EXITS_OFF[lane] by blocks_per_lane), and it will
             // not relaunch the lane until then, so a rank that outlives
-            // its quantum holds up its own lane and no other. The
-            // barrier below is what tolerates ranks leaving at
-            // different moments: both sides of it are bounded.
-            if (ld_vol(stop) != 0u || ld_vol(active_gen) != my_gen
-                || now - t_start > quantum_ns
-                || now - t_last_work > idle_exit_ns) {
-                s_run = 1;
-            } else {
-                u32 h = ld_vol(head);
-                u32 t = ld_vol(tail);
-                if (h != t) {
-                    s_slot = t % slots_per_lane;
+            // its quantum holds up its own lane and no other.
+            const bool quantum_spent = now - t_start > my_quantum_ns;
+            if (team_rank == 0u) {
+                // The three words are loaded before any is tested, so a
+                // poll is one round trip to host memory.
+                const u32 halt_req = ld_vol(stop);
+                const u32 gen_now = ld_vol(active_gen);
+                const u32 h = ld_vol(head);
+                if (halt_req != 0u || gen_now != my_gen || quantum_spent
+                    || now - t_last_work > idle_exit_ns) {
+                    s_run = 1u;
+                    if (on_team) {
+                        st_vol(team_halt, my_gen);
+                        __threadfence();
+                    }
+                } else if (h != ring_tail) {
+                    const u32 slot_index = ring_tail % slots_per_lane;
+                    unsigned char* in_slot = slab + (u64)slot_index * slot_bytes;
+                    // The descriptor in one round trip.
+                    const u32 d_op = ld_vol((volatile u32*)(in_slot + SLOT_OP_OFF));
+                    const u32 d_len = ld_vol((volatile u32*)(in_slot + SLOT_LEN_OFF));
+                    const u32 d_p0 = ld_vol((volatile u32*)(in_slot + SLOT_PAYLOAD_OFF));
+                    const u32 d_p1 = ld_vol((volatile u32*)(in_slot + SLOT_PAYLOAD_OFF + 4));
+                    u64 ext_addr = 0ULL;
+                    u64 ext_bytes = 0ULL;
+                    if (d_op >= OP_USER_BASE && d_p0 == EXTERNAL_BLOCK) {
+                        volatile u64* ext = (volatile u64*)(side + (u64)slot_index * SIDE_ENTRY_BYTES);
+                        ext_addr = ext[0];
+                        ext_bytes = ext[1];
+                    }
+                    // Only user ops are written to spread across a team;
+                    // rank 0 runs every other op alone.
+                    const u32 solo = (!on_team || d_op < OP_USER_BASE || d_op == ~0u
+                                      || d_len > slot_bytes - (u32)SLOT_PAYLOAD_OFF) ? 1u : 0u;
+                    s_slot = slot_index;
+                    s_desc[0] = d_op;
+                    s_desc[1] = d_len;
+                    s_desc[2] = d_p0;
+                    s_desc[3] = d_p1;
+                    s_ext[0] = ext_addr;
+                    s_ext[1] = ext_bytes;
+                    s_solo = solo;
                     t_last_work = now;
+                    if (solo == 0u) {
+                        handoffs += 1u;
+                        const u64 word = (u64)my_gen | ((u64)handoffs << 32);
+                        // The fill word goes first and the hand-off word
+                        // last, so a rank that reads the descriptor while
+                        // it is rewritten finds the fill word changed.
+                        *team_fill = word;
+                        __threadfence();
+                        team_desc[0] = slot_index;
+                        team_desc[1] = d_op;
+                        team_desc[2] = d_len;
+                        team_desc[3] = d_p0;
+                        team_desc[4] = d_p1;
+                        team_ext[0] = ext_addr;
+                        team_ext[1] = ext_bytes;
+                        __threadfence();
+                        *handoff = word;
+                        s_handoff = word;
+                    }
+                }
+            } else {
+                // A rank above 0 takes its slots from rank 0's hand-off
+                // and leaves when rank 0 does. Both words are loaded
+                // before either is tested.
+                const u32 halted = ld_vol(team_halt);
+                const u64 word = *handoff;
+                if (halted == my_gen || quantum_spent) {
+                    s_run = 1u;
+                } else if ((u32)word == my_gen && word != last_handoff) {
+                    __threadfence();
+                    const u32 slot_index = team_desc[0];
+                    const u32 d_op = team_desc[1];
+                    const u32 d_len = team_desc[2];
+                    const u32 d_p0 = team_desc[3];
+                    const u32 d_p1 = team_desc[4];
+                    const u64 ext_addr = team_ext[0];
+                    const u64 ext_bytes = team_ext[1];
+                    __threadfence();
+                    // A descriptor rewritten under the reads is taken
+                    // again at the next poll.
+                    if (*team_fill == word) {
+                        last_handoff = word;
+                        s_slot = slot_index;
+                        s_desc[0] = d_op;
+                        s_desc[1] = d_len;
+                        s_desc[2] = d_p0;
+                        s_desc[3] = d_p1;
+                        s_ext[0] = ext_addr;
+                        s_ext[1] = ext_bytes;
+                        s_solo = 0u;
+                        s_handoff = word;
+                    }
                 }
             }
         }
@@ -226,21 +396,18 @@ extern "C" __global__ void flynnel_peer_poller(
         if (s_slot == ~0u) continue;
 
         unsigned char* slot = slab + (u64)s_slot * slot_bytes;
-        volatile u32* d_op = (volatile u32*)(slot + SLOT_OP_OFF);
-        volatile u32* d_len = (volatile u32*)(slot + SLOT_LEN_OFF);
         volatile u32* d_status = (volatile u32*)(slot + SLOT_STATUS_OFF);
-        u32 op = ld_vol(d_op);
-        u32 len = ld_vol(d_len);
+        u32 op = s_desc[0];
+        const u32 len = s_desc[1];
+        const u32 param0 = s_desc[2];
+        const u32 param1 = s_desc[3];
+        const u32 solo = s_solo;
+        const u64 my_handoff = s_handoff;
         u32 payload_max = slot_bytes - (u32)SLOT_PAYLOAD_OFF;
         if (len > payload_max) { op = ~0u; }
         u32 yielded = 0u;
 
-        // The builtin ops are single-block bodies; only user ops are
-        // written to spread across a team, so ranks above 0 skip
-        // straight to the barrier for everything else.
-        if (blocks_per_lane > 1u && team_rank != 0u && op < OP_USER_BASE) {
-            // fall through to the barrier with no work
-        } else if (op == OP_ADD1_F32) {
+        if (op == OP_ADD1_F32) {
             volatile float* p = (volatile float*)(slot + SLOT_PAYLOAD_OFF);
             u32 n = len / 4;
             for (u32 i = threadIdx.x; i < n; i += blockDim.x)
@@ -265,9 +432,8 @@ extern "C" __global__ void flynnel_peer_poller(
         }
         else if (op >= OP_H2V && op <= OP_SUM_U32_V) {
             // Resident-block ops: params at payload+0, data at +8.
-            volatile u32* params = (volatile u32*)(slot + SLOT_PAYLOAD_OFF);
-            u32 bidx = params[0];
-            u32 count = params[1];
+            u32 bidx = param0;
+            u32 count = param1;
             if (vram_base == 0 || bidx >= vram_blocks || count > vram_block_bytes
                 || (op == OP_H2V && count + 8u > payload_max)
                 || (op == OP_V2H && count + 8u > payload_max)) {
@@ -307,15 +473,65 @@ extern "C" __global__ void flynnel_peer_poller(
                 }
             }
         }
+        else if (op == OP_V2X) {
+            // A resident span, bounded by the end of the pool, copied to
+            // an offset in the target the slot's side entry names.
+            u32 bidx = param0;
+            u32 count = param1;
+            // Thread 0 loads the offset and the side entry; the block
+            // reads them from shared memory.
+            __shared__ u64 s_copy[3];
+            if (threadIdx.x == 0) {
+                volatile u32* params = (volatile u32*)(slot + SLOT_PAYLOAD_OFF);
+                volatile u64* ext = (volatile u64*)(side + (u64)s_slot * SIDE_ENTRY_BYTES);
+                const u32 off_lo = params[2];
+                const u32 off_hi = params[3];
+                const u64 ext_addr = ext[0];
+                const u64 ext_bytes = ext[1];
+                s_copy[0] = (u64)off_lo | ((u64)off_hi << 32);
+                s_copy[1] = ext_addr;
+                s_copy[2] = ext_bytes;
+            }
+            __syncthreads();
+            u64 dst_off = s_copy[0];
+            u64 addr = s_copy[1];
+            u64 ext_len = s_copy[2];
+            if (len < 16u || vram_base == 0 || bidx >= vram_blocks
+                || (u64)count > (u64)(vram_blocks - bidx) * (u64)vram_block_bytes
+                || addr == 0ULL || dst_off > ext_len || (u64)count > ext_len - dst_off) {
+                op = ~0u;
+            } else {
+                const unsigned char* src = vram_base + (u64)bidx * vram_block_bytes;
+                unsigned char* dst = (unsigned char*)(addr + dst_off);
+                // Eight bytes a thread where both ends allow it, then the
+                // remainder a byte a thread.
+                u32 done = 0u;
+                if ((((u64)src | (u64)dst) & 7ULL) == 0ULL) {
+                    const u64* s = (const u64*)src;
+                    u64* d = (u64*)dst;
+                    u32 words = count >> 3;
+                    for (u32 i = threadIdx.x; i < words; i += blockDim.x) d[i] = s[i];
+                    done = words << 3;
+                }
+                for (u32 i = done + threadIdx.x; i < count; i += blockDim.x) dst[i] = src[i];
+            }
+        }
         else if (op >= OP_USER_BASE && op != ~0u) {
             // User opcode: params name an OPTIONAL resident block
-            // (index ~0u = none) plus a byte count; payload+8 is the
-            // user's argument/result space.
-            volatile u32* params = (volatile u32*)(slot + SLOT_PAYLOAD_OFF);
-            u32 bidx = params[0];
-            u32 count = params[1];
+            // (index ~0u = none), or EXTERNAL_BLOCK for an imported
+            // buffer, plus a byte count; payload+8 is the user's
+            // argument/result space.
+            u32 bidx = param0;
+            u32 count = param1;
             unsigned char* blk = (unsigned char*)0;
-            if (bidx != ~0u) {
+            if (bidx == EXTERNAL_BLOCK) {
+                u64 addr = s_ext[0];
+                if (addr == 0ULL || (u64)count > s_ext[1]) {
+                    op = ~0u;
+                } else {
+                    blk = (unsigned char*)addr;
+                }
+            } else if (bidx != ~0u) {
                 // A user op may address a contiguous span that starts at
                 // its block, so its byte count is bounded by the end of
                 // the pool rather than by one block.
@@ -360,95 +576,88 @@ extern "C" __global__ void flynnel_peer_poller(
             // result.
             op = ~0u;
         }
-        // OP_NOP does no work and completes; a rank above 0 that fell
-        // through the first branch is carrying its team's op and takes
-        // its status from rank 0.
+        // OP_NOP does no work and completes.
 
         __syncthreads();
         __threadfence_system();
-        if (blocks_per_lane > 1u) {
-            // The whole team worked this slot; rank 0 may only retire
-            // it once every rank has finished writing.
-            if (threadIdx.x == 0) atomicAdd((u32*)team_arrive, 1u);
-            __threadfence_system();
-            if (team_rank == 0u) {
+        u32 whole_team = 1u;
+        if (team_rank != 0u) {
+            // This rank's writes are fenced; rank 0 retires the slot once
+            // every rank's arrival word carries the hand-off. The next
+            // slot comes only from rank 0's next hand-off, so this rank
+            // cannot take the same slot twice.
+            if (threadIdx.x == 0) arrive[team_rank] = my_handoff;
+        } else {
+            if (solo == 0u) {
+                // Every thread of rank 0 reads a share of the arrival
+                // words. Bounded: a rank the driver never scheduled, or
+                // one that left on its quantum, must degrade this call to
+                // an error rather than hold the lane forever. The deadline
+                // is spent in rank 0's own running time, so a pause of the
+                // whole context does not retire a slot its team is still
+                // running.
+                const u64 t_barrier = gtimer();
+                wait_clock team_wait;
+                wait_start(&team_wait, t_barrier);
+                for (;;) {
+                    u32 mine = 1u;
+                    for (u32 r = 1u + threadIdx.x; r < blocks_per_lane; r += blockDim.x) {
+                        if (arrive[r] != my_handoff) mine = 0u;
+                    }
+                    if (__syncthreads_and(mine)) break;
+                    if (threadIdx.x == 0) {
+                        s_expired = (wait_spent(&team_wait, s_pause_cutoff) > barrier_deadline_ns) ? 1u : 0u;
+                    }
+                    __syncthreads();
+                    if (s_expired) { whole_team = 0u; break; }
+                }
                 if (threadIdx.x == 0) {
-                    // Bounded by the quantum: a rank the driver never
-                    // scheduled, or one the host superseded mid-slot,
-                    // must degrade this call to an error rather than
-                    // hold the lane forever. A team that cannot finish
-                    // a slot within a whole quantum is not going to.
-                    const u64 t_barrier = gtimer();
-                    const u64 deadline = t_barrier + barrier_deadline_ns;
-                    u32 whole_team = 1u;
-                    while (atomicAdd((u32*)team_arrive, 0u) < blocks_per_lane) {
-                        if (gtimer() > deadline) { whole_team = 0u; break; }
+                    if (team_wait.pauses != 0u) {
+                        atomicAdd((u32*)(base + HDR_BARRIER_PAUSES_OFF), team_wait.pauses);
                     }
                     if (whole_team) {
                         // What a healthy team actually costs at this
-                        // barrier. The deadline is a whole quantum; this
-                        // is the margin that choice is spending.
-                        u64 waited = gtimer() - t_barrier;
-                        atomicMax((u32*)(base + HDR_BARRIER_WAIT_MAX_OFF),
-                                  (u32)(waited > 0xFFFFFFFFull ? 0xFFFFFFFFull : waited));
-                    }
-                    st_vol(team_arrive, 0u);
-                    __threadfence_system();
-                    if (!whole_team) {
+                        // barrier, the margin the deadline is spending.
+                        // Published when it exceeds what this launch has
+                        // already published.
+                        const u64 waited = gtimer() - t_barrier;
+                        const u32 w = (u32)(waited > 0xFFFFFFFFull ? 0xFFFFFFFFull : waited);
+                        if (w > wait_reported) {
+                            wait_reported = w;
+                            atomicMax((u32*)(base + HDR_BARRIER_WAIT_MAX_OFF), w);
+                        }
+                    } else {
                         // Ring depth at the moment the deadline was
                         // spent. A boundary landing on a trickle shows
                         // one or two; a lane draining a backlog shows a
                         // depth near the ring size. Recorded here
                         // because the host cannot see the ring as it
                         // was once the slot has retired.
-                        u32 h = ld_vol(head);
-                        u32 t = ld_vol(tail);
+                        const u32 h = ld_vol(head);
                         atomicAdd((u32*)(base + HDR_STALL_COUNT_OFF), 1u);
-                        atomicMax((u32*)(base + HDR_STALL_MAX_DEPTH_OFF), h - t);
+                        atomicMax((u32*)(base + HDR_STALL_MAX_DEPTH_OFF), h - ring_tail);
                     }
-                    // A failing op outranks an incomplete team: the op
-                    // ran and reported, which is the more specific fact.
-                    // A yielding op keeps its slot: no status and no tail
-                    // advance, so the team takes the same slot on its
-                    // next pass. The generation below still advances,
-                    // which is what releases the followers.
-                    if (!(yielded && op != ~0u && whole_team)) {
-                        st_vol(d_status,
-                               (op == ~0u)   ? STATUS_ERR :
-                               (!whole_team) ? STATUS_TEAM_INCOMPLETE :
-                                               STATUS_DONE);
-                        __threadfence_system();
-                        st_vol(tail, ld_vol(tail) + 1u);
-                        __threadfence_system();
-                    }
-                    // The ring moved: the team may take the next slot.
-                    st_vol(team_gen, ld_vol(team_gen) + 1u);
+                    // Each rank fenced its writes before its arrival
+                    // word; this orders the status after all of them.
                     __threadfence_system();
                 }
-            } else if (threadIdx.x == 0) {
-                // Wait for rank 0 to publish the retirement, so this
-                // block does not read the same slot twice. Bounded on
-                // the same reasoning: rank 0 may have left on its
-                // quantum, and a follower that waits forever for a
-                // retirement nobody will publish holds a block that
-                // the next launch needs.
-                const u32 want = my_gen_local + 1u;
-                const u64 deadline = gtimer() + barrier_deadline_ns;
-                while (ld_vol(team_gen) != want) {
-                    if (gtimer() > deadline) break;
-                }
             }
-            if (threadIdx.x == 0) my_gen_local += 1u;
-            __syncthreads();
-        } else {
-            if (threadIdx.x == 0 && !(yielded && op != ~0u)) {
-                st_vol(d_status, op == ~0u ? STATUS_ERR : STATUS_DONE);
+            // A failing op outranks an incomplete team: the op ran and
+            // reported, which is the more specific fact. A yielding op
+            // keeps its slot: no status and no tail advance, so rank 0
+            // takes and hands off the same slot on its next pass.
+            if (threadIdx.x == 0 && !(yielded && op != ~0u && whole_team)) {
+                st_vol(d_status,
+                       (op == ~0u)   ? STATUS_ERR :
+                       (!whole_team) ? STATUS_TEAM_INCOMPLETE :
+                                       STATUS_DONE);
                 __threadfence_system();
-                st_vol(tail, ld_vol(tail) + 1u);
+                ring_tail += 1u;
+                st_vol(tail, ring_tail);
                 __threadfence_system();
             }
-            __syncthreads();
         }
+        __syncthreads();
     }
 
     if (threadIdx.x == 0) {
@@ -481,59 +690,6 @@ extern "C" __global__ void flynnel_peer_calib_pong(unsigned char* base, u32 roun
     }
 }
 
-// Fischer timed-lock contender (GPU side of the calibration self-test).
-// Identical protocol to the CPU side: claim, wait Delta, verify claim,
-// enter. The critical-section occupancy word doubles as the violation
-// detector; under a correct mutex it is never observed != 1.
-//
-// Contention EVIDENCE is part of the contract: `started` is raised so
-// the CPU contender begins only once this kernel is resident, and
-// every round that observed the lock held (or lost the claim recheck)
-// bumps the contended counter. A zero-violation run without contended
-// rounds on both sides is inconclusive, not a pass.
-extern "C" __global__ void flynnel_peer_fischer(
-    unsigned char* base, u32 acqs, u64 delta_ns, u64 cs_ns)
-{
-    volatile u32* x = (volatile u32*)(base + HDR_FISCHER_X_OFF);
-    volatile i32* cs = (volatile i32*)(base + HDR_FISCHER_CS_OFF);
-    volatile u32* viol = (volatile u32*)(base + HDR_FISCHER_VIOL_OFF);
-    volatile u32* done = (volatile u32*)(base + HDR_FISCHER_ACQS_OFF);
-    volatile u32* started = (volatile u32*)(base + HDR_FISCHER_STARTED_OFF);
-    volatile u32* cont = (volatile u32*)(base + HDR_FISCHER_GPU_CONT_OFF);
-    st_vol(started, 1u);
-    __threadfence_system();
-    u64 wall0 = gtimer();
-    for (u32 k = 0; k < acqs; ++k) {
-        u32 contended = 0;
-        for (;;) {
-            if (gtimer() - wall0 > 3000000000ULL) { __threadfence_system(); return; }
-            while (ld_vol(x) != 0u) {
-                contended = 1;
-                if (gtimer() - wall0 > 3000000000ULL) { __threadfence_system(); return; }
-            }
-            st_vol(x, 2u);
-            __threadfence_system();
-            u64 t0 = gtimer();
-            while (gtimer() - t0 < delta_ns) {}
-            if (ld_vol(x) == 2u) break;
-            contended = 1;
-        }
-        if (contended) {
-            st_vol(cont, ld_vol(cont) + 1u);
-        }
-        *cs = *cs + 1;
-        __threadfence_system();
-        if (*cs != 1) st_vol(viol, ld_vol(viol) + 1u);
-        u64 t0 = gtimer();
-        while (gtimer() - t0 < cs_ns) {}
-        *cs = *cs - 1;
-        __threadfence_system();
-        st_vol(x, 0u);
-        __threadfence_system();
-        st_vol(done, k + 1u);
-    }
-}
-
 // L2-persistence demonstrator. Every outer pass re-reads the whole HOT
 // working set (the same addresses each time, which a persisting
 // access-policy window can pin in the set-aside L2) and then streams a
@@ -559,31 +715,4 @@ extern "C" __global__ void flynnel_l2_hammer(
         }
     }
     atomicAdd(out, acc);
-}
-
-// System-atomics safety probe: GPU claims slots with atomicCAS_system
-// while the CPU claims with its own interlocked CAS. Conservation of
-// claims decides the `sys_atomics_ok` capability flag; on PCIe hosts
-// without native atomics this LOSES claims and the flag stays off.
-//
-// Overlap is FORCED, not hoped for: the kernel raises `started`
-// before claiming and BOTH sides then walk the array forward from
-// slot 0, so the claim fronts track each other and the same words
-// race densely for the whole run (a single meeting-point front is
-// not enough contention to expose lost claims reliably). The host
-// side additionally requires both sides to have won slots before
-// trusting the result.
-extern "C" __global__ void flynnel_peer_cas_probe(u32* slots, u32 n,
-                                                  u32* gpu_won, u32* started)
-{
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        *(volatile u32*)started = 1u;
-        __threadfence_system();
-    }
-    u32 won = 0;
-    for (u32 i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
-         i += gridDim.x * blockDim.x) {
-        if (atomicCAS_system(&slots[i], 0u, 2u) == 0u) won++;
-    }
-    atomicAdd(gpu_won, won);   // device scope: exact among GPU threads
 }

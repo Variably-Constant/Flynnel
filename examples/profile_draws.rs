@@ -32,7 +32,7 @@
 //! publishes and every call after reads that back, so several draws in
 //! one process is one measurement and some copies of it.
 //!
-//! Both kinds of host exist on this fleet: a Zen3 Linux guest writes
+//! Both kinds of host exist: Ubuntu in a virtual machine on a Ryzen 7 5700G writes
 //! nothing that passes, and a Ryzen 9 7900X on bare metal does. So the
 //! shape that is safe everywhere is a single draw per process against a
 //! fresh `FLYNNEL_CALIBRATION_DIR`, and asking for several in one

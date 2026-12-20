@@ -199,8 +199,9 @@ pub struct KhpdDeque {
     /// nothing here was ever meant to be shared: "only the originator
     /// stages" is the contract, and a per-thread buffer makes it true
     /// by construction instead of leaving a lock to absorb a caller
-    /// that breaks it. It is also the faster arm, measured on zen3 at
-    /// 2.55 ns per push against 5.03 for the mutex it replaces.
+    /// that breaks it. It is also the faster arm, measured on Ubuntu 24.04
+    /// in a 16-processor virtual machine on a Ryzen 7 5700G at 2.55 ns per
+    /// push against 5.03 for the mutex it replaces.
     pending: StagingTable<LineItem>,
 }
 

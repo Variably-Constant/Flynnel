@@ -20,7 +20,10 @@
 //!
 //! So this compares the poller's parameter list on both sides. It
 //! needs no device and no toolkit - both files are text, and both are
-//! in the repository.
+//! in the repository. The relocatable poller that `user_ops_ptx` links
+//! against, `kernels/gpu_peer_linked.ptx`, is held to the same source,
+//! and `kernels/flynnel_wave.cuh`'s copies of the poller's typedefs,
+//! clock read and yield value are held to `kernels/gpu_peer.cu`.
 
 /// Parameter width, which is all PTX records: every pointer and every
 /// 64-bit scalar is `.u64`, every 32-bit scalar `.u32`.
@@ -120,5 +123,62 @@ fn the_shipped_ptx_declares_the_same_poller_parameters_as_the_cuda_source() {
          but not the right widths in the right order, so the kernel reads its \
          arguments from the wrong slots. Regenerate it with\n  \
          nvcc -ptx -arch=compute_75 gpu_peer.cu -o gpu_peer.ptx"
+    );
+}
+
+/// The relocatable poller declares the same poller parameters, leaves
+/// `flynnel_user_op` for the caller's module to define, and defines
+/// Flynnel's own calibration op.
+#[test]
+fn the_linked_ptx_declares_the_poller_and_leaves_the_user_op_to_the_link() {
+    let cuda = widths_from_cuda(include_str!("../kernels/gpu_peer.cu"));
+    let linked = include_str!("../kernels/gpu_peer_linked.ptx");
+    assert_eq!(
+        cuda,
+        widths_from_ptx(linked),
+        "kernels/gpu_peer_linked.ptx declares other poller parameters than \
+         kernels/gpu_peer.cu. Regenerate it with\n  \
+         nvcc -ptx -rdc=true -arch=compute_75 gpu_peer_linked.cu -o gpu_peer_linked.ptx\n\
+         from the kernels directory."
+    );
+    assert!(
+        linked
+            .lines()
+            .any(|l| l.trim_start().starts_with(".extern .func") && l.contains("flynnel_user_op")),
+        "kernels/gpu_peer_linked.ptx must declare flynnel_user_op without defining it"
+    );
+    assert!(
+        linked
+            .lines()
+            .any(|l| l.contains(".func") && !l.contains(".extern") && l.contains("flw_calibration_op")),
+        "kernels/gpu_peer_linked.ptx must define flw_calibration_op"
+    );
+}
+
+/// The header a caller compiles into its own PTX repeats every typedef of
+/// the poller's source, its clock read and its yield value.
+#[test]
+fn the_wave_header_repeats_the_poller_s_typedefs_clock_and_yield_value() {
+    let cuda = include_str!("../kernels/gpu_peer.cu");
+    let header = include_str!("../kernels/flynnel_wave.cuh");
+    let typedefs: Vec<&str> = cuda.lines().filter(|l| l.starts_with("typedef ")).collect();
+    assert!(!typedefs.is_empty(), "the parser found no typedefs in gpu_peer.cu");
+    for line in typedefs {
+        assert!(header.lines().any(|h| h == line), "kernels/flynnel_wave.cuh lacks gpu_peer.cu's {line:?}");
+    }
+    let clock = "asm volatile(\"mov.u64 %0, %%globaltimer;\" : \"=l\"(t));";
+    assert!(cuda.contains(clock), "gpu_peer.cu reads the clock otherwise; the header's gtimer needs the same change");
+    assert!(header.contains(clock), "kernels/flynnel_wave.cuh's gtimer differs from gpu_peer.cu's");
+    let yield_value = |src: &str| {
+        src.lines()
+            .find_map(|l| l.trim().strip_prefix("#define FLYNNEL_USER_YIELD "))
+            .map(str::trim)
+            .map(str::to_owned)
+    };
+    assert!(yield_value(cuda).is_some(), "gpu_peer.cu defines FLYNNEL_USER_YIELD");
+    assert_eq!(
+        yield_value(header),
+        yield_value(cuda),
+        "FLYNNEL_USER_YIELD differs between kernels/flynnel_wave.cuh and gpu_peer.cu"
     );
 }

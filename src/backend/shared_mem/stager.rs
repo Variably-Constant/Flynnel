@@ -16,7 +16,8 @@
 //! violation silently: a broken invariant surfaces as contention
 //! rather than as an error.
 //!
-//! Measured on zen3 at 16 threads, quiet, over a control floor, in
+//! Measured on Ubuntu 24.04 in a 16-processor virtual machine on a Ryzen
+//! 7 5700G at 16 threads, quiet, over a control floor, in
 //! nanoseconds per push: a thread-local vector 2.55, the mutex 5.03, a
 //! compare-exchange stack 13.96. The linked stack is the slowest of
 //! the three because pushing a node allocates where the vector does

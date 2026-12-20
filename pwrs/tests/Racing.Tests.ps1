@@ -25,8 +25,8 @@ BeforeAll {
 }
 
 Describe 'the types this family exports' {
-    It 'shapes both rows the way their cmdlets document' {
-        foreach ($type in 'Flynnel.RaceOutcome', 'Flynnel.RaceArm') {
+    It 'shapes every row the way its cmdlet documents' {
+        foreach ($type in 'Flynnel.RaceOutcome', 'Flynnel.RaceArm', 'Flynnel.PlanArm') {
             @(Get-FlynnelTypeProperty -TypeName $type).Count |
                 Should -BeGreaterThan 0 -Because "$type must carry something"
         }
@@ -39,6 +39,17 @@ Describe 'Measure-FlynnelRaceAny' {
         $r.Attempts | Should -Be 4
         $r.WinnerIndex | Should -BeGreaterOrEqual 0
         $r.WinnerIndex | Should -BeLessThan 4
+    }
+
+    It 'runs as a job, writing the same outcome and arms from the job' {
+        $job = Measure-FlynnelRaceAny -Count 20000 -Attempts 6 -Operation Sqrt -IncludeArms -AsJob
+        $null = Wait-Job $job
+        $job.State | Should -Be 'Completed'
+        $rows = @(Receive-Job $job -Wait -AutoRemoveJob)
+        @($rows | Where-Object { $null -eq $_.Index }).Attempts | Should -Be 6
+        $arms = @($rows | Where-Object { $null -ne $_.Index })
+        $arms.Count | Should -Be 6
+        @($arms | Where-Object Won).Count | Should -Be 1
     }
 
     It 'waits for every arm, so the slowest is at least the winner' {
@@ -151,6 +162,96 @@ Describe 'Measure-FlynnelExploreSelect' {
 
     It 'refuses an exploration of none' {
         { Measure-FlynnelExploreSelect -Count 1000 -Attempts 0 -Operation Sqrt } |
+            Should -Throw -ExpectedMessage '*above zero*'
+    }
+
+    It 'runs as a job, every arm to completion' {
+        $job = Measure-FlynnelExploreSelect -Count 20000 -Attempts 4 -Operation Sqrt -IncludeArms -AsJob
+        $null = Wait-Job $job
+        $job.State | Should -Be 'Completed'
+        $arms = @(Receive-Job $job -Wait -AutoRemoveJob | Where-Object { $null -ne $_.Index })
+        $arms.Count | Should -Be 4
+        foreach ($a in $arms) { $a.ItemsDone | Should -Be 20000 }
+    }
+}
+
+Describe 'Measure-FlynnelPlanRace and Measure-FlynnelPlanExplore' {
+    BeforeAll {
+        # Candidates that differ in worker count, the axis a race across
+        # plans is most often asked about.
+        $script:Plans = @(1, 2, 4 | ForEach-Object {
+                New-FlynnelPlan -KOuter 18 -BatchSize $script:Count -Workers $_
+            })
+    }
+
+    It 'answers a race naming one of its candidates, with an arm per candidate' {
+        $rows = @(Measure-FlynnelPlanRace -Plan $script:Plans -Count $script:Count -Operation Sqrt -IncludeArms)
+        $outcome = $rows | Where-Object { $null -ne $_.WinnerIndex }
+        $arms = @($rows | Where-Object { $null -ne $_.BlocksDone })
+        $outcome.Attempts | Should -Be 3
+        $outcome.WinnerIndex | Should -BeLessThan 3
+        $arms.Count | Should -Be 3
+        @($arms | Where-Object Won).Count | Should -Be 1
+        ($arms | Where-Object Won).Index | Should -Be $outcome.WinnerIndex
+        ($arms | Sort-Object Index).Index | Should -Be @(0, 1, 2)
+        $outcome.SlowestArmNs | Should -BeGreaterOrEqual $outcome.WinnerNs
+        foreach ($arm in $arms) {
+            $arm.Plan.Workers | Should -Be $script:Plans[$arm.Index].Workers
+            $arm.BlocksDone | Should -BeLessOrEqual $arm.Blocks
+            # One clock: an arm starts after the race does and ends before
+            # the call returns.
+            $arm.StartedNs + $arm.ElapsedNs | Should -BeLessOrEqual $outcome.TotalNs
+        }
+    }
+
+    It 'gives the winner every block, and a loser that stopped short no checksum' {
+        $arms = @(Measure-FlynnelPlanRace -Plan $script:Plans -Count $script:Count -Operation Sqrt -IncludeArms |
+                Where-Object { $null -ne $_.BlocksDone })
+        $winner = $arms | Where-Object Won
+        $winner.BlocksDone | Should -Be $winner.Blocks
+        $winner.Checksum | Should -Not -BeNullOrEmpty
+        foreach ($arm in @($arms | Where-Object CanceledEarly)) {
+            $arm.Checksum | Should -BeNullOrEmpty
+            $arm.BlocksDone | Should -BeLessThan $arm.Blocks
+        }
+    }
+
+    It 'runs every candidate to completion in an exploration and picks the fastest' {
+        $rows = @(Measure-FlynnelPlanExplore -Plan $script:Plans -Count $script:Count -Operation Sqrt -IncludeArms)
+        $outcome = $rows | Where-Object { $null -ne $_.WinnerIndex }
+        $arms = @($rows | Where-Object { $null -ne $_.BlocksDone })
+        $outcome.CanceledEarly | Should -Be 0
+        foreach ($arm in $arms) {
+            $arm.BlocksDone | Should -Be $arm.Blocks
+            $arm.CanceledEarly | Should -BeFalse
+            $arm.StartedNs + $arm.ElapsedNs | Should -BeLessOrEqual $outcome.TotalNs
+        }
+        $outcome.WinnerNs | Should -Be ($arms | Sort-Object ElapsedNs | Select-Object -First 1).ElapsedNs
+        # Every candidate mapped the same input with the same kernel, so
+        # the plans differ in how the work was spread and never in the
+        # answer.
+        @($arms | Select-Object -ExpandProperty Checksum -Unique).Count | Should -Be 1
+    }
+
+    It 'runs a race and an exploration across plans as jobs' {
+        $receive = {
+            param($Job)
+            $null = Wait-Job $Job
+            $Job.State | Should -Be 'Completed'
+            @(Receive-Job $Job -Wait -AutoRemoveJob)
+        }
+        $race = & $receive (Measure-FlynnelPlanRace -Plan $script:Plans -Count $script:Count -Operation Sqrt -IncludeArms -AsJob)
+        ($race | Where-Object { $null -ne $_.WinnerIndex }).Attempts | Should -Be 3
+        @($race | Where-Object { $null -ne $_.BlocksDone }).Count | Should -Be 3
+        $explore = & $receive (Measure-FlynnelPlanExplore -Plan $script:Plans -Count $script:Count -Operation Sqrt -IncludeArms -AsJob)
+        $arms = @($explore | Where-Object { $null -ne $_.BlocksDone })
+        $arms.Count | Should -Be 3
+        foreach ($arm in $arms) { $arm.BlocksDone | Should -Be $arm.Blocks }
+    }
+
+    It 'refuses a race with no candidate and a count of zero' {
+        { Measure-FlynnelPlanRace -Plan @() -Count 1000 -Operation Sqrt } | Should -Throw
+        { Measure-FlynnelPlanExplore -Plan $script:Plans -Count 0 -Operation Sqrt } |
             Should -Throw -ExpectedMessage '*above zero*'
     }
 }

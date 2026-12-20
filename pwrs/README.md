@@ -45,9 +45,11 @@ not one item at a time.
 
 ### Two things decide what a call costs
 
-200,000 doubles, in `bench/KernelShapes.ps1`, on both hosts:
+200,000 doubles, in `bench/KernelShapes.ps1`, on Windows 11 Pro on an
+AMD Ryzen 9 7900X and on Ubuntu 24.04 in a 16-processor virtual machine
+on a Ryzen 7 5700G:
 
-| crossing | pc2, ns/elem | Zen 3 guest, ns/elem |
+| crossing | 7900X, Windows, ns/elem | 5700G, Ubuntu, ns/elem |
 |---|---|---|
 | typed array in | 1.3 | 1.6 |
 | typed array in and out | 1.8 | 9.4 |
@@ -85,7 +87,7 @@ The same binning over the same array both ways, so the only difference
 is what crosses back. Two hosts, each with its control drift beside it
 because a row without one is not readable:
 
-| 50,000 bins | pc2, PowerShell 7.6 | Zen 3 guest, pwsh 7.6.5 |
+| 50,000 bins | 7900X, Windows, PowerShell 7.6 | 5700G, Ubuntu, pwsh 7.6.5 |
 |---|---|---|
 | one record per bin | 22.29 ms | 37.29 ms |
 | one record for the histogram | 5.14 ms | 3.82 ms |
@@ -94,7 +96,8 @@ because a row without one is not readable:
 | control drift over the run | 1.75% | -2.6% |
 
 **A record costs about twice as much on one of these hosts as on the
-other**, so 343 ns is a fact about pc2 rather than about the module,
+other**, so 343 ns is a fact about the 7900X under Windows rather than
+about the module,
 and the switch is worth more where records are dearer. Both figures
 are the marginal cost of a record carrying a real object, measured
 against its own alternative in the same process. The 1712 ns in the
@@ -149,16 +152,20 @@ where reading them method by method is twenty crossings for one answer.
 
 **The host.** What the scheduler reads before it sizes anything:
 processors, NUMA layout, measured inter-core latency, and the L3 ways
-this process can reserve. `Get-FlynnelCpuInfo`, `Get-FlynnelTopology`,
+this process can reserve, and the crate's own format and tuning
+constants. `Get-FlynnelCpuInfo`, `Get-FlynnelTopology`,
 `Get-FlynnelNumaDistance`, `Get-FlynnelNodeCpu`,
 `Get-FlynnelLatencyTable`, `Get-FlynnelHwClass`,
-`Get-FlynnelCacheAllocation`, `New-FlynnelCacheReservation`.
+`Get-FlynnelCacheAllocation`, `New-FlynnelCacheReservation`,
+`Get-FlynnelConstant`.
 
 **Plans.** A plan is the unit every other family takes. Each `With`
 method answers a fresh plan and leaves the one it was called on alone,
-so a base plan can be varied without being consumed.
-`New-FlynnelPlan`, `Resolve-FlynnelPlan`, `Get-FlynnelKBand`,
-`Get-FlynnelDispatchProfile`.
+so a base plan can be varied without being consumed. A plan, or a whole
+script, can be background work that gives way to foreground work.
+`New-FlynnelPlan`, `Update-FlynnelPlan`, `Resolve-FlynnelPlan`,
+`Get-FlynnelKBand`, `Get-FlynnelDispatchProfile`,
+`Invoke-FlynnelBackgroundScope`.
 
 **The pool.** The arena, its workers, and the spin, split and IO dials.
 Every setter reads its value back and warns when the pool clamped it.
@@ -277,9 +284,18 @@ with `Where-Object Role -eq Producer` rather than by counting.
 on every host. `Test-FlynnelBackend` runs the host's probe again.
 `Get-FlynnelCudaDevice` reads what the CUDA driver reports about each
 device, its compute capability, size and limits, without making a CUDA
-context. `Get-FlynnelAccelOp` lists the accelerator operations registered in
-the process and `Get-FlynnelAccelTarget` says where one would run
-under a plan, without running it.
+context. `Get-FlynnelWgpuAdapter` lists the GPUs wgpu reaches, a row for
+each graphics API that reaches one, without opening a device, and
+`New-FlynnelWgpuDevice` opens one. `New-FlynnelWgpuBuffer`,
+`New-FlynnelWgpuKernel` and `Invoke-FlynnelWgpuKernel` allocate on it,
+compile WGSL or SPIR-V for it and launch, and
+`Register-FlynnelWgpuDevice` puts it in the process's backend registry.
+`Get-FlynnelAccelOp` lists the accelerator operations registered in
+the process, all of them or those whose name contains a text or matches
+a wildcard pattern, and `Get-FlynnelAccelTarget` says where one would run
+under a plan, without running it. `Register-FlynnelAccelOp` registers one
+whose CPU side is a script block, `Set-FlynnelAccelKernel` binds a kernel
+to it, and `Invoke-FlynnelUserAccelOp` dispatches it.
 
 An absent device is a row saying so, never a missing row. This module
 ships with every backend feature on, so the code is compiled in
@@ -307,7 +323,8 @@ neither. Both absences are decisions, not gaps.
 **Levers.** The runtime switches, the width this process may use, and
 the policy deciding which stored calibration it serves.
 `Get-FlynnelLever` writes every switch with the value in force, the
-variable that sets it, its default and what it was measured to cost.
+variable that sets it, its default and what it was measured to cost,
+or the one a name picks, or every one a wildcard pattern matches.
 `Set-FlynnelLever` writes one. `Get-FlynnelAllowedWidth`,
 `Get-FlynnelServePolicy` and `Get-FlynnelOccupancyFloor` read the
 three that carry more than a boolean.
@@ -324,7 +341,7 @@ whatever its variable says the moment you read it, so a script that
 means to change one sets it first.
 
 No cmdlet claims to know whether a lever has already resolved, because
-nothing outside the function owning a `OnceLock` can ask it.
+nothing outside the function owning a lever's cell can ask it.
 `EffectiveMatchesVariable` is what they report instead: false is proof
 the lever resolved before the variable was last written, and true is
 not proof of the opposite. The column is named for what it measures.
@@ -437,6 +454,16 @@ profile the scheduler measures on its first call in a process, whoever
 makes it, so the row says whether the call that produced it is the one
 that paid.
 
+## Where the scheduler's notes go
+
+The scheduler writes a note when something is worth telling whoever
+runs the program: a calibration outcome, a device that would not
+start. In a session that imported this module, none reaches standard
+error. Every command writes the notes kept since the last command on
+its verbose stream as `Flynnel noted: <note>`, and again as it returns,
+so `-Verbose` on the command whose work raised a note shows it. A
+command run without `-Verbose` takes the notes and writes none of them.
+
 ## Building and testing
 
 ```powershell
@@ -461,4 +488,4 @@ nor recorded in `census.toml` with one of six fixed reasons.
 
 ## License
 
-MIT. Copyright (c) 2026 Markus Newton.
+MIT. Copyright (c) 2026 Mark Newton.

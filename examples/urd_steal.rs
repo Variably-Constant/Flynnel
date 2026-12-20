@@ -21,7 +21,7 @@ use flynnel::backend::shared_mem::{
     KHPD_ARGS_INLINE_BYTES, LATCH_SET, LineItem, MAILBOX_ITEMS, MmfLatchArena, UrdDeque, UrdDrain,
     UrdWaitStrategy, hash_name, register,
 };
-use flynnel::cpu_info::has_waitpkg;
+use flynnel::cpu_info::{has_waitpkg, waitpkg_runs};
 
 const ADD_HANDLER_NAME: &str = "flynnel.example.urd_steal.add";
 const EXIT_HANDLER_NAME: &str = "flynnel.example.urd_steal.exit";
@@ -59,8 +59,9 @@ fn run_originator() -> std::io::Result<()> {
         .expect("create latch arena");
 
     println!(
-        "originator: WAITPKG available = {} (chosen strategy: {:?})",
+        "originator: WAITPKG reported = {}, runs = {} (chosen strategy: {:?})",
         has_waitpkg(),
+        waitpkg_runs(),
         UrdWaitStrategy::pick(),
     );
     println!("originator: deque   = {}", deque_path.display());

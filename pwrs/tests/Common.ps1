@@ -20,6 +20,32 @@ function Import-FlynnelModule {
     Import-Module $manifest -Force -ErrorAction Stop
 }
 
+# A calibration directory of this run's own, created empty and named by
+# FLYNNEL_CALIBRATION_DIR for the rest of the process, so a suite that
+# asserts a cold size bucket races reads no placement an earlier run
+# stored. The module reads the variable through the C runtime, which off
+# Windows does not see an $env: assignment, so there setenv sets it too.
+function Use-FlynnelFreshCalibrationDirectory {
+    $dir = Join-Path ([System.IO.Path]::GetTempPath()) ('flynnel-suite-calibration-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+    $env:FLYNNEL_CALIBRATION_DIR = $dir
+    if (-not ($PSVersionTable.PSEdition -eq 'Desktop' -or $IsWindows)) {
+        if (-not ('FlynnelSuiteNativeEnvironment' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class FlynnelSuiteNativeEnvironment {
+    [DllImport("libc", EntryPoint = "setenv")]
+    public static extern int SetEnv(string name, string value, int overwrite);
+}
+'@
+        }
+        if ([FlynnelSuiteNativeEnvironment]::SetEnv('FLYNNEL_CALIBRATION_DIR', $dir, 1) -ne 0) {
+            throw "setenv could not set FLYNNEL_CALIBRATION_DIR to $dir"
+        }
+    }
+    $dir
+}
+
 # Which host is running, so a result recorded from a suite says where it
 # came from. PowerShell 7 and Windows PowerShell differ by a factor of
 # three at this boundary, and a figure without its edition cannot be
@@ -50,10 +76,34 @@ function Test-FlynnelMultiNode {
 # unaffected; it is only a test trying to be quiet that loses the
 # thing it came to read.
 
+# Whether two values are equal: an array element by element at any depth,
+# so an array of byte arrays compares its contents, and a null only to a
+# null.
+function Test-FlynnelSameValue {
+    param($Left, $Right)
+    if ($null -eq $Left -or $null -eq $Right) {
+        return ($null -eq $Left) -and ($null -eq $Right)
+    }
+    if ($Left -is [Array] -or $Right -is [Array]) {
+        $la = @($Left)
+        $ra = @($Right)
+        if ($la.Count -ne $ra.Count) {
+            return $false
+        }
+        for ($i = 0; $i -lt $la.Count; $i++) {
+            if (-not (Test-FlynnelSameValue -Left $la[$i] -Right $ra[$i])) {
+                return $false
+            }
+        }
+        return $true
+    }
+    $Left -eq $Right
+}
+
 # The properties on which two objects of one class disagree, one
 # "Name: left <> right" line each, so an assertion that two ways of
-# building a value agree names the field that did not. An array compares
-# element by element, and a null only equals a null.
+# building a value agree names the field that did not. Values compare as
+# Test-FlynnelSameValue compares them.
 function Get-FlynnelPropertyDifference {
     param(
         [Parameter(Mandatory)]$Left,
@@ -65,19 +115,7 @@ function Get-FlynnelPropertyDifference {
     foreach ($property in $Left.PSObject.Properties) {
         $l = $property.Value
         $r = $Right.($property.Name)
-        if ($null -eq $l -or $null -eq $r) {
-            $same = ($null -eq $l) -and ($null -eq $r)
-        } elseif ($l -is [Array] -or $r -is [Array]) {
-            $la = @($l)
-            $ra = @($r)
-            $same = $la.Count -eq $ra.Count
-            for ($i = 0; $same -and $i -lt $la.Count; $i++) {
-                $same = $la[$i] -eq $ra[$i]
-            }
-        } else {
-            $same = $l -eq $r
-        }
-        if (-not $same) {
+        if (-not (Test-FlynnelSameValue -Left $l -Right $r)) {
             "$($property.Name): $(@($l) -join ',') <> $(@($r) -join ',')"
         }
     }

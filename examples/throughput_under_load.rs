@@ -193,7 +193,8 @@ fn reps_at(index: usize, reps: u32, irregular: u8, block_items: usize) -> u32 {
 /// of the host, because the block only matters relative to a leaf and
 /// leaf size differs between hosts. On a 24-thread Windows host at reps
 /// 8192, reading cv2_window off the engagement line: 256 items gives
-/// 40, 512 gives 51, 2048 gives 3. On a 16-thread Linux guest 512 gives
+/// 40, 512 gives 51, 2048 gives 3. On Ubuntu in a 16-processor virtual
+/// machine on a Ryzen 7 5700G 512 gives
 /// 17, and the edge is 50 on both.
 ///
 /// So this default is one host's answer and a run on another host

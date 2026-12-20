@@ -16,7 +16,7 @@
 //!
 //! Each worker's [`Parker`] is constructed **inside** the worker
 //! thread (so `thread::current()` captures the worker's own
-//! handle) and exposed back to the arena via a `OnceLock` so
+//! handle) and exposed back to the arena through a set-once cell so
 //! external submitters can call `unpark`.
 //!
 //! ## CPU pinning
@@ -42,16 +42,18 @@
 
 use core::cell::Cell;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+
+use crate::sched::set_once::SetOnce;
 
 use crate::sched::flynnel_ring::{FlynnelRing, PopResult, PushResult};
 use crate::sched::injector::{Injector, InjectorSteal as Steal};
 
 use crate::sched::adaptive_worker::{
     AdaptiveStash, AdaptiveStealer, AdaptiveSteal2, AdaptiveWorker,
-    new_adaptive, steal_via_stash,
+    adaptive_ring_bytes, new_adaptive_in, steal_via_stash,
 };
 use crate::sched::deque_tier::{DequeTier, N_TIERS, peer_distance};
 use crate::sched::job::JobRef;
@@ -123,8 +125,9 @@ pub(crate) struct WorkerCtx {
     /// Per-peer, per-tier stealer matrix. Each entry is an
     /// `AdaptiveStealer` that observes the peer's active K_gating
     /// via a shared Arc<AtomicU32> tag and routes the steal to
-    /// the matching backing.
-    pub(crate) stealers: Vec<[AdaptiveStealer; N_TIERS]>,
+    /// the matching backing. Read-only and shared by every worker
+    /// and slot of the arena.
+    pub(crate) stealers: Arc<[[AdaptiveStealer; N_TIERS]]>,
     /// Thief-side adaptive batch stash. Holds K_inner=3 batch
     /// leftovers from either KHL or Fcl backing (one stash slot
     /// per backing inside [`AdaptiveStash`]).
@@ -149,7 +152,7 @@ pub(crate) struct WorkerCtx {
     /// `peer_mailboxes[index]`). Lets any worker push directly to
     /// any OTHER worker's mailbox without going through the deque
     /// substrate. Indexed by peer worker idx.
-    pub(crate) peer_mailboxes: Vec<Arc<FlynnelRing<JobRef>>>,
+    pub(crate) peer_mailboxes: Arc<[Arc<FlynnelRing<JobRef>>]>,
     /// Shared injector for cross-arena / external submissions.
     pub(crate) injector: Arc<Injector<JobRef>>,
     /// Per-worker pseudo-random victim-selection state. `Cell` because
@@ -162,7 +165,7 @@ pub(crate) struct WorkerCtx {
     /// stay parked through the burst of recursive `join_in_worker`
     /// pushes (which never call `submit` and thus never touch the
     /// burst-wake path).
-    pub(crate) parkers: Arc<Vec<Arc<OnceLock<Arc<Parker>>>>>,
+    pub(crate) parkers: Arc<Vec<Arc<SetOnce<Arc<Parker>>>>>,
     /// Rotated index for picking the next peer to unpark on a
     /// transition-to-non-empty push. `Cell` because only owner reads/writes.
     pub(crate) wake_rotor: Cell<usize>,
@@ -173,13 +176,17 @@ pub(crate) struct WorkerCtx {
     /// Parallel array of every worker's stats (including self at
     /// `peer_stats[index]`). Lets the thief code path increment the
     /// victim's `times_stolen_from` counter (`peer_stats[victim_idx]
-    /// .times_stolen_from`). Cheap to carry: one Arc clone per worker
-    /// at arena construction.
-    pub(crate) peer_stats: Vec<Arc<WorkerStats>>,
+    /// .times_stolen_from`). Read-only and shared by every worker and
+    /// slot of the arena.
+    pub(crate) peer_stats: Arc<[Arc<WorkerStats>]>,
     /// Shared JEC sleep coordinator (one instance per LocalArena).
     /// Used by push()'s wake path and by the idle phase of the
     /// worker_loop.
     pub(crate) sleep: Arc<crate::sched::jec_sleep::Sleep>,
+    /// The K_gating the arena last asked its workers and slots to take,
+    /// or [`GATING_REQUEST_NONE`]; this context's owner applies it in
+    /// [`Self::apply_gating_request`].
+    pub(crate) gating_request: Arc<AtomicU32>,
     /// Index of the most recent victim from which we successfully stole a
     /// job. `usize::MAX` sentinel = no previous steal. Adaptive
     /// victim selection probes this victim ahead of the rest, falling
@@ -217,6 +224,31 @@ pub(crate) struct WorkerCtx {
     /// slot's context is built on the arena's thread instead, so its
     /// join parker is never parked on.
     pub(crate) join_parker: Box<Parker>,
+    /// An external slot's parker of the thread running a job under its
+    /// context, null when none runs: a caller that runs its own job puts
+    /// its own parker here for the run, so the slot's join waits park and
+    /// wake that thread. Always null on a worker.
+    pub(crate) claimant_parker: AtomicPtr<Parker>,
+}
+
+impl WorkerCtx {
+    /// The parker a join waiting under this context parks on and its
+    /// thief unparks, and whether one can park at all: a worker's own,
+    /// or the parker of the caller running a job under an external slot.
+    #[inline]
+    pub(crate) fn join_wait_parker(&self) -> (&Parker, bool) {
+        if !self.is_external_slot {
+            return (&self.join_parker, true);
+        }
+        let claimant = self.claimant_parker.load(Ordering::Relaxed);
+        if claimant.is_null() {
+            (&self.join_parker, false)
+        } else {
+            // SAFETY: the claimant's parker lives as long as its thread,
+            // and the claimant clears the pointer when its run ends.
+            (unsafe { &*claimant }, true)
+        }
+    }
 }
 
 // NOTE: WorkerCtx deliberately carries no `PrivateLifoDeque`
@@ -614,6 +646,11 @@ impl WorkerCtx {
                 return Some(job);
             }
         }
+        // A caller running its own job takes work only from its own
+        // slot's deques, so it nests no deeper than a worker does.
+        if self.is_external_slot {
+            return None;
+        }
         if let Steal::Success(job) = self.injector.steal() {
             // SAFETY: best-effort prefetch over a 64-byte window
             // around the captured-state pointer; the hint never
@@ -805,6 +842,61 @@ fn clear_current_worker_ctx() {
     WORKER_CTX.with(|c| c.set(ptr::null()));
 }
 
+/// The stack each worker is spawned with, and the size of the stack a
+/// caller keeps for running its own job.
+pub(crate) const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+thread_local! {
+    /// The join parker of a caller running its own job under a slot's
+    /// context, built on and parking this thread, and living as long as
+    /// it, so a thief's late unpark always lands on a live parker.
+    static CLAIMANT_PARKER: Parker =
+        Parker::with_strategy(0, crate::sched::sleep::WaitStrategy::StdPark);
+}
+
+/// Runs `job` on this thread, whose worker context is the slot `ctx` it
+/// claimed for the call, on the stack the thread keeps of a worker's
+/// size: a caller running the job it put in its own slot when no worker
+/// has taken it. Returns the job unrun when no such stack could be made,
+/// for the caller to leave to a worker.
+///
+/// # Safety
+///
+/// `ctx` is a slot this thread has claimed for the call, so it outlives
+/// the job and is this thread's worker context, and `job` is one this
+/// thread popped, so it runs once.
+pub(crate) unsafe fn run_as_worker(ctx: &WorkerCtx, job: JobRef) -> Option<JobRef> {
+    debug_assert!(
+        ptr::eq(current_worker_ctx(), ctx),
+        "the slot's claim installs its context on the claiming thread"
+    );
+    let mut pending = Some(job);
+    CLAIMANT_PARKER.with(|claimant| {
+        ctx.claimant_parker
+            .store(ptr::from_ref(claimant).cast_mut(), Ordering::Relaxed);
+    });
+    let ran = crate::sched::caller_stack::run(WORKER_STACK_BYTES, || {
+        if let Some(job) = pending.take() {
+            // SAFETY: popped by this thread, so run once.
+            unsafe { job.execute() }
+        }
+    });
+    ctx.claimant_parker
+        .store(ptr::null_mut(), Ordering::Relaxed);
+    match ran {
+        Ok(()) => None,
+        Err(e) => {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                notice!(
+                    "flynnel: a caller could not make a stack of a worker's size ({e}); its job waits for a worker"
+                );
+            }
+            pending
+        }
+    }
+}
+
 /// `true` when CPU pinning should be SKIPPED. Default is `true`
 /// (no pinning) because the rayon-crossover benches showed pinning
 /// hurts wall-clock perf when the bench machine has any
@@ -823,8 +915,8 @@ fn clear_current_worker_ctx() {
 /// strict-NUMA experiments. `FLYNNEL_SCHED_PIN=off` is also
 /// recognized for explicit off (idempotent with the default).
 fn pin_disabled_env() -> bool {
-    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHE.get_or_init(|| {
+    static CACHE: crate::sched::set_once::FlagOnce = crate::sched::set_once::FlagOnce::new();
+    CACHE.get_or_find(|| {
         match std::env::var("FLYNNEL_SCHED_PIN") {
             Ok(v) => {
                 let v = v.to_ascii_lowercase();
@@ -892,17 +984,26 @@ pub struct LocalArena {
     /// tag); external callers that need a single job per steal
     /// keep an `AdaptiveStash` and call `steal_via_stash` from
     /// [`crate::sched::adaptive_worker`].
-    stealers: Vec<[AdaptiveStealer; N_TIERS]>,
+    stealers: Arc<[[AdaptiveStealer; N_TIERS]]>,
     /// Per-worker park handles. Filled by each worker thread on
-    /// startup via OnceLock; external submitters unpark via these.
-    parkers: Vec<Arc<OnceLock<Arc<Parker>>>>,
+    /// startup; external submitters unpark via these.
+    parkers: Vec<Arc<SetOnce<Arc<Parker>>>>,
     /// Per-worker stat counters. Shared with each worker via
     /// `Arc<WorkerStats>`. The observer thread reads these to
     /// compute the steal rate.
     stats: Vec<Arc<WorkerStats>>,
-    /// Worker thread join handles. Wrapped in `Option` so `Drop`
-    /// can take them.
-    workers: Vec<Option<JoinHandle<()>>>,
+    /// How many workers the arena was built with.
+    worker_total: usize,
+    /// The workers' starts, kept from [`Self::held`] until
+    /// [`Self::release_workers`] takes them to spawn the workers, or
+    /// `Drop` frees them with none spawned. Taken only by a swap.
+    deferred_starts: AtomicPtr<Vec<WorkerStart>>,
+    /// The first worker's thread, set by [`Self::release_workers`] as it
+    /// spawns it. That worker starts the others before it works.
+    first_worker: SetOnce<JoinHandle<()>>,
+    /// The other workers' join handles, each set by the first worker as
+    /// it starts that thread.
+    other_workers: Arc<[SetOnce<JoinHandle<()>>]>,
     /// Number of "primary" workers - the always-active head of
     /// the worker slice. Workers `[0..primary_count)` run unconditionally;
     /// workers `[primary_count..workers.len())` are SMT siblings
@@ -928,13 +1029,10 @@ pub struct LocalArena {
     /// producer skip the wake syscall when enough workers are
     /// already spinning.
     pub(crate) sleep: Arc<crate::sched::jec_sleep::Sleep>,
-    /// Per-worker per-tier active-K_gating `Arc<AtomicU32>` tags,
-    /// shared with each worker's AdaptiveWorker via Arc::clone.
-    /// Indexed [worker_idx][tier_idx]. Used by
-    /// [`Self::migrate_all_workers_k_gating`] to flip every
-    /// AdaptiveWorker's active backing with a single Release-store
-    /// pass.
-    pub(crate) k_gating_tags: Vec<[Arc<core::sync::atomic::AtomicU32>; N_TIERS]>,
+    /// The K_gating [`Self::migrate_all_workers_k_gating`] last asked
+    /// for, shared with every worker and slot context, each of which
+    /// applies it to its own deques.
+    pub(crate) gating_request: Arc<AtomicU32>,
     /// Every worker's and slot's mailbox, indexed as the workers are.
     ///
     /// Held so a stalled dispatch can be asked what is left where. A
@@ -1055,7 +1153,7 @@ impl Drop for DispatchScope {
 impl std::fmt::Debug for LocalArena {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LocalArena")
-            .field("n_workers", &self.workers.len())
+            .field("n_workers", &self.worker_total)
             .field("injector_len", &self.injector.len())
             .finish()
     }
@@ -1111,9 +1209,41 @@ impl LocalArena {
         smt_extension: usize,
         cpu_set: Option<Vec<core_affinity::CoreId>>,
     ) -> Arc<Self> {
-        let primary = primary_count.max(1);
-        let smt = smt_extension;
-        let n = primary + smt;
+        let arena = Self::held(primary_count, smt_extension, cpu_set);
+        arena.release_workers();
+        arena
+    }
+
+    /// Spawns the first worker, runnable at once, which starts the others
+    /// and then works. Work submitted before this waits in the arena's
+    /// queues for them. Only the first call spawns.
+    pub(crate) fn release_workers(&self) {
+        let starts = self.deferred_starts.swap(ptr::null_mut(), Ordering::AcqRel);
+        if starts.is_null() {
+            return;
+        }
+        // SAFETY: the pointer came from `Box::into_raw` in `held`, and a
+        // swap is the only way it is taken, so it is taken once.
+        let starts = *unsafe { Box::from_raw(starts) };
+        if let Some(first) = start_workers(starts, Arc::clone(&self.other_workers))
+            && let Err(refused) = self.first_worker.set(first)
+        {
+            drop(refused);
+        }
+    }
+
+    /// An arena ready to take work, as [`Self::with_smt_extension`]
+    /// builds it, with no worker spawned until [`Self::release_workers`].
+    /// Dropping it instead spawns none, so racing callers can each build
+    /// one, publish one, and throw the others away having started no
+    /// thread.
+    pub(crate) fn held(
+        primary_count: usize,
+        smt_extension: usize,
+        cpu_set: Option<Vec<core_affinity::CoreId>>,
+    ) -> Arc<Self> {
+        let start = crate::sched::par_iter::ClockSpan::begin();
+        let (primary, n) = built_workers(primary_count, smt_extension);
         let injector: Arc<Injector<JobRef>> = Arc::new(Injector::new());
 
         // Build per-worker per-tier (KhlWorker, KhlStealer) pairs.
@@ -1123,28 +1253,31 @@ impl LocalArena {
         // The ring size is `ADAPTIVE_SLOT_CAPACITY`, at module scope so
         // a caller sizing a fan-out against it reads the same number
         // this constructor uses.
-        // Initial gating: KGating::Auto resolves to the host-
-        // calibrated winner. On Zen+ R7 2700 (the bench host),
-        // calibration picks PerSlot (KHL active).
+        // Initial gating: KGating::Auto resolves to the host's stored
+        // winner, or measures one.
         let initial_gating = KGating::Auto;
+        // Every ring of the arena, carved from one zeroed block so a
+        // start touches none of them.
+        let rings = crate::sched::ring_block::RingBlock::new(
+            N_TIERS
+                * (n * adaptive_ring_bytes(ADAPTIVE_SLOT_CAPACITY)
+                    + EXTERNAL_SLOT_COUNT * adaptive_ring_bytes(EXTERNAL_SLOT_DEQUE_CAPACITY)),
+        );
         let mut workers_per_idx: Vec<[Option<AdaptiveWorker>; N_TIERS]> =
             (0..n).map(|_| [const { None }; N_TIERS]).collect();
         let mut stealers: Vec<[AdaptiveStealer; N_TIERS]> = Vec::with_capacity(n);
-        let mut k_gating_tags: Vec<[Arc<core::sync::atomic::AtomicU32>; N_TIERS]>
-            = Vec::with_capacity(n);
         for slot in workers_per_idx.iter_mut() {
-            let (w0, s0) = new_adaptive(ADAPTIVE_SLOT_CAPACITY, initial_gating);
-            let (w1, s1) = new_adaptive(ADAPTIVE_SLOT_CAPACITY, initial_gating);
-            let (w2, s2) = new_adaptive(ADAPTIVE_SLOT_CAPACITY, initial_gating);
-            let (w3, s3) = new_adaptive(ADAPTIVE_SLOT_CAPACITY, initial_gating);
-            let tags = [w0.active_tag(), w1.active_tag(), w2.active_tag(), w3.active_tag()];
+            let (w0, s0) = new_adaptive_in(&rings, ADAPTIVE_SLOT_CAPACITY, initial_gating);
+            let (w1, s1) = new_adaptive_in(&rings, ADAPTIVE_SLOT_CAPACITY, initial_gating);
+            let (w2, s2) = new_adaptive_in(&rings, ADAPTIVE_SLOT_CAPACITY, initial_gating);
+            let (w3, s3) = new_adaptive_in(&rings, ADAPTIVE_SLOT_CAPACITY, initial_gating);
             slot[0] = Some(w0);
             slot[1] = Some(w1);
             slot[2] = Some(w2);
             slot[3] = Some(w3);
             stealers.push([s0, s1, s2, s3]);
-            k_gating_tags.push(tags);
         }
+        let gating_request = Arc::new(AtomicU32::new(GATING_REQUEST_NONE));
 
         // ------- External-slot pool construction -------
         // Pre-allocate EXTERNAL_SLOT_COUNT external slots. Each slot
@@ -1162,38 +1295,39 @@ impl LocalArena {
             (0..EXTERNAL_SLOT_COUNT)
                 .map(|_| [const { None }; N_TIERS]).collect();
         for slot in slot_workers_per_idx.iter_mut() {
-            let (w0, s0) = new_adaptive(EXTERNAL_SLOT_DEQUE_CAPACITY, initial_gating);
-            let (w1, s1) = new_adaptive(EXTERNAL_SLOT_DEQUE_CAPACITY, initial_gating);
-            let (w2, s2) = new_adaptive(EXTERNAL_SLOT_DEQUE_CAPACITY, initial_gating);
-            let (w3, s3) = new_adaptive(EXTERNAL_SLOT_DEQUE_CAPACITY, initial_gating);
-            let tags = [w0.active_tag(), w1.active_tag(), w2.active_tag(), w3.active_tag()];
+            let (w0, s0) = new_adaptive_in(&rings, EXTERNAL_SLOT_DEQUE_CAPACITY, initial_gating);
+            let (w1, s1) = new_adaptive_in(&rings, EXTERNAL_SLOT_DEQUE_CAPACITY, initial_gating);
+            let (w2, s2) = new_adaptive_in(&rings, EXTERNAL_SLOT_DEQUE_CAPACITY, initial_gating);
+            let (w3, s3) = new_adaptive_in(&rings, EXTERNAL_SLOT_DEQUE_CAPACITY, initial_gating);
             slot[0] = Some(w0);
             slot[1] = Some(w1);
             slot[2] = Some(w2);
             slot[3] = Some(w3);
             stealers.push([s0, s1, s2, s3]);
-            k_gating_tags.push(tags);
         }
+        // Every worker and slot reads this one table.
+        let stealers: Arc<[[AdaptiveStealer; N_TIERS]]> = Arc::from(stealers);
         // Total indices addressable in arena.stealers et al.
         let total_n = n + EXTERNAL_SLOT_COUNT;
 
         // Parker slots: one per real worker + one dummy per external
-        // slot (slots never park; we put OnceLock<Parker> placeholders
+        // slot (slots never park; we put empty parker cells there
         // so the index space stays uniform). External-slot parkers
         // remain unset for the lifetime of the arena; any code that
         // tries to .get() on them gets None and skips the unpark.
-        let parkers_vec: Vec<Arc<OnceLock<Arc<Parker>>>> =
-            (0..total_n).map(|_| Arc::new(OnceLock::new())).collect();
+        let parkers_vec: Vec<Arc<SetOnce<Arc<Parker>>>> =
+            (0..total_n).map(|_| Arc::new(SetOnce::new())).collect();
         // Wrap in an Arc<Vec<...>> so worker_loop's WorkerCtx can
         // share the parker handles for the wake-on-push fast path
         // without cloning N Arcs per spawn.
-        let parkers_handle: Arc<Vec<Arc<OnceLock<Arc<Parker>>>>> =
+        let parkers_handle: Arc<Vec<Arc<SetOnce<Arc<Parker>>>>> =
             Arc::new(parkers_vec.clone());
 
         // Per-worker + per-slot stat counters. Slot stats track
         // external-caller activity uniformly with worker stats.
         let stats_vec: Vec<Arc<WorkerStats>> =
             (0..total_n).map(|_| Arc::new(WorkerStats::default())).collect();
+        let peer_stats: Arc<[Arc<WorkerStats>]> = stats_vec.iter().map(Arc::clone).collect();
 
         // Use the caller-supplied cpu set. None means skip pinning.
         let core_ids = cpu_set;
@@ -1215,8 +1349,10 @@ impl LocalArena {
         // default), so slot mailboxes stay empty in practice.
         let mailboxes: Vec<Arc<FlynnelRing<JobRef>>> =
             (0..total_n).map(|_| Arc::new(FlynnelRing::new(MAILBOX_CAPACITY))).collect();
+        let peer_mailboxes: Arc<[Arc<FlynnelRing<JobRef>>]> =
+            mailboxes.iter().map(Arc::clone).collect();
 
-        let mut handles: Vec<Option<JoinHandle<()>>> = Vec::with_capacity(n);
+        let mut starts: Vec<WorkerStart> = Vec::with_capacity(n);
         for idx in 0..n {
             // Take this worker's per-tier AdaptiveWorker primitives out of the slot.
             let my_tier_deques: [AdaptiveWorker; N_TIERS] = {
@@ -1228,100 +1364,36 @@ impl LocalArena {
                     slot[3].take().expect("tier 3 deque present"),
                 ]
             };
-            let peer_stealers = stealers.clone();
-            let inj = Arc::clone(&injector);
-            let park_slot = Arc::clone(&parkers_vec[idx]);
-            let shutdown = Arc::clone(&shutdown_flag);
-            let parkers_for_worker = Arc::clone(&parkers_handle);
-            let stats_for_worker = Arc::clone(&stats_vec[idx]);
-            // This worker's own mailbox + the full peer mailbox vec
-            // so push_to_mailbox can target any peer.
-            let my_mailbox = Arc::clone(&mailboxes[idx]);
-            let peer_mailboxes_for_worker: Vec<Arc<FlynnelRing<JobRef>>> =
-                mailboxes.iter().map(Arc::clone).collect();
-            // Each worker carries a parallel array of every worker's
-            // stats so the thief code can increment the victim's
-            // `times_stolen_from` counter at the steal site.
-            let peer_stats_for_worker: Vec<Arc<WorkerStats>> =
-                stats_vec.iter().map(Arc::clone).collect();
-            let smt_req_for_worker = Arc::clone(&smt_requests);
-            let sleep_for_worker = Arc::clone(&sleep_arc);
-            let is_primary = idx < primary;
-            // Round-robin CPU assignment so workers spread across
-            // available cores. When n_workers == physical_cores
-            // and the OS enumerates first-SMT-siblings as the
-            // low-numbered CPUs (typical on AMD Zen / modern
-            // Intel), workers 0..n-1 each land on a distinct
-            // physical core.
-            let assigned_core = core_ids.as_ref().map(|ids| ids[idx % ids.len()]);
-            let h = thread::Builder::new()
-                .name(format!("flynnel-sched-{idx}"))
-                // 8 MiB stack: the default (1 MiB on Windows,
-                // 8 MiB on Linux pthread) is not portable for the
-                // deep reduce_inner bisect path. reduce_chunks
-                // over 16M items with MIN_LEAF_ITEMS = 256 gives
-                // ~16 levels of recursive join_context; each
-                // level retains both half-result slots on the
-                // stack plus the StackJob captured closure state,
-                // and large result types like [u64; 256] for
-                // histogram workloads multiply the per-level cost.
-                // The worker wait-loop additionally executes
-                // stolen StackJobs whose bodies themselves
-                // re-enter reduce_inner, so the effective
-                // nesting depth is the bisect depth * the
-                // wait-loop recursive-steal depth. Verified with a
-                // FLYNNEL_RC_DEBUG stack-
-                // pointer trace: 4 MiB overflowed on Windows at
-                // 16M items / max_budget=32; 8 MiB does not.
-                .stack_size(8 * 1024 * 1024)
-                .spawn(move || {
-                    // Pre-init shutdown check: if the arena was
-                    // dropped between spawn and worker startup,
-                    // exit without ever entering the loop.
-                    if shutdown.load(Ordering::Acquire) {
-                        return;
-                    }
-                    // Pin this worker before constructing the
-                    // Parker so subsequent thread::current() calls
-                    // and any cache pre-touches happen on the
-                    // assigned core.
-                    if let Some(core) = assigned_core {
-                        let _ = core_affinity::set_for_current(core);
-                    }
-                    // Construct the Parker inside the worker so it
-                    // captures the calling thread's handle.
-                    let parker = Arc::new(Parker::new(LOCAL_SPIN_ROUNDS));
-                    park_slot
-                        .set(Arc::clone(&parker))
-                        .expect("park_slot must only be set once per worker");
-                    // Re-check shutdown after parker init: it is
-                    // possible (race) for Drop to fire between the
-                    // pre-check and parker-slot-set. The shared
-                    // flag is independent of Parker so this is the
-                    // canonical exit point in either case.
-                    if shutdown.load(Ordering::Acquire) {
-                        return;
-                    }
-                    worker_loop(
-                        idx,
-                        my_tier_deques,
-                        peer_stealers,
-                        ccx_size_for_workers,
-                        my_mailbox,
-                        peer_mailboxes_for_worker,
-                        inj,
-                        parker,
-                        shutdown,
-                        parkers_for_worker,
-                        stats_for_worker,
-                        peer_stats_for_worker,
-                        sleep_for_worker,
-                        is_primary,
-                        smt_req_for_worker,
-                    );
-                })
-                .expect("worker thread spawn must succeed");
-            handles.push(Some(h));
+            starts.push(WorkerStart {
+                idx,
+                deques: my_tier_deques,
+                stealers: Arc::clone(&stealers),
+                ccx_size: ccx_size_for_workers,
+                // This worker's own mailbox + the full peer mailbox list
+                // so push_to_mailbox can target any peer.
+                mailbox: Arc::clone(&mailboxes[idx]),
+                peer_mailboxes: Arc::clone(&peer_mailboxes),
+                injector: Arc::clone(&injector),
+                park_slot: Arc::clone(&parkers_vec[idx]),
+                shutdown: Arc::clone(&shutdown_flag),
+                parkers: Arc::clone(&parkers_handle),
+                stats: Arc::clone(&stats_vec[idx]),
+                // Each worker carries a parallel array of every worker's
+                // stats so the thief code can increment the victim's
+                // `times_stolen_from` counter at the steal site.
+                peer_stats: Arc::clone(&peer_stats),
+                sleep: Arc::clone(&sleep_arc),
+                gating_request: Arc::clone(&gating_request),
+                is_primary: idx < primary,
+                smt_requests: Arc::clone(&smt_requests),
+                // Round-robin CPU assignment so workers spread across
+                // available cores. When n_workers == physical_cores
+                // and the OS enumerates first-SMT-siblings as the
+                // low-numbered CPUs (typical on AMD Zen / modern
+                // Intel), workers 0..n-1 each land on a distinct
+                // physical core.
+                assigned_core: core_ids.as_ref().map(|ids| ids[idx % ids.len()]),
+            });
         }
 
         // ------- Build external slot WorkerCtx + Arc<ExternalSlot> -------
@@ -1341,35 +1413,32 @@ impl LocalArena {
                 slot_entry[3].take().expect("slot tier 3 present"),
             ];
             let slot_mailbox = Arc::clone(&mailboxes[arena_index]);
-            let slot_peer_mailboxes: Vec<Arc<FlynnelRing<JobRef>>> =
-                mailboxes.iter().map(Arc::clone).collect();
             let slot_stats = Arc::clone(&stats_vec[arena_index]);
-            let slot_peer_stats: Vec<Arc<WorkerStats>> =
-                stats_vec.iter().map(Arc::clone).collect();
-            let slot_stealers = stealers.clone();
             let ctx = WorkerCtx {
                 workers: deques,
                 index: arena_index,
                 burst_pushed: Cell::new(0),
-                stealers: slot_stealers,
+                stealers: Arc::clone(&stealers),
                 steal_stash: core::cell::UnsafeCell::new(AdaptiveStash::empty()),
                 ccx_size: ccx_size_for_workers,
                 mailbox: slot_mailbox,
-                peer_mailboxes: slot_peer_mailboxes,
+                peer_mailboxes: Arc::clone(&peer_mailboxes),
                 injector: Arc::clone(&injector),
                 rng: Cell::new(0x9E37_79B9_7F4A_7C15u64
                     .wrapping_mul(arena_index as u64 + 1)),
                 parkers: Arc::clone(&parkers_handle),
                 wake_rotor: Cell::new(arena_index),
                 stats: slot_stats,
-                peer_stats: slot_peer_stats,
+                peer_stats: Arc::clone(&peer_stats),
                 sleep: Arc::clone(&sleep_arc),
+                gating_request: Arc::clone(&gating_request),
                 last_victim: Cell::new(usize::MAX),
                 is_external_slot: true,
                 join_parker: Box::new(Parker::with_strategy(
                     0,
                     crate::sched::sleep::WaitStrategy::StdPark,
                 )),
+                claimant_parker: AtomicPtr::new(ptr::null_mut()),
             };
             external_slots.push(Arc::new(ExternalSlot {
                 claimed: AtomicBool::new(false),
@@ -1378,17 +1447,23 @@ impl LocalArena {
             }));
         }
 
+        let other_workers: Arc<[SetOnce<JoinHandle<()>>]> =
+            (1..n).map(|_| SetOnce::new()).collect();
+        start.install_rate();
         Arc::new(Self {
             injector,
             stealers,
             parkers: parkers_vec,
             stats: stats_vec,
-            workers: handles,
+            worker_total: n,
+            deferred_starts: AtomicPtr::new(Box::into_raw(Box::new(starts))),
+            first_worker: SetOnce::new(),
+            other_workers,
             primary_count: primary,
             smt_requests,
             shutdown_flag,
             sleep: sleep_arc,
-            k_gating_tags,
+            gating_request,
             mailboxes,
             external_slots,
         })
@@ -1449,8 +1524,10 @@ impl LocalArena {
     /// concurrent external dispatch).
     ///
     /// The returned `ExternalSlotGuard` releases the claim on Drop
-    /// and restores any prior TLS ctx pointer.
-    pub(crate) fn try_claim_external_slot(self: &Arc<Self>)
+    /// and restores any prior TLS ctx pointer. `background` records the
+    /// claim as a background dispatch's, which a dispatch in the
+    /// background does not stop for.
+    pub(crate) fn try_claim_external_slot(self: &Arc<Self>, background: bool)
         -> Option<ExternalSlotGuard>
     {
         for slot in self.external_slots.iter() {
@@ -1486,6 +1563,7 @@ impl LocalArena {
                     ctx.last_victim.set(usize::MAX);
                     ctx.burst_pushed.set(0);
                     ctx.wake_rotor.set(slot.index_in_arena);
+                    ctx.apply_gating_request();
                 }
                 // Clear any existing TLS ctx first (debug_assert
                 // in set_current_worker_ctx requires a null
@@ -1497,8 +1575,10 @@ impl LocalArena {
                 // local_join_context's null-check fast path).
                 clear_current_worker_ctx();
                 unsafe { set_current_worker_ctx(ctx_ptr) };
-                self.sleep
-                    .note_slot_claimed(slot.index_in_arena - self.sleep.worker_count());
+                self.sleep.note_slot_claimed(
+                    slot.index_in_arena - self.sleep.worker_count(),
+                    background,
+                );
                 return Some(ExternalSlotGuard {
                     slot: Arc::clone(slot),
                     prev_ctx: prev,
@@ -1509,30 +1589,19 @@ impl LocalArena {
     }
 
 
-    /// Flip the active K_gating across every worker and tier in
-    /// this arena. Single Release-store pass over all
-    /// `k_gating_tags`; new pushes route to the new backing
-    /// starting immediately on each worker. Existing items in
-    /// the old (now-dormant) backing drain naturally via each
-    /// worker's `pop()` (which walks both backings active-first).
-    ///
-    /// The migration cost is essentially zero - one atomic store
-    /// per (worker, tier) tuple. On a 16-worker arena with 4
-    /// tiers that's 64 atomic stores, ~30 ns total. Per-op cost
-    /// on subsequent pushes is unchanged (AtomicU32 Acquire load
-    /// adds 0.02 ns over direct dispatch, measured on Zen+ R7
-    /// 2700).
+    /// Asks every worker and external slot of this arena to move its
+    /// deques to `gating`. Each worker moves its own the next time it
+    /// goes idle, and a slot when a caller next claims it, through
+    /// [`AdaptiveWorker::migrate_to`], so nothing is ever pushed to a
+    /// backing that has gone dormant and every item already there
+    /// drains. A busy worker keeps its backing until then. Per-op cost
+    /// on pushes, pops and steals is unchanged.
     pub fn migrate_all_workers_k_gating(&self, gating: KGating) {
-        use core::sync::atomic::Ordering;
-        let target = match gating.resolved() {
-            KGating::CounterOnly => 1u32,
-            _ => 0u32, // PerSlot / Auto -> KHL
+        let request = match gating.resolved() {
+            KGating::CounterOnly => GATING_REQUEST_FCL,
+            _ => GATING_REQUEST_KHL,
         };
-        for tier_arr in &self.k_gating_tags {
-            for tag in tier_arr.iter() {
-                tag.store(target, Ordering::Release);
-            }
-        }
+        self.gating_request.store(request, Ordering::Release);
     }
 
     /// Sum the burst-vs-single profile across all workers. Returns
@@ -1574,7 +1643,7 @@ impl LocalArena {
     /// SMT request keeps them awake). May be 0 if the arena was
     /// built with [`Self::with_cpu_set`] (no SMT extension).
     pub fn smt_extension_count(&self) -> usize {
-        self.workers.len().saturating_sub(self.primary_count)
+        self.worker_total.saturating_sub(self.primary_count)
     }
 
     /// Raise the SMT request counter and unpark all SMT-sibling
@@ -1608,7 +1677,7 @@ impl LocalArena {
     /// slot that is claimed or holds work.
     pub fn debug_snapshot(&self) -> String {
         use core::sync::atomic::Ordering::Relaxed;
-        let n = self.workers.len();
+        let n = self.worker_total;
         let sleep = self.sleep.debug_state();
         let occupancy = |idx: usize| -> String {
             self.stealers[idx]
@@ -1681,10 +1750,11 @@ impl LocalArena {
 /// to the wrapper-job path.
 pub(crate) const EXTERNAL_SLOT_COUNT: usize = 32;
 
-/// A thief reads the held slots from a `u64` bitmask
+/// A thief reads the held slots from the low half of a `u64` word
 /// ([`crate::sched::jec_sleep::Sleep::claimed_slots`]), one bit per
-/// slot id, so the pool cannot outgrow the mask.
-const _: () = assert!(EXTERNAL_SLOT_COUNT <= 64);
+/// slot id, and the high half marks the slots a background dispatch
+/// holds, so the pool cannot outgrow either half.
+const _: () = assert!(EXTERNAL_SLOT_COUNT <= crate::sched::jec_sleep::BACKGROUND_SLOTS_SHIFT);
 
 /// Capacity per AdaptiveWorker ring inside an external slot. External
 /// callers push at most O(log N) right-halves into their own deque
@@ -1709,6 +1779,14 @@ pub(crate) const ADAPTIVE_SLOT_CAPACITY: usize = 256;
 /// Jobs packed into one ring slot: three burst pushes fill one
 /// cache-line slot and a thief takes all three per coherence transfer.
 pub(crate) const JOBS_PER_SLOT: usize = 3;
+
+/// The primary and total workers [`LocalArena::with_smt_extension`]
+/// builds for `primary_count` and `smt_extension`: at least one primary,
+/// and the extension on top.
+pub(crate) const fn built_workers(primary_count: usize, smt_extension: usize) -> (usize, usize) {
+    let primary = if primary_count == 0 { 1 } else { primary_count };
+    (primary, primary + smt_extension)
+}
 
 /// One pre-allocated external-worker slot. The deques + ctx live on
 /// the heap for the lifetime of the arena. Peers can steal from
@@ -1944,7 +2022,7 @@ impl LocalArena {
 
     /// Number of worker threads in this arena.
     pub fn worker_count(&self) -> usize {
-        self.workers.len()
+        self.worker_total
     }
 
     /// Test helper: pending injector length.
@@ -1996,16 +2074,210 @@ impl Drop for LocalArena {
         // Parker.shutdown(); they need the condvar notify_one in
         // wake_all_for_shutdown.
         self.sleep.wake_all_for_shutdown();
-        // Step 3: join all worker threads. With both signals
-        // delivered, every worker exits either via the pre-init
-        // shutdown check (uninitialized case) or via the
-        // `worker_loop` shutdown branch (running case).
-        for slot in &mut self.workers {
+        // Step 3: free the starts of an arena never released, none of
+        // whose workers was spawned.
+        let unspawned = self.deferred_starts.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !unspawned.is_null() {
+            // SAFETY: as in `release_workers`: from `Box::into_raw` in
+            // `held`, and taken only by a swap.
+            drop(unsafe { Box::from_raw(unspawned) });
+        }
+        // Step 4: join all worker threads. With the signals delivered,
+        // every worker exits either via the pre-init shutdown check
+        // (uninitialized case) or via the `worker_loop` shutdown branch
+        // (running case). The first goes first: it stops starting
+        // threads and lets go of the others' handles as it ends.
+        if let Some(first) = self.first_worker.take()
+            && first.join().is_err()
+        {
+            notice!("flynnel: worker thread panicked before shutdown join");
+        }
+        let Some(others) = Arc::get_mut(&mut self.other_workers) else {
+            notice!("flynnel: a worker's handles outlived the first worker, so they are not joined");
+            return;
+        };
+        for slot in others.iter_mut() {
             if let Some(h) = slot.take()
                 && h.join().is_err()
             {
                 notice!("flynnel: worker thread panicked before shutdown join");
             }
+        }
+    }
+}
+
+/// [`LocalArena::gating_request`]: no migration asked for.
+const GATING_REQUEST_NONE: u32 = u32::MAX;
+/// [`LocalArena::gating_request`]: every deque to KHL.
+const GATING_REQUEST_KHL: u32 = 0;
+/// [`LocalArena::gating_request`]: every deque to Fcl.
+const GATING_REQUEST_FCL: u32 = 1;
+
+impl WorkerCtx {
+    /// Moves this context's deques to the K_gating its arena last asked
+    /// for, through each deque's own [`AdaptiveWorker::migrate_to`].
+    /// Called by the context's owner only, at points where it has
+    /// nothing in flight: a worker as it goes idle, a slot as a caller
+    /// claims it.
+    #[inline]
+    pub(crate) fn apply_gating_request(&self) {
+        let gating = match self.gating_request.load(Ordering::Acquire) {
+            GATING_REQUEST_KHL => KGating::PerSlot,
+            GATING_REQUEST_FCL => KGating::CounterOnly,
+            _ => return,
+        };
+        for deque in &self.workers {
+            if deque.active_gating() != gating {
+                deque.migrate_to(gating);
+            }
+        }
+    }
+}
+
+/// Everything a worker's thread takes with it.
+struct WorkerStart {
+    idx: usize,
+    deques: [AdaptiveWorker; N_TIERS],
+    stealers: Arc<[[AdaptiveStealer; N_TIERS]]>,
+    ccx_size: usize,
+    mailbox: Arc<FlynnelRing<JobRef>>,
+    peer_mailboxes: Arc<[Arc<FlynnelRing<JobRef>>]>,
+    injector: Arc<Injector<JobRef>>,
+    park_slot: Arc<SetOnce<Arc<Parker>>>,
+    shutdown: Arc<AtomicBool>,
+    parkers: Arc<Vec<Arc<SetOnce<Arc<Parker>>>>>,
+    stats: Arc<WorkerStats>,
+    peer_stats: Arc<[Arc<WorkerStats>]>,
+    sleep: Arc<crate::sched::jec_sleep::Sleep>,
+    gating_request: Arc<AtomicU32>,
+    is_primary: bool,
+    smt_requests: Arc<AtomicU32>,
+    assigned_core: Option<core_affinity::CoreId>,
+}
+
+impl WorkerStart {
+    /// Spawns this worker's thread, which runs `first` before it works.
+    fn spawn_after(
+        self,
+        first: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<JoinHandle<()>> {
+        thread::Builder::new()
+            .name(format!("flynnel-sched-{}", self.idx))
+            // 8 MiB stack: the default (1 MiB on Windows,
+            // 8 MiB on Linux pthread) is not portable for the
+            // deep reduce_inner bisect path. reduce_chunks
+            // over 16M items with MIN_LEAF_ITEMS = 256 gives
+            // ~16 levels of recursive join_context; each
+            // level retains both half-result slots on the
+            // stack plus the StackJob captured closure state,
+            // and large result types like [u64; 256] for
+            // histogram workloads multiply the per-level cost.
+            // The worker wait-loop additionally executes
+            // stolen StackJobs whose bodies themselves
+            // re-enter reduce_inner, so the effective
+            // nesting depth is the bisect depth * the
+            // wait-loop recursive-steal depth. Verified with a
+            // FLYNNEL_RC_DEBUG stack-
+            // pointer trace: 4 MiB overflowed on Windows at
+            // 16M items / max_budget=32; 8 MiB does not.
+            .stack_size(WORKER_STACK_BYTES)
+            .spawn(move || {
+                first();
+                self.run();
+            })
+    }
+
+    /// The worker's thread body.
+    fn run(self) {
+        // Pre-init shutdown check: if the arena was dropped between
+        // spawn and worker startup, exit without ever entering the
+        // loop.
+        if self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        // Pin this worker before constructing the Parker so subsequent
+        // thread::current() calls and any cache pre-touches happen on
+        // the assigned core.
+        if let Some(core) = self.assigned_core
+            && !core_affinity::set_for_current(core)
+        {
+            notice!("flynnel: worker {} could not pin to its core", self.idx);
+        }
+        // Construct the Parker inside the worker so it captures the
+        // calling thread's handle. Pinned to the kernel park: a parked
+        // extension worker gives its processor back whatever wait the
+        // controller has settled on for latches.
+        let parker = Arc::new(Parker::with_strategy(
+            LOCAL_SPIN_ROUNDS,
+            crate::sched::sleep::WaitStrategy::StdPark,
+        ));
+        self.park_slot
+            .set(Arc::clone(&parker))
+            .expect("park_slot must only be set once per worker");
+        // Re-check shutdown after parker init: it is possible (race) for
+        // Drop to fire between the pre-check and parker-slot-set. The
+        // shared flag is independent of Parker so this is the canonical
+        // exit point in either case.
+        if self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        worker_loop(
+            self.idx,
+            self.deques,
+            self.stealers,
+            self.ccx_size,
+            self.mailbox,
+            self.peer_mailboxes,
+            self.injector,
+            parker,
+            self.shutdown,
+            self.parkers,
+            self.stats,
+            self.peer_stats,
+            self.sleep,
+            self.gating_request,
+            self.is_primary,
+            self.smt_requests,
+        );
+    }
+}
+
+/// Spawns the first of `starts`, runnable at once, which starts the rest,
+/// setting each one's handle in `others`, and then works. A spawn that
+/// fails leaves the pool narrower, with the workers already started, and
+/// one that fails for the first leaves it with none.
+fn start_workers(
+    starts: Vec<WorkerStart>,
+    others: Arc<[SetOnce<JoinHandle<()>>]>,
+) -> Option<JoinHandle<()>> {
+    let mut starts = starts.into_iter();
+    let first = starts.next()?;
+    let first_idx = first.idx;
+    let rest: Vec<WorkerStart> = starts.collect();
+    let spawned = first.spawn_after(move || {
+        for (slot, start) in others.iter().zip(rest) {
+            if start.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let idx = start.idx;
+            match start.spawn_after(|| ()) {
+                Ok(handle) => {
+                    if let Err(refused) = slot.set(handle) {
+                        drop(refused);
+                    }
+                }
+                Err(e) => {
+                    notice!("flynnel: worker {idx} could not start ({e}); the pool runs narrower");
+                    return;
+                }
+            }
+        }
+    });
+    match spawned {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            notice!("flynnel: worker {first_idx} could not start ({e}); the pool has no workers");
+            None
         }
     }
 }
@@ -2043,17 +2315,18 @@ impl Drop for LocalArena {
 fn worker_loop(
     idx: usize,
     my_tier_deques: [AdaptiveWorker; N_TIERS],
-    stealers: Vec<[AdaptiveStealer; N_TIERS]>,
+    stealers: Arc<[[AdaptiveStealer; N_TIERS]]>,
     ccx_size: usize,
     mailbox: Arc<FlynnelRing<JobRef>>,
-    peer_mailboxes: Vec<Arc<FlynnelRing<JobRef>>>,
+    peer_mailboxes: Arc<[Arc<FlynnelRing<JobRef>>]>,
     injector: Arc<Injector<JobRef>>,
     parker: Arc<Parker>,
     arena_shutdown: Arc<AtomicBool>,
-    parkers: Arc<Vec<Arc<OnceLock<Arc<Parker>>>>>,
+    parkers: Arc<Vec<Arc<SetOnce<Arc<Parker>>>>>,
     stats: Arc<WorkerStats>,
-    peer_stats: Vec<Arc<WorkerStats>>,
+    peer_stats: Arc<[Arc<WorkerStats>]>,
     sleep: Arc<crate::sched::jec_sleep::Sleep>,
+    gating_request: Arc<AtomicU32>,
     is_primary: bool,
     smt_requests: Arc<AtomicU32>,
 ) {
@@ -2075,12 +2348,14 @@ fn worker_loop(
         stats,
         peer_stats,
         sleep,
+        gating_request,
         last_victim: Cell::new(usize::MAX),
         is_external_slot: false,
         join_parker: Box::new(Parker::with_strategy(
             0,
             crate::sched::sleep::WaitStrategy::StdPark,
         )),
+        claimant_parker: AtomicPtr::new(ptr::null_mut()),
     };
     // SAFETY: ctx lives on this stack frame until clear_current_worker_ctx()
     // runs at the bottom of the function. No other thread reads our
@@ -2145,8 +2420,9 @@ fn worker_loop(
         // than a wake syscall, and the sibling notices the request at
         // the end of its current sleep. The rounds ask for
         // SMT_SIBLING_SLEEP_US, and what a sleep delivers is the host's
-        // floor, not the request: 0.19 to 0.22 ms on the Linux and
-        // FreeBSD guests, 0.53 to 0.57 ms on Windows. So the stage runs
+        // floor, not the request: 0.19 to 0.22 ms on Ubuntu and FreeBSD in
+        // virtual machines on a Ryzen 7 5700G, 0.53 to 0.57 ms on Windows on
+        // a Ryzen 9 7900X. So the stage runs
         // about 20 to 60 ms rather than the 10 ms its constants read
         // as, and a sibling reacts within that floor. Measured against
         // parking straight after the yield spin, the stage changes the
@@ -2385,6 +2661,7 @@ fn worker_loop(
         // once before this worker publishes that it is sleeping, and
         // once after, which is the window where it counts as sleeping
         // and a waker cannot yet claim it.
+        ctx.apply_gating_request();
         let idle = jec_idle.get_or_insert_with(|| ctx.sleep.start_looking(idx));
         let inj_ref = &ctx.injector;
         let mailbox_ref = &ctx.mailbox;
@@ -2448,13 +2725,110 @@ mod tests {
                 "slot {i} indexed at workers.len() + i");
         }
         assert_eq!(arena.stealers.len(),
-            arena.workers.len() + EXTERNAL_SLOT_COUNT);
+            arena.worker_total + EXTERNAL_SLOT_COUNT);
+    }
+
+    #[test]
+    fn a_migration_asked_for_while_a_job_waits_strands_nothing() {
+        let arena = LocalArena::with_smt_extension(2, 0, None);
+        let n = arena.worker_total;
+        let ran = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&ran);
+        let job = StackJob::new(
+            move |_stolen| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            },
+            CoreLatch::new(),
+        );
+        let guard = arena.try_claim_external_slot(false).expect("a free slot");
+        let slot = guard.ctx_ref();
+        let before = slot.workers[DequeTier::Public.idx()].active_gating();
+        let other = match before {
+            KGating::PerSlot => KGating::CounterOnly,
+            _ => KGating::PerSlot,
+        };
+        // SAFETY: the job outlives its run, which the wait below sees.
+        slot.workers[DequeTier::Public.idx()]
+            .push(unsafe { job.as_job_ref(2, NUMA_HINT_ANY, Variant::Faithful) });
+        arena.migrate_all_workers_k_gating(other);
+        slot.sleep.new_internal_jobs(slot.stealers.len() as u32, false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !job.latch.is_set() {
+            assert!(Instant::now() < deadline, "the job waiting at the migration never ran");
+            thread::yield_now();
+        }
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        let slot_index = slot.index;
+        drop(guard);
+        // Idle workers take the asked-for backing, and a slot takes it at
+        // its next claim.
+        while (0..n).any(|w| {
+            arena.stealers[w].iter().any(|stealer| stealer.active_gating() != other)
+        }) {
+            assert!(Instant::now() < deadline, "an idle worker kept its backing");
+            thread::yield_now();
+        }
+        let guard = arena.try_claim_external_slot(false).expect("the slot is free again");
+        assert_eq!(guard.ctx_ref().index, slot_index, "the first free slot is claimed again");
+        assert!(
+            arena.stealers[slot_index].iter().all(|stealer| stealer.active_gating() == other),
+            "a slot takes the asked-for backing when it is claimed"
+        );
+    }
+
+    #[test]
+    fn work_submitted_to_a_held_arena_runs_once_it_is_released() {
+        let arena = LocalArena::held(2, 0, None);
+        let ran = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&ran);
+        let job = StackJob::new(
+            move |_stolen| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            },
+            CoreLatch::new(),
+        );
+        // SAFETY: the job outlives its run, which the wait below sees.
+        unsafe { arena.submit(job.as_job_ref(2, NUMA_HINT_ANY, Variant::Faithful)) };
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "a held arena runs nothing");
+        arena.release_workers();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !job.latch.is_set() {
+            assert!(Instant::now() < deadline, "a released arena never ran the job");
+            thread::yield_now();
+        }
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_released_arena_starts_every_worker() {
+        let arena = LocalArena::held(3, 0, None);
+        arena.release_workers();
+        arena.release_workers();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while arena.parkers[..3].iter().any(|slot| slot.get().is_none()) {
+            assert!(Instant::now() < deadline, "a worker never reached its loop");
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn an_arena_dropped_unreleased_spawns_no_worker() {
+        let arena = LocalArena::held(4, 0, None);
+        let mut arena = Arc::try_unwrap(arena).expect("no one else holds this arena");
+        assert!(
+            arena.first_worker.get().is_none(),
+            "a held arena spawns no worker"
+        );
+        let others = Arc::get_mut(&mut arena.other_workers);
+        assert!(others.is_some(), "no worker holds the handles' list");
+        drop(arena);
     }
 
     #[test]
     fn external_slot_claim_release_lifecycle() {
         let arena = LocalArena::with_smt_extension(1, 0, None);
-        let guard = arena.try_claim_external_slot()
+        let guard = arena.try_claim_external_slot(false)
             .expect("first claim must succeed");
         let slot_idx = guard.ctx_ref().index;
         assert_eq!(slot_idx, 1, "first claim takes slot 0 at index n=1");
@@ -2472,12 +2846,12 @@ mod tests {
         // be built with the same count the slots are indexed from, and
         // every slot id must fit the mask.
         let arena = LocalArena::with_smt_extension(2, 1, None);
-        let n = arena.workers.len();
+        let n = arena.worker_total;
         assert_eq!(arena.sleep.worker_count(), n,
             "sleep coordinator counts the workers the slots index from");
         assert_eq!(arena.sleep.claimed_slots(), 0, "no slot held at rest");
-        let first = arena.try_claim_external_slot().expect("a free slot");
-        let second = arena.try_claim_external_slot().expect("a second free slot");
+        let first = arena.try_claim_external_slot(false).expect("a free slot");
+        let second = arena.try_claim_external_slot(false).expect("a second free slot");
         assert_eq!(arena.sleep.claimed_slots(), 0b11, "both held slots in the mask");
         for bit in 0..2u32 {
             let idx = n + bit as usize;
@@ -2491,10 +2865,37 @@ mod tests {
     }
 
     #[test]
+    fn a_background_claim_is_a_held_slot_and_not_a_foreground_dispatch() {
+        let arena = LocalArena::with_smt_extension(2, 0, None);
+        assert!(!arena.sleep.foreground_held(), "nothing is held at rest");
+        let background = arena.try_claim_external_slot(true).expect("a free slot");
+        assert_eq!(arena.sleep.claimed_slots(), 0b01, "a thief probes a background claim's slot");
+        assert!(!arena.sleep.foreground_held(), "a background claim is not a foreground dispatch");
+        let foreground = arena.try_claim_external_slot(false).expect("a second free slot");
+        assert_eq!(arena.sleep.claimed_slots(), 0b11, "a thief probes both held slots");
+        assert!(arena.sleep.foreground_held(), "a foreground claim is seen beside a background one");
+        drop(foreground);
+        assert!(!arena.sleep.foreground_held(), "the foreground claim's release clears it");
+        drop(background);
+        assert_eq!(arena.sleep.claimed_slots(), 0, "the mask is empty once both are released");
+        let reclaimed = arena.try_claim_external_slot(false).expect("the first slot is free again");
+        assert!(
+            arena.sleep.foreground_held(),
+            "a slot a background dispatch held carries no kind into its next claim"
+        );
+        drop(reclaimed);
+        {
+            let _unslotted = arena.sleep.note_unslotted_foreground();
+            assert!(arena.sleep.foreground_held(), "a foreground dispatch through the injector is seen");
+        }
+        assert!(!arena.sleep.foreground_held(), "and is not once it ends");
+    }
+
+    #[test]
     fn new_arena_spawns_workers() {
         // Built and dropped on a worker thread so this one can bound
         // the wait. Measured: this test hung a whole pass once in 5000
-        // runs of the suite on a Linux guest, and a hang here stops the
+        // runs of the suite on Ubuntu in a virtual machine, and a hang here stops the
         // harness reporting anything at all - the original instance sat
         // for over four hours with 16 sched threads and the harness
         // main thread in futex_wait_queue, and what identified it was

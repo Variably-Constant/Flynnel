@@ -6,7 +6,9 @@
 //! depth limit pushes two children. Every segment counts itself and adds
 //! its id to a checksum, both in the slot payload, so a segment run twice
 //! or missed shows up against the count and sum the host computes by
-//! walking the same tree.
+//! walking the same tree. The same ops, built against
+//! kernels/flynnel_wave.cuh as relocatable PTX and as relocatable native
+//! code, run through the poller the driver links them with.
 //!
 //! Requires a CUDA device and NVRTC.
 #![cfg(feature = "gpu-peer")]
@@ -20,6 +22,8 @@ use flynnel::gpu_peer::wave::{
 use flynnel::gpu_peer::{GpuPeer, GpuPeerConfig, STATUS_DONE, STATUS_ERR, layout};
 
 mod common;
+#[path = "common/native.rs"]
+mod native;
 
 /// Payload words: 0 depth limit, 1 id that fails with code 7 (or
 /// 0xFFFFFFFF), 2 ns of work block 0 spends per generation, 3 segments
@@ -147,15 +151,72 @@ fn roots(n: u32) -> Vec<u32> {
     (0..n).collect()
 }
 
+/// The ops as relocatable PTX that compiles the wave helpers in through
+/// kernels/flynnel_wave.cuh, as a caller's own toolchain would build them.
+fn ops_ptx() -> String {
+    let opts = cudarc::nvrtc::CompileOptions {
+        options: vec!["-rdc=true".to_string()],
+        include_paths: vec![concat!(env!("CARGO_MANIFEST_DIR"), "/kernels").to_string()],
+        arch: Some("compute_75"),
+        ..Default::default()
+    };
+    cudarc::nvrtc::compile_ptx_with_opts(format!("#include \"flynnel_wave.cuh\"\n{OPS}"), opts)
+        .expect("NVRTC builds the ops against the wave header")
+        .to_src()
+}
+
+fn ptx_peer(blocks_per_lane: u32) -> GpuPeer {
+    GpuPeer::init(GpuPeerConfig {
+        user_ops_ptx: vec![ops_ptx()],
+        blocks_per_lane,
+        vram_block_bytes: 65_536,
+        vram_blocks: 256,
+        ..GpuPeerConfig::default()
+    })
+    .expect("a CUDA device and NVRTC are required for this test")
+}
+
+/// The ops as relocatable native code for this device, compiled with the
+/// wave helpers in through kernels/flynnel_wave.cuh and under the poller's
+/// 80-register cap, as a caller's toolchain builds them ahead of time.
+fn ops_native() -> Vec<u8> {
+    let include = format!("--include-path={}", concat!(env!("CARGO_MANIFEST_DIR"), "/kernels"));
+    native::cubin(
+        &format!("#include \"flynnel_wave.cuh\"\n{OPS}"),
+        &native::device_sm(),
+        &[include.as_str(), "--maxrregcount=80"],
+    )
+}
+
+/// A peer whose ops are [`ops_native`], which compiles nothing at init.
+fn native_peer(blocks_per_lane: u32) -> GpuPeer {
+    let ops = ops_native();
+    let before = GpuPeer::user_ops_compiles();
+    let peer = GpuPeer::init(GpuPeerConfig {
+        user_ops_native: vec![ops],
+        blocks_per_lane,
+        vram_block_bytes: 65_536,
+        vram_blocks: 256,
+        ..GpuPeerConfig::default()
+    })
+    .expect("a CUDA device and NVRTC are required for this test");
+    assert_eq!(GpuPeer::user_ops_compiles(), before, "the peer compiles nothing for native ops");
+    peer
+}
+
 /// A wave run to completion on `blocks` blocks visits every segment once.
 fn runs_every_segment_once(blocks: u32, frontier: Frontier, root_count: u32, limit: u32, id_capacity: u32) {
     let _device = common::device();
-    let mut peer = peer(blocks);
+    runs_every_segment_once_on(&mut peer(blocks), frontier, root_count, limit, id_capacity);
+}
+
+/// A wave run to completion on `peer` visits every segment once.
+fn runs_every_segment_once_on(peer: &mut GpuPeer, frontier: Frontier, root_count: u32, limit: u32, id_capacity: u32) {
     let r = roots(root_count);
     let wave = peer
         .create_wave(&spec(frontier, Resume::Device, SliceBudget::Unbounded, r.clone(), id_capacity))
         .expect("create the wave");
-    let (status, count, sum) = slice(&mut peer, &wave, OP_TREE, &args(limit, NO_FAIL, 0));
+    let (status, count, sum) = slice(peer, &wave, OP_TREE, &args(limit, NO_FAIL, 0));
     let stats = peer.wave_stats(&wave).expect("read the wave");
     assert_eq!(status, STATUS_DONE, "{frontier:?} on {} blocks: {stats:?}", peer.team_size());
     assert_eq!((count, sum), expected(&r, limit), "{frontier:?}: every segment exactly once");
@@ -178,6 +239,32 @@ fn a_global_wave_on_a_team_runs_every_segment_once() {
 #[test]
 fn a_partition_that_never_rebalances_runs_every_segment_once() {
     runs_every_segment_once(4, Frontier::Partition { rebalance_every: None }, 8, 7, 16_384);
+}
+
+#[test]
+fn a_global_wave_from_the_header_runs_every_segment_once_on_a_team() {
+    let _device = common::device();
+    runs_every_segment_once_on(&mut ptx_peer(4), Frontier::Global, 3, 8, 4096);
+}
+
+#[test]
+fn a_rebalancing_partition_from_the_header_runs_every_segment_once() {
+    let _device = common::device();
+    let every = NonZeroU32::new(2).expect("nonzero");
+    runs_every_segment_once_on(&mut ptx_peer(4), Frontier::Partition { rebalance_every: Some(every) }, 1, 10, 65_536);
+}
+
+#[test]
+fn a_global_wave_from_native_code_runs_every_segment_once_on_a_team() {
+    let _device = common::device();
+    runs_every_segment_once_on(&mut native_peer(4), Frontier::Global, 3, 8, 4096);
+}
+
+#[test]
+fn a_rebalancing_partition_from_native_code_runs_every_segment_once() {
+    let _device = common::device();
+    let every = NonZeroU32::new(2).expect("nonzero");
+    runs_every_segment_once_on(&mut native_peer(4), Frontier::Partition { rebalance_every: Some(every) }, 1, 10, 65_536);
 }
 
 /// Every root dealt to the last block, so the other blocks idle until a

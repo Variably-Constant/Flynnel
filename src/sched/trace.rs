@@ -9,10 +9,14 @@
 //!
 //! # Enabling
 //!
+//! Each row's `tsc` is the time-stamp counter on x86-64 and nanoseconds
+//! since the process first read the trace clock elsewhere;
+//! [`TIMESTAMP_IS_CYCLES`] says which.
+//!
 //! Off by default. Set environment variable `FLYNNEL_TRACE=1` before
 //! the process starts, or call [`set_enabled`] once it is running.
 //! The first [`is_enabled`] call seeds the flag from the variable;
-//! every call after that is a `Once` guard and one relaxed load.
+//! every call after that is one relaxed load.
 //!
 //! # Cost when off
 //!
@@ -30,7 +34,7 @@
 //! `FLYNNEL_TRACE=1`, dumps every thread's buffer, then exits.
 
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 /// Event kinds emitted at the instrumented hook points. Compact `u8`
 /// so the per-event memory cost stays low.
@@ -140,9 +144,16 @@ pub struct TraceRecord {
     pub event: TraceEvent,
     /// Per-event integer payload (item count, worker id, etc.).
     pub payload: u32,
-    /// Raw TSC value captured at emission time.
+    /// When the event was recorded. On x86-64 the time-stamp counter;
+    /// elsewhere nanoseconds since this process first read the trace
+    /// clock. [`TIMESTAMP_IS_CYCLES`] says which.
     pub tsc: u64,
 }
+
+/// Whether [`TraceRecord::tsc`] counts time-stamp-counter cycles, which
+/// it does on x86-64. Elsewhere it counts nanoseconds since this process
+/// first read the trace clock.
+pub const TIMESTAMP_IS_CYCLES: bool = cfg!(target_arch = "x86_64");
 
 thread_local! {
     /// Per-thread trace buffer. Pre-grown to 16k slots so the first
@@ -152,30 +163,19 @@ thread_local! {
         RefCell::new(Vec::with_capacity(16_384));
 }
 
-/// Process-wide enable flag, seeded from `FLYNNEL_TRACE` on the first
-/// call to [`is_enabled`] and settable afterward.
-///
-/// An `AtomicBool` rather than a `OnceLock<bool>` so the ring can be
-/// turned on after the process has started. Latched, nothing could:
-/// a caller who did not set the variable before launch had no way to
-/// trace at all, and a module cannot set the environment of a process
-/// it is already inside.
-///
-/// The cost of that is one atomic load on a path consulted twice per
-/// leaf, on top of the `Once` guard that the latch also paid.
-///
-/// Measured on the Zen 3 guest with `examples/trace_predicate_cost`,
-/// which times both shapes interleaved in one process against a
-/// plain-bool control, five hundred million calls a cell, median of
-/// seven. Two readable runs put the difference at +0.0059 and
-/// -0.0350 ns a call: it straddles zero, so the change is not
-/// resolvable and is bounded at 0.014 percent of a 200,000-element
-/// dispatch. Both shapes sit about 0.08 ns above the control, which
-/// is under a cycle, so the pipeline absorbs either one.
-static TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
+/// [`TRACE_ENABLED`] before the environment or a caller has set it.
+const TRACE_UNSET: u8 = 2;
 
-/// Reads `FLYNNEL_TRACE` once, before the flag is first answered.
-static TRACE_FROM_ENV: std::sync::Once = std::sync::Once::new();
+/// Process-wide enable flag: 1 on, 0 off, or [`TRACE_UNSET`] until the
+/// first [`is_enabled`] seeds it from `FLYNNEL_TRACE` or [`set_enabled`]
+/// sets it, whichever comes first.
+///
+/// Settable rather than latched so the ring can be turned on after the
+/// process has started: a caller who did not set the variable before
+/// launch could not trace at all otherwise, and a module cannot set the
+/// environment of a process it is already inside. A read is one relaxed
+/// load on a path consulted twice per leaf.
+static TRACE_ENABLED: AtomicU8 = AtomicU8::new(TRACE_UNSET);
 
 /// Strictly-monotonic id for `register_thread`, so the dump can
 /// associate each recorded buffer with a thread name.
@@ -253,37 +253,43 @@ pub fn clear_worker_flush_request() {
 /// that with [`set_enabled`].
 #[inline]
 pub fn is_enabled() -> bool {
-    trace_from_env();
-    TRACE_ENABLED.load(Ordering::Relaxed)
+    match TRACE_ENABLED.load(Ordering::Relaxed) {
+        TRACE_UNSET => seed_from_env(),
+        held => held == 1,
+    }
 }
 
-/// Seeds the flag from the environment, once.
-///
-/// Separate from the load so the env read happens exactly once and
-/// the steady-state cost is the `Once` guard plus one relaxed load.
-#[inline]
-fn trace_from_env() {
-    TRACE_FROM_ENV.call_once(|| {
-        let on = std::env::var("FLYNNEL_TRACE")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        TRACE_ENABLED.store(on, Ordering::Relaxed);
-    });
+/// What `FLYNNEL_TRACE` asks for: on for `1`, `on` or `true`.
+fn trace_from_env() -> u8 {
+    let on = std::env::var("FLYNNEL_TRACE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    u8::from(on)
 }
 
-/// Turns the trace ring on or off, answering what it held before.
-///
-/// Seeds from the environment first, so a caller who turns it off has
-/// turned off whatever the variable asked for rather than racing the
-/// seeding.
+/// Seeds the unset flag from the environment and answers it; a set or
+/// another seed that lands first stands.
+#[cold]
+fn seed_from_env() -> bool {
+    let from_env = trace_from_env();
+    match TRACE_ENABLED.compare_exchange(TRACE_UNSET, from_env, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => from_env == 1,
+        Err(first) => first == 1,
+    }
+}
+
+/// Turns the trace ring on or off, answering what it held before: what
+/// the environment asked for when nothing had read or set the flag yet.
 ///
 /// Recording is per thread and the rings are drained by
 /// `dump_to_stderr` or a worker flush, so turning it on mid-process
 /// records from the next event on each thread and says nothing about
 /// what happened before.
 pub fn set_enabled(on: bool) -> bool {
-    trace_from_env();
-    TRACE_ENABLED.swap(on, Ordering::Relaxed)
+    match TRACE_ENABLED.swap(u8::from(on), Ordering::Relaxed) {
+        TRACE_UNSET => trace_from_env() == 1,
+        held => held == 1,
+    }
 }
 
 #[inline]
@@ -299,8 +305,17 @@ fn read_tsc_local() -> u64 {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        std::time::Instant::now().elapsed().as_nanos() as u64
+        trace_clock_ns()
     }
+}
+
+/// Nanoseconds since this process first read the trace clock: the
+/// timestamp off x86-64, where there is no time-stamp counter to read.
+#[cfg(any(not(target_arch = "x86_64"), test))]
+fn trace_clock_ns() -> u64 {
+    static EPOCH: crate::sched::set_once::SetOnce<std::time::Instant> =
+        crate::sched::set_once::SetOnce::new();
+    EPOCH.get_or_build(std::time::Instant::now).elapsed().as_nanos() as u64
 }
 
 /// Record one event on the calling thread's trace buffer. Cheap
@@ -356,7 +371,8 @@ pub fn register_thread() -> u64 {
 /// worker loop has a "trace dump" path that writes its buffer on
 /// demand.
 ///
-/// CSV columns: thread_name,event_kind_num,payload,tsc
+/// CSV columns: thread_name,event_kind_num,payload,tsc, where tsc is
+/// [`TraceRecord::tsc`] in the unit [`TIMESTAMP_IS_CYCLES`] names.
 pub fn dump_to_stderr(thread_name: &str) {
     if !is_enabled() {
         return;
@@ -384,4 +400,25 @@ pub fn dump_to_stderr(thread_name: &str) {
 pub fn flush_with_label(label: &str) {
     dump_to_stderr(label);
     reset_current_thread();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clock_off_x86_64_advances_with_time() {
+        let first = trace_clock_ns();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let second = trace_clock_ns();
+        assert!(
+            second >= first + 5_000_000,
+            "5 ms apart the trace clock read {first} then {second} ns"
+        );
+    }
+
+    #[test]
+    fn the_timestamp_unit_is_cycles_exactly_on_x86_64() {
+        assert_eq!(TIMESTAMP_IS_CYCLES, cfg!(target_arch = "x86_64"));
+    }
 }

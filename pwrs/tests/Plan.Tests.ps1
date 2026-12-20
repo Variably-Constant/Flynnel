@@ -229,6 +229,171 @@ Describe 'Update-FlynnelPlan' {
         { Update-FlynnelPlan -Plan (New-FlynnelPlan -KOuter 8 -BatchSize 1000) `
             -Workers 0 -ErrorAction Stop } | Should -Throw -ExpectedMessage '*at least one*'
     }
+
+    It 'makes a plan background work, and foreground again' {
+        $base = New-FlynnelPlan -KOuter 8 -BatchSize 1000
+        $base.Background | Should -BeFalse
+        $background = $base | Update-FlynnelPlan -Background
+        $background.Background | Should -BeTrue
+        $base.Background | Should -BeFalse -Because 'the change answers a copy'
+        ($background | Update-FlynnelPlan -Background:$false).Background | Should -BeFalse
+    }
+
+    It 'runs a kernel under a background plan to its whole answer while nothing is in the foreground' {
+        # The pool's own start-up calibration is a foreground dispatch, and a
+        # background kernel that meets one writes FlynnelBackgroundStopped
+        # and answers nothing, so a stop is read and the kernel run again.
+        $data = 1..2000 | ForEach-Object { [double]$_ }
+        $want = $data | ForEach-Object { $_ * $_ }
+        $background = New-FlynnelPlan -KOuter 10 -BatchSize 2000 | Update-FlynnelPlan -Background
+        $answered = $false
+        for ($attempt = 0; $attempt -lt 20 -and -not $answered; $attempt++) {
+            $stops = $null
+            $got = Invoke-FlynnelMap -InputObject $data -Operation Square -Plan $background `
+                -ErrorAction SilentlyContinue -ErrorVariable stops
+            if ($stops.Count -eq 0) {
+                (Compare-Object $got $want -SyncWindow 0).Count | Should -Be 0
+                $answered = $true
+            } else {
+                $stops[0].FullyQualifiedErrorId | Should -BeLike 'FlynnelBackgroundStopped*'
+                @($got).Count | Should -Be 0 -Because 'a stopped kernel answers nothing'
+                Start-Sleep -Milliseconds 50
+            }
+        }
+        $answered | Should -BeTrue -Because 'some attempt ran with no foreground dispatch on the pool'
+    }
+}
+
+Describe 'Invoke-FlynnelBackgroundScope' {
+    It 'writes the output of a script that nothing stops' {
+        # As for a background plan, the pool's start-up calibration can stop
+        # a script, so a stop is read and the script run again.
+        $data = [double[]](1..2000)
+        $answered = $false
+        for ($attempt = 0; $attempt -lt 20 -and -not $answered; $attempt++) {
+            $errors = $null
+            $out = @(Invoke-FlynnelBackgroundScope {
+                'before'
+                Invoke-FlynnelMap -InputObject $data -Operation Square
+                'after'
+            } -ErrorAction SilentlyContinue -ErrorVariable errors)
+            if ($errors.Count -eq 0) {
+                $out[0] | Should -Be 'before'
+                $out[-1] | Should -Be 'after'
+                $out.Count | Should -BeGreaterThan 2 -Because 'the kernel answered between the two'
+                $answered = $true
+            } else {
+                $errors[0].FullyQualifiedErrorId | Should -BeLike 'FlynnelBackgroundStopped*'
+                Start-Sleep -Milliseconds 50
+            }
+        }
+        $answered | Should -BeTrue -Because 'some attempt ran with no foreground dispatch on the pool'
+    }
+
+    It 'ends the script at the kernel that stopped and writes the stop in place of its output' {
+        # A second runspace holds one foreground dispatch on the pool for its
+        # whole run: an exploration whose every arm runs its declared work to
+        # the end, with nothing crossing into the shell but its report. The
+        # scope's script starts once the pool shows foreground work, so the
+        # kernel's first boundary finds it.
+        $holder = [powershell]::Create()
+        $null = $holder.AddScript({
+            param($manifest)
+            Import-Module $manifest -ErrorAction Stop
+            $null = Measure-FlynnelExploreSelect -Count 1000000 -Attempts 4 -Operation Sqrt -Repetitions 500
+        }).AddArgument((Join-Path $env:PWRS_MODULE 'Flynnel.psd1'))
+        $handle = $holder.BeginInvoke()
+        try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(30)
+            while (-not (Get-FlynnelPool).ForegroundWaiting -and -not $handle.IsCompleted -and
+                [DateTime]::UtcNow -lt $deadline) {
+                Start-Sleep -Milliseconds 5
+            }
+            # Counted, not enumerated: the enumerator of a running instance's
+            # stream waits for the instance to finish.
+            (Get-FlynnelPool).ForegroundWaiting | Should -BeTrue -Because (
+                "the holder's exploration holds the pool, with $($holder.Streams.Error.Count) records on its error stream")
+            $data = [double[]](1..2000)
+            $errors = $null
+            $out = @(Invoke-FlynnelBackgroundScope {
+                'before'
+                Invoke-FlynnelMap -InputObject $data -Operation Square
+                'after'
+            } -ErrorAction SilentlyContinue -ErrorVariable errors)
+            $errors.Count | Should -Be 1 -Because 'the kernel found the foreground dispatch at its first boundary'
+            $errors[0].FullyQualifiedErrorId | Should -BeLike 'FlynnelBackgroundStopped*'
+            $out.Count | Should -Be 0 -Because 'a stopped script writes none of its output'
+        } finally {
+            $null = $holder.EndInvoke($handle)
+            $holder.Dispose()
+        }
+        # The pool runs the next kernel, outside any scope, to its answer.
+        $after = Invoke-FlynnelMap -InputObject ([double[]](1..4)) -Operation Square
+        (Compare-Object $after @(1.0, 4.0, 9.0, 16.0) -SyncWindow 0).Count | Should -Be 0
+    }
+
+    It 'passes an error of the script through as its own' {
+        { Invoke-FlynnelBackgroundScope { throw 'not a stop' } -ErrorAction Stop } |
+            Should -Throw -ExpectedMessage '*not a stop*'
+    }
+
+    It 'nests, each scope writing its own script''s output' {
+        $out = @(Invoke-FlynnelBackgroundScope { Invoke-FlynnelBackgroundScope { 'inner' }; 'outer' })
+        ($out -join ',') | Should -Be 'inner,outer'
+    }
+
+    It 'stops the script at the first boundary once its flag is raised, and runs it through once lowered' {
+        $flag = [Flynnel.StopFlag]::new()
+        $flag.IsRaised() | Should -BeFalse
+        $flag.Raise()
+        $flag.IsRaised() | Should -BeTrue
+        $data = [double[]](1..2000)
+        $errors = $null
+        $out = @(Invoke-FlynnelBackgroundScope -Until $flag {
+            'before'
+            Invoke-FlynnelMap -InputObject $data -Operation Square
+            'after'
+        } -ErrorAction SilentlyContinue -ErrorVariable errors)
+        $errors.Count | Should -Be 1 -Because 'a raised flag stops the kernel at its first boundary'
+        $errors[0].FullyQualifiedErrorId | Should -BeLike 'FlynnelBackgroundStopped*'
+        $out.Count | Should -Be 0 -Because 'a stopped script writes none of its output'
+        $flag.Lower()
+        $flag.IsRaised() | Should -BeFalse
+        # The pool's start-up calibration can still stop it, as for any
+        # background work, so a stop is read and the script run again.
+        $answered = $false
+        for ($attempt = 0; $attempt -lt 20 -and -not $answered; $attempt++) {
+            $errors = $null
+            $out = @(Invoke-FlynnelBackgroundScope -Until $flag {
+                'before'
+                Invoke-FlynnelMap -InputObject $data -Operation Square
+                'after'
+            } -ErrorAction SilentlyContinue -ErrorVariable errors)
+            if ($errors.Count -eq 0) {
+                $out[-1] | Should -Be 'after'
+                $answered = $true
+            } else {
+                Start-Sleep -Milliseconds 50
+            }
+        }
+        $answered | Should -BeTrue -Because 'a lowered flag lets the script run through'
+    }
+
+    It 'reads an outer scope''s raised flag in the scopes inside it' {
+        $flag = [Flynnel.StopFlag]::new()
+        $flag.Raise()
+        $data = [double[]](1..2000)
+        $errors = $null
+        $out = @(Invoke-FlynnelBackgroundScope -Until $flag {
+            $inner = $null
+            Invoke-FlynnelBackgroundScope {
+                Invoke-FlynnelMap -InputObject $data -Operation Square
+            } -ErrorAction SilentlyContinue -ErrorVariable inner
+            "inner stops: $($inner.Count)"
+        } -ErrorAction SilentlyContinue -ErrorVariable errors)
+        $errors.Count | Should -Be 0 -Because 'the inner scope wrote its stop and the outer script ran on'
+        ($out -join ',') | Should -Be 'inner stops: 1'
+    }
 }
 
 Describe 'workload shapes' {
@@ -365,6 +530,15 @@ Describe 'Get-FlynnelKBand' {
 
     It 'puts the smallest sizes inline' {
         Get-FlynnelKBand -KOuter 0 | Should -Be ([Flynnel.SchedTier]::Inline)
+    }
+
+    It 'takes -KOuter from the pipeline, one band a size' {
+        $sizes = 0, 5, 10, 14
+        $piped = @($sizes | Get-FlynnelKBand)
+        $piped.Count | Should -Be $sizes.Count
+        for ($i = 0; $i -lt $sizes.Count; $i++) {
+            $piped[$i] | Should -Be (Get-FlynnelKBand -KOuter $sizes[$i])
+        }
     }
 }
 

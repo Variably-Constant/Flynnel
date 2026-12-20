@@ -35,14 +35,7 @@ use flynnel::sched::split_observer;
 use flynnel::sched::trace;
 use flynnel::sched::{dispatch_trace_snapshot, dispatch_trace_wait_snapshot};
 
-/// The error for an observation argument the module cannot take.
-fn arg_err(message: impl Into<String>) -> PsError {
-    PsError::new(
-        ErrorCategory::InvalidArgument,
-        "FlynnelArgument",
-        message.into(),
-    )
-}
+use crate::validate::window_seconds;
 
 // ---------------------------------------------------------------------
 // Enums
@@ -200,6 +193,7 @@ pub(crate) fn trace_state_row() -> TraceState {
 ///
 /// `Get-FlynnelTraceState`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelTraceState",
     alias = "Get-FlyTraceState",
@@ -210,6 +204,7 @@ pub struct GetFlynnelTraceState {}
 
 impl Cmdlet for GetFlynnelTraceState {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         ps.write(trace_state_row())
     }
 }
@@ -229,6 +224,7 @@ impl Cmdlet for GetFlynnelTraceState {
 ///
 /// `Get-FlynnelTrace`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelTrace",
     alias = "Get-FlyTrace",
@@ -239,6 +235,7 @@ pub struct GetFlynnelTrace {}
 
 impl Cmdlet for GetFlynnelTrace {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let (calls, body, wait) = dispatch_trace_snapshot();
         let (steal, idle) = dispatch_trace_wait_snapshot();
         let total_calls = TOTAL_CALLS.fetch_add(calls, Ordering::Relaxed) + calls;
@@ -381,9 +378,12 @@ pub struct TraceEventRow {
     /// help names it for each kind.
     pub payload: u32,
     /// The processor's time stamp counter when it was recorded. Null
-    /// off x86-64, where the ring reads no counter and its figure is
-    /// not a time.
+    /// off x86-64, where the ring reads no counter and ElapsedNs carries
+    /// the time instead.
     pub tsc: Option<u64>,
+    /// Nanoseconds since this process first read the trace clock, when
+    /// it was recorded. Null on x86-64, where Tsc carries the time.
+    pub elapsed_ns: Option<u64>,
 }
 
 /// The calling thread's ring as rows, shared by the cmdlet that reads
@@ -397,11 +397,8 @@ pub(crate) fn trace_event_rows() -> Vec<TraceEventRow> {
             index: i as u64,
             event: TraceEventKind::from(r.event),
             payload: r.payload,
-            tsc: if cfg!(target_arch = "x86_64") {
-                Some(r.tsc)
-            } else {
-                None
-            },
+            tsc: trace::TIMESTAMP_IS_CYCLES.then_some(r.tsc),
+            elapsed_ns: (!trace::TIMESTAMP_IS_CYCLES).then_some(r.tsc),
         })
         .collect()
 }
@@ -427,9 +424,11 @@ pub(crate) fn trace_event_rows() -> Vec<TraceEventRow> {
 ///
 /// `Get-FlynnelTraceEvent | Group-Object Event`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelTraceEvent",
     alias = "Get-FlyTraceEvent",
+    supports_paging,
     output = ["Flynnel.TraceEvent"]
 )]
 #[derive(Default)]
@@ -437,6 +436,7 @@ pub struct GetFlynnelTraceEvent {}
 
 impl Cmdlet for GetFlynnelTraceEvent {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let rows = trace_event_rows();
         if rows.is_empty() && !trace::is_enabled() {
             pwrs::warning!(
@@ -445,10 +445,7 @@ impl Cmdlet for GetFlynnelTraceEvent {
                  -On turns it on"
             )?;
         }
-        for row in rows {
-            ps.write(row)?;
-        }
-        Ok(())
+        crate::paging::write_paged(ps, rows)
     }
 }
 
@@ -462,15 +459,25 @@ impl Cmdlet for GetFlynnelTraceEvent {
 ///
 /// `Clear-FlynnelTrace`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Clear",
     noun = "FlynnelTrace",
-    alias = "Clear-FlyTrace"
+    alias = "Clear-FlyTrace",
+    supports_should_process,
+    confirm_impact = "Low"
 )]
 #[derive(Default)]
 pub struct ClearFlynnelTrace {}
 
 impl Cmdlet for ClearFlynnelTrace {
-    fn process(&mut self, _ps: &Pipeline<'_>) -> PsResult<()> {
+    fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
+        if !ps.should_process(
+            "this thread's trace ring",
+            "clear its events and any pending worker-flush request",
+        )? {
+            return Ok(());
+        }
         trace::reset_current_thread();
         trace::clear_worker_flush_request();
         Ok(())
@@ -488,9 +495,12 @@ impl Cmdlet for ClearFlynnelTrace {
 ///
 /// `Request-FlynnelTraceFlush`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Request",
     noun = "FlynnelTraceFlush",
     alias = "Request-FlyTraceFlush",
+    supports_should_process,
+    confirm_impact = "Low",
     output = ["System.UInt64"]
 )]
 #[derive(Default)]
@@ -498,6 +508,13 @@ pub struct RequestFlynnelTraceFlush {}
 
 impl Cmdlet for RequestFlynnelTraceFlush {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
+        if !ps.should_process(
+            "every pool worker's trace ring",
+            "ask each worker to flush it",
+        )? {
+            return Ok(());
+        }
         let before = trace::worker_flushes_done();
         trace::request_worker_flush();
         ps.write(before)
@@ -548,6 +565,7 @@ pub struct LeafStatRow {
 ///
 /// `Get-FlynnelLeafStat`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelLeafStat",
     alias = "Get-FlyLeafStat",
@@ -558,6 +576,7 @@ pub struct GetFlynnelLeafStat {}
 
 impl Cmdlet for GetFlynnelLeafStat {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let stats = split_observer::snapshot_leaf_stats();
         ps.write(LeafStatRow {
             count: stats.count,
@@ -578,15 +597,25 @@ impl Cmdlet for GetFlynnelLeafStat {
 ///
 /// `Reset-FlynnelLeafStat`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Reset",
     noun = "FlynnelLeafStat",
-    alias = "Reset-FlyLeafStat"
+    alias = "Reset-FlyLeafStat",
+    supports_should_process,
+    confirm_impact = "Low"
 )]
 #[derive(Default)]
 pub struct ResetFlynnelLeafStat {}
 
 impl Cmdlet for ResetFlynnelLeafStat {
-    fn process(&mut self, _ps: &Pipeline<'_>) -> PsResult<()> {
+    fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
+        if !ps.should_process(
+            "the pool's leaf statistics",
+            "discard what they have accumulated",
+        )? {
+            return Ok(());
+        }
         split_observer::reset_leaf_stats();
         Ok(())
     }
@@ -654,9 +683,10 @@ fn occupancy_of(sample: OccupancySample) -> Occupancy {
 /// Measures what share of a window the calling thread holds a core.
 ///
 /// This times a window on the pipeline thread, so it measures the
-/// shell, not the pool. It is the instrument the scheduler judges its
-/// own draws with, and a caller wanting to know whether this box is
-/// quiet enough to measure on can ask it the same question.
+/// shell, not the pool; under -AsJob the window runs on the job's
+/// thread and measures that thread. It is the instrument the scheduler
+/// judges its own draws with, and a caller wanting to know whether this
+/// box is quiet enough to measure on can ask it the same question.
 ///
 /// A percentage outside 0 to 100 would be the instrument rather than
 /// the box; the crate saturates at 100.
@@ -665,32 +695,42 @@ fn occupancy_of(sample: OccupancySample) -> Occupancy {
 ///
 /// `Measure-FlynnelOccupancy -Seconds 1`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Measure",
     noun = "FlynnelOccupancy",
     alias = "Measure-FlyOccupancy",
-    output = ["Flynnel.Occupancy"]
+    output = ["Flynnel.Occupancy"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MeasureFlynnelOccupancy {
-    /// How long a window to measure, in seconds.
-    #[param(position = 0)]
+    /// How long a window to measure, in seconds: above zero and no more
+    /// than 600. One when unset.
+    #[param(position = 0, validate_with = window_seconds)]
     pub seconds: Option<f64>,
 }
 
 impl Cmdlet for MeasureFlynnelOccupancy {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
-        let seconds = match self.seconds {
-            None => 1.0,
-            Some(s) if s > 0.0 && s <= 600.0 => s,
-            Some(_) => {
-                return Err(
-                    arg_err("Seconds must be above zero and no more than 600").terminating()
-                );
-            }
-        };
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for MeasureFlynnelOccupancy {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl MeasureFlynnelOccupancy {
+    /// Times the window on the calling thread and writes the reading to
+    /// `out`: the pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
+        let seconds = self.seconds.unwrap_or(1.0);
         let window = OccupancyWindow::start();
         std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
-        ps.write(occupancy_of(window.sample()))
+        out.write(occupancy_of(window.sample()))
     }
 }
 
@@ -707,6 +747,7 @@ impl Cmdlet for MeasureFlynnelOccupancy {
 ///
 /// `Get-FlynnelThreadTick`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelThreadTick",
     alias = "Get-FlyThreadTick",
@@ -717,6 +758,7 @@ pub struct GetFlynnelThreadTick {}
 
 impl Cmdlet for GetFlynnelThreadTick {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let row = match flynnel::sched::occupancy::thread_on_core_ticks() {
             ThreadTicks::Measured(ticks) => Occupancy {
                 percent: None,
@@ -747,7 +789,8 @@ impl Cmdlet for GetFlynnelThreadTick {
 /// kernels run on blocks they cut themselves and do not reach
 /// `reduce_chunks`; Measure-FlynnelPrimitive with `-Primitive
 /// ReduceChunks` does, from the pipeline thread, so its fold is visible
-/// to this cmdlet. A fold started on a worker is not.
+/// to this cmdlet. A fold started on a worker is not, and neither is one
+/// Measure-FlynnelPrimitive ran under -AsJob, on the job's thread.
 ///
 /// Null means no fold has run on this thread, which is not the same as
 /// a fold that took neither path.
@@ -756,6 +799,7 @@ impl Cmdlet for GetFlynnelThreadTick {
 ///
 /// `Measure-FlynnelPrimitive -InputObject $x -Primitive ReduceChunks; Get-FlynnelReducePath`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelReducePath",
     alias = "Get-FlyReducePath",
@@ -766,6 +810,7 @@ pub struct GetFlynnelReducePath {}
 
 impl Cmdlet for GetFlynnelReducePath {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         // Nothing written where no reduce has run, rather than a
         // value standing in for one. A caller distinguishes the two by
         // whether anything came back.
@@ -796,6 +841,7 @@ impl Cmdlet for GetFlynnelReducePath {
 ///
 /// `Get-FlynnelSpread -Sample 100,102,99,101`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelSpread",
     alias = "Get-FlySpread",
@@ -835,6 +881,7 @@ pub struct Spread {
 
 impl Cmdlet for GetFlynnelSpread {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let mut samples = std::mem::take(&mut self.sample);
         samples.sort_unstable();
         let n = samples.len();
@@ -881,9 +928,12 @@ impl Cmdlet for GetFlynnelSpread {
 ///
 /// `Set-FlynnelTraceState -On:$false`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Set",
     noun = "FlynnelTraceState",
     alias = "Set-FlyTraceState",
+    supports_should_process,
+    confirm_impact = "Low",
     output = ["Flynnel.TraceState"]
 )]
 #[derive(Default)]
@@ -895,6 +945,15 @@ pub struct SetFlynnelTraceState {
 
 impl Cmdlet for SetFlynnelTraceState {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
+        let action = if self.on {
+            "turn recording on"
+        } else {
+            "turn recording off"
+        };
+        if !ps.should_process("the process-wide trace ring", action)? {
+            return Ok(());
+        }
         let was = trace::set_enabled(self.on);
         TRACE_SET_BY_CMDLET.store(1, Ordering::Relaxed);
         if was == self.on {
@@ -1090,7 +1149,7 @@ fn site_row(
         Some((lo, hi)) => (Some(lo), Some(hi)),
         None => (None, None),
     };
-    CallSite {
+    let mut row = CallSite {
         file,
         line,
         column,
@@ -1105,7 +1164,6 @@ fn site_row(
         window_cv2_per_mille: s.window_cv2_per_mille(),
         window_cv2_min_per_mille: cv2_min,
         window_cv2_max_per_mille: cv2_max,
-        window_ticks: s.window_ticks(),
         window_spread_ticks: s.window_spread_ticks(),
         window_wall_cv2_per_mille: s.window_wall_cv2_per_mille(),
         window_wall_cv2_min_per_mille: wall_min,
@@ -1115,6 +1173,8 @@ fn site_row(
         window_oncore_cv2_min_per_mille: oncore_min,
         window_oncore_cv2_max_per_mille: oncore_max,
         window_oncore_ticks: s.window_oncore_ticks(),
+        // Read after every window count it is the total of.
+        window_ticks: s.window_ticks(),
         recent_occupancy_pct: s.recent_occupancy(),
         seeded_depth: s.seeded_depth(),
         seed_depth_flips: s.seed_depth_flips(),
@@ -1125,7 +1185,13 @@ fn site_row(
         routing_ewma_alternative_ns: route_alternative,
         split_cpu_share_per_mille: s.split_cpu_share_per_mille(),
         reduce_cost_avg_cycles: s.reduce_cost_avg_cycles(),
-    }
+    };
+    // Classifier ticks that overlap can each miss a window, in any count,
+    // so a count out of the total is reported no higher than it.
+    row.window_spread_ticks = row.window_spread_ticks.min(row.window_ticks);
+    row.window_wall_ticks = row.window_wall_ticks.min(row.window_ticks);
+    row.window_oncore_ticks = row.window_oncore_ticks.min(row.window_ticks);
+    row
 }
 
 /// Reads every dispatch call site the scheduler has materialized in
@@ -1149,9 +1215,11 @@ fn site_row(
 ///
 /// `Get-FlynnelCallSite | Sort-Object LeafCount -Descending`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelCallSite",
     alias = "Get-FlyCallSite",
+    supports_paging,
     output = ["Flynnel.CallSite"]
 )]
 #[derive(Default)]
@@ -1159,6 +1227,7 @@ pub struct GetFlynnelCallSite {}
 
 impl Cmdlet for GetFlynnelCallSite {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let sites = flynnel::registered_sites();
         let keyed = flynnel::registered_keyed_sites();
         if sites.is_empty() && keyed.is_empty() {
@@ -1169,12 +1238,12 @@ impl Cmdlet for GetFlynnelCallSite {
             )?;
             return Ok(());
         }
-        for entry in &sites {
-            ps.write(call_site_row(entry))?;
-        }
-        for entry in &keyed {
-            ps.write(keyed_site_row(entry))?;
-        }
+        let rows: Vec<CallSite> = sites
+            .iter()
+            .map(call_site_row)
+            .chain(keyed.iter().map(keyed_site_row))
+            .collect();
+        crate::paging::write_paged(ps, rows)?;
         // A site past a table's capacity has no row, so the rows alone
         // would read as every site there is.
         let located_over = flynnel::sched::call_site::site_table_overflow();
@@ -1209,6 +1278,7 @@ impl Cmdlet for GetFlynnelCallSite {
 ///
 /// `Reset-FlynnelCallSite -Confirm:$false`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Reset",
     noun = "FlynnelCallSite",
     alias = "Reset-FlyCallSite",
@@ -1221,6 +1291,7 @@ pub struct ResetFlynnelCallSite {}
 
 impl Cmdlet for ResetFlynnelCallSite {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let held = flynnel::registered_sites().len() + flynnel::registered_keyed_sites().len();
         if !ps.should_process(
             &format!("{held} call site(s) in this process"),

@@ -474,16 +474,18 @@ impl MmfLatchArena {
 /// `None` when the phase ends with the cell still unset, so the caller
 /// goes on to whatever follows its spin.
 ///
-/// With `monitor`, on a host whose monitor holds, the phase is instead a
+/// With `monitor`, on a host with a monitor wait, the phase is instead a
 /// timed floor of those polls and then bounded monitor waits on the
 /// cell's own line for as long as the rest of the polls would have taken
 /// on this host. Both arms leave the phase at the same moment and differ
 /// only in what the thread did inside it: a poll issues into the
 /// pipeline for the whole span, while a monitor wait issues nothing and
 /// ends on the publisher's store as promptly as the next poll would have
-/// seen it. It is the shape of
-/// [`crate::sched::latch::LockLatch::wait_spin_then_monitor`], for a store
-/// that comes from another process rather than another thread.
+/// seen it. On a WAITPKG host whose monitor does not arm, the rest of the
+/// span sleeps in `TPAUSE` slices. It is the shape of
+/// [`crate::sched::latch::LockLatch::wait_spin_then_monitor`],
+/// for a store that comes from another process rather than another
+/// thread.
 ///
 /// `monitor` is decided once, by the caller: the backends pass
 /// [`crate::sched::levers::backend_spin_monitor`], and a test passes
@@ -498,8 +500,12 @@ pub(crate) fn spin_phase<T, E>(
     mut poll: impl FnMut() -> Result<Option<T>, E>,
 ) -> Result<Option<T>, E> {
     let polls = polls as usize;
-    let use_monitor = monitor && crate::sched::sleep::monitor_wait_available();
-    if !use_monitor {
+    let monitor = if monitor {
+        crate::sched::sleep::LineWait::begin()
+    } else {
+        None
+    };
+    let Some(mut monitor) = monitor else {
         for _ in 0..polls {
             if let Some(done) = poll()? {
                 return Ok(Some(done));
@@ -507,7 +513,7 @@ pub(crate) fn spin_phase<T, E>(
             std::hint::spin_loop();
         }
         return Ok(None);
-    }
+    };
 
     // The floor covers a store already on its way, and its timing sizes
     // the rung: a poll costs a different number of cycles on every part,
@@ -551,29 +557,19 @@ pub(crate) fn spin_phase<T, E>(
     };
     crate::sched::sleep::note_backend_monitor_wait();
     let start = crate::sched::sleep::cycles_now();
+    let end = start.saturating_add(span);
     loop {
         if let Some(done) = poll()? {
             return Ok(Some(done));
         }
-        let left = span.saturating_sub(crate::sched::sleep::cycles_now().saturating_sub(start));
-        if left == 0 {
-            return Ok(None);
-        }
-        crate::sched::sleep::note_backend_monitor_arm();
         // SAFETY: `line` points into this arena's own mapping, which
-        // lives as long as `arena`, and the wait is issued only where
-        // CPUID reported the instruction pair.
-        let waited = unsafe { crate::sched::sleep::monitor_wait_once(line, left, set_now) };
-        if !waited {
-            // The monitor stopped holding. The rest of the span polls, so
-            // this arm still leaves the phase when the other would.
-            while crate::sched::sleep::cycles_now().saturating_sub(start) < span {
-                if let Some(done) = poll()? {
-                    return Ok(Some(done));
-                }
-                std::hint::spin_loop();
+        // lives as long as `arena`.
+        match unsafe { monitor.step(line, end, set_now) } {
+            crate::sched::sleep::LineStep::Armed => {
+                crate::sched::sleep::note_backend_monitor_arm();
             }
-            return Ok(None);
+            crate::sched::sleep::LineStep::Paused => {}
+            crate::sched::sleep::LineStep::Over => return Ok(None),
         }
     }
 }

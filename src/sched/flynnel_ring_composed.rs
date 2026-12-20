@@ -206,10 +206,12 @@ impl<T: Send> ComposedMpscConsumer<T> {
 }
 
 /// Marker symbol for linkage confirmation.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "link-markers", unsafe(no_mangle))]
+#[allow(dead_code, non_upper_case_globals)]
 pub static __flynnel_marker_ring_composed_push: u8 = 0;
 /// Companion marker for the composed-MPSC pop hot path.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "link-markers", unsafe(no_mangle))]
+#[allow(dead_code, non_upper_case_globals)]
 pub static __flynnel_marker_ring_composed_pop: u8 = 0;
 
 // =====================================================================
@@ -404,10 +406,12 @@ pub fn new_composed_mpmc<T: Send>(
 }
 
 /// Marker symbol for the MPMC grid push path.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "link-markers", unsafe(no_mangle))]
+#[allow(dead_code, non_upper_case_globals)]
 pub static __flynnel_marker_ring_grid_push: u8 = 0;
 /// Marker symbol for the MPMC grid pop path.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "link-markers", unsafe(no_mangle))]
+#[allow(dead_code, non_upper_case_globals)]
 pub static __flynnel_marker_ring_grid_pop: u8 = 0;
 
 #[cfg(test)]

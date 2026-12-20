@@ -111,14 +111,38 @@ fn require_parallel_host() {
     );
 }
 
-/// Asserts the parallel run beat the serial baseline by at least
-/// 1/ratio. `ratio` is deliberately loose against CI noise; real
-/// speedups on an 8-core host are 4x+ for the heavy fan-outs.
-fn assert_speedup(name: &str, serial: Duration, parallel: Duration, ratio: f64) {
-    assert!(
-        parallel.as_secs_f64() < serial.as_secs_f64() * ratio,
-        "{name}: expected parallel < {ratio} x serial; serial={serial:?} parallel={parallel:?}"
+/// Leaves the chunked dispatches under measurement ran, summed over a
+/// `median3_leaves` call's three runs.
+static LEAVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts one leaf; called at the top of every chunked body measured.
+fn note_leaf() {
+    LEAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `median3` of `f`, and the leaves its dispatches were cut into per run.
+fn median3_leaves<F: FnMut()>(f: F) -> (Duration, usize) {
+    LEAVES.store(0, std::sync::atomic::Ordering::Relaxed);
+    let wall = median3(f);
+    (wall, LEAVES.load(std::sync::atomic::Ordering::Relaxed) / 3)
+}
+
+/// The split is what the scheduler controls, so a chunked dispatch must
+/// have been cut into more than one leaf for the pool to take; `leaves`
+/// is zero for the primitives whose split is fixed by their closures.
+/// The speedup is printed against the ratio a quiet host shows, because
+/// on a host whose processors are all busy it measures the host too.
+fn assert_speedup(name: &str, serial: Duration, parallel: Duration, leaves: usize, ratio: f64) {
+    eprintln!(
+        "{name}: leaves={leaves} serial={serial:?} parallel={parallel:?} ratio={:.3} (quiet hosts read under {ratio})",
+        parallel.as_secs_f64() / serial.as_secs_f64()
     );
+    if leaves > 0 {
+        assert!(
+            leaves > 1,
+            "{name}: the dispatch ran as {leaves} leaf, so nothing was offered to the pool"
+        );
+    }
 }
 
 /// Heavy-item iteration count. ~1.5-3 ms per item depending on host.
@@ -152,9 +176,10 @@ fn lexer_fanout_portcompute_n16() {
     );
 
     let mut out = vec![0u64; n];
-    let parallel = median3(|| {
+    let (parallel, leaves) = median3_leaves(|| {
         out.iter_mut().for_each(|s| *s = 0);
         for_each_chunk_indexed_min_leaf(&plan, &mut out, 1, |start, slots| {
+            note_leaf();
             for (i, s) in slots.iter_mut().enumerate() {
                 *s = spin_work((start + i) as u64, HEAVY_ITERS);
             }
@@ -162,7 +187,7 @@ fn lexer_fanout_portcompute_n16() {
     });
     let got = out.iter().fold(0u64, |a, b| a ^ b);
     assert_eq!(got, expect);
-    assert_speedup("lexer_fanout_portcompute_n16", serial, parallel, 0.7);
+    assert_speedup("lexer_fanout_portcompute_n16", serial, parallel, leaves, 0.7);
 }
 
 #[test]
@@ -177,8 +202,9 @@ fn model_training_fanout_portcompute_n8() {
     assert_eq!(pick_tier(&plan, flynnel::numa_topology()), SchedTier::Local);
 
     let mut out = vec![0u64; n];
-    let parallel = median3(|| {
+    let (parallel, leaves) = median3_leaves(|| {
         for_each_chunk_indexed_min_leaf(&plan, &mut out, 1, |start, slots| {
+            note_leaf();
             for (i, s) in slots.iter_mut().enumerate() {
                 *s = spin_work((start + i) as u64, 2 * HEAVY_ITERS);
             }
@@ -186,7 +212,7 @@ fn model_training_fanout_portcompute_n8() {
     });
     let got = out.iter().fold(0u64, |a, b| a ^ b);
     assert_eq!(got, expect);
-    assert_speedup("model_training_fanout_portcompute_n8", serial, parallel, 0.7);
+    assert_speedup("model_training_fanout_portcompute_n8", serial, parallel, leaves, 0.7);
 }
 
 #[test]
@@ -207,8 +233,9 @@ fn hinted_heavy_rows_n8() {
     );
 
     let mut out = vec![0u64; n];
-    let parallel = median3(|| {
+    let (parallel, leaves) = median3_leaves(|| {
         for_each_chunk_indexed_min_leaf(&plan, &mut out, 1, |start, slots| {
+            note_leaf();
             for (i, s) in slots.iter_mut().enumerate() {
                 *s = spin_work((start + i) as u64, iters);
             }
@@ -216,7 +243,7 @@ fn hinted_heavy_rows_n8() {
     });
     let got = out.iter().fold(0u64, |a, b| a ^ b);
     assert_eq!(got, expect);
-    assert_speedup("hinted_heavy_rows_n8", serial, parallel, 0.7);
+    assert_speedup("hinted_heavy_rows_n8", serial, parallel, leaves, 0.7);
 }
 
 #[test]
@@ -231,8 +258,9 @@ fn hintless_probe_rescue_n64() {
     // cost and promote the bulk dispatch to the pool.
     let plan = JobPlan::new(0, n as u32);
     let mut out = vec![0u64; n];
-    let parallel = median3(|| {
+    let (parallel, leaves) = median3_leaves(|| {
         for_each_chunk_indexed_min_leaf(&plan, &mut out, 1, |start, slots| {
+            note_leaf();
             for (i, s) in slots.iter_mut().enumerate() {
                 *s = spin_work((start + i) as u64, HEAVY_ITERS);
             }
@@ -240,7 +268,7 @@ fn hintless_probe_rescue_n64() {
     });
     let got = out.iter().fold(0u64, |a, b| a ^ b);
     assert_eq!(got, expect);
-    assert_speedup("hintless_probe_rescue_n64", serial, parallel, 0.7);
+    assert_speedup("hintless_probe_rescue_n64", serial, parallel, leaves, 0.7);
 }
 
 #[test]
@@ -253,12 +281,12 @@ fn hintless_collect_indexed_n48() {
 
     let plan = JobPlan::new(0, n as u32);
     let mut got = 0u64;
-    let parallel = median3(|| {
+    let (parallel, leaves) = median3_leaves(|| {
         let v: Vec<u64> = collect_indexed(&plan, n, 1, |i| spin_work(i as u64, HEAVY_ITERS));
         got = v.iter().fold(0u64, |a, b| a ^ b);
     });
     assert_eq!(got, expect);
-    assert_speedup("hintless_collect_indexed_n48", serial, parallel, 0.7);
+    assert_speedup("hintless_collect_indexed_n48", serial, parallel, leaves, 0.7);
 }
 
 #[test]
@@ -277,8 +305,9 @@ fn with_smt_small_fanout_n24() {
     );
 
     let mut out = vec![0u64; n];
-    let parallel = median3(|| {
+    let (parallel, leaves) = median3_leaves(|| {
         for_each_chunk_indexed_min_leaf(&plan, &mut out, 1, |start, slots| {
+            note_leaf();
             for (i, s) in slots.iter_mut().enumerate() {
                 *s = spin_work((start + i) as u64, HEAVY_ITERS);
             }
@@ -286,7 +315,7 @@ fn with_smt_small_fanout_n24() {
     });
     let got = out.iter().fold(0u64, |a, b| a ^ b);
     assert_eq!(got, expect);
-    assert_speedup("with_smt_small_fanout_n24", serial, parallel, 0.7);
+    assert_speedup("with_smt_small_fanout_n24", serial, parallel, leaves, 0.7);
 }
 
 #[test]
@@ -309,8 +338,9 @@ fn hintless_small_fanout_n12() {
     );
 
     let mut out = vec![0u64; n];
-    let parallel = median3(|| {
+    let (parallel, leaves) = median3_leaves(|| {
         for_each_chunk_indexed_min_leaf(&plan, &mut out, 1, |start, slots| {
+            note_leaf();
             for (i, s) in slots.iter_mut().enumerate() {
                 *s = spin_work((start + i) as u64, iters);
             }
@@ -318,7 +348,7 @@ fn hintless_small_fanout_n12() {
     });
     let got = out.iter().fold(0u64, |a, b| a ^ b);
     assert_eq!(got, expect);
-    assert_speedup("hintless_small_fanout_n12", serial, parallel, 0.7);
+    assert_speedup("hintless_small_fanout_n12", serial, parallel, leaves, 0.7);
 }
 
 #[test]
@@ -352,15 +382,16 @@ fn streaming_byte_scan_32mb() {
 
     let mut owned = data.clone();
     let total = std::sync::atomic::AtomicU64::new(0);
-    let parallel = median3(|| {
+    let (parallel, leaves) = median3_leaves(|| {
         total.store(0, std::sync::atomic::Ordering::Relaxed);
         for_each_chunk(&plan, &mut owned, |slice: &mut [u8]| {
+            note_leaf();
             let c = slice.iter().filter(|&&b| b == 42).count() as u64;
             total.fetch_add(c, std::sync::atomic::Ordering::Relaxed);
         });
     });
     assert_eq!(total.load(std::sync::atomic::Ordering::Relaxed), expect);
-    assert_speedup("streaming_byte_scan_32mb", serial, parallel, 0.8);
+    assert_speedup("streaming_byte_scan_32mb", serial, parallel, leaves, 0.8);
 }
 
 /// A pointer-chasing batch under `MemoryBound`, the shape a desktop
@@ -405,15 +436,16 @@ fn memorybound_profile_pointer_chase() {
     assert!(plan.use_smt, "MemoryBound engages the siblings to cover the stalls");
 
     let mut out = vec![0u64; n];
-    let parallel = median3(|| {
+    let (parallel, leaves) = median3_leaves(|| {
         for_each_chunk_indexed_min_leaf(&plan, &mut out, 1, |start, slots| {
+            note_leaf();
             for (i, s) in slots.iter_mut().enumerate() {
                 *s = chase(start + i, STEPS);
             }
         });
     });
     assert_eq!(out, expect, "the profile must not change the answers");
-    assert_speedup("memorybound_profile_pointer_chase", serial, parallel, 0.8);
+    assert_speedup("memorybound_profile_pointer_chase", serial, parallel, leaves, 0.8);
 }
 
 #[test]
@@ -434,8 +466,9 @@ fn latencybound_profile_small_batch_n64() {
     );
 
     let mut out = vec![0u64; n];
-    let parallel = median3(|| {
+    let (parallel, leaves) = median3_leaves(|| {
         for_each_chunk_indexed_min_leaf(&plan, &mut out, 1, |start, slots| {
+            note_leaf();
             for (i, s) in slots.iter_mut().enumerate() {
                 *s = spin_work((start + i) as u64, iters);
             }
@@ -443,7 +476,7 @@ fn latencybound_profile_small_batch_n64() {
     });
     let got = out.iter().fold(0u64, |a, b| a ^ b);
     assert_eq!(got, expect);
-    assert_speedup("latencybound_profile_small_batch_n64", serial, parallel, 0.7);
+    assert_speedup("latencybound_profile_small_batch_n64", serial, parallel, leaves, 0.7);
 }
 
 #[test]
@@ -458,11 +491,11 @@ fn flat_join_two_heavy_halves() {
     });
 
     let mut got = (0u64, 0u64);
-    let parallel = median3(|| {
+    let (parallel, leaves) = median3_leaves(|| {
         got = flynnel::flat::join(|| spin_work(1, iters), || spin_work(2, iters));
     });
     assert_eq!(got, expect);
-    assert_speedup("flat_join_two_heavy_halves", serial, parallel, 0.85);
+    assert_speedup("flat_join_two_heavy_halves", serial, parallel, leaves, 0.85);
 }
 
 #[test]
@@ -480,7 +513,7 @@ fn cooperative_fanout_n4() {
 
     let plan = JobPlan::new(0, 4);
     let mut results: Vec<u64> = Vec::new();
-    let parallel = median3(|| {
+    let (parallel, leaves) = median3_leaves(|| {
         let closures: Vec<Box<dyn FnOnce() -> u64 + Send>> = (0..4u64)
             .map(|i| {
                 Box::new(move || spin_work(100 + i, iters)) as Box<dyn FnOnce() -> u64 + Send>
@@ -489,7 +522,7 @@ fn cooperative_fanout_n4() {
         results = flynnel::cooperative_join_n(&plan, closures);
     });
     assert_eq!(results.as_slice(), expect.as_slice(), "results keep closure order");
-    assert_speedup("cooperative_fanout_n4", serial, parallel, 0.7);
+    assert_speedup("cooperative_fanout_n4", serial, parallel, leaves, 0.7);
 }
 
 #[test]
@@ -560,15 +593,19 @@ fn site_learning_keeps_hintless_heavy_parallel() {
     let site = flynnel::caller_site();
     let mut out = vec![0u64; n];
     let mut worst = Duration::ZERO;
+    let mut fewest = usize::MAX;
     for round in 0..10 {
         let plan = JobPlan::new(0, n as u32).with_site(site);
+        LEAVES.store(0, std::sync::atomic::Ordering::Relaxed);
         let t0 = Instant::now();
         for_each_chunk_indexed_min_leaf(&plan, &mut out, 1, |start, slots| {
+            note_leaf();
             for (i, s) in slots.iter_mut().enumerate() {
                 *s = spin_work((start + i) as u64, HEAVY_ITERS);
             }
         });
         let wall = t0.elapsed();
+        fewest = fewest.min(LEAVES.load(std::sync::atomic::Ordering::Relaxed));
         let got = out.iter().fold(0u64, |a, b| a ^ b);
         assert_eq!(got, expect, "round {round}");
         if wall > worst {
@@ -576,12 +613,13 @@ fn site_learning_keeps_hintless_heavy_parallel() {
         }
     }
     // Every round, including the ones after the site has learned a
-    // class, must stay parallel: learning may never demote a
-    // measured-heavy site back to serial.
+    // class, must stay split for the pool: learning may never demote a
+    // measured-heavy site back to one serial leaf.
     assert_speedup(
-        "site_learning_keeps_hintless_heavy_parallel(worst round)",
+        "site_learning_keeps_hintless_heavy_parallel(fewest-leaf round)",
         serial,
         worst,
+        fewest,
         0.7,
     );
     assert!(

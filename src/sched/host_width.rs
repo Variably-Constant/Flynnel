@@ -58,8 +58,8 @@ const RECHECK_INTERVAL_MS: u64 = 250;
 /// An `Instant` carries no absolute epoch, so one origin is captured and
 /// every reading is taken against it.
 fn now_ms() -> u64 {
-    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    let origin = ORIGIN.get_or_init(Instant::now);
+    static ORIGIN: crate::sched::set_once::SetOnce<Instant> = crate::sched::set_once::SetOnce::new();
+    let origin = ORIGIN.get_or_build(Instant::now);
     origin.elapsed().as_millis() as u64
 }
 
@@ -197,8 +197,9 @@ fn count_cpu_list(list: &str) -> std::io::Result<usize> {
 /// bare-metal box and not a failure.
 #[cfg(target_os = "linux")]
 fn cgroup_quota_cpus() -> Option<usize> {
-    static QUOTA: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *QUOTA.get_or_init(read_cgroup_quota_cpus)
+    static QUOTA: crate::sched::set_once::SetOnce<Option<usize>> =
+        crate::sched::set_once::SetOnce::new();
+    *QUOTA.get_or_build(read_cgroup_quota_cpus)
 }
 
 /// One cgroup file, telling a file that is not there from one that

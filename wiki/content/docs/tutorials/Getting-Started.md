@@ -9,15 +9,15 @@ A 5-minute walkthrough that gets you from `cargo add flynnel` to running paralle
 
 ```toml
 [dependencies]
-flynnel = "0.6"
+flynnel = "0.7"
 ```
 
 Optional features:
 
 ```toml
-flynnel = { version = "0.6", features = ["verify-chain"] }            # BLAKE3 verify-chain
-flynnel = { version = "0.6", features = ["cuda-reference"] }          # NVIDIA reference backend
-flynnel = { version = "0.6", features = ["tpu-jax-reference"] }       # Google TPU reference backend
+flynnel = { version = "0.7", features = ["verify-chain"] }            # BLAKE3 verify-chain
+flynnel = { version = "0.7", features = ["cuda-reference"] }          # NVIDIA reference backend
+flynnel = { version = "0.7", features = ["tpu-jax-reference"] }       # Google TPU reference backend
 ```
 
 Minimum Rust: **1.96** (edition 2024, let-chains).
@@ -133,7 +133,7 @@ let outputs: Vec<f32> = hybrid_pipeline(
 );
 ```
 
-After pipeline fill, throughput is `1 / max(t_pre, t_gpu, t_post)` per iteration: the smaller stages hide behind the largest. See [Sched Module Reference - hybrid_pipeline](../reference/Sched-Module-Reference.md#hybrid_pipeline) and [Benchmarks - MIMT pipelined](../reference/Benchmarks.md#mimt-pipelined---coupled-algorithm-benchmarks) for the full API. Measured speedups on Zen+/16T + RTX 3070 at `CYCLES_PER_SAMPLE = 64`: Metropolis MCMC 1.96x, Batched CG 2.35x, MCTS 1.84x.
+After pipeline fill, throughput is `1 / max(t_pre, t_gpu, t_post)` per iteration: the smaller stages hide behind the largest. See [Sched Module Reference - hybrid_pipeline](../reference/Sched-Module-Reference.md#hybrid_pipeline) for the full API, and [Benchmarks - MIMT pipelined](../reference/Benchmarks.md#flynn-axes-bench-flynn_axes--simc_--mimt_coupled) for how to run the benches. Measured speedups on Zen+/16T + RTX 3070 at `CYCLES_PER_SAMPLE = 64`: Metropolis MCMC 1.96x, Batched CG 2.35x, MCTS 1.84x.
 
 `pick_backend()` honors the hint when a backend with that id is registered, else falls back to the always-available `CpuBackend`. See [Backend System](Backend-System.md) for the full registration story.
 

@@ -34,7 +34,6 @@
 //! purpose, because a guard that has never seen a panic is untested.
 
 use std::panic::AssertUnwindSafe;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use pwrs::prelude::*;
@@ -56,14 +55,14 @@ pub enum VerifyHasherKind {
 }
 
 // ---------------------------------------------------------------------
-// The chain table
+// A chain's state
 // ---------------------------------------------------------------------
 
-/// One live chain: the crate's, the per-chunk digests this module
-/// keeps so a comparison can name an index, and the root once taken.
-struct ChainEntry {
-    id: u64,
-    hasher: VerifyHasherKind,
+/// One chain: the crate's, the per-chunk digests this module keeps so a
+/// comparison can name an index, and the root once taken. Held inside
+/// its `Flynnel.VerifyChain` object, whose gate admits one call into it
+/// at a time.
+struct ChainState {
     /// Taken by the first Root call, because the crate's finalize
     /// consumes the chain.
     chain: Option<CrateChain>,
@@ -75,31 +74,7 @@ struct ChainEntry {
     root: Option<String>,
 }
 
-static CHAINS: Mutex<Vec<ChainEntry>> = Mutex::new(Vec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-/// The chain table, recovering a lock a panicking caller poisoned.
-///
-/// The state is a vector of entries and nothing here spans two
-/// operations, so a panic leaves it consistent and refusing would
-/// strand every chain in the session over one unrelated failure.
-fn chains() -> std::sync::MutexGuard<'static, Vec<ChainEntry>> {
-    match CHAINS.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
-fn unknown_chain(id: u64) -> PsError {
-    PsError::new(
-        ErrorCategory::ObjectNotFound,
-        "FlynnelUnknownChain",
-        format!(
-            "verify chain {id} is not one this module holds: it has been disposed, or the \
-             object came from another process's copy of the module"
-        ),
-    )
-}
 
 /// The error for an argument a chain cannot take, terminating as the
 /// module's other argument refusals are: a comparison against something
@@ -108,17 +83,29 @@ fn arg_err(message: impl Into<String>) -> PsError {
     PsError::new(ErrorCategory::InvalidArgument, "FlynnelArgument", message.into()).terminating()
 }
 
-fn with_chain<T>(id: u64, f: impl FnOnce(&mut ChainEntry) -> PsResult<T>) -> PsResult<T> {
-    let mut table = chains();
-    let entry = table.iter_mut().find(|c| c.id == id).ok_or_else(|| unknown_chain(id))?;
-    f(entry)
+/// Refuses, while binding, a value that is not a live verify chain of
+/// this module. The class is checked where the object's gate is entered,
+/// so the value is lent once here.
+fn a_chain(value: &PsObject) -> PsResult<()> {
+    let refused = |e: PsError| {
+        PsError::new(
+            ErrorCategory::InvalidArgument,
+            "FlynnelArgument",
+            format!("The value needs to be a chain from New-FlynnelVerifyChain: {e}"),
+        )
+    };
+    PsProxy::<VerifyChainHandle>::from_ps(value)
+        .map_err(refused)?
+        .with(|_chain| ())
+        .map_err(refused)
 }
 
-/// Adds chunks to a chain in the order given, recording a digest of
-/// each so a later comparison can name the index it diverges at.
-fn add_chunks(id: u64, chunks: Vec<Vec<u8>>) -> PsResult<u64> {
-    with_chain(id, |entry| {
-        let Some(chain) = entry.chain.as_ref() else {
+impl ChainState {
+    /// Adds chunks in the order given, recording a digest of each so a
+    /// later comparison can name the index it diverges at. `id` names
+    /// the chain in a refusal.
+    fn add_chunks(&mut self, id: u64, chunks: Vec<Vec<u8>>) -> PsResult<u64> {
+        let Some(chain) = self.chain.as_ref() else {
             return Err(PsError::new(
                 ErrorCategory::InvalidOperation,
                 "FlynnelChainClosed",
@@ -129,11 +116,28 @@ fn add_chunks(id: u64, chunks: Vec<Vec<u8>>) -> PsResult<u64> {
             ));
         };
         for chunk in chunks {
-            entry.digests.push(*blake3::hash(&chunk).as_bytes());
+            self.digests.push(*blake3::hash(&chunk).as_bytes());
             chain.submit_chunk(chunk);
         }
-        Ok(entry.digests.len() as u64)
-    })
+        Ok(self.digests.len() as u64)
+    }
+
+    /// The root, finalizing the chain if it has not been.
+    fn root(&mut self, id: u64) -> PsResult<String> {
+        if let Some(root) = &self.root {
+            return Ok(root.clone());
+        }
+        let Some(chain) = self.chain.take() else {
+            return Err(PsError::new(
+                ErrorCategory::InvalidOperation,
+                "FlynnelChainClosed",
+                format!("verify chain {id} has no hasher left to finalize"),
+            ));
+        };
+        let root = hex32(&chain.finalize());
+        self.root = Some(root.clone());
+        Ok(root)
+    }
 }
 
 fn hex32(bytes: &[u8; 32]) -> String {
@@ -147,32 +151,16 @@ fn hex32(bytes: &[u8; 32]) -> String {
 /// A chain that absorbs chunks and answers one root.
 #[psclass(name = "Flynnel.VerifyChain", mode = proxy)]
 pub struct VerifyChainHandle {
-    /// Names this chain for its session, and is how a cmdlet reaches
-    /// it.
+    /// Names this chain for its session.
     pub id: u64,
     /// Which hasher it roots with.
     pub hasher: VerifyHasherKind,
-    #[allow(dead_code)]
+    /// The chain itself, dropped when the object is disposed or
+    /// collected. A skipped field, which also makes the class
+    /// unreadable by value, so no copy of a chain can exist apart from
+    /// the object.
     #[psfield(skip)]
-    guard: ChainGuard,
-}
-
-/// Frees a chain's table entry when the object is disposed or
-/// collected.
-///
-/// A skipped field, which also makes the class unreadable by value, so
-/// no cmdlet takes one as a typed parameter and drops a copy that
-/// would take the live chain's entry with it. The cmdlets that need a
-/// chain read its Id off the object instead.
-struct ChainGuard(u64);
-
-impl Drop for ChainGuard {
-    fn drop(&mut self) {
-        let mut table = chains();
-        if let Some(at) = table.iter().position(|c| c.id == self.0) {
-            table.remove(at);
-        }
-    }
+    state: ChainState,
 }
 
 /// The operations of a `Flynnel.VerifyChain`.
@@ -194,35 +182,29 @@ impl VerifyChainHandle {
             }
         };
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        chains().push(ChainEntry {
-            id,
-            hasher: kind,
-            chain: Some(chain),
-            digests: Vec::new(),
-            root: None,
-        });
-        Ok(VerifyChainHandle { id, hasher: kind, guard: ChainGuard(id) })
+        let state = ChainState { chain: Some(chain), digests: Vec::new(), root: None };
+        Ok(VerifyChainHandle { id, hasher: kind, state })
     }
 
     /// Adds one chunk, answering how many the chain now holds.
     ///
     /// Costs a crossing per chunk. AddMany is the form for more than
     /// a handful.
-    pub fn add(&self, chunk: Vec<u8>) -> PsResult<u64> {
-        add_chunks(self.id, vec![chunk])
+    pub fn add(&mut self, chunk: Vec<u8>) -> PsResult<u64> {
+        self.state.add_chunks(self.id, vec![chunk])
     }
 
     /// Adds every chunk in one crossing, in the order given.
     ///
     /// Order is what a root means, so the order here is the order the
     /// chain folds them in.
-    pub fn add_many(&self, chunks: Vec<Vec<u8>>) -> PsResult<u64> {
-        add_chunks(self.id, chunks)
+    pub fn add_many(&mut self, chunks: Vec<Vec<u8>>) -> PsResult<u64> {
+        self.state.add_chunks(self.id, chunks)
     }
 
     /// Chunks submitted to this chain.
     pub fn count(&self) -> PsResult<u64> {
-        with_chain(self.id, |entry| Ok(entry.digests.len() as u64))
+        Ok(self.state.digests.len() as u64)
     }
 
     /// Chunks submitted and not yet folded in.
@@ -230,10 +212,7 @@ impl VerifyChainHandle {
     /// Zero on a process with no IO pool, where a submission is
     /// folded in on the calling thread before Add returns.
     pub fn pending(&self) -> PsResult<u64> {
-        with_chain(self.id, |entry| match entry.chain.as_ref() {
-            Some(chain) => Ok(chain.pending_count() as u64),
-            None => Ok(0),
-        })
+        Ok(self.state.chain.as_ref().map_or(0, |chain| chain.pending_count() as u64))
     }
 
     /// The root as hex, waiting for every submitted chunk first.
@@ -243,22 +222,8 @@ impl VerifyChainHandle {
     /// thirty-two zero bytes, which reads as a root and is not one.
     /// Calling this again returns the same string, and Add after it is
     /// refused.
-    pub fn root(&self) -> PsResult<String> {
-        with_chain(self.id, |entry| {
-            if let Some(root) = &entry.root {
-                return Ok(root.clone());
-            }
-            let Some(chain) = entry.chain.take() else {
-                return Err(PsError::new(
-                    ErrorCategory::InvalidOperation,
-                    "FlynnelChainClosed",
-                    format!("verify chain {} has no hasher left to finalize", self.id),
-                ));
-            };
-            let root = hex32(&chain.finalize());
-            entry.root = Some(root.clone());
-            Ok(root)
-        })
+    pub fn root(&mut self) -> PsResult<String> {
+        self.state.root(self.id)
     }
 }
 
@@ -278,6 +243,7 @@ impl VerifyChainHandle {
 ///
 /// `$chain = New-FlynnelVerifyChain -Hasher FxFallback`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "New",
     noun = "FlynnelVerifyChain",
     alias = "New-FlyVerifyChain",
@@ -293,25 +259,31 @@ pub struct NewFlynnelVerifyChain {
 
 impl Cmdlet for NewFlynnelVerifyChain {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         ps.write(VerifyChainHandle::new(self.hasher)?)
     }
 }
 
-/// Reads the chain id off whichever chain object was passed.
-fn chain_id(obj: &PsObject, parameter: &str) -> PsResult<u64> {
+/// What a comparison reads from one chain: its id, its root, its
+/// digests and its hasher, the root taken first so it covers everything
+/// submitted.
+fn finalized(obj: &PsObject, parameter: &str) -> PsResult<(u64, String, Vec<[u8; 32]>, VerifyHasherKind)> {
     if obj.is_null() {
         return Err(arg_err(format!(
             "-{parameter} was given $null rather than a verify chain"
         )));
     }
-    let id = obj.get("Id").map_err(|e| {
-        arg_err(format!(
-            "-{parameter} needs a chain from New-FlynnelVerifyChain; reading its Id \
-             property failed: {e}"
-        ))
-    })?;
-    u64::from_ps(&id)
-        .map_err(|e| arg_err(format!("-{parameter} has an Id that is not a number: {e}")))
+    let not_a_chain =
+        |e: PsError| arg_err(format!("-{parameter} needs a chain from New-FlynnelVerifyChain: {e}"));
+    // The outer result is the borrow, refused for an object that is not
+    // a live chain of this module; the inner one is the chain's own.
+    PsProxy::<VerifyChainHandle>::from_ps(obj)
+        .map_err(not_a_chain)?
+        .with_mut(|c| {
+            let root = c.state.root(c.id)?;
+            Ok((c.id, root, c.state.digests.clone(), c.hasher))
+        })
+        .map_err(not_a_chain)?
 }
 
 /// What two chains agree and disagree about.
@@ -373,49 +345,51 @@ pub struct VerifyComparison {
 ///
 /// `(Compare-FlynnelVerifyChain -Reference $a -Difference $b).FirstDivergingIndex`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Compare",
     noun = "FlynnelVerifyChain",
     alias = "Compare-FlyVerifyChain",
-    output = ["Flynnel.VerifyComparison"]
+    output = ["Flynnel.VerifyComparison"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct CompareFlynnelVerifyChain {
     /// The chain taken as correct.
-    #[param(mandatory, position = 0)]
+    #[param(mandatory, position = 0, validate_with = a_chain)]
     pub reference: PsObject,
     /// The chain being checked against it.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_with = a_chain)]
     pub difference: PsObject,
 }
 
 impl Cmdlet for CompareFlynnelVerifyChain {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
-        let left = chain_id(&self.reference, "Reference")?;
-        let right = chain_id(&self.difference, "Difference")?;
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for CompareFlynnelVerifyChain {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl CompareFlynnelVerifyChain {
+    /// Compares the two chains and writes what they agree on to `out`: the
+    /// pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
+        // One chain at a time, each borrowed through its own gate, so the
+        // two are never held together.
+        let (left, reference_root, a, left_hasher) = finalized(&self.reference, "Reference")?;
+        let (right, difference_root, b, right_hasher) = finalized(&self.difference, "Difference")?;
         if left == right {
             return Err(arg_err(
                 "Reference and Difference are the same chain, which can only agree with \
                  itself and says nothing",
             ));
         }
-
-        // Finalize each before reading the digests, so the roots
-        // reported are the roots of everything submitted.
-        let reference_root = finalize_root(left)?;
-        let difference_root = finalize_root(right)?;
-
-        let (a, b, hashers_differ) = {
-            let table = chains();
-            let left_entry =
-                table.iter().find(|c| c.id == left).ok_or_else(|| unknown_chain(left))?;
-            let right_entry =
-                table.iter().find(|c| c.id == right).ok_or_else(|| unknown_chain(right))?;
-            (
-                left_entry.digests.clone(),
-                right_entry.digests.clone(),
-                left_entry.hasher != right_entry.hasher,
-            )
-        };
+        let hashers_differ = left_hasher != right_hasher;
 
         if hashers_differ {
             // Two hashers over identical bytes root differently, so a
@@ -424,7 +398,7 @@ impl Cmdlet for CompareFlynnelVerifyChain {
             // sound: the per-chunk digests are BLAKE3 whatever the
             // chain itself roots with.
             pwrs::warning!(
-                ps,
+                out,
                 "these chains root with different hashers, so their roots are not \
                  comparable and RootsAgree is false for that reason rather than because \
                  the traces differ. The index columns still hold"
@@ -434,7 +408,7 @@ impl Cmdlet for CompareFlynnelVerifyChain {
         let shared = a.len().min(b.len());
         let diverging = (0..shared).find(|&i| a[i] != b[i]);
 
-        ps.write(VerifyComparison {
+        out.write(VerifyComparison {
             hashers_differ,
             roots_agree: reference_root == difference_root,
             reference_root,
@@ -449,24 +423,6 @@ impl Cmdlet for CompareFlynnelVerifyChain {
     }
 }
 
-/// Takes a chain's root, finalizing it if it has not been.
-fn finalize_root(id: u64) -> PsResult<String> {
-    with_chain(id, |entry| {
-        if let Some(root) = &entry.root {
-            return Ok(root.clone());
-        }
-        let Some(chain) = entry.chain.take() else {
-            return Err(PsError::new(
-                ErrorCategory::InvalidOperation,
-                "FlynnelChainClosed",
-                format!("verify chain {id} has no hasher left to finalize"),
-            ));
-        };
-        let root = hex32(&chain.finalize());
-        entry.root = Some(root.clone());
-        Ok(root)
-    })
-}
 
 // ---------------------------------------------------------------------
 // The mode region
@@ -503,6 +459,7 @@ pub struct MatrixBackend {
 ///
 /// `Get-FlynnelMatrixBackend`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelMatrixBackend",
     alias = "Get-FlyMatrixBackend",
@@ -513,6 +470,7 @@ pub struct GetFlynnelMatrixBackend {}
 
 impl Cmdlet for GetFlynnelMatrixBackend {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         ps.write(MatrixBackend {
             name: "ScalarFallback".to_string(),
             available: true,
@@ -592,6 +550,7 @@ pub struct ModeRegionCheck {
 ///
 /// `(Test-FlynnelModeRegion).PanickingBodyPaired`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Test",
     noun = "FlynnelModeRegion",
     alias = "Test-FlyModeRegion",
@@ -602,6 +561,7 @@ pub struct TestFlynnelModeRegion {}
 
 impl Cmdlet for TestFlynnelModeRegion {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let enters_before = ENTERS.load(Ordering::SeqCst);
         let exits_before = EXITS.load(Ordering::SeqCst);
 

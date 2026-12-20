@@ -31,7 +31,7 @@
 
 use std::time::Duration;
 
-use flynnel::gpu_peer::{GpuPeer, GpuPeerConfig, STATUS_DONE, layout};
+use flynnel::gpu_peer::{GpuPeer, GpuPeerConfig, STATUS_DONE, STATUS_TEAM_INCOMPLETE, layout};
 
 mod common;
 
@@ -91,6 +91,7 @@ fn a_wide_team_reads_its_answer_back_from_the_submitted_payload() {
     // adds, and the slack the consumer leaves above them.
     let slot = (RESIDENT_PREFIX + HEADER + N * 4 * 2 + 4096) as u32;
 
+    let mut watch = common::DeviceMemoryWatch::before_setup();
     let mut peer = GpuPeer::init(GpuPeerConfig {
         lanes: 2,
         slot_bytes: slot,
@@ -106,26 +107,30 @@ fn a_wide_team_reads_its_answer_back_from_the_submitted_payload() {
     for (i, chunk) in args[HEADER..HEADER + N * 4].as_chunks_mut::<4>().0.iter_mut().enumerate() {
         *chunk = (i as f32).to_le_bytes();
     }
+    watch.setup_done();
 
     let t = peer
         .submit_user(layout::OP_USER_BASE + 100, None, &args)
         .expect("submit the field op");
-    assert_eq!(
-        peer.wait_status(t, Duration::from_secs(10)).expect("the op completes"),
-        STATUS_DONE,
-        "a 64-block team did not retire whole. STATUS_TEAM_INCOMPLETE here \
-         means the team did not assemble inside its barrier deadline, which \
-         on a device another process is loading is a condition of the host \
-         rather than a defect; the measured cost of assembling 64 blocks is \
-         53 us against a 5 ms deadline, so check what else holds the device \
-         before reading this as a regression"
-    );
+    let status = peer.wait_status(t, Duration::from_secs(10)).expect("the op completes");
 
     // The consumer reads the result back over the region it submitted,
     // sized to hold the prefix as well.
     let mut res = vec![0u8; RESIDENT_PREFIX + args.len()];
     peer.read_result(t, &mut res).expect("the result fits the slot");
     peer.reap(t).expect("reap");
+
+    // A team that did not assemble inside its barrier deadline beside
+    // another process on the device is a reading of that process.
+    if status == STATUS_TEAM_INCOMPLETE
+        && !watch.measured_or_say_why("a 64-block team did not assemble")
+    {
+        return;
+    }
+    assert_eq!(
+        status, STATUS_DONE,
+        "a 64-block team did not retire whole on a device no other process held"
+    );
 
     let out = &res[RESIDENT_PREFIX + HEADER + N * 4..];
     for i in 0..N {

@@ -18,6 +18,9 @@
 // fences its stores before an arrival or a sync that lets another thread
 // read them. Without that a compiler may move a load of such a word ahead
 // of a barrier's wait and read it before the block that writes it arrives.
+// The fences are device scope: every word is in VRAM, the host reads the
+// span only between slices, and the poller fences at system scope before
+// it retires the slot.
 //
 // Synchronization contract, which every helper keeps:
 //  - Every thread of a block reaches the same number of __syncthreads.
@@ -100,6 +103,8 @@
 #define FLW_ROWS_OFF_OFF          0xB0u   // byte offset of the row table
 #define FLW_ROW_COUNT_OFF         0xB4u   // rows, one per root
 #define FLW_ROB_COMMITTED_OFF     0xB8u   // segments committed over every row
+#define FLW_PAUSES_OFF            0xBCu   // wait steps left out as pauses of the whole context
+#define FLW_PAUSE_NS_OFF          0xC0u   // u64: a wait step this long or longer is a pause; 0 counts every step
 #define FLW_HEADER_BYTES          0x100u
 
 // Per-block table, one FLW_TABLE_STRIDE entry per block.
@@ -186,6 +191,11 @@ typedef struct {
     u64 slice_t0;    // thread 0 only
     u64 gen_t0;      // thread 0 only
 } flw_slice;
+
+// Per block, outside flw_slice so a segment's loop carries no register for
+// it; thread 0 alone touches it. Internal linkage, so each module linked
+// into one kernel keeps its own and none collide at link time.
+static __shared__ u32 flw_block_longest;     // longest generation this block has published, ns
 
 // Load and store of a word more than one thread touches.
 __device__ __forceinline__ u32 flw_ld(u32* p)
@@ -489,6 +499,48 @@ __device__ __forceinline__ u32 flw_pushed(flw_slice* s, u32 blk)
     return flw_min(pushed, s->cap);
 }
 
+// Per block, the span's pause cutoff, which flw_slice_begin reads once a
+// slice. Internal linkage, as flw_block_longest.
+static __shared__ u64 flw_pause_ns;
+
+// A wave wait's deadline in the waiter's running time. `limit` is the
+// clock reading past which the wait has spent its deadline; every step
+// between the waiter's reads at or above the cutoff is a pause of the
+// whole context, moves `limit` out by its length and is added to the
+// span's pause count as it happens, so a round with no pause is one
+// subtraction and one comparison and touches no memory.
+struct flw_wait_limit {
+    u64 last;   // the waiter's previous clock read
+    u64 limit;  // the read past which the deadline is spent
+};
+
+__device__ __forceinline__ u64 flw_sat_add(u64 a, u64 b)
+{
+    return a > ~0ULL - b ? ~0ULL : a + b;
+}
+
+// Starts a wait at `now` with `deadline` nanoseconds of running time.
+__device__ __forceinline__ flw_wait_limit flw_wait_start(u64 now, u64 deadline)
+{
+    flw_wait_limit w;
+    w.last = now;
+    w.limit = flw_sat_add(now, deadline);
+    return w;
+}
+
+// Whether the wait on the span at `b` has spent its deadline, with the
+// clock read at `now`. A `cutoff` of zero counts every step.
+__device__ __forceinline__ bool flw_wait_passed(flw_wait_limit* w, unsigned char* b, u64 now, u64 cutoff)
+{
+    const u64 step = now - w->last;
+    w->last = now;
+    if (cutoff != 0ULL && step >= cutoff) {
+        w->limit = flw_sat_add(w->limit, step);
+        atomicAdd(flw_u32(b, FLW_PAUSES_OFF), 1u);
+    }
+    return now > w->limit;
+}
+
 // On block 0's thread 0, before it arrives at a barrier: waits until every
 // other block has arrived in the coming round, when their threads are synced
 // and their stores fenced, or until the barrier deadline passes. Returns 1
@@ -497,12 +549,12 @@ __device__ __forceinline__ u32 flw_pushed(flw_slice* s, u32 blk)
 __device__ __forceinline__ u32 flw_await_others(flw_slice* s)
 {
     unsigned char* b = s->base;
-    __threadfence_system();
-    u64 t0 = gtimer();
-    u64 deadline = (u64)flw_get(b, FLW_BARRIER_DEADLINE_OFF);
+    __threadfence();
+    flw_wait_limit w = flw_wait_start(gtimer(), (u64)flw_get(b, FLW_BARRIER_DEADLINE_OFF));
+    const u64 cutoff = flw_pause_ns;
     u32 seen = atomicAdd(flw_u32(b, FLW_ARRIVE_OFF), 0u);
     u32 last = (seen / s->width + 1u) * s->width - 1u;
-    while (atomicAdd(flw_u32(b, FLW_ARRIVE_OFF), 0u) < last && gtimer() - t0 <= deadline) {
+    while (atomicAdd(flw_u32(b, FLW_ARRIVE_OFF), 0u) < last && !flw_wait_passed(&w, b, gtimer(), cutoff)) {
     }
     return atomicAdd(flw_u32(b, FLW_ARRIVE_OFF), 0u) == last ? 1u : 0u;
 }
@@ -515,14 +567,15 @@ __device__ __forceinline__ u32 flw_await_others(flw_slice* s)
 __device__ __forceinline__ u32 flw_barrier(flw_slice* s, u32 first_of_slice)
 {
     unsigned char* b = s->base;
-    __threadfence_system();
+    __threadfence();
     u64 t0 = gtimer();
-    u64 deadline = (u64)flw_get(b, FLW_BARRIER_DEADLINE_OFF);
     u32 mine = atomicAdd(flw_u32(b, FLW_ARRIVE_OFF), 1u) + 1u;
+    flw_wait_limit w = flw_wait_start(t0, (u64)flw_get(b, FLW_BARRIER_DEADLINE_OFF));
+    const u64 cutoff = flw_pause_ns;
     u32 goal = ((mine + s->width - 1u) / s->width) * s->width;
     u32 whole = 1u;
     while (atomicAdd(flw_u32(b, FLW_ARRIVE_OFF), 0u) < goal) {
-        if (gtimer() - t0 > deadline) {
+        if (flw_wait_passed(&w, b, gtimer(), cutoff)) {
             whole = 0u;
             break;
         }
@@ -538,6 +591,17 @@ __device__ __forceinline__ u32 flw_barrier(flw_slice* s, u32 first_of_slice)
         flw_fail(s, FLW_NO_SEGMENT, FLW_FAIL_BARRIER);
     }
     return whole;
+}
+
+// On thread 0: records the generation ending now, publishing its length
+// when it is the longest this block has seen; flw_should_stop reads it.
+__device__ __forceinline__ void flw_note_generation(flw_slice* s, u64 now)
+{
+    u32 len = flw_sat(now - s->gen_t0);
+    if (len > flw_block_longest) {
+        flw_block_longest = len;
+        atomicMax(flw_u32(s->base, FLW_LONGEST_GEN_OFF), len);
+    }
 }
 
 // On thread 0: whether the slice must end before `ahead` more generations,
@@ -579,6 +643,10 @@ __device__ __forceinline__ u32 flw_slice_begin(flw_slice* s, unsigned char* base
 
     if (threadIdx.x == 0) {
         s->slice_t0 = gtimer();
+        // Stored after the span loads below have issued, so this load
+        // overlaps theirs.
+        const u64 pause_ns = flw_get64(base, FLW_PAUSE_NS_OFF);
+        flw_block_longest = flw_get(base, FLW_LONGEST_GEN_OFF);
         u32 start = s->mode == FLW_MODE_GLOBAL
             ? flw_get(base, FLW_START_OFF)
             : flw_tget(s, team_rank, FLW_T_START);
@@ -597,10 +665,11 @@ __device__ __forceinline__ u32 flw_slice_begin(flw_slice* s, unsigned char* base
             && (u64)flw_get(base, FLW_LONGEST_GEN_OFF) * (u64)ahead >= budget) {
             flw_fail(s, FLW_NO_SEGMENT, FLW_FAIL_BUDGET);
         }
+        flw_pause_ns = pause_ns;
 
         u32 go;
         if (s->coupled != 0u) {
-            u32 whole = flw_barrier(s, 1u);
+            u32 whole = s->width == 1u ? 1u : flw_barrier(s, 1u);
             u32 any = 0u;
             for (u32 k = 0u; k < team_size; k++) {
                 if (flw_tget(s, k, FLW_T_EMPTY) == 0u) any = 1u;
@@ -611,7 +680,7 @@ __device__ __forceinline__ u32 flw_slice_begin(flw_slice* s, unsigned char* base
         }
         flw_tset(s, team_rank, FLW_T_DECISION, go);
         s->gen_t0 = gtimer();
-        __threadfence_system();
+        __threadfence();
     }
     __syncthreads();
     s->start = flw_tget(s, team_rank, FLW_T_START);
@@ -635,7 +704,7 @@ __device__ __forceinline__ void flw_rebalance(flw_slice* s)
     if (threadIdx.x == 0) {
         u64 now = gtimer();
         rebalance_t0 = now;
-        atomicMax(flw_u32(b, FLW_LONGEST_GEN_OFF), flw_sat(now - s->gen_t0));
+        flw_note_generation(s, now);
         u32 pend_start = s->end;
         u32 pend_end = flw_pushed(s, me);
         flw_tset(s, me, FLW_T_START, pend_start);
@@ -643,9 +712,10 @@ __device__ __forceinline__ void flw_rebalance(flw_slice* s)
         flw_tset(s, me, FLW_T_PENDING, pend_end > pend_start ? pend_end - pend_start : 0u);
         if (me == 0u) {
             flw_set(b, FLW_STOP_OFF, flw_should_stop(s, now, s->rebalance));
-            if (flw_await_others(s) != 0u) flw_rob_walk(s);
+            // A team of one has no other block to wait for.
+            if (s->width == 1u || flw_await_others(s) != 0u) flw_rob_walk(s);
         }
-        u32 whole = flw_barrier(s, 0u);
+        u32 whole = s->width == 1u ? 1u : flw_barrier(s, 0u);
         u32 prefix = 0u;
         u32 total = 0u;
         u32 largest = 0u;
@@ -664,7 +734,7 @@ __device__ __forceinline__ void flw_rebalance(flw_slice* s)
             atomicAdd(flw_u32(b, FLW_REBALANCES_OFF), 1u);
             atomicAdd(flw_u32(b, FLW_MOVED_OFF), total);
         }
-        __threadfence_system();
+        __threadfence();
     }
     __syncthreads();
 
@@ -682,12 +752,12 @@ __device__ __forceinline__ void flw_rebalance(flw_slice* s)
     __syncthreads();
 
     if (threadIdx.x == 0) {
-        u32 whole = flw_barrier(s, 0u);
+        u32 whole = s->width == 1u ? 1u : flw_barrier(s, 0u);
         u32 total = flw_tget(s, me, FLW_T_TOTAL);
         flw_tset(s, me, FLW_T_DEAL_LO, (u32)((u64)me * (u64)total / (u64)w));
         flw_tset(s, me, FLW_T_DEAL_HI, (u32)((u64)(me + 1u) * (u64)total / (u64)w));
         if (whole == 0u) flw_tset(s, me, FLW_T_DECISION, 0u);
-        __threadfence_system();
+        __threadfence();
     }
     __syncthreads();
 
@@ -723,7 +793,7 @@ __device__ __forceinline__ void flw_rebalance(flw_slice* s)
                           flw_get64(b, FLW_REBALANCE_NS_OFF) + (s->gen_t0 - rebalance_t0));
             }
         }
-        __threadfence_system();
+        __threadfence();
     }
     __syncthreads();
 }
@@ -738,7 +808,7 @@ __device__ __forceinline__ void flw_generation_end(flw_slice* s)
     u32 next_gen = s->local_gen + 1u;
     u32 rebalancing = (s->mode == FLW_MODE_PARTITION && s->rebalance != 0u
                        && next_gen % s->rebalance == 0u) ? 1u : 0u;
-    __threadfence_system();
+    __threadfence();
     __syncthreads();
 
     if (rebalancing != 0u) {
@@ -746,14 +816,15 @@ __device__ __forceinline__ void flw_generation_end(flw_slice* s)
     } else {
         if (threadIdx.x == 0) {
             u64 now = gtimer();
-            atomicMax(flw_u32(b, FLW_LONGEST_GEN_OFF), flw_sat(now - s->gen_t0));
+            flw_note_generation(s, now);
             u32 next_start = s->end;
             u32 next_end;
             u32 go;
             if (s->mode == FLW_MODE_GLOBAL) {
                 if (me == 0u) {
                     flw_set(b, FLW_STOP_OFF, flw_should_stop(s, now, 1u));
-                    if (flw_await_others(s) != 0u) {
+                    // A team of one has no other block to wait for.
+                    if (s->width == 1u || flw_await_others(s) != 0u) {
                         // Every other block has arrived with its threads
                         // synced, so this generation's push counts are
                         // final: take each block's share of the children,
@@ -790,7 +861,7 @@ __device__ __forceinline__ void flw_generation_end(flw_slice* s)
                         flw_fail(s, FLW_NO_SEGMENT, FLW_FAIL_BARRIER);
                     }
                 }
-                u32 whole = flw_barrier(s, 0u);
+                u32 whole = s->width == 1u ? 1u : flw_barrier(s, 0u);
                 next_end = flw_get(b, FLW_END_OFF);
                 go = (whole != 0u && next_start < next_end
                       && flw_get(b, FLW_STOP_OFF) == 0u
@@ -814,7 +885,7 @@ __device__ __forceinline__ void flw_generation_end(flw_slice* s)
             flw_tset(s, me, FLW_T_EMPTY, next_start < next_end ? 0u : 1u);
             flw_tset(s, me, FLW_T_DECISION, go);
             s->gen_t0 = gtimer();
-            __threadfence_system();
+            __threadfence();
         }
         __syncthreads();
     }
@@ -834,17 +905,19 @@ __device__ __forceinline__ u32 flw_slice_end(flw_slice* s)
 {
     unsigned char* b = s->base;
     u32 result = 0u;
-    __threadfence_system();
+    __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence_system();
+        __threadfence();
         u64 t0 = gtimer();
         u32 mine = atomicAdd(flw_u32(b, FLW_DONE_OFF), 1u) + 1u;
         if (s->rank == 0u) {
             u32 goal = ((mine + s->width - 1u) / s->width) * s->width;
             u64 deadline = flw_get64(b, FLW_DONE_DEADLINE_NS_OFF);
+            flw_wait_limit w = flw_wait_start(t0, deadline);
+            const u64 cutoff = flw_pause_ns;
             while (atomicAdd(flw_u32(b, FLW_DONE_OFF), 0u) < goal) {
-                if (deadline != 0ull && gtimer() - t0 > deadline) {
+                if (deadline != 0ull && flw_wait_passed(&w, b, gtimer(), cutoff)) {
                     flw_fail(s, FLW_NO_SEGMENT, FLW_FAIL_DONE);
                     break;
                 }
@@ -874,7 +947,7 @@ __device__ __forceinline__ u32 flw_slice_end(flw_slice* s)
                 state = FLW_SLICE_CONTINUE;
             }
             flw_set(b, FLW_SLICE_STATE_OFF, state);
-            __threadfence_system();
+            __threadfence();
         }
     }
     __syncthreads();
@@ -882,6 +955,10 @@ __device__ __forceinline__ u32 flw_slice_end(flw_slice* s)
 }
 
 // ------------------------------------------------------------ calibration
+
+// Left out of a caller's own PTX, which takes the helpers alone through
+// flynnel_wave.cuh; the poller's module defines it once.
+#ifndef FLYNNEL_WAVE_HELPERS_ONLY
 
 // Flynnel's wave calibration op, which the poller dispatches for
 // FLW_OP_CALIBRATE. It walks a binary segment tree to the depth in payload
@@ -909,3 +986,5 @@ __device__ unsigned flw_calibration_op(unsigned char* block, unsigned count,
     }
     return flw_slice_end(&s);
 }
+
+#endif

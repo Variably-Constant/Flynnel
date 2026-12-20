@@ -22,49 +22,76 @@
 //!
 //! - **Push**: `FlynnelRing::push` (CAS-loop on slot sequence)
 //!   then `wake_one`. With one consumer the wake unparks it
-//!   whatever it is doing, through an `OnceLock::get` (an
-//!   `AtomicPtr::load(Acquire)`). With several, the wake goes only
-//!   to a consumer that has announced it is about to park: a
-//!   `SeqCst` fence, one load of the announced count, and when that
-//!   is not zero a scan from the round-robin cursor for a raised
-//!   flag this producer can lower. No `Mutex`, no spinlock.
+//!   whatever it is doing, through a `SetOnce::get` (an
+//!   `AtomicPtr::load(Acquire)`). With several, a `SeqCst` fence and
+//!   one load of the waiter counts decide: a consumer looking at the
+//!   ring will take the item, so nothing is woken; with none looking
+//!   and one parked, a scan from the round-robin cursor lowers a
+//!   parked consumer's flag and unparks it. No `Mutex`, no spinlock.
 //! - **Recv**: `FlynnelRing::pop` first; on `Empty`, a consumer of
-//!   a hub with several raises its flag, fences, and enters
-//!   `Parker::park_until` with the predicate that re-checks
-//!   `!ring.is_empty() || shutdown` during the spin floor. The flag
-//!   comes down when the park returns, unless a producer lowered it
-//!   first to wake this consumer.
+//!   a hub with several counts itself as looking and polls the ring
+//!   for a few yields, then counts itself parked, raises its flag,
+//!   fences, looks once more and parks. A consumer that pops an item
+//!   and still sees one in the ring wakes a parked consumer when
+//!   none is looking.
 //!
-//! ## Why a wake goes only to an announced consumer
+//! ## Why every item has a consumer
 //!
-//! Any consumer takes any item, so one in its spin floor, or one
-//! just registered, can pop an item whose wake went to another.
-//! That other consumer finds the ring empty and parks again. A wake
-//! addressed by position alone can then land on the consumer that
-//! took the item and is busy running it, while an item waits in the
-//! ring and the other consumer sleeps with nothing to wake it: on a
-//! pool of long-running tasks, a worker short for as long as they
-//! run. A wake that claims a raised flag reaches a consumer that is
-//! parked or about to park, which then pops. The announcement and
-//! the push are each followed by a `SeqCst` fence before the other
-//! side is read, so either the producer sees the flag or the
-//! consumer's last look at the ring sees the item.
+//! Any consumer takes any item, so a wake addressed by position alone
+//! can land on a consumer busy running the item it took, while another
+//! item waits in the ring and an idle consumer sleeps with nothing to
+//! wake it: on a pool of long-running tasks, a worker short for as long
+//! as they run. Here a send that wakes nobody saw a consumer looking,
+//! and that consumer takes an item. If more items came than consumers
+//! were looking, the consumer that pops one sees the rest in the ring
+//! and wakes a parked consumer before it runs its own. A consumer
+//! moving from looking to parked changes its count, fences and looks
+//! at the ring once more; a send pushes, fences and reads the counts;
+//! so either the send sees the consumer parked or the consumer sees
+//! the item.
+//!
+//! A wake that finds a consumer still looking costs one load. A wake
+//! that has to unpark a parked consumer costs the kernel's wake, which
+//! is the only kind a send pays.
 //!
 //! ## Cross-platform discipline
 //!
 //! All state behind `AtomicU64` / `AtomicBool` / `AtomicUsize`
-//! with Acquire / Release / Relaxed ordering. Parker dispatches
-//! between `std::thread::park` (universal) and WAITPKG when
-//! available. No x86-specific intrinsics outside the Parker's
-//! own WAITPKG path.
+//! with Acquire / Release / Relaxed ordering. A consumer parks in
+//! `std::thread::park` on every host, never in a monitor wait: an
+//! idle consumer has to give its processor back, and a monitor wait
+//! keeps it.
 
 #![allow(clippy::missing_errors_doc)]
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, OnceLock};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::Arc;
+
+use crate::sched::set_once::SetOnce;
 
 use crate::sched::flynnel_ring::{FlynnelRing, PopResult, PushResult};
-use crate::sched::sleep::Parker;
+use crate::sched::sleep::{Parker, WaitStrategy};
+
+/// Yields a consumer spends looking at an empty ring before it parks.
+const RECV_SPIN_ROUNDS: u32 = 8;
+
+/// One consumer looking, in [`NotifyInner::waiters`].
+const LOOKING_ONE: u64 = 1;
+
+/// One consumer parked, in [`NotifyInner::waiters`].
+const PARKED_ONE: u64 = 1 << 32;
+
+/// Consumers looking, out of a [`NotifyInner::waiters`] word.
+#[inline]
+fn looking(waiters: u64) -> u64 {
+    waiters & 0xFFFF_FFFF
+}
+
+/// Consumers parked, out of a [`NotifyInner::waiters`] word.
+#[inline]
+fn parked(waiters: u64) -> u64 {
+    waiters >> 32
+}
 
 /// Outcome of [`NotifySender::send`].
 #[derive(Debug, PartialEq, Eq)]
@@ -108,20 +135,20 @@ pub enum NotifyTrySendResult<T> {
 /// registered consumer parkers, and the shutdown flag.
 struct NotifyInner<T: Send> {
     ring: FlynnelRing<T>,
-    /// Pre-allocated parker slots. Set ONCE by each consumer's
-    /// `register_consumer` call via `OnceLock`. Fixed length =
-    /// `n_consumers` at hub construction so the wake path can
-    /// index directly with no Mutex.
-    parker_slots: Box<[OnceLock<Arc<Parker>>]>,
-    /// One flag per parker slot, raised by that slot's consumer once
-    /// it has found the ring empty and is about to park, and lowered
-    /// by whichever comes first of a producer claiming it for a wake
-    /// and the consumer's park returning. Only a hub with more than
-    /// one slot uses them.
-    idle: Box<[AtomicBool]>,
-    /// How many `idle` flags are raised. A send that reads zero after
-    /// its fence has no consumer to wake and skips the scan.
-    idle_count: AtomicUsize,
+    /// Pre-allocated parker slots, each set once by a consumer's
+    /// `register_consumer` call. Fixed length = `n_consumers` at hub
+    /// construction so the wake path can index directly with no Mutex.
+    parker_slots: Box<[SetOnce<Arc<Parker>>]>,
+    /// One flag per parker slot, raised by that slot's consumer when it
+    /// stops looking at the ring and parks, and lowered by whichever
+    /// comes first of a producer claiming it for a wake and the
+    /// consumer's park returning. Only a hub with more than one slot
+    /// uses them.
+    parked: Box<[AtomicBool]>,
+    /// Consumers looking at the ring in the low 32 bits, consumers
+    /// counted parked in the high 32. Only a hub with more than one
+    /// slot uses it.
+    waiters: AtomicU64,
     /// Atomic claim cursor for `register_consumer`: each call
     /// increments and uses the previous value as its slot index
     /// modulo `parker_slots.len()`.
@@ -146,15 +173,15 @@ impl<T: Send> NotifyHub<T> {
     /// `n_consumers` registered consumers.
     pub fn new(capacity: usize, n_consumers: usize) -> Self {
         let n = n_consumers.max(1);
-        let slots: Vec<OnceLock<Arc<Parker>>> =
-            (0..n).map(|_| OnceLock::new()).collect();
-        let idle: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
+        let slots: Vec<SetOnce<Arc<Parker>>> =
+            (0..n).map(|_| SetOnce::new()).collect();
+        let parked: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
         Self {
             inner: Arc::new(NotifyInner {
                 ring: FlynnelRing::new(capacity),
                 parker_slots: slots.into_boxed_slice(),
-                idle: idle.into_boxed_slice(),
-                idle_count: AtomicUsize::new(0),
+                parked: parked.into_boxed_slice(),
+                waiters: AtomicU64::new(0),
                 register_next: AtomicUsize::new(0),
                 next_wake: AtomicUsize::new(0),
                 shutdown: AtomicBool::new(false),
@@ -171,10 +198,16 @@ impl<T: Send> NotifyHub<T> {
     /// `Parker` capturing `thread::current()`, claims the next
     /// parker slot, and returns a [`NotifyReceiver`] bound to
     /// that parker.
+    ///
+    /// The parker is pinned to the kernel park, so an idle consumer
+    /// leaves its processor whatever wait the controller has settled
+    /// on for latches.
     pub fn register_consumer(&self) -> NotifyReceiver<T> {
-        const RECV_SPIN_ROUNDS: u32 = 8;
-        let parker = Arc::new(Parker::new(RECV_SPIN_ROUNDS));
         let n = self.inner.parker_slots.len();
+        // A consumer of a hub with several does its own looking, so it
+        // can be counted while it does; its parker only parks.
+        let spin_rounds = if n > 1 { 0 } else { RECV_SPIN_ROUNDS };
+        let parker = Arc::new(Parker::with_strategy(spin_rounds, WaitStrategy::StdPark));
         let raw = self.inner.register_next.fetch_add(1, Ordering::Relaxed);
         let idx = raw % n;
         // A slot keeps the parker set first. A caller that registers
@@ -342,39 +375,80 @@ impl<T: Send> NotifyReceiver<T> {
     /// Blocking receive. Returns `Some(t)` on a successful pop;
     /// `None` when the hub is shut down and the ring is drained.
     pub fn recv(&self) -> Option<T> {
-        // A hub with several consumers wakes only one that has
-        // announced itself, so this receiver raises its flag before
-        // it parks. A hub with one wakes its consumer on every send.
-        let announced = self.slot.filter(|_| self.inner.idle.len() > 1);
+        // A consumer of a hub with several is counted while it looks at
+        // the ring and while it is parked, which is what a send reads to
+        // decide whether to wake anyone. A hub with one wakes its
+        // consumer on every send.
+        let inner = &self.inner;
+        let Some(slot) = self.slot.filter(|_| inner.parked.len() > 1) else {
+            return self.recv_alone();
+        };
+        // Whether this call has been counted looking. A send skips its
+        // wake only on a consumer counted looking, so only a pop after a
+        // look can owe the items behind it a wake; a pop straight off a
+        // busy ring owes nothing and pays nothing.
+        let mut looked = false;
         loop {
-            match self.inner.ring.pop() {
-                PopResult::Ok(t) => return Some(t),
-                PopResult::Empty => {
-                    if self.inner.shutdown.load(Ordering::Acquire) {
-                        // One last drain attempt in case a push
-                        // raced the shutdown store.
-                        if let PopResult::Ok(t) = self.inner.ring.pop() {
-                            return Some(t);
-                        }
-                        return None;
-                    }
-                    let inner = &self.inner;
-                    if let Some(slot) = announced {
-                        inner.announce_idle(slot);
-                    }
-                    let ready = self.parker.park_until(|| {
-                        !inner.ring.is_empty() || inner.shutdown.load(Ordering::Acquire)
-                    });
-                    if let Some(slot) = announced {
-                        inner.withdraw_idle(slot);
-                    }
-                    if !ready {
-                        if let PopResult::Ok(t) = self.inner.ring.pop() {
-                            return Some(t);
-                        }
-                        return None;
-                    }
+            if let PopResult::Ok(t) = inner.ring.pop() {
+                if looked {
+                    inner.hand_on();
                 }
+                return Some(t);
+            }
+            if inner.shutdown.load(Ordering::Acquire) {
+                return match inner.ring.pop() {
+                    PopResult::Ok(t) => Some(t),
+                    PopResult::Empty => None,
+                };
+            }
+            let ready = || !inner.ring.is_empty() || inner.shutdown.load(Ordering::Acquire);
+            inner.begin_looking();
+            looked = true;
+            let mut seen = false;
+            for _ in 0..RECV_SPIN_ROUNDS {
+                if ready() {
+                    seen = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            if seen {
+                inner.end_looking();
+                continue;
+            }
+            inner.looking_to_parked(slot);
+            if !ready() {
+                let _unparked = self.parker.park_until(ready);
+            }
+            inner.withdraw_parked(slot);
+        }
+    }
+
+    /// Blocking receive for a hub with one consumer, or a receiver past
+    /// the hub's slot count: its parker spins its own floor, and a send
+    /// unparks the one slot's consumer whatever it is doing.
+    fn recv_alone(&self) -> Option<T> {
+        let inner = &self.inner;
+        loop {
+            if let PopResult::Ok(t) = inner.ring.pop() {
+                return Some(t);
+            }
+            if inner.shutdown.load(Ordering::Acquire) {
+                // One last drain attempt in case a push raced the
+                // shutdown store.
+                return match inner.ring.pop() {
+                    PopResult::Ok(t) => Some(t),
+                    PopResult::Empty => None,
+                };
+            }
+            let ready = self
+                .parker
+                .park_until(|| !inner.ring.is_empty() || inner.shutdown.load(Ordering::Acquire));
+            if !ready {
+                return match inner.ring.pop() {
+                    PopResult::Ok(t) => Some(t),
+                    PopResult::Empty => None,
+                };
             }
         }
     }
@@ -391,34 +465,89 @@ impl<T: Send> NotifyReceiver<T> {
 }
 
 impl<T: Send> NotifyInner<T> {
-    /// Count `slot` as idle and raise its flag, then fence, so either
-    /// a producer that pushes after this sees the flag or the caller's
-    /// next look at the ring sees the push. The count goes up before
-    /// the flag, which is a release store, so a producer that lowers
-    /// the flag lowers the count after this raised it.
+    /// Count the caller as looking at the ring. No fence: the caller
+    /// keeps looking, and its move to parked is where the pairing with a
+    /// send happens.
     #[inline]
-    fn announce_idle(&self, slot: usize) {
-        self.idle_count.fetch_add(1, Ordering::Relaxed);
-        self.idle[slot].store(true, Ordering::Release);
+    fn begin_looking(&self) {
+        self.waiters.fetch_add(LOOKING_ONE, Ordering::AcqRel);
+    }
+
+    /// Stop counting the caller as looking, then fence, so either a send
+    /// that read the caller as looking pushed before the caller's next
+    /// look at the ring, or the send sees the caller gone and wakes a
+    /// parked consumer itself.
+    #[inline]
+    fn end_looking(&self) {
+        self.waiters.fetch_sub(LOOKING_ONE, Ordering::AcqRel);
         fence(Ordering::SeqCst);
     }
 
-    /// Lower `slot`'s flag unless a producer already has.
+    /// Move the caller from looking to parked and raise `slot`'s flag,
+    /// then fence, so either a send that pushes after this sees the
+    /// caller parked or the caller's next look at the ring sees the push.
+    /// The flag goes up before the count moves, so a send that reads the
+    /// caller parked finds its flag raised.
     #[inline]
-    fn withdraw_idle(&self, slot: usize) {
-        if self.idle[slot].swap(false, Ordering::AcqRel) {
-            self.idle_count.fetch_sub(1, Ordering::Relaxed);
+    fn looking_to_parked(&self, slot: usize) {
+        self.parked[slot].store(true, Ordering::Release);
+        self.waiters
+            .fetch_add(PARKED_ONE - LOOKING_ONE, Ordering::AcqRel);
+        fence(Ordering::SeqCst);
+    }
+
+    /// Lower `slot`'s flag and stop counting the caller parked, unless a
+    /// send already has.
+    #[inline]
+    fn withdraw_parked(&self, slot: usize) {
+        if self.parked[slot].swap(false, Ordering::AcqRel) {
+            self.waiters.fetch_sub(PARKED_ONE, Ordering::AcqRel);
+        }
+    }
+
+    /// After a pop that followed a look: when an item is still in the ring
+    /// and no consumer is looking, wake a parked one, so items that came
+    /// faster than consumers were looking each get one. The caller's last
+    /// change to its own count was followed by a fence, which is what
+    /// pairs this look at the ring with a send that read the caller as
+    /// looking.
+    #[inline]
+    fn hand_on(&self) {
+        if self.ring.is_empty() {
+            return;
+        }
+        let w = self.waiters.load(Ordering::Acquire);
+        if looking(w) == 0 && parked(w) > 0 {
+            self.wake_parked();
+        }
+    }
+
+    /// Lower one raised flag, scanning from the round-robin cursor, and
+    /// unpark that consumer. Finds none when every parked consumer has
+    /// already woken, which leaves each of them about to pop.
+    fn wake_parked(&self) {
+        let n = self.parked.len();
+        let start = self.next_wake.fetch_add(1, Ordering::Relaxed) % n;
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            let flag = &self.parked[idx];
+            if flag.load(Ordering::Relaxed) && flag.swap(false, Ordering::AcqRel) {
+                self.waiters.fetch_sub(PARKED_ONE, Ordering::AcqRel);
+                if let Some(p) = self.parker_slots[idx].get() {
+                    p.unpark();
+                }
+                return;
+            }
         }
     }
 }
 
-/// Wake one consumer. A hub with one slot unparks that slot's
-/// consumer whatever it is doing, which its park's permit turns into
-/// a prompt return. A hub with several wakes only a consumer whose
-/// raised flag this call lowers, scanning from the round-robin cursor,
-/// and wakes none when no flag is raised: every consumer is then busy
-/// and pops when it returns, or has yet to announce and looks at the
-/// ring after it does.
+/// Wake one consumer after a push. A hub with one slot unparks that
+/// slot's consumer whatever it is doing, which its park's permit turns
+/// into a prompt return. A hub with several wakes nobody while a
+/// consumer is looking at the ring, since that consumer takes the item,
+/// and nobody when none is parked, since every consumer is then busy and
+/// pops when it returns; otherwise it wakes one parked consumer.
 #[inline]
 fn wake_one<T: Send>(inner: &Arc<NotifyInner<T>>) {
     let n = inner.parker_slots.len();
@@ -431,23 +560,13 @@ fn wake_one<T: Send>(inner: &Arc<NotifyInner<T>>) {
         }
         return;
     }
-    // Pairs with the fence in `announce_idle`.
+    // Pairs with the fences in `end_looking` and `looking_to_parked`.
     fence(Ordering::SeqCst);
-    if inner.idle_count.load(Ordering::Relaxed) == 0 {
+    let w = inner.waiters.load(Ordering::Acquire);
+    if looking(w) > 0 || parked(w) == 0 {
         return;
     }
-    let start = inner.next_wake.fetch_add(1, Ordering::Relaxed) % n;
-    for offset in 0..n {
-        let idx = (start + offset) % n;
-        let flag = &inner.idle[idx];
-        if flag.load(Ordering::Relaxed) && flag.swap(false, Ordering::AcqRel) {
-            inner.idle_count.fetch_sub(1, Ordering::Relaxed);
-            if let Some(p) = inner.parker_slots[idx].get() {
-                p.unpark();
-            }
-            return;
-        }
-    }
+    inner.wake_parked();
 }
 
 /// Wake every registered consumer. Used by shutdown.

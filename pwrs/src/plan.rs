@@ -31,6 +31,7 @@ use crate::types::{
     BisectVariant, CooperativeRouting, DequeTier, DispatchProfile, HwClass, LeafShape, SchedTier,
     Variant,
 };
+use crate::validate::a_pinned_worker_count;
 
 /// The error for a plan argument the scheduler cannot take.
 fn arg_err(message: impl Into<String>) -> PsError {
@@ -92,6 +93,11 @@ pub struct Plan {
     /// actually does with them is EffectiveUseSmt on the resolution,
     /// because a profile can overrule the request.
     pub smt: bool,
+    /// Whether the plan's dispatches are background work, which stops
+    /// between leaves once a foreground dispatch is running on the pool.
+    /// A kernel whose dispatch stopped writes an OperationStopped error
+    /// in place of its answer.
+    pub background: bool,
     /// A pinned worker count, which stops the plan resolving one.
     pub workers: Option<u32>,
     /// A NUMA node to prefer.
@@ -160,6 +166,9 @@ impl Plan {
         };
         if self.smt {
             plan = plan.with_smt();
+        }
+        if self.background {
+            plan = plan.in_background();
         }
         if let Some(v) = self.hw_class {
             plan = plan.with_hw_class(v.into());
@@ -340,8 +349,10 @@ pub struct ResolvedPlan {
     pub tier: SchedTier,
     /// How many workers it resolves to.
     pub resolved_workers: u64,
-    /// Whether the caller pinned that count rather than letting the
-    /// plan resolve one.
+    /// Whether the caller pinned the plan's tuning: a named profile, an
+    /// explicit per-item cost, or a declared leaf shape. A site's learned
+    /// class defers to a pinned plan. A pinned worker count is not tuning
+    /// and does not set it.
     pub caller_pinned: bool,
     /// Whether the SMT siblings are actually asked for, which the
     /// profile can decide against the caller's request.
@@ -383,6 +394,7 @@ pub struct ResolvedPlan {
 ///
 /// `New-FlynnelPlan -KOuter 8 -BatchSize 100000 -Profile Streaming -Workers 4`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "New",
     noun = "FlynnelPlan",
     alias = "New-FlyPlan",
@@ -418,12 +430,13 @@ pub struct NewFlynnelPlan {
     #[param]
     pub smt: bool,
     /// Pin the worker count rather than resolving one.
-    #[param]
+    #[param(validate_with = a_pinned_worker_count)]
     pub workers: Option<u32>,
 }
 
 impl Cmdlet for NewFlynnelPlan {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let plan = Plan::new(
             self.k_outer,
             self.batch_size,
@@ -467,6 +480,7 @@ impl Cmdlet for NewFlynnelPlan {
 ///
 /// `Update-FlynnelPlan -Plan $p -Shape WorkSteal -ShapeConsumers 8 -ShapeBatchSize 64`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Update",
     noun = "FlynnelPlan",
     alias = "Update-FlyPlan",
@@ -480,8 +494,12 @@ pub struct UpdateFlynnelPlan {
     /// Ask for the SMT siblings, or stop asking.
     #[param]
     pub smt: Option<bool>,
-    /// Pin the worker count rather than resolving one.
+    /// Make the plan's dispatches background work, which gives way to a
+    /// foreground dispatch, or foreground work again.
     #[param]
+    pub background: Option<bool>,
+    /// Pin the worker count rather than resolving one.
+    #[param(validate_with = a_pinned_worker_count)]
     pub workers: Option<u32>,
     /// A NUMA node to prefer.
     #[param]
@@ -553,15 +571,16 @@ pub struct UpdateFlynnelPlan {
 
 impl Cmdlet for UpdateFlynnelPlan {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let Some(base) = self.plan.as_ref() else {
             return Err(arg_err("Plan is required").terminating());
         };
-        if self.workers == Some(0) {
-            return Err(arg_err("Workers must be at least one").terminating());
-        }
         let mut next = base.clone();
         if let Some(v) = self.smt {
             next.smt = v;
+        }
+        if let Some(v) = self.background {
+            next.background = v;
         }
         // Each option is taken only when it was given, so an absent
         // one leaves what the plan already carried.
@@ -657,6 +676,7 @@ impl Cmdlet for UpdateFlynnelPlan {
 ///
 /// `New-FlynnelPlan -KOuter 8 -BatchSize 100000 | Resolve-FlynnelPlan`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Resolve",
     noun = "FlynnelPlan",
     alias = "Resolve-FlyPlan",
@@ -671,6 +691,7 @@ pub struct ResolveFlynnelPlan {
 
 impl Cmdlet for ResolveFlynnelPlan {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let Some(plan) = self.plan.as_ref() else {
             return Err(arg_err("Plan is required").terminating());
         };
@@ -714,6 +735,7 @@ impl Cmdlet for ResolveFlynnelPlan {
 ///
 /// `0..14 | ForEach-Object { Get-FlynnelKBand -KOuter $_ }`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelKBand",
     alias = "Get-FlyKBand",
@@ -728,6 +750,7 @@ pub struct GetFlynnelKBand {
 
 impl Cmdlet for GetFlynnelKBand {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let tier: SchedTier = flynnel::sched::plan::kband_for(self.k_outer).into();
         ps.write(tier)
     }
@@ -767,9 +790,11 @@ pub struct ProfileRow {
 ///
 /// `Get-FlynnelDispatchProfile | Where-Object IsLatencyBound`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelDispatchProfile",
     alias = "Get-FlyDispatchProfile",
+    supports_paging,
     output = ["Flynnel.ProfileRow"]
 )]
 #[derive(Default)]
@@ -777,23 +802,25 @@ pub struct GetFlynnelDispatchProfile {}
 
 impl Cmdlet for GetFlynnelDispatchProfile {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         use flynnel::DispatchProfile as P;
-        for profile in [
+        let rows: Vec<ProfileRow> = [
             P::LatencyBound,
             P::PortBound,
             P::MemoryBound,
             P::Streaming,
             P::Unspecified,
-        ] {
-            ps.write(ProfileRow {
-                profile: profile.into(),
-                default_ns_per_elem: profile.default_ns_per_elem(),
-                default_oversubscription_log2: profile.default_oversubscription_log2(),
-                is_latency_bound: profile.is_latency_bound(),
-                use_mailbox_routing: profile.use_mailbox_routing(),
-                deque_tier_hint: profile.deque_tier_hint().map(Into::into),
-            })?;
-        }
-        Ok(())
+        ]
+        .into_iter()
+        .map(|profile| ProfileRow {
+            profile: profile.into(),
+            default_ns_per_elem: profile.default_ns_per_elem(),
+            default_oversubscription_log2: profile.default_oversubscription_log2(),
+            is_latency_bound: profile.is_latency_bound(),
+            use_mailbox_routing: profile.use_mailbox_routing(),
+            deque_tier_hint: profile.deque_tier_hint().map(Into::into),
+        })
+        .collect();
+        crate::paging::write_paged(ps, rows)
     }
 }

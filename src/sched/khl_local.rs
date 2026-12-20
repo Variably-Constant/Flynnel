@@ -26,9 +26,10 @@
 //! ```text
 //! Owner publish (b = bottom counter; owner-private):
 //!   slot = buffer[b mod cap]
-//!   spin until slot.seq.load(Acquire) == b      // last round released
+//!   r = b - (b mod cap)                          // the slot's round
+//!   spin until slot.seq.load(Acquire) == r      // last round released
 //!   write slot.body                              // items + metadata
-//!   slot.seq.store(b + 1, Release)               // publish
+//!   slot.seq.store(r + 1, Release)               // publish
 //!   bottom.store(b + 1, Relaxed)                 // emptiness hint
 //!
 //! Thief steal:
@@ -36,9 +37,10 @@
 //!   b = bottom.load(Acquire)
 //!   if t >= b: return Empty                      // emptiness hint
 //!   if head.cas(t, t+1, Acquire, Relaxed) fails: return Retry
-//!   spin until slot[t].seq.load(Acquire) == t + 1   // wait for publish
+//!   r = t - (t mod cap)
+//!   spin until slot[t].seq.load(Acquire) == r + 1   // wait for publish
 //!   items = read slot[t].body
-//!   slot[t].seq.store(t + capacity, Release)     // release for next round
+//!   slot[t].seq.store(r + capacity, Release)     // release for next round
 //!   return Success(items)
 //! ```
 //!
@@ -46,6 +48,10 @@
 //! synchronization point - the per-slot `seq` is the true
 //! publication signal. The `bottom` load lets thieves bail out
 //! cheaply when the deque is empty without paying the head CAS.
+//!
+//! A slot's `seq` counts rounds of the ring rather than indices, so
+//! all-zero bytes are an empty ring ready for its first round and a
+//! ring carved from a zeroed block needs no write until its first push.
 //!
 //! ## Slot layout (exactly 64 bytes)
 //!
@@ -60,10 +66,13 @@
 #![allow(clippy::missing_errors_doc)]
 
 use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::sched::job::{CompactJobRef, JobRef};
+use crate::sched::ring_block::{RingBlock, ring_bytes, ring_slots};
 
 /// Items per KHL slot. 3 matches Fcl's cache-line-fit ratio.
 pub const KHL_LINE_ITEMS: usize = 3;
@@ -149,12 +158,13 @@ impl core::fmt::Debug for KhlBody {
 /// One KHL slot. 64 bytes: 8B seq atomic + 56B body (UnsafeCell).
 #[repr(C, align(64))]
 struct KhlSlot {
-    /// Vyukov publication sequence. Even slot value `b`: ready for
-    /// owner to fill (last round released). Value `b + 1`: ready
-    /// for thief to consume. Value `b + capacity`: released by
-    /// thief, ready for next round (`b + capacity`).
+    /// Vyukov publication sequence over the ring's rounds. Value `r`:
+    /// ready for the owner to fill in round `r`. Value `r + 1`: ready
+    /// for a thief to consume. Value `r + capacity`: released, ready
+    /// for the next round.
     seq: AtomicU64,
-    body: UnsafeCell<KhlBody>,
+    /// Written before `seq` publishes it, and uninitialized until then.
+    body: UnsafeCell<MaybeUninit<KhlBody>>,
 }
 
 // SAFETY: the seq protocol gates body access (only one party at a
@@ -176,13 +186,34 @@ struct KhlHeader {
     _pad_head: [u8; 56],
     capacity: usize,
     capacity_mask: i64,
-    buffer: Box<[KhlSlot]>,
+    /// `capacity` slots carved from the block `_rings` keeps alive.
+    buffer: NonNull<KhlSlot>,
+    _rings: Arc<RingBlock>,
 }
 
 // SAFETY: the per-atomic ordering discipline gates concurrent
-// access. Send + Sync because all fields are individually safe.
+// access. Send + Sync because all fields are individually safe but
+// for `buffer`, which points into the block `_rings` keeps alive.
 unsafe impl Send for KhlHeader {}
 unsafe impl Sync for KhlHeader {}
+
+impl KhlHeader {
+    /// The slot index `i` lands on.
+    #[inline(always)]
+    fn slot(&self, i: i64) -> &KhlSlot {
+        // SAFETY: the masked index is in [0, capacity), the buffer holds
+        // `capacity` slots, and `_rings` keeps them alive as long as self.
+        // Zeroed bytes are a valid slot: the sequence is an atomic and
+        // the body may be uninitialized.
+        unsafe { self.buffer.add((i & self.capacity_mask) as usize).as_ref() }
+    }
+
+    /// The round of the ring index `i` falls in.
+    #[inline(always)]
+    fn round(&self, i: i64) -> u64 {
+        (i & !self.capacity_mask) as u64
+    }
+}
 
 /// KHL deque: owner half + accumulator. Single-owner-writer.
 pub struct SchedKhlDeque {
@@ -224,18 +255,18 @@ pub enum KhlSteal {
 /// Construct a new KHL deque with `capacity` slots (rounded up to
 /// next power of two; minimum 2). Returns owner + one thief handle.
 pub fn new_khl(capacity: usize) -> (SchedKhlDeque, KhlStealer) {
-    let capacity = capacity.max(2).next_power_of_two();
-    let mut buf = Vec::with_capacity(capacity);
-    for i in 0..capacity {
-        buf.push(KhlSlot {
-            // Initial seq = i: producer at index i will see
-            // seq == i (matches `b == i` when b == i) and publish.
-            // This bootstraps the protocol so the first round can
-            // proceed without prior consumer release.
-            seq: AtomicU64::new(i as u64),
-            body: UnsafeCell::new(KhlBody::empty(0, 0, 0)),
-        });
-    }
+    new_khl_in(&RingBlock::new(khl_ring_bytes(capacity)), capacity)
+}
+
+/// Bytes of a [`RingBlock`] a KHL deque of `capacity` slots takes.
+pub(crate) const fn khl_ring_bytes(capacity: usize) -> usize {
+    ring_bytes::<KhlSlot>(ring_slots(capacity))
+}
+
+/// [`new_khl`] with the ring carved from `rings`. The zeroed slots read
+/// round zero, so the first round proceeds without a prior release.
+pub(crate) fn new_khl_in(rings: &Arc<RingBlock>, capacity: usize) -> (SchedKhlDeque, KhlStealer) {
+    let capacity = ring_slots(capacity);
     let inner = Arc::new(KhlHeader {
         bottom: AtomicI64::new(0),
         _pad_bottom: [0u8; 56],
@@ -243,7 +274,8 @@ pub fn new_khl(capacity: usize) -> (SchedKhlDeque, KhlStealer) {
         _pad_head: [0u8; 56],
         capacity,
         capacity_mask: (capacity as i64) - 1,
-        buffer: buf.into_boxed_slice(),
+        buffer: rings.carve::<KhlSlot>(capacity),
+        _rings: Arc::clone(rings),
     });
     let owner = SchedKhlDeque {
         inner: Arc::clone(&inner),
@@ -364,17 +396,17 @@ impl SchedKhlDeque {
     fn try_publish(&self, body: KhlBody) -> Result<(), KhlBody> {
         let h = &*self.inner;
         let b = h.bottom.load(Ordering::Relaxed);
-        // SAFETY: (b & capacity_mask) is always in [0, capacity).
-        let slot = unsafe { h.buffer.get_unchecked((b & h.capacity_mask) as usize) };
-        if slot.seq.load(Ordering::Acquire) != b as u64 {
+        let slot = h.slot(b);
+        let round = h.round(b);
+        if slot.seq.load(Ordering::Acquire) != round {
             return Err(body);
         }
-        // SAFETY: seq == b means this round's body is ours to write;
-        // no consumer reads it before the Release-store below.
+        // SAFETY: seq == round means this round's body is ours to
+        // write; no consumer reads it before the Release-store below.
         unsafe {
-            core::ptr::write(slot.body.get(), body);
+            (*slot.body.get()).write(body);
         }
-        slot.seq.store((b as u64) + 1, Ordering::Release);
+        slot.seq.store(round + 1, Ordering::Release);
         h.bottom.store(b + 1, Ordering::Relaxed);
         Ok(())
     }
@@ -385,8 +417,8 @@ impl SchedKhlDeque {
     fn publish(&self, body: KhlBody) {
         let h = &*self.inner;
         let b = h.bottom.load(Ordering::Relaxed);
-        // SAFETY: (b & capacity_mask) is always in [0, capacity).
-        let slot = unsafe { h.buffer.get_unchecked((b & h.capacity_mask) as usize) };
+        let slot = h.slot(b);
+        let round = h.round(b);
         // PREFETCHW signals write-intent so the cache line is
         // requested in M state (modified) up front instead of
         // M-after-S (shared->modified upgrade) when we write below.
@@ -401,8 +433,8 @@ impl SchedKhlDeque {
             );
         }
         // Wait for slot to be released by its previous consumer.
-        // For the first cap rounds (b < cap), seq == b initially
-        // by construction so this loop exits immediately.
+        // In the ring's first round (b < cap), seq == 0 by construction
+        // so this loop exits immediately.
         //
         // Back-pressure mitigation: bounded spin, then yield. A
         // pure spin-loop monopolizes this CPU; yielding gives the
@@ -412,7 +444,7 @@ impl SchedKhlDeque {
         // dozens of cycles after the prior consumer's body read,
         // so anything beyond 64 spin iterations is contention.
         let mut spins: u32 = 0;
-        while slot.seq.load(Ordering::Acquire) != b as u64 {
+        while slot.seq.load(Ordering::Acquire) != round {
             spins = spins.wrapping_add(1);
             if spins & 63 == 0 {
                 // Yield without preempting if no other thread is
@@ -425,11 +457,11 @@ impl SchedKhlDeque {
         }
         // SAFETY: seq invariant says we own the body for this round
         // (no consumer reads it until our Release-store of
-        // seq = b + 1 below).
+        // seq = round + 1 below).
         unsafe {
-            core::ptr::write(slot.body.get(), body);
+            (*slot.body.get()).write(body);
         }
-        slot.seq.store((b as u64) + 1, Ordering::Release);
+        slot.seq.store(round + 1, Ordering::Release);
         // Bottom advances (Relaxed - seq is the true publication
         // signal; bottom is just an emptiness hint for thieves).
         h.bottom.store(b + 1, Ordering::Relaxed);
@@ -475,8 +507,8 @@ impl SchedKhlDeque {
             h.bottom.store(b + 1, Ordering::SeqCst);
             return KhlSteal::Empty;
         }
-        // SAFETY: (b & capacity_mask) is always in [0, capacity).
-        let slot = unsafe { h.buffer.get_unchecked((b & h.capacity_mask) as usize) };
+        let slot = h.slot(b);
+        let round = h.round(b);
         if t == b {
             let won = h
                 .head
@@ -487,17 +519,17 @@ impl SchedKhlDeque {
                 return KhlSteal::Retry;
             }
             // SAFETY: the head CAS made this owner the slot's sole
-            // consumer for round b; seq is b + 1 (published before
+            // consumer for index b; seq is round + 1 (published before
             // bottom advanced past b).
-            let body = unsafe { core::ptr::read(slot.body.get()) };
-            slot.seq.store((b as u64) + (h.capacity as u64), Ordering::Release);
+            let body = unsafe { (*slot.body.get()).assume_init_read() };
+            slot.seq.store(round + (h.capacity as u64), Ordering::Release);
             return KhlSteal::Success(body);
         }
         // SAFETY: head < b after the announcement, so no thief can
         // claim index b (a claim needs head == b, and a thief that
         // observes that also observes bottom == b); the body is ours.
-        let body = unsafe { core::ptr::read(slot.body.get()) };
-        slot.seq.store(b as u64, Ordering::Release);
+        let body = unsafe { (*slot.body.get()).assume_init_read() };
+        slot.seq.store(round, Ordering::Release);
         KhlSteal::Success(body)
     }
 
@@ -546,12 +578,12 @@ impl KhlStealer {
         {
             return KhlSteal::Retry;
         }
-        // SAFETY: (t & capacity_mask) always in [0, capacity).
-        let slot = unsafe { h.buffer.get_unchecked((t & h.capacity_mask) as usize) };
+        let slot = h.slot(t);
+        let round = h.round(t);
         // Wait for producer publish. Bounded spin then yield to
         // cooperate with concurrent thieves and producers.
         let mut spins: u32 = 0;
-        while slot.seq.load(Ordering::Acquire) != (t as u64) + 1 {
+        while slot.seq.load(Ordering::Acquire) != round + 1 {
             spins = spins.wrapping_add(1);
             if spins & 63 == 0 {
                 std::thread::yield_now();
@@ -561,11 +593,8 @@ impl KhlStealer {
         }
         // SAFETY: same as steal_inner; seq invariant gates body
         // access.
-        let body = unsafe { core::ptr::read(slot.body.get()) };
-        slot.seq.store(
-            (t as u64) + (h.capacity as u64),
-            Ordering::Release,
-        );
+        let body = unsafe { (*slot.body.get()).assume_init_read() };
+        slot.seq.store(round + (h.capacity as u64), Ordering::Release);
         KhlSteal::Success(body)
     }
 
@@ -587,7 +616,7 @@ impl KhlStealer {
     pub fn prefetch_for_steal(&self) {
         let h = &*self.inner;
         let t = h.head.load(Ordering::Relaxed);
-        let slot = &h.buffer[(t & h.capacity_mask) as usize];
+        let slot = h.slot(t);
         let body_ptr = slot.body.get() as *const u8;
         #[cfg(target_arch = "x86_64")]
         {
@@ -630,6 +659,29 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering as O};
     use std::thread;
+
+    #[test]
+    fn a_ring_from_zeroed_memory_runs_through_its_rounds() {
+        static RAN: AtomicUsize = AtomicUsize::new(0);
+        fn add_one(_: bool) {
+            RAN.fetch_add(1, O::Relaxed);
+        }
+        let (deque, stealer) = new_khl(4);
+        let jobs: Vec<_> =
+            (0..64).map(|_| StackJob::new(add_one as fn(bool), CoreLatch::new())).collect();
+        // A stolen slot is released into the next round, so past four
+        // bodies the owner publishes on slots a thief handed back.
+        for job in &jobs {
+            // SAFETY: each job outlives its run below, and runs once.
+            deque.push_one(unsafe { job.as_job_ref(0, 0, Variant::Faithful) });
+            match stealer.steal() {
+                // SAFETY: the steal took the one body the push published.
+                KhlSteal::Success(body) => unsafe { body.execute_all_lifo() },
+                other => panic!("the body just published reads {other:?}"),
+            }
+        }
+        assert_eq!(RAN.load(O::Relaxed), 64);
+    }
 
     #[test]
     fn slot_is_exactly_one_cache_line() {

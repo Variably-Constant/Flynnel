@@ -67,6 +67,34 @@ impl std::fmt::Debug for NumaArena {
     }
 }
 
+/// The workers [`NumaArena::new`] builds each node's sub-arena with, in
+/// node order: the primary count and the SMT extension it passes to
+/// [`LocalArena::with_smt_extension`], from the cached topology, without
+/// building anything.
+///
+/// The primaries are `workers_per_node`, or the node's physical cores
+/// (its logical CPUs over the SMT width) when that is `None`. The
+/// extension is one parked sibling per primary for each further SMT
+/// thread, and only where the primaries leave some of the node's logical
+/// CPUs uncovered; siblings wake for a plan with `use_smt`.
+pub(crate) fn planned_node_workers(workers_per_node: Option<usize>) -> Vec<(usize, usize)> {
+    let topo = numa_topology();
+    let n_nodes = topo.num_nodes.max(1) as usize;
+    let smt = (1usize << crate::cpu_info::cpu_info().smt_threads_log2).max(1);
+    (0..n_nodes as u32)
+        .map(|node_id| {
+            let cpus_in_node = topo.cpus_in_node(node_id).len();
+            let primary_count = workers_per_node.unwrap_or((cpus_in_node / smt).max(1));
+            let smt_extension = if smt > 1 && primary_count < cpus_in_node {
+                primary_count.saturating_mul(smt - 1)
+            } else {
+                0
+            };
+            (primary_count, smt_extension)
+        })
+        .collect()
+}
+
 impl NumaArena {
     /// Diagnostic snapshot of every node's pool state; see
     /// [`LocalArena::debug_snapshot`].
@@ -88,8 +116,22 @@ impl NumaArena {
     /// `workers_per_node` overrides the per-node worker count;
     /// pass `None` for the default (physical cores in the node).
     pub fn new(workers_per_node: Option<usize>) -> Arc<Self> {
+        let arena = Self::held(workers_per_node);
+        arena.release_workers();
+        arena
+    }
+
+    /// Spawns each sub-arena's first worker, which starts the others.
+    pub(crate) fn release_workers(&self) {
+        for node in &self.nodes {
+            node.release_workers();
+        }
+    }
+
+    /// [`Self::new`] with no worker spawned until
+    /// [`Self::release_workers`]; see [`LocalArena::held`].
+    pub(crate) fn held(workers_per_node: Option<usize>) -> Arc<Self> {
         let topo = numa_topology();
-        let n_nodes = topo.num_nodes.max(1) as usize;
         let cpu_to_node = topo.node_of_cpu.clone();
 
         // Materialize all core_ids once; partition into per-node
@@ -101,8 +143,9 @@ impl NumaArena {
             None
         };
 
-        let mut nodes: Vec<Arc<LocalArena>> = Vec::with_capacity(n_nodes);
-        for node_id in 0..n_nodes as u32 {
+        let planned = planned_node_workers(workers_per_node);
+        let mut nodes: Vec<Arc<LocalArena>> = Vec::with_capacity(planned.len());
+        for (node_id, &(primary_count, smt_extension)) in (0u32..).zip(planned.iter()) {
             // CPUs in this node, mapped to CoreId values when
             // pinning is enabled.
             let cpus_in_node: Vec<u32> = topo.cpus_in_node(node_id);
@@ -113,26 +156,7 @@ impl NumaArena {
                     .collect()
             });
 
-            // Worker count: caller override OR physical cores in
-            // node. Physical cores ~= cpus_in_node / smt_threads.
-            let cpu_info = crate::cpu_info::cpu_info();
-            let smt = (1usize << cpu_info.smt_threads_log2).max(1);
-            let phys_in_node = (cpus_in_node.len() / smt).max(1);
-            let primary_count = workers_per_node.unwrap_or(phys_in_node);
-            // SMT extension: spawn one sibling per primary when SMT
-            // is detected on this host and primaries don't already
-            // cover the node's logical-thread count. Siblings start
-            // parked and wake when a plan with `use_smt = true` is
-            // dispatched. When primaries already equal logical
-            // threads (the new SMT-on default), the extension is
-            // zero (no duplicated workers).
-            let smt_extension = if smt > 1 && primary_count < cpus_in_node.len() {
-                primary_count.saturating_mul(smt - 1)
-            } else {
-                0
-            };
-
-            nodes.push(LocalArena::with_smt_extension(
+            nodes.push(LocalArena::held(
                 primary_count,
                 smt_extension,
                 node_cpu_set,
@@ -346,6 +370,14 @@ impl NumaArena {
         }
     }
 
+    /// Whether a dispatch from outside the pool whose plan is not in the
+    /// background is running on any node: one sub-arena's slot word and
+    /// count read per node.
+    #[inline]
+    pub(crate) fn foreground_held(&self) -> bool {
+        self.nodes.iter().any(|node| node.sleep.foreground_held())
+    }
+
     /// Resolve a `numa_hint` (or the caller's local node) to the
     /// matching `Arc<LocalArena>`. Always returns a valid Arc;
     /// clamps to node 0 on out-of-range hints. Used by
@@ -427,8 +459,8 @@ impl NumaArena {
 /// pass `FLYNNEL_SCHED_PIN=on` to opt in. See arena_local for the
 /// full rationale (bench-driven).
 fn pin_disabled_env_local() -> bool {
-    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHE.get_or_init(|| {
+    static CACHE: crate::sched::set_once::FlagOnce = crate::sched::set_once::FlagOnce::new();
+    CACHE.get_or_find(|| {
         match std::env::var("FLYNNEL_SCHED_PIN") {
             Ok(v) => {
                 let v = v.to_ascii_lowercase();

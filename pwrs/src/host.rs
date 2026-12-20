@@ -7,6 +7,8 @@
 
 use pwrs::prelude::*;
 
+use crate::validate::a_node_of_this_host;
+
 /// The error for a host facility this machine does not have.
 pub(crate) fn unsupported_err(what: &str, detail: impl std::fmt::Display) -> PsError {
     PsError::new(
@@ -72,16 +74,20 @@ pub struct CpuInfo {
     pub model: u32,
     /// CPU stepping from CPUID leaf 1, zero off x86_64.
     pub stepping: u8,
-    /// Whether UMONITOR and UMWAIT are present, which is what lets a
-    /// worker wait without spinning.
+    /// Whether CPUID reports UMONITOR, UMWAIT and TPAUSE, Intel's
+    /// user-mode monitor wait. A report alone does not mean they run.
     pub has_waitpkg: bool,
+    /// Whether the three ran once in this process without a fault,
+    /// tried where a fault cannot end it: what decides whether the
+    /// scheduler uses them. False where CPUID reports them and a
+    /// hypervisor has not enabled them for its guest.
+    pub waitpkg_runs: bool,
     /// Whether MONITORX and MWAITX are present: AMD's user-mode
-    /// monitor-wait, which every Zen carries and which the parker
-    /// takes when WAITPKG is absent.
+    /// monitor wait, which every Zen carries unless a hypervisor masks
+    /// it, and which the parker takes where WAITPKG does not run.
     ///
-    /// A host with this and not WAITPKG is the usual AMD case before
-    /// Zen 5, and it is why the two are separate columns rather than
-    /// one "can wait without spinning" flag.
+    /// No AMD part has WAITPKG, which is why the two are separate
+    /// columns rather than one "can wait without spinning" flag.
     pub has_monitorx: bool,
     /// The factor every dispatch floor is scaled by here. Four on a
     /// host with fewer than four physical cores, where stealing has
@@ -99,6 +105,7 @@ pub struct CpuInfo {
 ///
 /// `(Get-FlynnelCpuInfo).PhysicalCores`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelCpuInfo",
     alias = "Get-FlyCpuInfo",
@@ -124,6 +131,7 @@ pub(crate) fn cpu_info_row() -> CpuInfo {
         model: info.model,
         stepping: info.stepping,
         has_waitpkg: flynnel::cpu_info::has_waitpkg(),
+        waitpkg_runs: flynnel::cpu_info::waitpkg_runs(),
         has_monitorx: flynnel::cpu_info::has_monitorx(),
         small_host_dispatch_factor: flynnel::cpu_info::small_host_dispatch_factor(),
     }
@@ -131,6 +139,7 @@ pub(crate) fn cpu_info_row() -> CpuInfo {
 
 impl Cmdlet for GetFlynnelCpuInfo {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         ps.write(cpu_info_row())
     }
 }
@@ -247,6 +256,7 @@ pub(crate) fn topology_snapshot() -> Topology {
 ///
 /// `(Get-FlynnelTopology).NodeCount`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelTopology",
     alias = "Get-FlyTopology",
@@ -257,6 +267,7 @@ pub struct GetFlynnelTopology {}
 
 impl Cmdlet for GetFlynnelTopology {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         ps.write(topology_snapshot())
     }
 }
@@ -282,41 +293,29 @@ pub struct NumaDistance {
 ///
 /// `Get-FlynnelNumaDistance | Format-Table`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelNumaDistance",
     alias = "Get-FlyNumaDistance",
+    supports_paging,
     output = ["Flynnel.NumaDistance"]
 )]
 #[derive(Default)]
 pub struct GetFlynnelNumaDistance {
     /// The node to measure from. With it absent, every pair is written.
-    #[param(position = 0)]
+    #[param(position = 0, validate_with = a_node_of_this_host)]
     pub from: Option<u32>,
     /// The node to measure to. With it absent, every node reachable
     /// from From is written.
-    #[param(position = 1)]
+    #[param(position = 1, validate_with = a_node_of_this_host)]
     pub to: Option<u32>,
 }
 
 impl Cmdlet for GetFlynnelNumaDistance {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let topo = flynnel::numa_topology::numa_topology();
         let n = topo.num_nodes;
-        let check = |node: u32, which: &str| -> PsResult<()> {
-            if node >= n {
-                return Err(arg_err(format!(
-                    "{which} names node {node} and this host has {n}, numbered 0 to {}",
-                    n.saturating_sub(1)
-                )));
-            }
-            Ok(())
-        };
-        if let Some(from) = self.from {
-            check(from, "From")?;
-        }
-        if let Some(to) = self.to {
-            check(to, "To")?;
-        }
         let froms: Vec<u32> = match self.from {
             Some(f) => vec![f],
             None => (0..n).collect(),
@@ -325,16 +324,17 @@ impl Cmdlet for GetFlynnelNumaDistance {
             Some(t) => vec![t],
             None => (0..n).collect(),
         };
+        let mut rows = Vec::with_capacity(froms.len() * tos.len());
         for from in froms {
             for &to in &tos {
-                ps.write(NumaDistance {
+                rows.push(NumaDistance {
                     from,
                     to,
                     distance: topo.distance(from, to),
-                })?;
+                });
             }
         }
-        Ok(())
+        crate::paging::write_paged(ps, rows)
     }
 }
 
@@ -359,43 +359,41 @@ pub struct NodeCpus {
 ///
 /// `Get-FlynnelNodeCpu | Select-Object Node, Count`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelNodeCpu",
     alias = "Get-FlyNodeCpu",
+    supports_paging,
     output = ["Flynnel.NodeCpus"]
 )]
 #[derive(Default)]
 pub struct GetFlynnelNodeCpu {
     /// The node to read. With it absent, every node is written.
-    #[param(position = 0)]
+    #[param(position = 0, validate_with = a_node_of_this_host)]
     pub node: Option<u32>,
 }
 
 impl Cmdlet for GetFlynnelNodeCpu {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let topo = flynnel::numa_topology::numa_topology();
         let n = topo.num_nodes;
-        if let Some(node) = self.node
-            && node >= n
-        {
-            return Err(arg_err(format!(
-                "Node names {node} and this host has {n}, numbered 0 to {}",
-                n.saturating_sub(1)
-            )));
-        }
         let nodes: Vec<u32> = match self.node {
             Some(node) => vec![node],
             None => (0..n).collect(),
         };
-        for node in nodes {
-            let cpus = topo.cpus_in_node(node);
-            ps.write(NodeCpus {
-                node,
-                count: cpus.len() as u32,
-                cpus,
-            })?;
-        }
-        Ok(())
+        let rows: Vec<NodeCpus> = nodes
+            .into_iter()
+            .map(|node| {
+                let cpus = topo.cpus_in_node(node);
+                NodeCpus {
+                    node,
+                    count: cpus.len() as u32,
+                    cpus,
+                }
+            })
+            .collect();
+        crate::paging::write_paged(ps, rows)
     }
 }
 
@@ -441,6 +439,7 @@ pub struct LatencyTable {
 ///
 /// `(Get-FlynnelLatencyTable).Matrix`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelLatencyTable",
     alias = "Get-FlyLatencyTable",
@@ -480,6 +479,7 @@ pub(crate) fn latency_table_row() -> Option<LatencyTable> {
 
 impl Cmdlet for GetFlynnelLatencyTable {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let Some(row) = latency_table_row() else {
             pwrs::warning!(
                 ps,
@@ -522,9 +522,11 @@ pub struct HwClassInfo {
 ///
 /// `Get-FlynnelHwClass | Where-Object IsMatrixExtension`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelHwClass",
     alias = "Get-FlyHwClass",
+    supports_paging,
     output = ["Flynnel.HwClassInfo"]
 )]
 #[derive(Default)]
@@ -532,15 +534,19 @@ pub struct GetFlynnelHwClass {}
 
 impl Cmdlet for GetFlynnelHwClass {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
-        for class in crate::types::HwClass::ALL {
-            let native: flynnel::HwClass = class.into();
-            ps.write(HwClassInfo {
-                class,
-                name: native.to_string(),
-                is_matrix_extension: native.is_matrix_extension(),
-            })?;
-        }
-        Ok(())
+        let _said = crate::notes::say(ps)?;
+        let rows: Vec<HwClassInfo> = crate::types::HwClass::ALL
+            .into_iter()
+            .map(|class| {
+                let native: flynnel::HwClass = class.into();
+                HwClassInfo {
+                    class,
+                    name: native.to_string(),
+                    is_matrix_extension: native.is_matrix_extension(),
+                }
+            })
+            .collect();
+        crate::paging::write_paged(ps, rows)
     }
 }
 
@@ -578,6 +584,7 @@ pub struct CacheAllocation {
 ///
 /// `if ((Get-FlynnelCacheAllocation).Supported) { ... }`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelCacheAllocation",
     alias = "Get-FlyCacheAllocation",
@@ -603,6 +610,7 @@ pub(crate) fn cache_allocation_row() -> CacheAllocation {
 
 impl Cmdlet for GetFlynnelCacheAllocation {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         ps.write(cache_allocation_row())
     }
 }
@@ -678,9 +686,12 @@ impl CacheReservation {
 ///
 /// `try { ... } finally { $ways.Release() }`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "New",
     noun = "FlynnelCacheReservation",
     alias = "New-FlyCacheReservation",
+    supports_should_process,
+    confirm_impact = "Medium",
     output = ["Flynnel.CacheReservation"]
 )]
 #[derive(Default)]
@@ -698,6 +709,17 @@ pub struct NewFlynnelCacheReservation {
 
 impl Cmdlet for NewFlynnelCacheReservation {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
+        let last = self
+            .first_way
+            .saturating_add(self.num_ways.saturating_sub(1));
+        let action = format!(
+            "reserve L3 ways {} to {last} for this process",
+            self.first_way
+        );
+        if !ps.should_process(&format!("resctrl group {}", self.name), &action)? {
+            return Ok(());
+        }
         ps.write(CacheReservation::new(
             self.name.clone(),
             self.first_way,

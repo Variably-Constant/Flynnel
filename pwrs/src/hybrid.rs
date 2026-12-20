@@ -66,8 +66,8 @@ use flynnel::{
 };
 
 use crate::backends::BackendKind;
-use crate::host::arg_err;
 use crate::kernels::{MapOp, MapOperands, map_each};
+use crate::validate::{above_zero_u32, per_mille};
 
 /// Which side of a hybrid call ran.
 #[psenum(name = "Flynnel.Placement")]
@@ -143,7 +143,7 @@ fn hybrid_plan(plan: Option<&crate::plan::Plan>, count: u32) -> PsResult<JobPlan
         None => JobPlan::bare(0, count),
     };
     p.batch_size = count;
-    Ok(p)
+    Ok(crate::scope::lane(p))
 }
 
 /// Which backend the plan resolves to, as a row column rather than a
@@ -175,12 +175,21 @@ pub struct HybridJoin {
     pub backend_items: u32,
     /// Wall time of the CPU half.
     pub cpu_ns: u64,
-    /// Wall time of the backend half, from the calling thread's point
-    /// of view, so it includes the hand-off both ways.
+    /// Wall time of the backend half, timed on the thread that ran it.
     pub backend_ns: u64,
-    /// Wall time of the whole call. Below the sum of the two halves
-    /// when they really overlapped, which is the property the shape
-    /// exists for.
+    /// When the CPU half started, nanoseconds after the call began.
+    pub cpu_start_ns: u64,
+    /// When the backend half started, nanoseconds after the call began.
+    pub backend_start_ns: u64,
+    /// How long both halves were running at once. Above zero when the
+    /// host had a processor for each; on a host whose processors are all
+    /// busy the backend half's thread can wait until the CPU half ends.
+    pub overlap_ns: u64,
+    /// Whether the backend half ran on a thread other than the calling
+    /// thread, which ran the CPU half: the hand-off that lets the two
+    /// run at once.
+    pub backend_on_own_thread: bool,
+    /// Wall time of the whole call.
     pub total_ns: u64,
     /// The backend the plan resolved to.
     pub backend: BackendKind,
@@ -202,10 +211,12 @@ pub struct HybridJoin {
 /// Measure-FlynnelHybridPlacement and Measure-FlynnelHybridSplit are
 /// the learning forms.
 ///
-/// The two halves overlap, so TotalNs below CpuNs + BackendNs is the
-/// answer that says the shape did its job. On a host with no registered
-/// device BackendIsCpu is true and both halves ran on host threads:
-/// still two threads, still concurrent, but not a device measurement.
+/// BackendOnOwnThread says the backend half was handed to a thread of
+/// its own, and OverlapNs how long the two then ran at once, which is
+/// above zero whenever the host had a processor for each. On a host
+/// with no registered device BackendIsCpu is true and both halves ran
+/// on host threads: still two threads, still concurrent, but not a
+/// device measurement.
 ///
 /// # Examples
 ///
@@ -213,15 +224,17 @@ pub struct HybridJoin {
 ///
 /// `Measure-FlynnelHybridJoin -Count 1000000 -Operation Exp -Repetitions 4 -CpuShare 250`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Measure",
     noun = "FlynnelHybridJoin",
     alias = "Measure-FlyHybridJoin",
-    output = ["Flynnel.HybridJoin"]
+    output = ["Flynnel.HybridJoin"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MeasureFlynnelHybridJoin {
     /// How many items the whole call covers.
-    #[param(mandatory, position = 0)]
+    #[param(mandatory, position = 0, validate_with = above_zero_u32)]
     pub count: u32,
     /// The declared operation each item goes through.
     #[param(position = 1)]
@@ -233,7 +246,7 @@ pub struct MeasureFlynnelHybridJoin {
     pub repetitions: Option<u32>,
     /// The CPU half's share in parts per thousand. Half and half when
     /// unset.
-    #[param]
+    #[param(validate_with = per_mille)]
     pub cpu_share: Option<u32>,
     /// The plan whose backend hint chooses the device half. A bare plan
     /// at this count when unset, which resolves to the CPU backend.
@@ -266,14 +279,23 @@ impl MeasureFlynnelHybridJoin {
 
 impl Cmdlet for MeasureFlynnelHybridJoin {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for MeasureFlynnelHybridJoin {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl MeasureFlynnelHybridJoin {
+    /// Runs the two halves at once and writes the join's report to `out`:
+    /// the pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         let n = self.count as usize;
-        if n == 0 {
-            return Err(arg_err("Count must be above zero").terminating());
-        }
         let share = self.cpu_share.unwrap_or(500);
-        if share > 1000 {
-            return Err(arg_err("CpuShare is parts per thousand, so at most 1000").terminating());
-        }
         let reps = self.repetitions.unwrap_or(1).max(1);
         let each = body(self.operation, self.operands())?;
         let plan = hybrid_plan(self.plan.as_ref(), self.count)?;
@@ -281,27 +303,40 @@ impl Cmdlet for MeasureFlynnelHybridJoin {
 
         let mid = ((n as u64 * share as u64) / 1000) as usize;
         let for_backend = std::sync::Arc::clone(&each);
+        let caller = std::thread::current().id();
         let t0 = std::time::Instant::now();
-        let ((cpu_sum, cpu_ns), (dev_sum, dev_ns)) = join_hybrid(
+        let ((cpu_sum, cpu_start, cpu_ns), (dev_sum, dev_start, dev_ns, own_thread)) = join_hybrid(
             &plan,
             || {
                 let t = std::time::Instant::now();
                 let s = run_range(0, mid, reps, each.as_ref());
-                (s, t.elapsed().as_nanos() as u64)
+                (s, t.duration_since(t0).as_nanos() as u64, t.elapsed().as_nanos() as u64)
             },
             move || {
                 let t = std::time::Instant::now();
                 let s = run_range(mid, n, reps, for_backend.as_ref());
-                (s, t.elapsed().as_nanos() as u64)
+                (
+                    s,
+                    t.duration_since(t0).as_nanos() as u64,
+                    t.elapsed().as_nanos() as u64,
+                    std::thread::current().id() != caller,
+                )
             },
         );
         let total_ns = t0.elapsed().as_nanos() as u64;
+        let overlap_ns = (cpu_start + cpu_ns)
+            .min(dev_start + dev_ns)
+            .saturating_sub(cpu_start.max(dev_start));
 
-        ps.write(HybridJoin {
+        out.write(HybridJoin {
             cpu_items: mid as u32,
             backend_items: (n - mid) as u32,
             cpu_ns,
             backend_ns: dev_ns,
+            cpu_start_ns: cpu_start,
+            backend_start_ns: dev_start,
+            overlap_ns,
+            backend_on_own_thread: own_thread,
             total_ns,
             backend: kind,
             backend_is_cpu: is_cpu,
@@ -364,16 +399,18 @@ pub struct HybridPlacement {
 ///
 /// `Reset-FlynnelCallSite; Measure-FlynnelHybridPlacement -Count 1024 -Operation Exp`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Measure",
     noun = "FlynnelHybridPlacement",
     alias = "Measure-FlyHybridPlacement",
-    output = ["Flynnel.HybridPlacement"]
+    output = ["Flynnel.HybridPlacement"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MeasureFlynnelHybridPlacement {
     /// How many items the call covers. Also the size bucket, through
     /// its base-2 logarithm.
-    #[param(mandatory, position = 0)]
+    #[param(mandatory, position = 0, validate_with = above_zero_u32)]
     pub count: u32,
     /// The declared operation each item goes through.
     #[param(position = 1)]
@@ -400,10 +437,22 @@ pub struct MeasureFlynnelHybridPlacement {
 
 impl Cmdlet for MeasureFlynnelHybridPlacement {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for MeasureFlynnelHybridPlacement {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl MeasureFlynnelHybridPlacement {
+    /// Lets the site choose a placement and writes its report to `out`:
+    /// the pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         let n = self.count as usize;
-        if n == 0 {
-            return Err(arg_err("Count must be above zero").terminating());
-        }
         let reps = self.repetitions.unwrap_or(1).max(1);
         let operands = MapOperands {
             min: self.min,
@@ -424,7 +473,7 @@ impl Cmdlet for MeasureFlynnelHybridPlacement {
         );
         let total_ns = t0.elapsed().as_nanos() as u64;
 
-        ps.write(HybridPlacement {
+        out.write(HybridPlacement {
             placement: PlacementKind::from(placement),
             count: self.count,
             total_ns,
@@ -486,7 +535,10 @@ pub struct HybridSplit {
 /// with a different per-item cost and is the thing the split model
 /// exists to track. It deliberately breaks the rule that both sides
 /// compute the same result, so the two sides' outputs are no longer
-/// comparable; nothing here compares them.
+/// comparable; nothing here compares them. A call more than twice as
+/// dear per item as a side's figure counts only when the next call is
+/// that dear too, so a lone stalled call leaves the share where it was
+/// and a side that has become dearer moves it one call late.
 ///
 /// The model records per-item cost as a whole number of nanoseconds,
 /// so at a per-item cost of a few nanoseconds both sides truncate to
@@ -506,15 +558,17 @@ pub struct HybridSplit {
 /// `1..10 | ForEach-Object { Measure-FlynnelHybridSplit -Count 65536 -Operation Exp
 ///     -Repetitions 8 -BackendRepetitions 32 } | Select-Object CpuSharePerMille`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Measure",
     noun = "FlynnelHybridSplit",
     alias = "Measure-FlyHybridSplit",
-    output = ["Flynnel.HybridSplit"]
+    output = ["Flynnel.HybridSplit"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MeasureFlynnelHybridSplit {
     /// How many items the call covers.
-    #[param(mandatory, position = 0)]
+    #[param(mandatory, position = 0, validate_with = above_zero_u32)]
     pub count: u32,
     /// The declared operation each item goes through.
     #[param(position = 1)]
@@ -548,10 +602,22 @@ pub struct MeasureFlynnelHybridSplit {
 
 impl Cmdlet for MeasureFlynnelHybridSplit {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for MeasureFlynnelHybridSplit {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl MeasureFlynnelHybridSplit {
+    /// Splits the items by the learned share and writes the split's
+    /// report to `out`: the pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         let n = self.count as usize;
-        if n == 0 {
-            return Err(arg_err("Count must be above zero").terminating());
-        }
         let reps = self.repetitions.unwrap_or(1).max(1);
         let operands = MapOperands {
             min: self.min,
@@ -583,7 +649,7 @@ impl Cmdlet for MeasureFlynnelHybridSplit {
         );
         let total_ns = t0.elapsed().as_nanos() as u64;
 
-        ps.write(HybridSplit {
+        out.write(HybridSplit {
             cpu_items: report.cpu_items as u32,
             backend_items: report.backend_items as u32,
             cpu_ns: report.cpu_ns,
@@ -649,15 +715,17 @@ pub struct HybridPipelineRun {
 ///
 /// `Measure-FlynnelHybridPipeline -Count 500 -Width 1024 -PreOperation Sqrt -PostOperation Abs`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Measure",
     noun = "FlynnelHybridPipeline",
     alias = "Measure-FlyHybridPipeline",
-    output = ["Flynnel.HybridPipeline"]
+    output = ["Flynnel.HybridPipeline"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MeasureFlynnelHybridPipeline {
     /// How many inputs to push through.
-    #[param(mandatory, position = 0)]
+    #[param(mandatory, position = 0, validate_with = above_zero_u32)]
     pub count: u32,
     /// How many items each input carries.
     #[param(position = 1)]
@@ -677,10 +745,22 @@ pub struct MeasureFlynnelHybridPipeline {
 
 impl Cmdlet for MeasureFlynnelHybridPipeline {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for MeasureFlynnelHybridPipeline {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl MeasureFlynnelHybridPipeline {
+    /// Pushes the inputs through the three stages and writes the run to
+    /// `out`: the pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         let n = self.count as usize;
-        if n == 0 {
-            return Err(arg_err("Count must be above zero").terminating());
-        }
         let width = self.width.unwrap_or(1024).max(1) as usize;
         // Every stage's body is built here, before a thread exists, so
         // an operand a stage needs and has not got is an error record
@@ -691,7 +771,7 @@ impl Cmdlet for MeasureFlynnelHybridPipeline {
         let pre = map_each(self.pre_operation, MapOperands::default())?;
         let dev = map_each(self.device_operation, MapOperands::default())?;
         let post = map_each(self.post_operation, MapOperands::default())?;
-        let plan = JobPlan::bare(0, self.count);
+        let plan = crate::scope::lane(JobPlan::bare(0, self.count));
 
         let t0 = std::time::Instant::now();
         let results: Vec<f64> = hybrid_pipeline(
@@ -719,7 +799,7 @@ impl Cmdlet for MeasureFlynnelHybridPipeline {
         );
         let total_ns = t0.elapsed().as_nanos() as u64;
 
-        ps.write(HybridPipelineRun {
+        out.write(HybridPipelineRun {
             inputs: self.count,
             outputs: results.len() as u32,
             width: width as u32,

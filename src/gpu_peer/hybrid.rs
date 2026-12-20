@@ -11,11 +11,12 @@
 //! residence is an emergent property of measurement: flip-flopping
 //! pays the transfer every time and loses the EWMA comparison, so
 //! the model parks the data where the work wins. No separate
-//! residency planner exists, and none is needed.
+//! residency planner exists, and none is needed. [`ProgramSite`] learns
+//! one placement for a whole multi-step run.
 
 use std::time::Instant;
 
-use crate::sched::call_site::{Placement, caller_site};
+use crate::sched::call_site::{Placement, SiteRef, WarmMark, caller_site, site_for_key, warm_mark};
 use crate::sched::plan::JobPlan;
 
 use super::{GpuPeer, GpuPeerError, ResidentHandle, STATUS_DONE, layout};
@@ -123,56 +124,181 @@ where
     let site = plan_owned.site.expect("attached above").get();
     let batch = plan_owned.batch_size;
 
-    let run_cpu = |peer: &mut GpuPeer, mirror: &mut MirrorBuf, cpu_impl: &mut C| -> Result<u64, GpuPeerError> {
-        let t0 = Instant::now();
-        mirror.ensure_host(peer)?;          // transfer priced in
-        cpu_impl(&mut mirror.host);
-        mirror.state = MirrorState::Host;   // device copy now stale
-        Ok(t0.elapsed().as_nanos() as u64)
-    };
-    let run_dev = |peer: &mut GpuPeer, mirror: &mut MirrorBuf| -> Result<u64, GpuPeerError> {
-        let t0 = Instant::now();
-        mirror.ensure_device(peer)?;        // transfer priced in
-        let h = *mirror.handle.as_ref().expect("ensured");
-        let t = peer.submit_resident(op, &h)?;
-        let s = peer.wait(t, std::time::Duration::from_secs(10))?;
-        peer.reap(t)?;
-        if s != STATUS_DONE {
-            return Err(GpuPeerError::Unavailable("resident op rejected"));
-        }
-        mirror.state = MirrorState::Device; // host copy now stale
-        Ok(t0.elapsed().as_nanos() as u64)
-    };
-
-    match site.choose_placement(batch) {
+    let mark = warm_mark();
+    let ordinal = peer.device_ordinal as u32;
+    let device = || crate::sched::call_site::device_key(crate::Backend::Cuda { device_id: ordinal });
+    match site.choose_placement_on(batch, device) {
         Placement::Cpu => {
             let ns = run_cpu(peer, mirror, &mut cpu_impl)?;
-            site.record_placement(batch, Some(ns), None);
+            site.record_placement_warm(mark, batch, Some(ns), None);
             Ok(Placement::Cpu)
         }
         Placement::Backend => {
-            let ns = run_dev(peer, mirror)?;
-            site.record_placement(batch, None, Some(ns));
+            let ns = run_device(peer, mirror, op)?;
+            site.record_placement_warm(mark, batch, None, Some(ns));
             Ok(Placement::Backend)
         }
         Placement::Race => {
-            // Both sides transform the SAME input exactly once: the
-            // input is normalized to the host (untimed), snapshotted,
-            // the device leg runs from it (upload priced into its
-            // timing), the CPU leg runs on the snapshot, and the CPU
-            // result stays authoritative - the device application is
-            // discarded with the stale device copy.
-            mirror.ensure_host(peer)?;
-            let mut snapshot = mirror.host.clone();
-            let dev_ns = run_dev(peer, mirror)?;
-            let t0 = Instant::now();
-            cpu_impl(&mut snapshot);
-            let cpu_ns = t0.elapsed().as_nanos() as u64;
-            mirror.host = snapshot;
-            mirror.state = MirrorState::Host;
-            site.record_placement(batch, Some(cpu_ns), Some(dev_ns));
+            let (cpu_ns, dev_ns) = race(peer, mirror, op, &mut cpu_impl)?;
+            site.record_placement_warm_on(mark, batch, Some(cpu_ns), Some(dev_ns), device);
             Ok(Placement::Race)
         }
+    }
+}
+
+/// `cpu_impl` on the host copy, the fetch it needs included; ns.
+fn run_cpu<C>(peer: &mut GpuPeer, mirror: &mut MirrorBuf, cpu_impl: &mut C) -> Result<u64, GpuPeerError>
+where
+    C: FnMut(&mut [u8]),
+{
+    let t0 = Instant::now();
+    mirror.ensure_host(peer)?;
+    cpu_impl(&mut mirror.host);
+    mirror.state = MirrorState::Host;
+    Ok(t0.elapsed().as_nanos() as u64)
+}
+
+/// `op` on the device copy, the upload it needs included; ns.
+fn run_device(peer: &mut GpuPeer, mirror: &mut MirrorBuf, op: u32) -> Result<u64, GpuPeerError> {
+    let t0 = Instant::now();
+    mirror.ensure_device(peer)?;
+    let h = *mirror.handle.as_ref().expect("ensured");
+    let t = peer.submit_resident(op, &h)?;
+    let s = peer.wait(t, std::time::Duration::from_secs(10))?;
+    peer.reap(t)?;
+    if s != STATUS_DONE {
+        return Err(GpuPeerError::Unavailable("resident op rejected"));
+    }
+    mirror.state = MirrorState::Device;
+    Ok(t0.elapsed().as_nanos() as u64)
+}
+
+/// Both sides transform the same input once: the input is brought to
+/// the host untimed and snapshotted, the device leg runs from it with
+/// its upload timed, the CPU leg runs on the snapshot, and the CPU result
+/// stays authoritative. (cpu ns, device ns).
+fn race<C>(
+    peer: &mut GpuPeer,
+    mirror: &mut MirrorBuf,
+    op: u32,
+    cpu_impl: &mut C,
+) -> Result<(u64, u64), GpuPeerError>
+where
+    C: FnMut(&mut [u8]),
+{
+    mirror.ensure_host(peer)?;
+    let mut snapshot = mirror.host.clone();
+    let dev_ns = run_device(peer, mirror, op)?;
+    let t0 = Instant::now();
+    cpu_impl(&mut snapshot);
+    let cpu_ns = t0.elapsed().as_nanos() as u64;
+    mirror.host = snapshot;
+    mirror.state = MirrorState::Host;
+    Ok((cpu_ns, dev_ns))
+}
+
+/// A multi-step program over resident data whose steps share one
+/// placement, learned on whole runs.
+#[derive(Clone, Copy)]
+pub struct ProgramSite(SiteRef);
+
+impl ProgramSite {
+    /// The program site of the caller's location.
+    #[track_caller]
+    pub fn here() -> Self {
+        Self(caller_site())
+    }
+
+    /// The program site for `key`.
+    pub fn for_key(key: u64) -> Self {
+        Self(site_for_key(key))
+    }
+
+    /// Start one run of `batch` items; its placement is chosen now.
+    pub fn begin(&self, batch: u32) -> ProgramRun {
+        ProgramRun {
+            site: self.0,
+            batch,
+            placement: self.0.get().choose_placement(batch),
+            mark: warm_mark(),
+            cpu_ns: 0,
+            device_ns: 0,
+        }
+    }
+
+    /// The site's learned `(cpu_ns, device_ns)` for `batch`; zero is
+    /// unmeasured.
+    pub fn placement_ewmas(&self, batch: u32) -> (u64, u64) {
+        self.0.get().placement_ewmas(batch)
+    }
+}
+
+/// One run of a [`ProgramSite`]: every step runs on its placement, and
+/// [`ProgramRun::finish`] records the run's total. A run dropped
+/// unfinished records nothing.
+#[must_use = "finish records the run into its site"]
+pub struct ProgramRun {
+    site: SiteRef,
+    batch: u32,
+    placement: Placement,
+    /// Taken as the run begins, so a run timed across the pool's start or
+    /// a calibration draw is not learned.
+    mark: WarmMark,
+    cpu_ns: u64,
+    device_ns: u64,
+}
+
+/// What a finished run recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramOutcome {
+    /// Where its steps ran.
+    pub placement: Placement,
+    /// Total CPU time of its steps, transfers included, when the CPU ran.
+    pub cpu_ns: Option<u64>,
+    /// Total device time of its steps, transfers included, when the
+    /// device ran.
+    pub device_ns: Option<u64>,
+}
+
+impl ProgramRun {
+    /// Where this run's steps go.
+    pub fn placement(&self) -> Placement {
+        self.placement
+    }
+
+    /// One step over `mirror` on the run's placement: `cpu_impl` on the
+    /// host, `op` on the device, or both on a race, as in
+    /// [`hybrid_auto_resident`].
+    pub fn step<C>(
+        &mut self,
+        peer: &mut GpuPeer,
+        mirror: &mut MirrorBuf,
+        op: u32,
+        mut cpu_impl: C,
+    ) -> Result<(), GpuPeerError>
+    where
+        C: FnMut(&mut [u8]),
+    {
+        match self.placement {
+            Placement::Cpu => self.cpu_ns += run_cpu(peer, mirror, &mut cpu_impl)?,
+            Placement::Backend => self.device_ns += run_device(peer, mirror, op)?,
+            Placement::Race => {
+                let (cpu_ns, dev_ns) = race(peer, mirror, op, &mut cpu_impl)?;
+                self.cpu_ns += cpu_ns;
+                self.device_ns += dev_ns;
+            }
+        }
+        Ok(())
+    }
+
+    /// Record the run's totals into its site.
+    pub fn finish(self) -> ProgramOutcome {
+        let cpu_ns = (self.placement != Placement::Backend).then_some(self.cpu_ns);
+        let device_ns = (self.placement != Placement::Cpu).then_some(self.device_ns);
+        self.site
+            .get()
+            .record_placement_warm(self.mark, self.batch, cpu_ns, device_ns);
+        ProgramOutcome { placement: self.placement, cpu_ns, device_ns }
     }
 }
 

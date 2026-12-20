@@ -51,9 +51,11 @@
 //! the nine it could not open rather than stopping at the first.
 
 use std::fmt;
-use std::ops::Range;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut, Range};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+use crate::sched::set_once::SetOnce;
 
 mod arrays;
 mod descriptor;
@@ -572,13 +574,13 @@ impl Tracker {
 
 /// One result per block, each stored once by the block that owns it.
 pub(crate) struct Slots<T> {
-    cells: Vec<OnceLock<T>>,
+    cells: Vec<SetOnce<T>>,
 }
 
 impl<T> Slots<T> {
     pub(crate) fn new(n: usize) -> Self {
         Self {
-            cells: std::iter::repeat_with(OnceLock::new).take(n).collect(),
+            cells: std::iter::repeat_with(SetOnce::new).take(n).collect(),
         }
     }
 
@@ -608,38 +610,92 @@ impl<T> Slots<T> {
     }
 }
 
-/// A slice cut into its blocks' ranges up front, each behind a lock of
-/// its own, so blocks on several threads write their own ranges in place
-/// without sharing one.
+/// A slice cut into its blocks' ranges up front, so blocks on several
+/// threads write their own ranges in place without sharing one.
 ///
-/// A block locks only its own part, and a block runs at most once a
-/// phase, so no lock here is ever contended.
+/// A block takes only its own part, and a block runs at most once a
+/// phase, so a part is never taken twice at once. A second take while
+/// the first is held is a defect in the job and panics, naming the
+/// block.
 pub(crate) struct Parts<'a, T> {
-    parts: Vec<Mutex<&'a mut [T]>>,
+    parts: Vec<Part<T>>,
+    data: PhantomData<&'a mut [T]>,
 }
+
+/// One block's range of the slice, and whether a guard holds it.
+struct Part<T> {
+    start: *mut T,
+    len: usize,
+    held: AtomicBool,
+}
+
+// SAFETY: a part's elements are reached only through the guard `take`
+// hands out, and `held` admits one guard per part at a time, so no two
+// threads reach the same element. Parts are disjoint ranges of one
+// slice borrowed mutably for 'a. `T: Send` because a block writes its
+// elements from whichever thread runs it.
+unsafe impl<T: Send> Sync for Parts<'_, T> {}
+// SAFETY: as for Sync; the parts own no thread-bound state.
+unsafe impl<T: Send> Send for Parts<'_, T> {}
 
 impl<'a, T> Parts<'a, T> {
     /// `data` cut on `blocks`, which must have been made for its length.
     pub(crate) fn new(data: &'a mut [T], blocks: &Blocks) -> Self {
         let len = blocks.block_len().max(1);
         Self {
-            parts: data.chunks_mut(len).map(Mutex::new).collect(),
+            parts: data
+                .chunks_mut(len)
+                .map(|chunk| Part {
+                    start: chunk.as_mut_ptr(),
+                    len: chunk.len(),
+                    held: AtomicBool::new(false),
+                })
+                .collect(),
+            data: PhantomData,
         }
     }
 
-    /// Block `b`'s range.
+    /// Block `b`'s range, held until the guard drops.
     ///
-    /// A part's only holder is its own block, one phase at a time, and a
-    /// block that panicked stops its phase from ending, so a later phase
-    /// never reaches a part a panic poisoned. A poisoned lock here is a
-    /// defect in the job and panics, naming the block.
-    pub(crate) fn lock(&self, b: usize) -> MutexGuard<'_, &'a mut [T]> {
-        match self.parts[b].lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => {
-                panic!("block {b}'s range was reached after a panic in it: {poisoned}")
-            }
+    /// The release on drop and the acquire here order one phase's writes
+    /// before the next phase's reads of the same part, whichever threads
+    /// run them.
+    pub(crate) fn take(&self, b: usize) -> PartGuard<'_, T> {
+        let part = &self.parts[b];
+        if part.held.swap(true, Ordering::Acquire) {
+            panic!("block {b}'s range was taken while already held, which its claim rules out");
         }
+        PartGuard { part }
+    }
+}
+
+/// One block's range, writable in place until dropped.
+pub(crate) struct PartGuard<'p, T> {
+    part: &'p Part<T>,
+}
+
+impl<T> Deref for PartGuard<'_, T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        // SAFETY: the range lies inside the slice Parts borrows for at
+        // least as long as this guard, and `held` makes this guard its
+        // only holder.
+        unsafe { std::slice::from_raw_parts(self.part.start, self.part.len) }
+    }
+}
+
+impl<T> DerefMut for PartGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        // SAFETY: as for deref, and `&mut self` makes this the only
+        // reference the guard hands out.
+        unsafe { std::slice::from_raw_parts_mut(self.part.start, self.part.len) }
+    }
+}
+
+impl<T> Drop for PartGuard<'_, T> {
+    fn drop(&mut self) {
+        self.part.held.store(false, Ordering::Release);
     }
 }
 

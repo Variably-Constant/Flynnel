@@ -38,7 +38,7 @@ Flynnel's benches split into four categories with different purposes:
 | Dispatch overhead isolation | `sched_overhead_isolation`, `join_overhead`, `dispatcher_routing` | Per-call scheduler cost (nanoseconds) on empty / near-empty closures. Isolates the plumbing cost from the workload cost. |
 | Data-parallel workloads | `inline_collapse`, `parameter_sweep`, `cold_workloads` | End-to-end wall-clock on realistic parallel workloads across per-item-cost and batch-size axes. |
 | Cross-process backend | `chase_lev_mmf` | Per-op cost of the memory-mapped Chase-Lev deque that backs the `shared-memory-worker-reference` cross-process dispatch. |
-| Wait-strategy A/B | `parker_wait_strategy` | Parker wake-latency across yield / park / WAITPKG modes; the input to `WaitStrategy::pick`. |
+| Wait-strategy A/B | `parker_wait_strategy` | Parker wake latency on the kernel park, MONITORX and WAITPKG, beside the wait controller's adaptive arm. |
 | Cross-mode dispatch | `flynn_axes`, `mimt_coupled`, `simc_cooperative`, `simc_n12_bisect` | The SIMD / SIMC / MIMD / MIMT / MISD extended-Flynn-taxonomy path costs, including CPU+GPU hybrid dispatch (`join_hybrid`, `hybrid_pipeline`, `cooperative_join_n`, `race_variants`). |
 
 ## Bench audit (per the hard rule)
@@ -104,7 +104,7 @@ Each cell reports median + p10 + p90 durations to stderr and appends one markdow
 
 ### `parker_wait_strategy` (criterion)
 
-Compares the three worker wait strategies: pure `thread::yield_now` spin, `thread::park` with wake counter, and Intel `WAITPKG` (UMWAIT) on hosts where it is available. Used to justify the sleep-tier defaults in [`sched::sleep`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/sleep.rs).
+Times the parker's wake, unpark to return, on each wait it can take: the kernel park, MONITORX where CPUID reports it, and WAITPKG where it runs, idle and against busy threads, and the wait controller's adaptive arm beside them. The controller in [`sched::sleep`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/sleep.rs) makes the same comparison at run time on the parks the pool takes anyway; the bench is how its verdicts are read.
 
 ### Flynn-axes bench (`flynn_axes` + `simc_*` + `mimt_coupled`)
 
@@ -131,4 +131,4 @@ Full list at [Environment Variables reference](Environment-Variables.md).
 
 ## Bench hosts
 
-The recorded cross-host numbers on this page and in the README come from sweeps on a local Windows 4C/8T box, a Linux VM on Zen3 (16 threads), a Linux VPS on EPYC (32 threads), a Colab Xeon Cascade Lake (12T + L4), and a Zen+ Ryzen 7 2700 (16T + RTX 3070). Raw sweep artifacts are not kept in the repository; rerun the named bench on the target host to reproduce a number.
+The recorded cross-host numbers on this page and in the README come from sweeps on a local Windows 4C/8T box, a Linux VM on Zen 3 (16 threads), a Linux VPS on EPYC (32 threads), a Colab Xeon Cascade Lake (12T + L4), and a Zen+ Ryzen 7 2700 (16T + RTX 3070). Raw sweep artifacts are not kept in the repository; rerun the named bench on the target host to reproduce a number.

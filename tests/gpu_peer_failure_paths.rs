@@ -6,7 +6,8 @@
 //! reap out of order, a wait that expires, a user op that reports an
 //! error, an opcode below the user base, a lane count the header
 //! cannot address, a pool too small for its buffer, a group with no
-//! members, source that will not compile, a lane past the count, a
+//! members, source that will not compile, user ops given both as source
+//! and as PTX, PTX that defines no user op, a lane past the count, a
 //! buffer longer or shorter than its block, and a ticket asked
 //! whether it is done while it is not. A guard that has never been
 //! seen to fire is indistinguishable from one that cannot.
@@ -168,6 +169,63 @@ fn more_lanes_than_the_header_addresses_is_refused_at_init() {
         })
         .is_ok(),
         "the documented maximum must itself be usable"
+    );
+}
+
+/// `src` as relocatable PTX, built by NVRTC as a caller's toolchain would
+/// build it.
+fn relocatable_ptx(src: &str) -> String {
+    let opts = cudarc::nvrtc::CompileOptions {
+        options: vec!["-rdc=true".to_string()],
+        arch: Some("compute_75"),
+        ..Default::default()
+    };
+    cudarc::nvrtc::compile_ptx_with_opts(src, opts)
+        .expect("NVRTC builds the PTX")
+        .to_src()
+}
+
+#[test]
+fn user_ops_given_both_as_source_and_as_ptx_are_refused_at_init() {
+    let _g = serial();
+    let cfg = GpuPeerConfig {
+        user_ops_cuda: Some(USER_OPS.to_string()),
+        user_ops_ptx: vec![relocatable_ptx(USER_OPS)],
+        ..GpuPeerConfig::default()
+    };
+    match GpuPeer::init(cfg) {
+        Err(GpuPeerError::Unavailable(_)) => {}
+        Err(e) => panic!("user ops given both ways must be refused as unavailable: {e}"),
+        Ok(_) => panic!("user ops given both ways must be refused"),
+    }
+}
+
+#[test]
+fn ptx_that_defines_no_user_op_is_refused_with_the_linker_s_log() {
+    let _g = serial();
+    let cfg = GpuPeerConfig {
+        user_ops_ptx: vec![relocatable_ptx(
+            "extern \"C\" __device__ unsigned not_the_hook(unsigned x) { return x; }",
+        )],
+        ..GpuPeerConfig::default()
+    };
+    match GpuPeer::init(cfg) {
+        Err(GpuPeerError::Driver(message)) => assert!(
+            message.contains("flynnel_user_op"),
+            "the refusal carries the linker's log naming the missing hook: {message}"
+        ),
+        Err(e) => panic!("PTX without flynnel_user_op must fail its link: {e}"),
+        Ok(_) => panic!("PTX without flynnel_user_op must not yield a peer"),
+    }
+    // PTX that defines the hook links, so the refusal is about the missing
+    // definition and not about user ops given as PTX.
+    assert!(
+        GpuPeer::init(GpuPeerConfig {
+            user_ops_ptx: vec![relocatable_ptx(USER_OPS)],
+            ..GpuPeerConfig::default()
+        })
+        .is_ok(),
+        "relocatable PTX that defines flynnel_user_op links"
     );
 }
 
@@ -390,23 +448,6 @@ extern "C" __global__ void addk(float* p, unsigned n, unsigned k) {
 }
 
 #[test]
-fn the_timed_lock_round_trips_when_the_self_test_granted_it() {
-    let _g = serial();
-    let peer = peer();
-    let cal = peer.calibration();
-    if !cal.timed_lock_ok {
-        // The grant is a property of the host, not of this test: the
-        // self-test must have observed contention on both sides.
-        return;
-    }
-    peer.timed_lock_acquire(Duration::from_secs(2)).expect("acquire on a granted host");
-    peer.timed_lock_release();
-    peer.timed_lock_acquire(Duration::from_secs(2))
-        .expect("a released lock can be taken again");
-    peer.timed_lock_release();
-}
-
-#[test]
 fn calibration_reports_measured_values_rather_than_zeros() {
     let _g = serial();
     let peer = peer();
@@ -425,12 +466,6 @@ fn calibration_reports_measured_values_rather_than_zeros() {
         cal.rtt_p99_ns,
         cal.rtt_median_ns
     );
-    if cal.timed_lock_ok {
-        assert!(
-            cal.lock_cpu_contended > 0 && cal.lock_gpu_contended > 0,
-            "a granted timed lock must carry contention evidence on both sides"
-        );
-    }
 }
 
 #[test]

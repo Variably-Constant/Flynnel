@@ -56,14 +56,17 @@ pub enum Backend {
     Ane,
     Wasm { device_id: u32 },
     SharedMemoryWorker { backend_id: u32 },
+    Wgpu { device_id: u32 },
     Custom(u32),
 }
 ```
 
 `Copy`, `Clone`, `Debug`, `PartialEq`, `Eq`, `Hash`. Methods:
 
-- `backend.name() -> &'static str` returns a stable lowercase tag: `"cpu"`, `"cuda"`, `"rocm"`, `"metal"`, `"tpu"`, `"ane"`, `"wasm"`, `"shared-mem"`, `"custom"`.
-- `backend.is_simt() -> bool` returns `true` for `Cuda` / `Rocm` / `Metal` / `Tpu`; `false` for `Cpu` / `Ane` / `Wasm` / `SharedMemoryWorker` / `Custom`.
+- `backend.name() -> &'static str` returns a stable lowercase tag: `"cpu"`, `"cuda"`, `"rocm"`, `"metal"`, `"tpu"`, `"ane"`, `"wasm"`, `"shared-mem"`, `"wgpu"`, `"custom"`.
+- `backend.is_simt() -> bool` returns `true` for `Cuda` / `Rocm` / `Metal` / `Tpu` / `Wgpu`; `false` for `Cpu` / `Ane` / `Wasm` / `SharedMemoryWorker` / `Custom`.
+
+`Wgpu { device_id }` is the `wgpu-reference` backend, `backend::wgpu::WgpuBackend`: a GPU wgpu opens through Vulkan, Metal, Direct3D 12 or OpenGL ES, where `device_id` is the adapter's position in `backend::wgpu::adapters()`. Its kernels are WGSL text or SPIR-V, and a kernel's arguments are the buffers and immediate data its entry point uses. `dispatch_kernel` takes them by position: buffers in group, then binding order, and scalar arguments in the immediate data (`var<immediate>`), in order. `WgpuBackend::launch` takes a `Launch`, whose `bindings` name each binding's resource by variable name or `group:binding`: a whole buffer, a range of one, or host bytes copied for the launch. Its `size` is a workgroup count in x, y and z, invocations divided by the kernel's workgroup size, or counts the device reads from a buffer `alloc_indirect` made. `binding_info` lists what a kernel declares, and every buffer binds with an explicit size, so `arrayLength` counts what was given. `dispatch_kernel` and `launch` return once the work is on its way: they submit on the calling thread, or hand the work to a submission thread of the backend's when the submit `open` measured costs more than a cold thread hop, and launches reach the queue in the order they were made either way. `submit_mode` and `set_submit_mode` read and override that choice, and `measured_submit_ns` and `measured_hop_ns` give what it was made from. The submission thread looks for more work for 50 µs before it sleeps, and sleeps with no timeout. On a Ryzen 9 7900X with an RTX 5070 through Vulkan, `open` measured a 16.2 µs submit against a 9.4 µs hop and chose the thread: in `examples/wgpu_launch.rs` a stream of launches cost the caller a median of 10.6 to 11.3 µs a call against 19.9 to 20.1 µs inline, and took 25.1 to 25.4 µs a launch to its end against 25.7 to 26.1 µs. `dispatch_kernel_sync` and `launch_sync` submit on the calling thread and wait, with no timeout, for the work to finish; `launch_sync` with `timed` set also reports the nanoseconds the device spent in the pass, on a device with `TIMESTAMP_QUERY`. Registered, it joins placement learning as any backend does: `bind_accel_kernel` binds a kernel to an op, and `dispatch_accel` races it against the CPU side and keeps the faster. On that host, in `examples/wgpu_launch.rs`, 65,536 words of a 16-round hash took a median of 76 µs on the RTX 5070 through Vulkan against 464 µs on one CPU thread, and placement kept to the device; on WARP they took 24 ms, and it kept to the CPU. On OpenGL ES its buffers are GL buffers it makes itself, read with the driver's own `glMapBufferRange`, and a synchronous dispatch ends with `glFinish`: there wgpu's own wait can return before a compute dispatch finishes, and a read through wgpu's mapping waited about 170 ms whatever its size on a Mali-T820, against 0.1 ms through the driver's map.
 
 Two backends with the same class and different `device_id` register as independent entries (a multi-GPU host registers one `CudaBackend` per device).
 
@@ -201,6 +204,22 @@ pub fn backend_by_id(id: &Backend) -> Option<BackendRef>
 
 Look up a backend by id. Returns `None` if no backend with that exact id (including matching `device_id`) is registered.
 
+### `with_backend_by_id`
+
+```rust
+pub fn with_backend_by_id<R>(id: &Backend, f: impl FnOnce(&BackendRef) -> R) -> Option<R>
+```
+
+Run `f` on the backend registered under `id`, lent for the call, so the call writes none of the backend's shared reference count. Returns `None` if no backend with that exact id is registered. A lookup `f` makes, itself or through the backend it calls, takes a hazard slot of its own. A backend unregistered or replaced while `f` runs is dropped when `f` returns, unless another holder keeps it. `dispatch_accel` reaches its target's backend this way; a caller that keeps the backend uses `backend_by_id`.
+
+### `unregister_backend`
+
+```rust
+pub fn unregister_backend(b: &BackendRef) -> bool
+```
+
+Remove `b` from the registry if it is still the backend registered under its id. Returns whether it was removed: `false` when another backend has replaced it, when it was removed already, or when it is the CPU backend, which is never removed. The registry's reference is retired, so `b` is dropped once no lookup holds it and no other holder keeps it.
+
 ### `backends`
 
 ```rust
@@ -280,7 +299,7 @@ Per dispatch, three decisions in order:
 
 1. **Target resolution**: `plan.backend_hint` when set and registered, else the active-backend tag when non-CPU and bound, else the first bound-and-registered backend. No target: the CPU implementation runs.
 2. **Static cost gate**: with an authoritative per-item cost on the plan, the accelerator is skipped when the estimated total cannot clear `LAUNCH_AMORTIZATION_FACTOR` (4) times the backend's `launch_latency_ns` plus the H2D time for `count * bytes_per_item` at its reported bandwidth. Classifier-default costs do not fire the gate.
-3. **Learned placement**: the per-call-site, per-log2-size-bucket EWMAs of `CallSiteState::choose_placement` pick the side - Race when the bucket is cold (both sides run, sequentially, and both samples record), exploit when warm, re-race every 32nd call to track drift.
+3. **Learned placement**: the per-call-site, per-log2-size-bucket EWMAs of `CallSiteState::choose_placement` pick the side - Race when the bucket is cold (both sides run, sequentially, and both samples record), exploit when warm, re-race to track drift on every 32nd call times the slower side's estimate over the faster side's, rounded up, so a re-probe costs about 1/32 of the bucket's own time.
 
 `cpu_args` and `kernel_args` are separate views because the two sides address different memory (host vs device pointers); each side reads and writes only through its own view. The two implementations must compute the same result and tolerate both running for one dispatch (cold race, reprobe, kernel-failure fallback) - the same contract `hybrid_auto` imposes.
 
@@ -303,7 +322,7 @@ Every failure lands on the CPU implementation: no binding, an unregistered backe
 | `shared_memory_worker_available() -> bool` | Returns `cfg!(feature = "shared-memory-worker-reference")`. Same shape as the WASM probe: memmap2 ships pure-Rust so runtime presence is the build-feature check. Whether a peer is actually listening on a given deque is answered separately by attempting `SharedMemoryChaseLevBackend::open`. |
 | `detect_all() -> Vec<Backend>` | Returns `[Cpu, ...]` plus every detected runtime in fixed order. |
 
-Each probe caches its result in a `OnceLock` so repeated calls are O(1).
+Each probe caches its result in a set-once flag so repeated calls are O(1).
 
 ## Device properties
 

@@ -39,7 +39,7 @@
 //!   this env var when running on such a rig.
 //!
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::sched::arena_local::{WorkerCtx, current_worker_ctx};
@@ -48,6 +48,7 @@ use crate::sched::job::{JobRef, NUMA_HINT_ANY, StackJob};
 use crate::sched::latch::{JoinLatch, LockLatch, SpinLatch};
 use crate::sched::sleep::Parker;
 use crate::sched::plan::{JobPlan, SchedTier, pick_tier};
+use crate::sched::set_once::SetOnce;
 use crate::numa_topology::numa_topology;
 
 /// Fork-join primitive: run `a` and `b` and return both results.
@@ -126,11 +127,56 @@ where
 ///
 /// Worker count per node picked from [`crate::cpu_info`]
 /// + per-node CPU mask with env overrides (see module doc).
+///
+/// Starting it also starts this process's dispatch calibration on a
+/// thread of its own, so no caller's dispatch carries the draw, and a
+/// placement sample timed across the start or the draw is not learned.
+///
+/// No caller waits on the start. First callers that meet each build a
+/// pool, the first published stands and the others are dropped having
+/// started no thread, and the published pool's release spawns one worker
+/// per node, which starts the rest off the caller's thread. A dispatch
+/// that arrives before they are up queues in the pool and runs as they
+/// come, or, from a caller holding a slot, on that caller once its spin
+/// is spent.
 pub fn global_local_arena() -> &'static Arc<NumaArena> {
-    GLOBAL_ARENA.get_or_init(|| {
-        let per_node_override = pick_worker_count_per_node();
-        NumaArena::new(per_node_override)
-    })
+    match GLOBAL_ARENA.get() {
+        Some(arena) => arena,
+        None => start_global_arena(),
+    }
+}
+
+/// Publishes a pool in [`GLOBAL_ARENA`] and starts what its publisher
+/// starts.
+#[cold]
+#[inline(never)]
+fn start_global_arena() -> &'static Arc<NumaArena> {
+    let _cold = crate::sched::call_site::ColdEvent::begin();
+    let (arena, published) =
+        publish_pool(&GLOBAL_ARENA, || NumaArena::held(pick_worker_count_per_node()));
+    if published {
+        crate::sched::par_iter::calibrate_in_background();
+    }
+    arena
+}
+
+/// The pool `cell` holds, with whether this call published it: `build`
+/// makes a held pool, and the one published first is released while any
+/// other is dropped having started no thread.
+fn publish_pool(
+    cell: &SetOnce<Arc<NumaArena>>,
+    build: impl FnOnce() -> Arc<NumaArena>,
+) -> (&Arc<NumaArena>, bool) {
+    match cell.publish(build()) {
+        Ok(arena) => {
+            arena.release_workers();
+            (arena, true)
+        }
+        Err((arena, refused)) => {
+            drop(refused);
+            (arena, false)
+        }
+    }
 }
 
 /// Whether [`global_local_arena`] has started in this process, read
@@ -141,8 +187,47 @@ pub fn global_local_arena_started() -> bool {
     GLOBAL_ARENA.get().is_some()
 }
 
+/// Whether a foreground dispatch is running on the pool: one made from a
+/// thread outside the pool with a plan not in the background
+/// ([`JobPlan::in_background`]), and with no background scope
+/// ([`crate::sched::par_iter::in_background_scope`]) open on that thread,
+/// that holds an external slot, or that went
+/// through the injector because every slot was held. A dispatch that runs
+/// on its calling thread alone takes no worker and is not counted, and
+/// neither is a dispatch made from inside a pool job, which is part of
+/// that job's own dispatch. The host calibration's draw dispatches from
+/// outside the pool and counts while it runs, so a background dispatch
+/// made as a process starts can stop at its first boundary, having run
+/// nothing.
+///
+/// The background dispatch entries read this between leaves and start no
+/// further leaf once it answers true. A leaf body with long work can read
+/// it too and return early, so a foreground dispatch waits on no more of
+/// that leaf than the stretch between two reads; the items it skips are
+/// the body's own to account for. Reading it does not start the pool, and
+/// it answers false until the pool has started.
+pub fn foreground_waiting() -> bool {
+    GLOBAL_ARENA.get().is_some_and(|arena| arena.foreground_held())
+}
+
+/// The primary and total workers of the pool [`global_local_arena`]
+/// starts: the running pool's own once it has started, and otherwise the
+/// counts its sizing rule gives, without starting it.
+#[cfg(feature = "persisted-calibration")]
+pub(crate) fn worker_counts() -> (usize, usize) {
+    if let Some(arena) = GLOBAL_ARENA.get() {
+        return (arena.primary_workers(), arena.total_workers());
+    }
+    crate::sched::arena_numa::planned_node_workers(pick_worker_count_per_node())
+        .into_iter()
+        .map(|(primary_count, smt_extension)| {
+            crate::sched::arena_local::built_workers(primary_count, smt_extension)
+        })
+        .fold((0, 0), |(primary, total), (p, t)| (primary + p, total + t))
+}
+
 /// The arena [`global_local_arena`] starts on first use.
-static GLOBAL_ARENA: OnceLock<Arc<NumaArena>> = OnceLock::new();
+static GLOBAL_ARENA: SetOnce<Arc<NumaArena>> = SetOnce::new();
 
 /// Decide how many workers each NUMA sub-arena should spawn.
 ///
@@ -311,15 +396,16 @@ static JOIN_WAIT_IDLE_NS: AtomicU64 = AtomicU64::new(0);
 
 // Process-wide cache for FLYNNEL_TRACE_DISPATCH. The env-var lookup
 // itself acquires a process-wide env lock and walks the env vector;
-// per-call cost ~100-300 ns measured. Caching to a OnceLock<bool>
+// per-call cost ~100-300 ns measured. Caching it in a set-once flag
 // reduces it to a single Acquire load on subsequent calls. join_in_worker
 // is on the bisect hot path (10^4+ calls per inline_collapse bench cell)
 // so the per-call save compounds.
-static DISPATCH_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
+static DISPATCH_TRACE_ENABLED: crate::sched::set_once::FlagOnce =
+    crate::sched::set_once::FlagOnce::new();
 
 #[inline(always)]
 fn dispatch_trace_enabled() -> bool {
-    *DISPATCH_TRACE_ENABLED.get_or_init(|| {
+    DISPATCH_TRACE_ENABLED.get_or_find(|| {
         std::env::var_os("FLYNNEL_TRACE_DISPATCH").is_some()
     })
 }
@@ -400,9 +486,9 @@ fn park_for_half(latch: &JoinLatch) {
 /// gives the core away for the rest of another thread's time slice.
 /// join_park parks always; join_park_oversubscribed only while some
 /// yield in the process has lately lost its core, and otherwise times
-/// this yield, so the waiter's own reading counts as well. An external
-/// slot yields: its join parker belongs to the arena's thread, not the
-/// caller's.
+/// this yield, so the waiter's own reading counts as well. Under an
+/// external slot the waiter is a caller running its own job, and it parks
+/// on its own thread's parker; a slot with no such caller yields.
 ///
 /// Out of line and not generic, so each instantiation of
 /// `join_in_worker` carries only its spin, its search and its latch
@@ -411,7 +497,7 @@ fn park_for_half(latch: &JoinLatch) {
 #[inline(never)]
 fn wait_after_spin_budget(ctx: &WorkerCtx, latch: &JoinLatch) -> Option<u32> {
     let reading = crate::sched::levers::join_park_oversubscribed();
-    if !ctx.is_external_slot
+    if ctx.join_wait_parker().1
         && (crate::sched::levers::join_park()
             || (reading && crate::sched::oversubscription::recently()))
     {
@@ -451,7 +537,7 @@ where
     // at about 1 us each. The join parker is a separate Parker, but both
     // park this thread, so such a wake still ends a join park, and the
     // waiter then looks for work, which is what the wake was for.
-    let job_b = StackJob::new(b, JoinLatch::new(&ctx.join_parker));
+    let job_b = StackJob::new(b, JoinLatch::new(ctx.join_wait_parker().0));
     // SAFETY: job_b lives on this stack frame; the latch-wait
     // below keeps it alive until the worker finishes touching it.
     let job_b_ref = unsafe {
@@ -641,16 +727,21 @@ where
 ///
 /// Builds a single wrapper [`StackJob`] whose closure runs the
 /// entire `join_in_worker(ctx, plan, a, b)` body, hands it to the
-/// pool, and waits on its latch. The caller runs none of the join's
-/// work: a worker takes the wrapper and the rest of the pool steals
-/// from it, while the caller spins for the plan's budget and then
-/// parks until the latch sets. So the call returns only once every
-/// leaf has finished, including one whose worker the OS has
-/// preempted.
+/// pool, and waits on its latch. A worker takes the wrapper and the
+/// rest of the pool steals from it, while the caller spins for the
+/// plan's budget. If no worker has taken it by then and the plan lets
+/// it ([`JobPlan::caller_runs`]), the caller runs it itself, on a stack
+/// it keeps of a worker's size, taking work only from its own slot's
+/// deques; otherwise it parks until the latch sets. So the call
+/// returns only once every leaf has finished,
+/// including one whose worker the OS has preempted.
 ///
 /// Every recursive `sched::join` issued from inside `a` or `b`
 /// will then be inside a worker context and use the fast path.
-/// This is rayon's `in_worker_cold` pattern.
+/// This is rayon's `in_worker_cold` pattern. It is kept out of line, so
+/// the join entry that every join on a worker passes through carries none
+/// of this path's frame or register saves.
+#[inline(never)]
 fn external_dispatch<A, B, RA, RB>(plan: &JobPlan, a: A, b: B) -> (RA, RB)
 where
     A: FnOnce(bool) -> RA + Send,
@@ -697,13 +788,14 @@ where
     // Parker. Push the job to the slot's deque (whose stealer is
     // registered in arena.stealers so primaries can see + steal
     // it). Broadcast-wake all primaries. Park the caller on the
-    // SpinLatch handshake until a primary completes the join.
+    // SpinLatch handshake until a primary completes the join, unless
+    // the caller runs the job itself as below.
     //
-    // The body runs entirely on the primary that steals it, using
-    // the primary's own WorkerCtx (8MB stack). Running it on the
-    // caller instead (caller temporarily becomes a worker via TLS
-    // ctx install) overflows the caller's 1MB Windows stack when
-    // nested join_in_worker recurses on deep bisects.
+    // The body runs on the primary that steals it, on the primary's
+    // 8 MiB stack, or, when none has taken it within the spin budget,
+    // on the caller's kept stack of the same size under the slot's
+    // context, which takes work only from the slot's own deques and so
+    // nests no deeper than a worker does.
     //
     // For an NMFD-shape workload (5 items x 45s, depth 2 bisect):
     // 1 primary runs probe + leftmost item, 3 other primaries
@@ -716,23 +808,19 @@ where
     let arena_for_slot: Arc<crate::sched::arena_local::LocalArena> = arena
         .single_node_arc()
         .unwrap_or_else(|| arena.node_arc(plan.numa_hint));
-    if let Some(_guard) = arena_for_slot.try_claim_external_slot() {
+    // Background work by its plan, or by a background scope open on this
+    // thread.
+    let background = plan.background || crate::sched::par_iter::background_scope_open();
+    if let Some(_guard) = arena_for_slot.try_claim_external_slot(background) {
         let slot_ctx = _guard.ctx_ref();
         // Caller-thread Parker for the SpinLatch wake. Captures
         // the calling thread's Thread handle at construction;
         // SpinLatch::set unparks this exact thread when the
         // primary completes the job.
         //
-        // Wrap-and-park unconditionally: no depth-switch to a
-        // caller-as-worker variant on small batch_size. Measured
-        // on the NMFD workload, wrap-and-park runs 96s vs the
-        // caller-as-worker path's 161s. Criterion's continuous-
-        // iter pattern keeps primaries hot, which flatters
-        // caller-as-worker on small N; a real one-off workload
-        // (NMFD) has primaries parked between calls, where
-        // caller-as-worker's eager own-pop loses the race vs
-        // broadcast-wake + primary steal. Caller-parks-while-
-        // primary-runs is strictly better for the cold-cache case.
+        // The caller pops its own job only once the spin budget is
+        // spent with no primary having taken it, so a call the pool
+        // takes promptly runs on the pool and the caller parks.
         // Under levers::slot_park_now the parker takes no yield rounds,
         // since the loop below has already spun for the plan's budget.
         let parker = Arc::new(Parker::new(if crate::sched::levers::slot_park_now() {
@@ -790,25 +878,31 @@ where
         const SLOT_WAIT_SPIN: usize = 256;
         crate::sched::trace::emit(crate::sched::trace::TraceEvent::SlotPush, 0);
         let spin_budget_ns = plan.effective_spin_before_yield_ns();
-        // Cycles one monitor wait covers, or zero where the lever is
-        // off or the host has no monitor that holds. Read once, so the
-        // arm a wait takes cannot change partway through this loop.
+        // A wait on the latch's own line and the cycles one of its steps
+        // covers, or none where the lever is off, no dispatch cost is
+        // published or the host has no monitor wait. Decided once, so
+        // the arm a wait takes cannot change partway through this loop.
         // The budget above still bounds the whole spin either way; what
         // this changes is what the thread does between its polls, which
         // is a PAUSE that issues into the pipeline or a wait on the
-        // latch's own line that issues nothing.
-        let monitor_cycles = if crate::sched::levers::latch_monitor()
-            && crate::sched::sleep::monitor_wait_available()
-        {
-            crate::sched::par_iter::installed_dispatch_cost_ns()
+        // latch's own line that issues nothing, or, on a WAITPKG host
+        // whose monitor does not arm, sleeps in TPAUSE slices.
+        let mut monitor = if crate::sched::levers::latch_monitor() {
+            let step_cycles = crate::sched::par_iter::installed_dispatch_cost_ns()
                 .saturating_mul(crate::sched::par_iter::tsc_per_ns_16())
-                / 16
+                / 16;
+            if step_cycles > 0 {
+                crate::sched::sleep::LineWait::begin().map(|wait| (wait, step_cycles))
+            } else {
+                None
+            }
         } else {
-            0
+            None
         };
         let wait_started = std::time::Instant::now();
         let mut spun = 0usize;
         let mut parked = false;
+        let mut tried_own = false;
         loop {
             if job.latch.is_set() {
                 break;
@@ -819,27 +913,51 @@ where
                 // The fixed floor stays a PAUSE spin, so a set already
                 // in flight is caught by the polls it was sized for;
                 // only the budget-driven remainder waits on the line.
-                if monitor_cycles > 0 && spun >= SLOT_WAIT_SPIN {
+                if spun >= SLOT_WAIT_SPIN
+                    && let Some((wait, step_cycles)) = monitor.as_mut()
+                {
                     if spun == SLOT_WAIT_SPIN {
                         crate::sched::sleep::note_latch_monitor_wait(true);
                     }
-                    crate::sched::sleep::note_latch_monitor_arm();
+                    let deadline =
+                        crate::sched::sleep::cycles_now().saturating_add(*step_cycles);
                     // SAFETY: the line is this job's own latch state,
                     // which outlives the wait because the caller does
-                    // not return until the latch is set, and the wait
-                    // is issued only where CPUID reported the pair.
-                    unsafe {
-                        crate::sched::sleep::monitor_wait_once(
-                            job.latch.core.line(),
-                            monitor_cycles,
-                            || job.latch.is_set(),
-                        );
+                    // not return until the latch is set.
+                    let step = unsafe {
+                        wait.step(job.latch.core.line(), deadline, || job.latch.is_set())
+                    };
+                    if step == crate::sched::sleep::LineStep::Armed {
+                        crate::sched::sleep::note_latch_monitor_arm();
                     }
                 } else {
                     std::hint::spin_loop();
                 }
                 spun += 1;
                 continue;
+            }
+            // The budget is spent and no worker has taken the job, which
+            // under load means none is running: the caller runs it itself,
+            // on a kept stack of a worker's size, once, unless its plan
+            // keeps every body off the calling thread.
+            if !tried_own && plan.caller_runs {
+                tried_own = true;
+                if let Some(own) =
+                    slot_ctx.workers[crate::sched::deque_tier::DequeTier::Public.idx()].pop()
+                {
+                    crate::sched::trace::emit(crate::sched::trace::TraceEvent::SlotJobStart, 1);
+                    // SAFETY: this thread claimed the slot for the call, so its
+                    // context outlives the job, and the job it popped runs once.
+                    match unsafe { crate::sched::arena_local::run_as_worker(slot_ctx, own) } {
+                        None => continue,
+                        Some(unrun) => {
+                            // The slot's deque held this job a moment ago and
+                            // only this thread pushes to it, so it has room.
+                            slot_ctx.workers[crate::sched::deque_tier::DequeTier::Public.idx()]
+                                .push(unrun);
+                        }
+                    }
+                }
             }
             if !job.latch.get_sleepy() {
                 spun = 0;
@@ -875,6 +993,10 @@ where
     // pushes this wrapper-allocation + LockLatch park-handshake
     // sequence into a cold section.
     core::hint::cold_path();
+    // Holding no slot, a foreground dispatch here is counted on the arena
+    // instead for as long as it runs, so a background dispatch sees it.
+    let _unslotted =
+        (!background).then(|| arena_for_slot.sleep.note_unslotted_foreground());
     let wrapper = StackJob::new(
         move |_stolen: bool| -> (RA, RB) {
             let ctx_ptr = current_worker_ctx();
@@ -958,6 +1080,160 @@ mod tests {
 
     use crate::foundation::Variant;
     use crate::sched::plan::HwClass;
+
+    #[test]
+    fn first_callers_that_meet_share_one_pool_and_one_publishes_it() {
+        static CELL: SetOnce<Arc<NumaArena>> = SetOnce::new();
+        static PUBLISHED: AtomicU32 = AtomicU32::new(0);
+        const CALLERS: u32 = 8;
+        static ARRIVED: AtomicU32 = AtomicU32::new(0);
+        let pools: Vec<usize> = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..CALLERS)
+                .map(|_| {
+                    scope.spawn(move || {
+                        ARRIVED.fetch_add(1, Ordering::SeqCst);
+                        while ARRIVED.load(Ordering::SeqCst) < CALLERS {
+                            std::hint::spin_loop();
+                        }
+                        let (pool, published) =
+                            publish_pool(&CELL, || NumaArena::held(Some(2)));
+                        if published {
+                            PUBLISHED.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Arc::as_ptr(pool) as usize
+                    })
+                })
+                .collect();
+            callers.into_iter().map(|caller| caller.join().expect("a caller ran")).collect()
+        });
+        assert_eq!(PUBLISHED.load(Ordering::SeqCst), 1, "one caller published");
+        assert!(pools.iter().all(|pool| *pool == pools[0]), "every caller got that pool");
+    }
+
+    /// Set in the environment of the process
+    /// [`a_caller_runs_its_untaken_job_only_where_its_plan_lets_it`]
+    /// starts.
+    const CALLER_RUNS_ROLE: &str = "FLYNNEL_CALLER_RUNS_ROLE";
+
+    /// The pool is one per process and the case holds every worker of
+    /// it, so it runs in a child of this binary, against a calibration
+    /// directory of its own and a pinned dispatch profile.
+    #[test]
+    fn a_caller_runs_its_untaken_job_only_where_its_plan_lets_it() {
+        let dir = std::env::temp_dir().join(format!("flynnel-caller-runs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("this test's calibration directory can be made");
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("this test binary's path"),
+        )
+        .args([
+            "sched::arena::tests::a_caller_runs_its_untaken_job_only_where_its_plan_lets_it_child",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CALLER_RUNS_ROLE, "caller")
+        .env("FLYNNEL_CALIBRATION_DIR", &dir)
+        .env("FLYNNEL_HOST_PROFILE_NS", "1100,13945,2500")
+        .output()
+        .expect("the child starts");
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            eprintln!(
+                "this test's calibration directory {} stays: {e}",
+                dir.display()
+            );
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "the child failed:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "the child ran its one test:\n{stdout}"
+        );
+    }
+
+    /// The body the test above runs in its child; anywhere else it
+    /// returns at once. One dispatch started on a worker seeds a leaf per
+    /// primary worker, and each leaf holds its worker until the case
+    /// releases it, so no worker can take a job the caller puts in its
+    /// slot. Skipped on a host with more than one NUMA node, where the
+    /// leaves need not reach every node's workers.
+    #[test]
+    fn a_caller_runs_its_untaken_job_only_where_its_plan_lets_it_child() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::time::{Duration, Instant};
+        if std::env::var_os(CALLER_RUNS_ROLE).is_none() {
+            return;
+        }
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        static HELD: AtomicUsize = AtomicUsize::new(0);
+        let arena = global_local_arena();
+        if arena.single_node_arc().is_none() {
+            println!("skipped: the pool has more than one node");
+            return;
+        }
+        let workers = arena.primary_workers();
+        let holder = std::thread::spawn(move || {
+            let onto_a_worker = JobPlan::new(0, 8)
+                .with_leaf_shape(crate::LeafShape::PortCompute)
+                .with_caller_runs(false);
+            let leaves_plan = JobPlan::new(10, workers as u32)
+                .with_effective_task_count(workers as u32)
+                .with_estimated_per_item_ns(100_000);
+            join(
+                &onto_a_worker,
+                || {
+                    let mut leaves = vec![(); workers];
+                    crate::sched::par_iter::for_each_chunk_indexed_min_leaf(
+                        &leaves_plan,
+                        &mut leaves,
+                        1,
+                        |_start, _leaf| {
+                            HELD.fetch_add(1, Ordering::AcqRel);
+                            while !RELEASE.load(Ordering::Acquire) {
+                                std::thread::yield_now();
+                            }
+                        },
+                    );
+                },
+                || (),
+            );
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while HELD.load(Ordering::Acquire) < workers {
+            assert!(
+                Instant::now() < deadline,
+                "the pool's workers did not each take a leaf"
+            );
+            std::thread::yield_now();
+        }
+        let here = std::thread::current().id();
+        let quick = JobPlan::new(0, 8)
+            .with_leaf_shape(crate::LeafShape::PortCompute)
+            .with_spin_before_yield_ns(1_000);
+        let (ran_on, ()) = join(&quick, || std::thread::current().id(), || ());
+        assert_eq!(
+            ran_on, here,
+            "with every worker held, the caller runs its own job"
+        );
+        let releaser = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            RELEASE.store(true, Ordering::Release);
+        });
+        let (ran_on, ()) = join(
+            &quick.with_caller_runs(false),
+            || std::thread::current().id(),
+            || (),
+        );
+        assert_ne!(
+            ran_on, here,
+            "a plan that keeps bodies off the caller waits for a worker"
+        );
+        releaser.join().expect("the releaser ended");
+        holder.join().expect("the holder's dispatch ended");
+    }
 
     #[test]
     fn inline_join_returns_both_results() {

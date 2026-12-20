@@ -9,17 +9,19 @@
 //! translation) and other processes at yet another.
 //!
 //! Concurrency contract:
-//! - Every shared word is accessed with volatile reads/writes plus
-//!   explicit fences; Rust references are never formed over shared
-//!   words (raw-pointer access only), so there is no aliasing UB
-//!   against the GPU's concurrent stores.
+//! - The host reaches every shared word only as a Relaxed atomic
+//!   (`AtomicU32::from_ptr`, `AtomicU64::from_ptr`), so the GPU's
+//!   concurrent accesses are not a data race, and explicit fences order
+//!   them.
 //! - Lane indices are single-writer (CPU owns `head`, GPU owns
-//!   `tail`); the release order is payload, fence, index.
+//!   `tail`); the release order is payload, fence, index, and a host
+//!   that sees a completion word issues an acquire fence before reading
+//!   what the GPU wrote ahead of it.
 
 /// Region format magic ("FLYGPUPR" little-endian bytes).
 pub const MAGIC: u64 = 0x5250_5550_4759_4C46;
 /// Region format version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Region magic (u64).
 pub const HDR_MAGIC_OFF: usize = 0x000;
@@ -43,8 +45,7 @@ pub const HDR_RTT_P99_OFF: usize = 0x030;
 pub const HDR_ONE_WAY_OFF: usize = 0x038;
 /// Calibrated cross-device clock error, ns (u64).
 pub const HDR_CLOCK_ERR_OFF: usize = 0x040;
-/// Validated Fischer margin Delta, ns (u64).
-pub const HDR_DELTA_OFF: usize = 0x048;
+// 0x048 through 0x04F are unassigned.
 /// Kernel launch+sync baseline, ns (u64).
 pub const HDR_LAUNCH_OFF: usize = 0x050;
 /// Global stop flag consumed by the poller (u32).
@@ -59,20 +60,7 @@ pub const HDR_ACTIVE_GEN_OFF: usize = 0x060;
 pub const HDR_CALIB_PING_OFF: usize = 0x064;
 /// Calibration doorbell: GPU-written pong (u32).
 pub const HDR_CALIB_PONG_OFF: usize = 0x068;
-/// Fischer lock word: 0 free / OWNER_CPU / OWNER_GPU (u32).
-pub const HDR_FISCHER_X_OFF: usize = 0x080;
-/// Fischer critical-section occupancy detector (i32).
-pub const HDR_FISCHER_CS_OFF: usize = 0x0C0;
-/// Fischer mutual-exclusion violation counter (u32).
-pub const HDR_FISCHER_VIOL_OFF: usize = 0x100;
-/// Fischer GPU-side completed-acquisitions counter (u32).
-pub const HDR_FISCHER_ACQS_OFF: usize = 0x140;
-/// Fischer self-test: GPU contender is resident and contending (u32).
-pub const HDR_FISCHER_STARTED_OFF: usize = 0x148;
-/// Fischer self-test: GPU-side CONTENDED-round count (u32). A pass
-/// without contention on both sides proves nothing and is treated as
-/// inconclusive, never as a grant.
-pub const HDR_FISCHER_GPU_CONT_OFF: usize = 0x14C;
+// 0x06C through 0x14F are unassigned.
 /// Count of barrier expiries: block teams that did not fully arrive
 /// before rank 0's deadline (u32, device-scope atomic).
 ///
@@ -100,6 +88,13 @@ pub const HDR_STALL_MAX_DEPTH_OFF: usize = 0x154;
 /// and shortening it is what decides how long a caller waits before
 /// being told a team was lost.
 pub const HDR_BARRIER_WAIT_MAX_OFF: usize = 0x158;
+/// Steps of rank 0's team wait left out of the deadline as pauses of the
+/// whole context, each at least
+/// [`GpuPeerConfig::pause_cutoff_ns`](super::GpuPeerConfig::pause_cutoff_ns)
+/// long (u32, device-scope atomic).
+///
+/// Read with [`super::GpuPeer::barrier_pauses`].
+pub const HDR_BARRIER_PAUSES_OFF: usize = 0x15C;
 /// Calibration globaltimer samples (`u64[GTS_SLOTS]`).
 pub const HDR_GTS_OFF: usize = 0x180;
 /// Calibration timestamp slots (`u64[GTS_SLOTS]` at [`HDR_GTS_OFF`]).
@@ -138,6 +133,31 @@ pub const LANE_HEAD_OFF: usize = 0x00;
 /// Consumer-owned completion index within a lane header (u32).
 pub const LANE_TAIL_OFF: usize = 0x40;
 
+/// Team record, in device memory, one per lane when a lane runs a block
+/// team: the hand-off word (u64), the generation of the launch that handed
+/// a slot to the team in its low half and the hand-off's count in that
+/// launch in its high half.
+pub const TEAM_HANDOFF_OFF: usize = 0x00;
+/// Team record: a generation whose rank 0 has left its quantum (u32).
+pub const TEAM_HALT_OFF: usize = 0x08;
+/// Team record: the hand-off the descriptor belongs to (u64), written
+/// before the descriptor.
+pub const TEAM_FILL_OFF: usize = 0x10;
+/// Team record: slot, op, length, param0 and param1 of the hand-off
+/// (u32 each).
+pub const TEAM_DESC_OFF: usize = 0x18;
+/// Team record: address and byte count of an imported target (u64 each).
+pub const TEAM_EXT_OFF: usize = 0x30;
+/// Team record: one u64 per rank, the last hand-off that rank finished.
+pub const TEAM_ARRIVE_OFF: usize = 0x40;
+
+/// Bytes from one lane's team record to the next for teams of up to
+/// `widest` blocks: whole 128-byte lines, so no two lanes share a line.
+#[inline]
+pub const fn team_stride(widest: u32) -> u64 {
+    (TEAM_ARRIVE_OFF as u64 + 8 * widest as u64).next_multiple_of(128)
+}
+
 /// Slot descriptor: opcode (u32).
 pub const SLOT_OP_OFF: usize = 0x00;
 /// Slot descriptor: payload length in bytes (u32).
@@ -166,8 +186,20 @@ pub const OP_ADD1_F32_V: u32 = 5;
 /// Opcode: sum the named resident block's u32s; u64 result lands in
 /// the payload at +8.
 pub const OP_SUM_U32_V: u32 = 6;
+/// Opcode: copy the resident span named by the param header into the
+/// imported buffer named by the slot's side entry, at the u64 byte
+/// offset carried at payload+8. The span may run to the end of the
+/// pool; the copy must fit the buffer.
+pub const OP_V2X: u32 = 7;
 /// Size of the resident-op param header at the payload start.
 pub const RESIDENT_PARAMS_BYTES: usize = 8;
+/// Param block index naming the imported buffer in the slot's side
+/// entry rather than a pool block (`EXTERNAL_BLOCK` in the kernel).
+pub const EXTERNAL_BLOCK: u32 = u32::MAX - 1;
+/// Bytes of one slot's side entry: the u64 device address and u64
+/// length of the imported buffer a slot naming [`EXTERNAL_BLOCK`]
+/// reaches.
+pub const SIDE_ENTRY_BYTES: usize = 16;
 /// First user-defined opcode. Ops at or above this route through the
 /// `flynnel_user_op` hook NVRTC-composed into the poller at init;
 /// without registered user source they complete as [`STATUS_ERR`].
@@ -212,10 +244,7 @@ pub const STATUS_TEAM_INCOMPLETE: u32 = 3;
 
 /// Capability: doorbell handshake measured working.
 pub const FLAG_DOORBELL_OK: u64 = 1 << 0;
-/// Capability: Fischer self-test passed at the stored Delta.
-pub const FLAG_TIMED_LOCK_OK: u64 = 1 << 1;
-/// Capability: cross-device CAS conserved claims on this host.
-pub const FLAG_SYS_ATOMICS_OK: u64 = 1 << 2;
+// Bits 1 and 2 are unassigned.
 /// Header calibration block is populated.
 pub const FLAG_CALIBRATED: u64 = 1 << 3;
 
@@ -258,11 +287,35 @@ impl Geometry {
         self.slot_bytes as usize - SLOT_PAYLOAD_OFF
     }
 
+    /// Byte offset of the end of the last lane's slab.
+    #[inline]
+    pub fn slabs_end(&self) -> usize {
+        self.slab_off()
+            + self.lanes as usize * self.slots_per_lane as usize * self.slot_bytes as usize
+    }
+
+    /// Byte offset of the side array: one [`SIDE_ENTRY_BYTES`] entry per
+    /// slot, lane by lane, at the first 16-byte boundary after the slabs.
+    #[inline]
+    pub fn side_off(&self) -> usize {
+        self.slabs_end().next_multiple_of(SIDE_ENTRY_BYTES)
+    }
+
+    /// Byte offset of the side entry of slot `seq % slots_per_lane` in
+    /// lane `lane`.
+    #[inline]
+    pub fn side_entry_off(&self, lane: u32, seq: u32) -> usize {
+        self.side_off()
+            + (lane as usize * self.slots_per_lane as usize
+                + (seq % self.slots_per_lane) as usize)
+                * SIDE_ENTRY_BYTES
+    }
+
     /// Total region size in bytes.
     #[inline]
     pub fn region_bytes(&self) -> usize {
-        self.slab_off()
-            + self.lanes as usize * self.slots_per_lane as usize * self.slot_bytes as usize
+        self.side_off()
+            + self.lanes as usize * self.slots_per_lane as usize * SIDE_ENTRY_BYTES
     }
 }
 
@@ -312,12 +365,9 @@ mod tests {
         assert_eq!(HDR_ACTIVE_GEN_OFF, 0x060);
         assert_eq!(HDR_CALIB_PING_OFF, 0x064);
         assert_eq!(HDR_CALIB_PONG_OFF, 0x068);
-        assert_eq!(HDR_FISCHER_X_OFF, 0x080);
-        assert_eq!(HDR_FISCHER_CS_OFF, 0x0C0);
-        assert_eq!(HDR_FISCHER_VIOL_OFF, 0x100);
-        assert_eq!(HDR_FISCHER_ACQS_OFF, 0x140);
-        assert_eq!(HDR_FISCHER_STARTED_OFF, 0x148);
-        assert_eq!(HDR_FISCHER_GPU_CONT_OFF, 0x14C);
+        assert_eq!(HDR_STALL_COUNT_OFF, 0x150);
+        assert_eq!(HDR_STALL_MAX_DEPTH_OFF, 0x154);
+        assert_eq!(HDR_BARRIER_WAIT_MAX_OFF, 0x158);
         assert_eq!(HDR_GTS_OFF, 0x180);
         assert_eq!(HDR_LANE_EXITS_OFF, 0xE00);
         assert_eq!(HDR_LANE_GEN_OFF, 0xF00);
@@ -334,6 +384,43 @@ mod tests {
             assert!(HDR_LANE_EXITS_OFF + MAX_POLLER_LANES * 4 <= HDR_LANE_GEN_OFF);
             assert!(HDR_LANE_GEN_OFF + MAX_POLLER_LANES * 4 <= HDR_BYTES);
         }
+    }
+
+    /// The team record is `#define`d in kernels/gpu_peer.cu and the host
+    /// only sizes it, so the defines are read from the kernel source
+    /// itself; a lane's arrival words stay inside its own record.
+    #[test]
+    fn team_record_matches_the_kernel_defines() {
+        let kernel = super::super::PEER_CU;
+        let define = |name: &str| -> usize {
+            let line = kernel
+                .lines()
+                .find(|line| line.split_whitespace().take(2).eq(["#define", name]))
+                .unwrap_or_else(|| panic!("kernels/gpu_peer.cu does not define {name}"));
+            let value = line.split_whitespace().nth(2).expect("a define carries a value");
+            let digits = value.trim_start_matches("0x").trim_end_matches("ULL");
+            usize::from_str_radix(digits, 16).unwrap_or_else(|e| panic!("{name} = {value}: {e}"))
+        };
+        assert_eq!(define("TEAM_HANDOFF_OFF"), TEAM_HANDOFF_OFF);
+        assert_eq!(define("TEAM_HALT_OFF"), TEAM_HALT_OFF);
+        assert_eq!(define("TEAM_FILL_OFF"), TEAM_FILL_OFF);
+        assert_eq!(define("TEAM_DESC_OFF"), TEAM_DESC_OFF);
+        assert_eq!(define("TEAM_EXT_OFF"), TEAM_EXT_OFF);
+        assert_eq!(define("TEAM_ARRIVE_OFF"), TEAM_ARRIVE_OFF);
+        // Five u32 descriptor words end before the u64 pair, which ends
+        // before the arrival words.
+        #[expect(clippy::assertions_on_constants, reason = "layout guard over const offsets")]
+        {
+            assert!(TEAM_DESC_OFF + 5 * 4 <= TEAM_EXT_OFF);
+            assert!(TEAM_EXT_OFF + 2 * 8 <= TEAM_ARRIVE_OFF);
+        }
+        for widest in [2u32, 16, 32, 48, 64, 132, 1024] {
+            let stride = team_stride(widest);
+            assert_eq!(stride % 128, 0, "team of {widest}");
+            assert!(TEAM_ARRIVE_OFF as u64 + 8 * u64::from(widest) <= stride, "team of {widest}");
+        }
+        assert_eq!(team_stride(2), 128);
+        assert_eq!(team_stride(16), 256);
     }
 
     #[test]
@@ -357,9 +444,42 @@ mod tests {
         assert_eq!(g.slot_off(1, 64), g.slot_off(1, 0));
         assert_ne!(g.slot_off(1, 1), g.slot_off(1, 0));
         assert_eq!(g.payload_max(), 4096 - 16);
+        assert_eq!(g.slabs_end(), g.slab_off() + 4usize * 64 * 4096);
+        assert_eq!(g.side_off(), g.slabs_end(), "slabs of 4096-byte slots end aligned");
+        assert_eq!(g.region_bytes(), g.side_off() + 4usize * 64 * SIDE_ENTRY_BYTES);
+    }
+
+    /// The opcode, marker and entry size are `#define`d in
+    /// kernels/gpu_peer.cu, and the kernel finds the side array by the
+    /// same arithmetic as [`Geometry::side_off`].
+    #[test]
+    fn side_array_constants_match_the_kernel_defines() {
+        assert_eq!(OP_V2X, 7);
+        assert_eq!(EXTERNAL_BLOCK, 0xFFFF_FFFE);
+        assert_eq!(SIDE_ENTRY_BYTES, 16);
+        assert_ne!(EXTERNAL_BLOCK, NO_BLOCK, "an imported buffer is not the absence of one");
+    }
+
+    /// A slot size that is not a multiple of 16 leaves the slabs ending
+    /// off a boundary; the side array starts at the next one, every
+    /// entry is aligned for its u64 words, and the last ends the region.
+    #[test]
+    fn side_entries_are_aligned_and_end_the_region() {
+        let g = Geometry { lanes: 3, slot_bytes: 100, slots_per_lane: 5 };
+        assert_eq!(g.slabs_end() % 16, 12, "this geometry ends its slabs off a boundary");
+        assert_eq!(g.side_off(), g.slabs_end() + 4);
+        for lane in 0..g.lanes {
+            for seq in 0..g.slots_per_lane {
+                let off = g.side_entry_off(lane, seq);
+                assert_eq!(off % 16, 0, "lane {lane} seq {seq} entry is aligned");
+                assert!(off >= g.side_off() && off + SIDE_ENTRY_BYTES <= g.region_bytes());
+            }
+        }
+        // Wraparound addressing, as for slots.
+        assert_eq!(g.side_entry_off(1, 5), g.side_entry_off(1, 0));
         assert_eq!(
-            g.region_bytes(),
-            g.slab_off() + 4usize * 64 * 4096
+            g.side_entry_off(g.lanes - 1, g.slots_per_lane - 1) + SIDE_ENTRY_BYTES,
+            g.region_bytes()
         );
     }
 }

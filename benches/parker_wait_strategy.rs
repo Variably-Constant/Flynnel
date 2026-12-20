@@ -37,16 +37,15 @@
 //! ## Hardware availability
 //!
 //! Each path is detected at runtime, WAITPKG via
-//! `crate::cpu_info::has_waitpkg` and MONITORX via
+//! `crate::cpu_info::waitpkg_runs` and MONITORX via
 //! `crate::cpu_info::has_monitorx`, and a path the host does not
 //! carry is skipped with an explanatory eprintln rather than run.
 //!
-//! Which rows a host produces is itself the reading. WAITPKG needs
-//! Tiger Lake and later or Zen 5 and later, so on Zen 1 to 4 only the
-//! MONITORX rows appear beside the baseline, and that pair is the
-//! comparison this bench exists for on those parts. A guest whose
-//! hypervisor masks both leaves produces the StdPark rows alone,
-//! which is not a result about the silicon.
+//! Which rows a host produces is itself the reading. No AMD part has
+//! WAITPKG, so on AMD only the MONITORX rows appear beside the
+//! baseline, and that pair is the comparison this bench exists for on
+//! those parts. A guest whose hypervisor masks both leaves produces
+//! the StdPark rows alone, which is not a result about the silicon.
 
 #![allow(clippy::missing_docs_in_private_items)]
 
@@ -131,12 +130,11 @@ fn bench_strategy(
     let _load = if loaded { Some(Load::spawn()) } else { None };
     let arm = if loaded { "load" } else { "idle" };
     let name = format!("parker_wait_{label}_{arm}_gap_{gap_us}us");
-    // The fallback flag is process-wide and never cleared, so one
-    // group can turn every later group into the kernel park. Reported
-    // at the boundary it crossed, because a run that only says the
-    // monitor stopped holding leaves every row after it unreadable
-    // and every row before it indistinguishable from those.
-    let held_before = flynnel::sched::sleep::monitor_wait_held();
+    // A wait that finds the monitor not holding ends in the kernel
+    // park, so a group in which that happened has rows that are partly
+    // that park. Counted per group, because a run-level count cannot
+    // say which rows it touched.
+    let doubts_before = flynnel::sched::sleep::monitor_doubts().0;
     let mut group = c.benchmark_group(&name);
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(3));
@@ -178,22 +176,22 @@ fn bench_strategy(
         });
     });
     group.finish();
-    report_latch(&name, held_before);
+    report_doubts(&name, doubts_before);
 }
 
-/// Names the group a fallback fired in, and how fast the arms were
-/// that triggered it.
+/// Names a group in which waits found the monitor not holding, how
+/// many did, and how fast the arms of the most recent one were.
 ///
-/// The span is what separates the two causes the verdict cannot: a
-/// few thousand cycles is a monitor that never armed, hundreds of
-/// thousands is one that armed and was ended by something else.
-fn report_latch(name: &str, held_before: bool) {
-    if held_before && !flynnel::sched::sleep::monitor_wait_held() {
-        let (doubts, span) = flynnel::sched::sleep::monitor_doubts();
+/// The span separates the two causes: a few thousand cycles is a
+/// monitor that never armed, hundreds of thousands is one that armed
+/// and was ended by something else.
+fn report_doubts(name: &str, doubts_before: u32) {
+    let (doubts, span) = flynnel::sched::sleep::monitor_doubts();
+    if doubts > doubts_before {
         eprintln!(
-            "parker_wait_strategy: the monitor stopped holding during {name} after {doubts} \
-             doubts, the last spanning {span} cycles. Rows from here on are the kernel park, \
-             whatever their label says."
+            "parker_wait_strategy: {} wait(s) in {name} found the monitor not holding and \
+             parked, the last spanning {span} cycles. Those parks are in this group's rows.",
+            doubts - doubts_before
         );
     }
 }
@@ -212,7 +210,7 @@ fn report_latch(name: &str, held_before: bool) {
 /// timing is the layout rather than the protocol.
 fn bench_neighbors(c: &mut Criterion, label: &str, strategy: WaitStrategy) {
     let name = format!("parker_neighbors_{label}");
-    let held_before = flynnel::sched::sleep::monitor_wait_held();
+    let doubts_before = flynnel::sched::sleep::monitor_doubts().0;
     let mut group = c.benchmark_group(&name);
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(3));
@@ -270,7 +268,7 @@ fn bench_neighbors(c: &mut Criterion, label: &str, strategy: WaitStrategy) {
         });
     });
     group.finish();
-    report_latch(&name, held_before);
+    report_doubts(&name, doubts_before);
 }
 
 /// What a pool of parkers that are merely waiting costs a thread that
@@ -299,7 +297,7 @@ fn bench_neighbors(c: &mut Criterion, label: &str, strategy: WaitStrategy) {
 /// to take.
 fn bench_idle_neighbors(c: &mut Criterion, label: &str, parkers: Option<WaitStrategy>) {
     let name = format!("parker_idle_neighbors_{label}");
-    let held_before = flynnel::sched::sleep::monitor_wait_held();
+    let doubts_before = flynnel::sched::sleep::monitor_doubts().0;
     let mut group = c.benchmark_group(&name);
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(3));
@@ -372,7 +370,7 @@ fn bench_idle_neighbors(c: &mut Criterion, label: &str, parkers: Option<WaitStra
         });
     });
     group.finish();
-    report_latch(&name, held_before);
+    report_doubts(&name, doubts_before);
 }
 
 /// Wake latency on one parker woken repeatedly on one thread, which
@@ -405,7 +403,7 @@ fn bench_repeat(
 ) {
     let _load = if loaded { Some(Load::spawn()) } else { None };
     let arm = if loaded { "load" } else { "idle" };
-    let held_before = flynnel::sched::sleep::monitor_wait_held();
+    let doubts_before = flynnel::sched::sleep::monitor_doubts().0;
     let name = format!("parker_repeat_{label}_{arm}_gap_{gap_us}us");
     let mut group = c.benchmark_group(&name);
     group.warm_up_time(Duration::from_secs(1));
@@ -476,7 +474,7 @@ fn bench_repeat(
     });
     group.finish();
 
-    report_latch(&name, held_before);
+    report_doubts(&name, doubts_before);
 
     // Only the unpinned arm runs the controller, so only it has
     // anything to say about what the controller did.
@@ -492,9 +490,8 @@ fn bench_repeat(
         // iteration and the sampling cadence is per thread, so no
         // thread lived long enough to reach a probe. Said out loud
         // here so the next reader does not have to notice it.
-        let could_race = flynnel::cpu_info::has_monitorx()
-            && !flynnel::cpu_info::has_waitpkg()
-            && flynnel::sched::sleep::monitor_wait_held();
+        let could_race =
+            flynnel::cpu_info::waitpkg_runs() || flynnel::cpu_info::has_monitorx();
         if could_race && r.challenger_samples == 0 {
             eprintln!(
                 "parker_wait_strategy: INSTRUMENT DID NOT ENGAGE in {name} - this host has a \
@@ -536,13 +533,14 @@ fn bench_all(c: &mut Criterion) {
         env!("CARGO_PKG_VERSION")
     );
 
-    let waitpkg = flynnel::cpu_info::has_waitpkg();
+    let waitpkg = flynnel::cpu_info::waitpkg_runs();
     let monitorx = flynnel::cpu_info::has_monitorx();
 
     if !waitpkg {
         eprintln!(
-            "parker_wait_strategy: WAITPKG arm skipped - host has no \
-             WAITPKG (cpuid leaf 7 ECX bit 5 = 0)."
+            "parker_wait_strategy: WAITPKG arm skipped - WAITPKG does not \
+             run on this host (cpuid leaf 7 ECX bit 5 = {}).",
+            u8::from(flynnel::cpu_info::has_waitpkg())
         );
     }
     if !monitorx {
@@ -592,11 +590,7 @@ fn bench_all(c: &mut Criterion) {
     //
     // The adaptive arm leads each cell. A pinned parker ignores the
     // controller, so nothing the controller decides can reach the
-    // arms beside it; the coupling runs the other way. The fallback
-    // flag is process-wide and never cleared, so a monitor arm that
-    // gives up on the monitor leaves every later group with no
-    // challenger to race, and the adaptive arm would then report no
-    // samples for a reason that has nothing to do with it.
+    // arms beside it.
     for loaded in [false, true] {
         for gap_us in [50, 500] {
             bench_repeat(c, "adaptive", None, gap_us, loaded);
@@ -636,14 +630,14 @@ fn bench_all(c: &mut Criterion) {
     }
 
     // Printed after the arms, because it is only knowable once a wait
-    // has run. A MONITORX row that matches the StdPark row beside it
-    // has usually fallen back to exactly that, and without this line
-    // that is indistinguishable from the monitor wait being no
-    // faster.
-    if monitorx && !flynnel::sched::sleep::monitor_wait_held() {
+    // has run. A monitor row that matches the StdPark row beside it
+    // may hold waits that parked, and without this line that is
+    // indistinguishable from the monitor wait being no faster.
+    let (doubts, _) = flynnel::sched::sleep::monitor_doubts();
+    if doubts > 0 {
         eprintln!(
-            "parker_wait_strategy: the monitor did not hold on this host, so the MONITORX \
-             rows above are partly or wholly the kernel park it falls back to."
+            "parker_wait_strategy: {doubts} wait(s) in this run found the monitor not holding \
+             and parked; the groups that held them are named above."
         );
     }
 }

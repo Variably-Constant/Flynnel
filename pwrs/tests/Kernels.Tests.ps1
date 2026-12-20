@@ -865,6 +865,42 @@ Describe 'Update-FlynnelText' {
     }
 }
 
+Describe 'an empty text is answered, not refused' {
+    It 'searches an empty text and finds nothing, named or piped' {
+        @(Search-FlynnelText -Text '' -Pattern 'x').Count | Should -Be 0
+        @('' | Search-FlynnelText -Pattern 'x').Count | Should -Be 0
+    }
+
+    It 'measures an empty text as zero bytes, lines and words, named or piped' {
+        foreach ($m in @((Measure-FlynnelTextCount -Text ''), ('' | Measure-FlynnelTextCount))) {
+            $m.Bytes | Should -Be 0
+            $m.Lines | Should -Be 0
+            $m.Words | Should -Be 0
+        }
+    }
+
+    It 'splits an empty text into one empty piece, or none with -NoEmpty' {
+        # The pieces come back as one string array, as every other split
+        # here reads them.
+        $named = Split-FlynnelText -Text '' -Separator ','
+        $named.Count | Should -Be 1
+        $named[0] | Should -BeExactly ''
+        $piped = '' | Split-FlynnelText -Separator ','
+        $piped.Count | Should -Be 1
+        $piped[0] | Should -BeExactly ''
+        (Split-FlynnelText -Text '' -Separator ',' -NoEmpty).Count | Should -Be 0
+    }
+
+    It 'rewrites an empty text as an empty text, named or piped' {
+        Update-FlynnelText -Text '' -Operation ToUpper | Should -BeExactly ''
+        '' | Update-FlynnelText -Operation Replace -Pattern 'a' -Replacement 'b' | Should -BeExactly ''
+    }
+
+    It 'still refuses a null text' {
+        { Measure-FlynnelTextCount -Text $null -ErrorAction Stop } | Should -Throw
+    }
+}
+
 Describe 'the plan a kernel runs under' {
     It 'takes the caller plan when given one' {
         $plan = New-FlynnelPlan -KOuter 10 -BatchSize $script:N -Workers 1
@@ -956,5 +992,256 @@ Describe 'Measure-FlynnelPrimitive' {
     It 'refuses an operation that needs an operand it does not take' {
         { Measure-FlynnelPrimitive -InputObject 1, 2, 3 -Primitive ForEachChunk -Operation Clamp -ErrorAction Stop } |
             Should -Throw -ExpectedMessage '*Clamp needs both Min and Max*'
+    }
+}
+
+Describe 'every kernel takes its input from the pipeline' {
+    # Each parameter that takes pipeline input is piped into here, and the
+    # answer held to the same call with the parameter given by name. An
+    # array crosses as one record, ,$x, which is how the bulk kernels are
+    # meant to be fed; a file or a text arrives as one record per item.
+    BeforeAll {
+        function script:Test-SameArray($Left, $Right) {
+            $l = @($Left)
+            $r = @($Right)
+            if ($l.Count -ne $r.Count) { return $false }
+            for ($i = 0; $i -lt $l.Count; $i++) {
+                if ($l[$i] -ne $r[$i]) { return $false }
+            }
+            $true
+        }
+        # Still several blocks a kernel, and quick to compare element by
+        # element in either edition.
+        $script:Small = [double[]]$script:Data[0..9999]
+        $script:PipeFile = Join-Path $script:Work 'piped.txt'
+        Set-Content -LiteralPath $script:PipeFile -Value @('one NEEDLE', 'two', 'three NEEDLE')
+        $script:PipeOther = Join-Path $script:Work 'piped-other.txt'
+        Set-Content -LiteralPath $script:PipeOther -Value 'four NEEDLE five' -NoNewline
+        $script:PipeText = (1..2000 | ForEach-Object { "row $_ value ABCD" }) -join "`n"
+    }
+
+    It 'Invoke-FlynnelMap takes -InputObject from the pipeline' {
+        $piped = , $script:Small | Invoke-FlynnelMap -Operation Square
+        $named = Invoke-FlynnelMap -InputObject $script:Small -Operation Square
+        Test-SameArray $piped $named | Should -BeTrue
+        @($piped).Count | Should -Be $script:Small.Count
+    }
+
+    It 'Update-FlynnelArray takes -InputObject from the pipeline' {
+        $named = [double[]]$script:Small.Clone()
+        $piped = [double[]]$script:Small.Clone()
+        Update-FlynnelArray -InputObject $named -Operation Square
+        , $piped | Update-FlynnelArray -Operation Square
+        Test-SameArray $piped $named | Should -BeTrue
+        $piped[1] | Should -Be ($script:Small[1] * $script:Small[1])
+    }
+
+    It 'Measure-FlynnelReduce takes -InputObject from the pipeline' {
+        $piped = , $script:Small | Measure-FlynnelReduce -Operation Sum
+        $named = Measure-FlynnelReduce -InputObject $script:Small -Operation Sum
+        $piped.Value | Should -Be $named.Value
+        $piped.Count | Should -Be $named.Count
+    }
+
+    It 'Get-FlynnelPrefixSum takes -InputObject from the pipeline' {
+        $piped = , $script:Small | Get-FlynnelPrefixSum
+        $named = Get-FlynnelPrefixSum -InputObject $script:Small
+        Test-SameArray $piped $named | Should -BeTrue
+    }
+
+    It 'Get-FlynnelHistogram takes -InputObject from the pipeline' {
+        $piped = @(, $script:Small | Get-FlynnelHistogram -Bins 8)
+        $named = @(Get-FlynnelHistogram -InputObject $script:Small -Bins 8)
+        Test-SameArray @($piped | ForEach-Object Count) @($named | ForEach-Object Count) | Should -BeTrue
+        $piped.Count | Should -Be 8
+    }
+
+    It 'Invoke-FlynnelSort takes -InputObject from the pipeline' {
+        $piped = , $script:Small | Invoke-FlynnelSort
+        $named = Invoke-FlynnelSort -InputObject $script:Small
+        Test-SameArray $piped $named | Should -BeTrue
+    }
+
+    It 'Measure-FlynnelPrimitive takes -InputObject from the pipeline' {
+        $piped = , $script:Small | Measure-FlynnelPrimitive -Primitive ReduceChunks
+        $named = Measure-FlynnelPrimitive -InputObject $script:Small -Primitive ReduceChunks
+        $piped.Sum | Should -Be $named.Sum
+        $piped.Count | Should -Be $named.Count
+    }
+
+    It 'Measure-FlynnelFileHash takes -Path from the pipeline, one row a file' {
+        $piped = @($script:PipeFile, $script:PipeOther | Measure-FlynnelFileHash)
+        $named = @(Measure-FlynnelFileHash -Path @($script:PipeFile, $script:PipeOther))
+        $piped.Count | Should -Be 2
+        Test-SameArray @($piped | ForEach-Object Hash) @($named | ForEach-Object Hash) | Should -BeTrue
+        $piped[1].Path | Should -Be $script:PipeOther
+    }
+
+    It 'Search-FlynnelFile takes -Path from the pipeline' {
+        $piped = @($script:PipeFile | Search-FlynnelFile -Pattern 'NEEDLE')
+        $named = @(Search-FlynnelFile -Path $script:PipeFile -Pattern 'NEEDLE')
+        $piped.Count | Should -Be 2
+        Test-SameArray @($piped | ForEach-Object LineNumber) @($named | ForEach-Object LineNumber) | Should -BeTrue
+    }
+
+    It 'Measure-FlynnelFileLine takes -Path from the pipeline' {
+        $piped = @($script:PipeFile, $script:PipeOther | Measure-FlynnelFileLine)
+        $named = @(Measure-FlynnelFileLine -Path @($script:PipeFile, $script:PipeOther))
+        Test-SameArray @($piped | ForEach-Object Lines) @($named | ForEach-Object Lines) | Should -BeTrue
+        $piped[0].Lines | Should -Be 3
+    }
+
+    It 'Measure-FlynnelFileByte takes -Path from the pipeline' {
+        $piped = @($script:PipeFile, $script:PipeOther | Measure-FlynnelFileByte)
+        $named = @(Measure-FlynnelFileByte -Path @($script:PipeFile, $script:PipeOther))
+        Test-SameArray @($piped | ForEach-Object Bytes) @($named | ForEach-Object Bytes) | Should -BeTrue
+        $piped[1].Bytes | Should -Be (Get-Item -LiteralPath $script:PipeOther).Length
+    }
+
+    It 'Search-FlynnelText takes -Text from the pipeline' {
+        $piped = @($script:PipeText | Search-FlynnelText -Pattern 'ABCD')
+        $named = @(Search-FlynnelText -Text $script:PipeText -Pattern 'ABCD')
+        $piped.Count | Should -Be 2000
+        Test-SameArray @($piped | ForEach-Object Index) @($named | ForEach-Object Index) | Should -BeTrue
+    }
+
+    It 'Measure-FlynnelTextCount takes -Text from the pipeline' {
+        $piped = $script:PipeText | Measure-FlynnelTextCount -Pattern 'ABCD'
+        $named = Measure-FlynnelTextCount -Text $script:PipeText -Pattern 'ABCD'
+        foreach ($field in 'Bytes', 'Lines', 'Words', 'Matches') {
+            $piped.$field | Should -Be $named.$field -Because "$field must not depend on how the text arrived"
+        }
+    }
+
+    It 'Split-FlynnelText takes -Text from the pipeline' {
+        $piped = 'a,b,,c' | Split-FlynnelText -Separator ','
+        $named = Split-FlynnelText -Text 'a,b,,c' -Separator ','
+        Test-SameArray $piped $named | Should -BeTrue
+        @($piped).Count | Should -Be 4
+    }
+
+    It 'Update-FlynnelText takes -Text from the pipeline' {
+        $piped = $script:PipeText | Update-FlynnelText -Operation ToUpper
+        $named = Update-FlynnelText -Text $script:PipeText -Operation ToUpper
+        $piped | Should -Be $named
+        $piped | Should -Be $script:PipeText.ToUpper()
+    }
+}
+
+Describe 'every kernel runs as a job' {
+    # -AsJob runs the whole invocation on a job's own thread and writes the
+    # job; each case holds what Receive-Job gives to the same call made
+    # inline. Wait-Job comes first, so a job that has already ended is
+    # removed once.
+    BeforeAll {
+        function script:Receive-Done($Job) {
+            $null = Wait-Job $Job
+            $Job.State | Should -Be 'Completed'
+            Receive-Job $Job -Wait -AutoRemoveJob
+        }
+        function script:Test-SameValues($Left, $Right) {
+            $l = @($Left)
+            $r = @($Right)
+            if ($l.Count -ne $r.Count) { return $false }
+            for ($i = 0; $i -lt $l.Count; $i++) {
+                if ($l[$i] -ne $r[$i]) { return $false }
+            }
+            $true
+        }
+        $script:JobArray = [double[]]$script:Data[0..9999]
+        $script:JobOther = [double[]]$script:Other[0..9999]
+        $script:JobFile = Join-Path $script:Work 'job.txt'
+        Set-Content -LiteralPath $script:JobFile -Value @('one NEEDLE', 'two', 'three NEEDLE')
+        $script:JobText = (1..2000 | ForEach-Object { "row $_ value ABCD" }) -join "`n"
+    }
+
+    It 'writes a job rather than an answer under -AsJob' {
+        $job = Invoke-FlynnelMap -InputObject $script:JobArray -Operation Square -AsJob
+        $job | Should -BeOfType ([System.Management.Automation.Job])
+        $null = Receive-Done $job
+    }
+
+    It 'Invoke-FlynnelMap answers as a job what it answers inline' {
+        $fromJob = Receive-Done (Invoke-FlynnelMap -InputObject $script:JobArray -Operation Square -AsJob)
+        $inline = Invoke-FlynnelMap -InputObject $script:JobArray -Operation Square
+        Test-SameValues $fromJob $inline | Should -BeTrue
+    }
+
+    It 'runs every piped record in one job, in order' {
+        $fromJob = Receive-Done ($script:JobArray, $script:JobOther | Invoke-FlynnelMap -Operation Square -AsJob)
+        $inline = $script:JobArray, $script:JobOther | Invoke-FlynnelMap -Operation Square
+        @($fromJob).Count | Should -Be 2
+        $jobValues = @($fromJob | ForEach-Object { $_ })
+        Test-SameValues $jobValues @($inline | ForEach-Object { $_ }) | Should -BeTrue
+        $jobValues.Count | Should -Be ($script:JobArray.Count + $script:JobOther.Count)
+    }
+
+    It 'Invoke-FlynnelZip answers as a job what it answers inline' {
+        $fromJob = Receive-Done (Invoke-FlynnelZip -Left $script:JobArray -Right $script:JobOther -Operation Multiply -AsJob)
+        $inline = Invoke-FlynnelZip -Left $script:JobArray -Right $script:JobOther -Operation Multiply
+        Test-SameValues $fromJob $inline | Should -BeTrue
+    }
+
+    It 'Measure-FlynnelReduce answers as a job what it answers inline' {
+        $fromJob = Receive-Done (Measure-FlynnelReduce -InputObject $script:JobArray -Operation Sum -AsJob)
+        $inline = Measure-FlynnelReduce -InputObject $script:JobArray -Operation Sum
+        $fromJob.Value | Should -Be $inline.Value
+        $fromJob.Count | Should -Be $inline.Count
+    }
+
+    It 'Invoke-FlynnelSort answers as a job what it answers inline' {
+        $fromJob = Receive-Done (Invoke-FlynnelSort -InputObject $script:JobArray -AsJob)
+        $inline = Invoke-FlynnelSort -InputObject $script:JobArray
+        Test-SameValues $fromJob $inline | Should -BeTrue
+    }
+
+    It 'Measure-FlynnelPrimitive answers as a job what it answers inline' {
+        $fromJob = Receive-Done (Measure-FlynnelPrimitive -InputObject $script:JobArray -Primitive CollectIndexed -AsJob)
+        $inline = Measure-FlynnelPrimitive -InputObject $script:JobArray -Primitive CollectIndexed
+        $fromJob.Count | Should -Be $inline.Count
+        $fromJob.Primitive | Should -Be $inline.Primitive
+    }
+
+    It 'Measure-FlynnelFileHash and Test-FlynnelFileHash answer as jobs what they answer inline' {
+        $fromJob = Receive-Done (Measure-FlynnelFileHash -Path $script:JobFile -AsJob)
+        $inline = Measure-FlynnelFileHash -Path $script:JobFile
+        $fromJob.Hash | Should -Be $inline.Hash
+        $check = Receive-Done (Test-FlynnelFileHash -Path $script:JobFile -Manifest $inline.Hash -AsJob)
+        $check.IsMatch | Should -BeTrue
+    }
+
+    It 'Search-FlynnelFile answers as a job what it answers inline' {
+        $fromJob = @(Receive-Done (Search-FlynnelFile -Pattern 'NEEDLE' -Path $script:JobFile -AsJob))
+        $inline = @(Search-FlynnelFile -Pattern 'NEEDLE' -Path $script:JobFile)
+        $fromJob.Count | Should -Be 2
+        Test-SameValues @($fromJob | ForEach-Object LineNumber) @($inline | ForEach-Object LineNumber) | Should -BeTrue
+    }
+
+    It 'Measure-FlynnelFileLine and Measure-FlynnelFileByte answer as jobs what they answer inline' {
+        (Receive-Done (Measure-FlynnelFileLine -Path $script:JobFile -AsJob)).Lines |
+            Should -Be (Measure-FlynnelFileLine -Path $script:JobFile).Lines
+        (Receive-Done (Measure-FlynnelFileByte -Path $script:JobFile -AsJob)).Bytes |
+            Should -Be (Get-Item -LiteralPath $script:JobFile).Length
+    }
+
+    It 'Search-FlynnelText answers as a job what it answers inline' {
+        $fromJob = @(Receive-Done (Search-FlynnelText -Text $script:JobText -Pattern 'ABCD' -AsJob))
+        $inline = @(Search-FlynnelText -Text $script:JobText -Pattern 'ABCD')
+        $fromJob.Count | Should -Be 2000
+        Test-SameValues @($fromJob | ForEach-Object Index) @($inline | ForEach-Object Index) | Should -BeTrue
+    }
+
+    It 'Measure-FlynnelTextCount answers as a job what it answers inline' {
+        $fromJob = Receive-Done (Measure-FlynnelTextCount -Text $script:JobText -Pattern 'ABCD' -AsJob)
+        $inline = Measure-FlynnelTextCount -Text $script:JobText -Pattern 'ABCD'
+        foreach ($field in 'Bytes', 'Lines', 'Words', 'Matches') {
+            $fromJob.$field | Should -Be $inline.$field -Because "$field must not depend on where the count ran"
+        }
+    }
+
+    It 'Split-FlynnelText answers as a job what it answers inline' {
+        $fromJob = Receive-Done (Split-FlynnelText -Text 'a,b,,c' -Separator ',' -AsJob)
+        Test-SameValues $fromJob (Split-FlynnelText -Text 'a,b,,c' -Separator ',') | Should -BeTrue
+        @($fromJob).Count | Should -Be 4
     }
 }

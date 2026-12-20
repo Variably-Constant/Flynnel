@@ -7,13 +7,15 @@
 //! `2^-53 * k * max|A row| * max|B column|` per element, before the
 //! final rounding.
 
-use cudarc::nvrtc::Ptx;
-
 use super::linalg::{bytes_f64, check_dim, f64_bytes, pin, Pinned};
 use super::{GpuPeer, GpuPeerError, WideKernel};
 
-const OZAKI_PTX: &str = include_str!("../../kernels/ozaki_f64.ptx");
-const OZAKI_CU: &str = include_str!("../../kernels/ozaki_f64.cu");
+pub(super) const OZAKI_PTX: &str = include_str!("../../kernels/ozaki_f64.ptx");
+pub(super) const OZAKI_CU: &str = include_str!("../../kernels/ozaki_f64.cu");
+/// The target the NVRTC fallback compiles [`OZAKI_CU`] for, that of the
+/// checked-in PTX: the int8 tensor-core instructions need compute_72 or
+/// later, and NVRTC 12 targets compute_52 when given none.
+pub(super) const OZAKI_ARCH: Option<&str> = Some("compute_75");
 
 /// 7-bit slices per operand element, covering 56 bits.
 pub const OZAKI_SLICES: usize = 8;
@@ -39,25 +41,17 @@ pub struct OzakiKernels {
 impl OzakiKernels {
     /// Load the PTX into the peer's context once and resolve every
     /// entry point; compiles the `.cu` with NVRTC when the driver
-    /// rejects the checked-in PTX.
+    /// rejects the checked-in PTX, and returns a driver error carrying
+    /// the refusal where the host has no NVRTC.
     pub fn load(peer: &GpuPeer) -> Result<Self, GpuPeerError> {
-        let module = match peer.context().load_module(Ptx::from_src(OZAKI_PTX)) {
-            Ok(m) => m,
-            Err(ptx_err) => {
-                notice!(
-                    "flynnel gpu_peer ozaki: checked-in PTX rejected ({ptx_err:?}); \
-                     compiling the ozaki kernels with NVRTC instead"
-                );
-                let ptx = cudarc::nvrtc::compile_ptx(OZAKI_CU).map_err(|e| {
-                    GpuPeerError::Driver(format!(
-                        "ozaki PTX load: {ptx_err:?}; NVRTC fallback compile: {e:?}"
-                    ))
-                })?;
-                peer.context()
-                    .load_module(ptx)
-                    .map_err(|e| GpuPeerError::Driver(format!("ozaki NVRTC-fallback load: {e:?}")))?
-            }
-        };
+        let module = super::checked_in_module(
+            peer.context(),
+            "ozaki",
+            OZAKI_PTX,
+            OZAKI_CU,
+            OZAKI_ARCH,
+            super::nvrtc_loadable,
+        )?;
         let load = |entry: &str| -> Result<WideKernel, GpuPeerError> {
             let func = module
                 .load_function(entry)

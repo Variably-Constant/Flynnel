@@ -93,6 +93,23 @@ Describe 'the tree' {
     It 'counts a container''s children on the container itself' {
         (Get-Item Flynnel:\host).ChildCount | Should -BeGreaterThan 0
     }
+
+    It 'walks -Depth one level at a time' {
+        $zero = @(Get-ChildItem Flynnel:\ -Depth 0 | ForEach-Object { $_.PSChildName })
+        $zero | Should -Contain 'host'
+        $zero | Should -Not -Contain 'cpu'
+        $one = @(Get-ChildItem Flynnel:\ -Depth 1 | ForEach-Object { $_.PSChildName })
+        foreach ($name in 'host', 'cpu', 'workers', 'accel-ops') {
+            $one | Should -Contain $name
+        }
+    }
+
+    It 'resolves a wildcard path through the engine''s own globbing' {
+        $names = @(Get-Item Flynnel:\host\c* | ForEach-Object { $_.PSChildName })
+        $names | Should -Contain 'cpu'
+        $names | Should -Contain 'cache'
+        $names | Should -Not -Contain 'topology'
+    }
 }
 
 Describe 'a leaf is the object its cmdlet writes' {
@@ -419,10 +436,61 @@ Describe 'a reading this host cannot take' {
     }
 }
 
+Describe 'Get-ItemProperty reads an item''s object' {
+    It 'answers every property a leaf''s cmdlet row has, with its value' {
+        $row = Get-FlynnelCpuInfo
+        $read = Get-ItemProperty Flynnel:\host\cpu
+        foreach ($p in $row.PSObject.Properties) {
+            $read.PSObject.Properties.Name | Should -Contain $p.Name
+        }
+        $read.LogicalThreads | Should -Be $row.LogicalThreads
+    }
+
+    It 'answers only the property -Name names, without regard to case' {
+        $read = Get-ItemProperty Flynnel:\host\cpu -Name logicalthreads
+        $read.LogicalThreads | Should -Be (Get-FlynnelCpuInfo).LogicalThreads
+        $own = @($read.PSObject.Properties.Name | Where-Object { $_ -notlike 'PS*' })
+        $own.Count | Should -Be 1
+        $own[0] | Should -Be 'LogicalThreads'
+    }
+
+    It 'takes -Name as a wildcard pattern' {
+        (Get-ItemProperty Flynnel:\host\cpu -Name 'logical*').LogicalThreads |
+            Should -Be (Get-FlynnelCpuInfo).LogicalThreads
+    }
+
+    It 'reads one value with Get-ItemPropertyValue' {
+        Get-ItemPropertyValue Flynnel:\host\cpu -Name LogicalThreads |
+            Should -Be (Get-FlynnelCpuInfo).LogicalThreads
+    }
+
+    It 'refuses a property the object does not have and lists the ones it has' {
+        { Get-ItemProperty Flynnel:\host\cpu -Name NoSuchProperty -ErrorAction Stop } |
+            Should -Throw -ExpectedMessage '*LogicalThreads*'
+    }
+
+    It 'answers a container''s properties' {
+        $read = Get-ItemProperty Flynnel:\host
+        $read.Name | Should -Be 'host'
+        $read.IsContainer | Should -BeTrue
+        $read.ChildCount | Should -Be (Get-Item Flynnel:\host).ChildCount
+    }
+
+    It 'refuses a leaf of many rows and names Get-Content' {
+        { Get-ItemProperty Flynnel:\trace\events -ErrorAction Stop } |
+            Should -Throw -ExpectedMessage '*Get-Content*'
+    }
+}
+
 Describe 'the drive is read only' {
     # Not an omission. A drive that could change the scheduler would be
     # a second way to do what the Set- cmdlets already do, and two ways
     # to write one setting is how they drift apart.
+
+    It 'refuses Set-ItemProperty' {
+        { Set-ItemProperty Flynnel:\host\cpu -Name LogicalThreads -Value 1 -ErrorAction Stop } |
+            Should -Throw
+    }
 
     It 'refuses New-Item' {
         { New-Item Flynnel:\host\invented -ItemType File -ErrorAction Stop } |

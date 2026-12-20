@@ -69,7 +69,6 @@ fn main() {
     );
     println!("is NON-monotonic: it wins under moderate contention but can go negative when");
     println!("the set-aside starves the co-runner (small-polluter row above). That is why");
-    println!("the lever is measured and gated, not always-on - the same calibrate-then-");
-    println!("enable rule the Fischer and sys-atomics probes follow. Its ceiling here is the");
+    println!("the lever is measured and gated, not always-on. Its ceiling here is the");
     println!("3070's 4 MiB L2 and grows with L2 size on server parts.");
 }

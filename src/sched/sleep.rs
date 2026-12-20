@@ -28,29 +28,25 @@ use std::thread::{self, Thread};
 
 /// Selects how the [`Parker`] waits after the spin floor is exhausted.
 ///
-/// Picked at construction time via [`WaitStrategy::pick`]:
-/// - WAITPKG-capable silicon (Intel Tremont/Tiger Lake+, AMD Zen 5+)
-///   -> [`WaitStrategy::Waitpkg`]: UMONITOR + UMWAIT halt the logical
-///   CPU sub-100ns until the watched cache line transitions or the
-///   TSC deadline fires. No kernel syscall.
-/// - AMD silicon without WAITPKG (Excavator onward, so every Zen
-///   before Zen 5) -> [`WaitStrategy::Monitorx`]: MONITORX + MWAITX,
-///   the same wake-on-store shape from user mode.
-/// - All other silicon -> [`WaitStrategy::StdPark`]: the original
-///   `std::thread::park()` path (kernel condvar; ~1us syscall on Linux
-///   futex / Windows WaitForSingleObject).
+/// A park starts on [`WaitStrategy::StdPark`] on every host, and
+/// [`wait_controller`] races the host's monitor wait against it, moving
+/// the parkers that follow it to whichever wakes faster here:
+/// [`WaitStrategy::Waitpkg`] where [`crate::cpu_info::waitpkg_runs`],
+/// otherwise [`WaitStrategy::Monitorx`] where CPUID reports MONITORX,
+/// as every AMD part from Excavator on does unless a hypervisor masks
+/// it. [`WaitStrategy::pick`] answers which applies now.
 ///
 /// The strategy is observable via [`Parker::wait_strategy`] for
 /// diagnostics + per-host bench gating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitStrategy {
     /// `std::thread::park()`. Permits-based; cross-platform; always
-    /// works. Kernel transition on the wait path (~1us).
+    /// works. A kernel transition on the wait path.
     StdPark,
-    /// `UMONITOR` + `UMWAIT`. Halts the logical CPU; wake-on-store
-    /// to the monitored cache line. Sub-100ns wake; no syscall.
-    /// Available if and only if [`crate::cpu_info::has_waitpkg`]
-    /// is true.
+    /// `UMONITOR` + `UMWAIT`: halts the logical CPU until a store to
+    /// the monitored cache line, an interrupt or a deadline, without a
+    /// syscall. Available where [`crate::cpu_info::waitpkg_runs`] is
+    /// true. No WAITPKG part has been measured here.
     Waitpkg,
     /// `MONITORX` + `MWAITX`. AMD's user-mode monitor-wait, the same
     /// wake-on-store behavior as the WAITPKG pair. Available if and
@@ -63,69 +59,51 @@ pub enum WaitStrategy {
     /// measures half an RDTSC cycle. Nothing in CPUID reports that
     /// ratio, and a busy host also returns from MWAITX early by an
     /// amount that varies between runs.
-    /// [`Parker::wait_via_monitorx`] therefore re-arms toward its own
+    /// [`Parker::wait_via_monitor`] therefore re-arms toward its own
     /// deadline rather than trusting one instruction to reach it,
     /// which is what makes the arm indifferent to both.
     Monitorx,
 }
 
-/// Whether a monitor wait on this host suspends the core, which the
-/// CPUID bit does not answer and only the length of a real wait
-/// reveals. A Ryzen 7 2700 under load returns from MWAITX at once.
+/// Waits that found the monitor not holding, since process start.
 ///
-/// Never set back once false: a wrong false costs the kernel park
-/// that was there anyway, a wrong true costs a spin over the
-/// instruction pair on every park.
-static MONITOR_HOLDS: AtomicBool = AtomicBool::new(true);
-
-/// Separate waits that have found the monitor not holding.
-///
-/// The verdict is permanent and process-wide, so it is not taken on
-/// one wait's evidence. A host whose monitor never holds supplies
-/// these in microseconds; a host whose monitor holds has to be
-/// unlucky this many times in separate waits.
+/// Each such wait ended in its own fallback: the kernel park for a
+/// parker, and `TPAUSE` slices for a WAITPKG wait that stands in for a
+/// spin. None changes how a later wait starts.
 static MONITOR_DOUBTS: AtomicU32 = AtomicU32::new(0);
 
-/// Waits that must independently find the monitor not holding before
-/// the process stops trying.
-///
-/// One was too few. On a 7900X, whose monitor holds, a single
-/// unlucky wait condemned the process and every later group in that
-/// run measured the kernel park under a MONITORX label; two runs of
-/// one binary read 0.99 us and 5.08 us for the same cell depending
-/// only on whether that happened before or after the cell ran.
-const DOUBTS_BEFORE_GIVING_UP: u32 = 8;
-
-/// Whether re-arming a monitor is still believed to be worth it.
-fn monitor_holds() -> bool {
-    MONITOR_HOLDS.load(Ordering::Relaxed)
-}
-
-/// How long the arms took in the most recent wait that doubted the
-/// monitor, in RDTSC cycles.
-///
-/// The verdict says a wait got nowhere; this says how fast. Arms
-/// totaling about four times the instruction pair mean the monitor
-/// never armed at all, while hundreds of thousands of cycles mean it
-/// armed and something ended it, and those want different answers.
-/// Nothing in the verdict distinguishes them.
+/// How long the judged arms took in the most recent wait that found
+/// the monitor not holding, in RDTSC cycles.
 static LAST_DOUBT_CYCLES: AtomicU64 = AtomicU64::new(0);
 
-/// Record that one wait did not suspend the core, and stop trying
-/// once enough separate waits have said so.
+/// Arms a wait issues, each coming back with its line unchanged,
+/// before it judges whether the monitor holds.
+#[cfg(target_arch = "x86_64")]
+const ARMS_BEFORE_JUDGING: u32 = 4;
+
+/// Below this many RDTSC cycles across the judged arms, the monitor did
+/// not hold. Measured on AMD: four arms on a monitor that never armed
+/// took 9,476 cycles on a Ryzen 9 7900X and 6,424 on a Ryzen 7 2700,
+/// and four that armed and were cut short under load took 420,791 on
+/// the 7900X. No WAITPKG part has been measured.
+#[cfg(target_arch = "x86_64")]
+const ARMS_TOO_FAST_CYCLES: u64 = 50_000;
+
+/// Record one wait that found the monitor not holding.
+#[cfg(target_arch = "x86_64")]
 fn note_monitor_does_not_hold(span_cycles: u64) {
     LAST_DOUBT_CYCLES.store(span_cycles, Ordering::Relaxed);
-    if MONITOR_DOUBTS.fetch_add(1, Ordering::Relaxed) + 1 >= DOUBTS_BEFORE_GIVING_UP {
-        MONITOR_HOLDS.store(false, Ordering::Relaxed);
-    }
+    MONITOR_DOUBTS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Waits that have found the monitor not holding, and how long the
-/// arms took in the most recent of them.
+/// judged arms took in the most recent of them, in RDTSC cycles.
 ///
-/// For benches and diagnostics. A run that reports the monitor gave
-/// up says nothing about why, and the two causes it cannot separate
-/// need different fixes.
+/// For benches and diagnostics. A span near four times the instruction
+/// pair is a monitor that never armed; hundreds of thousands is one
+/// that armed and was ended by something else. A count that rises
+/// across a bench group says some of its waits ended in their
+/// fallback.
 pub fn monitor_doubts() -> (u32, u64) {
     (
         MONITOR_DOUBTS.load(Ordering::Relaxed),
@@ -133,45 +111,16 @@ pub fn monitor_doubts() -> (u32, u64) {
     )
 }
 
-/// Whether any wait has found this host's monitor not to hold.
+/// Always true: no wait gives the monitor up for the process.
 ///
-/// Exposed for the bench and for diagnostics: a MONITORX run whose
-/// numbers look like the StdPark ones beside it has usually fallen
-/// back, and without this that is indistinguishable from the wait
-/// being no faster.
-///
-/// # True does not mean the monitor wait ran
-///
-/// This starts true and goes false only after
-/// [`DOUBTS_BEFORE_GIVING_UP`] waits have each found the monitor not
-/// holding, and those are counted inside the MONITORX path. A process
-/// whose parker never chose that path executed no monitor wait,
-/// recorded no doubt, and leaves this reading true having observed
-/// nothing. True-after-none and true-after-thousands are the same
-/// value.
-///
-/// So this answers "has the monitor been given up on", never "was the
-/// monitor used". For the second, read
-/// [`WaitController::report`]: `switches` above zero with `in_use` of
-/// [`WaitStrategy::Monitorx`] is what says the parker moved, and
-/// `challenger_samples` of zero says the controller never sampled the
-/// arm at all. [`monitor_doubts`] beside them separates a monitor
-/// that was tried and held from one that was never tried.
+/// A wait whose monitor does not hold ends in its own fallback and is
+/// counted by [`monitor_doubts`], which is what to read instead.
+#[deprecated(
+    note = "no wait gives the monitor up for the process; read monitor_doubts(), \
+            which counts the waits that found it not holding"
+)]
 pub fn monitor_wait_held() -> bool {
-    monitor_holds()
-}
-
-/// Whether a monitor wait on this host would actually wait: the
-/// silicon has one of the two instruction pairs and no wait has found
-/// it not to hold.
-///
-/// For a caller deciding once, before a ladder starts, whether to take
-/// the monitor rung at all. [`monitor_wait_once`] answers the same
-/// question per call by returning false, which is the right shape
-/// inside a loop and the wrong one for a caller whose other rung has
-/// to be sized differently.
-pub(crate) fn monitor_wait_available() -> bool {
-    (crate::cpu_info::has_waitpkg() || crate::cpu_info::has_monitorx()) && monitor_holds()
+    true
 }
 
 /// The cycle counter, for a caller sizing one wait against another on
@@ -256,80 +205,77 @@ pub(crate) fn note_backend_monitor_arm() {
 pub(crate) fn note_latch_monitor_wait(slot: bool) {
     LATCH_MONITOR_WAITS.fetch_add(1, Ordering::Relaxed);
     if crate::sched::trace::is_enabled() {
-        let strategy = if crate::cpu_info::has_waitpkg() { 1 } else { 2 };
         crate::sched::trace::emit(
             crate::sched::trace::TraceEvent::LatchMonitor,
-            strategy | (u32::from(slot) * 32),
+            monitor_trace_code() | (u32::from(slot) * 32),
         );
     }
 }
 
-/// One bounded monitor wait on the cache line holding `line`: arms the
-/// host's monitor there and waits until a store lands on the line, an
-/// interrupt arrives or `budget_cycles` of the TSC have passed,
-/// whichever is first. Returns false without waiting where the host
-/// has no monitor wait or its monitor has been found not to hold, so
-/// the caller can yield instead.
-///
-/// `armed` runs between arming and waiting and returns true when the
-/// event the caller is waiting for has already happened, in which case
-/// nothing waits; a store that landed before the monitor was armed
-/// would otherwise go unseen until the budget ran out.
-///
-/// A return says nothing about why the wait ended, and on Zen 3 and
-/// later the monitor also fires on PREFETCHW, CLWB and some transient
-/// writes to the line, so the caller re-reads whatever it waits for.
-/// UMWAIT asks for C0.1 and MWAITX for C0, the lightest state each
-/// pair offers. The count handed to MWAITX is at least one, since a
-/// zero count with the timer bit set is an unbounded wait on Zen 1 and
-/// Zen+.
+/// The user-mode monitor-wait pair a host has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Monitor {
+    /// `UMONITOR` and `UMWAIT`, with `TPAUSE` beside them.
+    Waitpkg,
+    /// `MONITORX` and `MWAITX`.
+    Monitorx,
+}
+
+/// The pair this host's monitor waits use: WAITPKG where
+/// [`crate::cpu_info::waitpkg_runs`], otherwise MONITORX where CPUID
+/// reports it, otherwise none. One cached load after the first call.
+fn monitor_pair() -> Option<Monitor> {
+    // 1 for WAITPKG, 2 for MONITORX, 0 for neither.
+    static PAIR: crate::sched::set_once::WordOnce = crate::sched::set_once::WordOnce::new();
+    let pair = PAIR.get_or_find(|| {
+        if crate::cpu_info::waitpkg_runs() {
+            1
+        } else if crate::cpu_info::has_monitorx() {
+            2
+        } else {
+            0
+        }
+    });
+    match pair {
+        1 => Some(Monitor::Waitpkg),
+        2 => Some(Monitor::Monitorx),
+        _ => None,
+    }
+}
+
+/// The trace payload naming this host's pair: 1 for WAITPKG, 2 for
+/// MONITORX.
+pub(crate) fn monitor_trace_code() -> u32 {
+    if monitor_pair() == Some(Monitor::Waitpkg) {
+        1
+    } else {
+        2
+    }
+}
+
+/// Arms `pair`'s monitor on the line holding `line`.
 ///
 /// # Safety
 ///
-/// `line` must point into a live object for the whole call. The
-/// opcodes are issued only where CPUID reports them.
+/// `line` points into a live object, and this host runs `pair`.
 #[cfg(target_arch = "x86_64")]
-pub(crate) unsafe fn monitor_wait_once(
-    line: *const u8,
-    budget_cycles: u64,
-    armed: impl FnOnce() -> bool,
-) -> bool {
-    if !monitor_holds() {
-        return false;
-    }
-    let budget = budget_cycles.max(1);
-    if crate::cpu_info::has_waitpkg() {
-        // SAFETY: has_waitpkg() reported the instruction pair; `line`
-        // is live by the caller's contract.
-        unsafe {
+#[inline(always)]
+unsafe fn arm(pair: Monitor, line: *const u8) {
+    match pair {
+        // SAFETY: the caller's contract.
+        Monitor::Waitpkg => unsafe {
             core::arch::asm!(
                 "umonitor rax",
                 in("rax") line,
                 options(nostack, preserves_flags),
             );
-        }
-        if armed() {
-            return true;
-        }
-        let deadline = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_add(budget);
-        // SAFETY: as above. UMWAIT sets CF on return, so flags are not
-        // preserved.
-        unsafe {
-            core::arch::asm!(
-                "umwait {hint:e}",
-                hint = in(reg) 1u32,
-                in("eax") deadline as u32,
-                in("edx") (deadline >> 32) as u32,
-                options(nostack),
-            );
-        }
-        return true;
-    }
-    if crate::cpu_info::has_monitorx() {
-        // SAFETY: has_monitorx() reported the pair; `line` is live by
-        // the caller's contract. ECX and EDX carry the only defined
-        // values, zero and zero.
-        unsafe {
+        },
+        // SAFETY: the caller's contract. ECX and EDX carry the only
+        // defined values, zero and zero, as operands rather than
+        // through `xor`, which would write the flags this block keeps.
+        // Encoded as bytes because the mnemonic needs a target feature
+        // this crate does not set.
+        Monitor::Monitorx => unsafe {
             core::arch::asm!(
                 ".byte 0x0f, 0x01, 0xfa",
                 in("rax") line,
@@ -337,54 +283,291 @@ pub(crate) unsafe fn monitor_wait_once(
                 in("edx") 0u32,
                 options(nostack, preserves_flags),
             );
-        }
-        if armed() {
-            return true;
-        }
-        let ask = u32::try_from(budget).unwrap_or(u32::MAX);
-        // SAFETY: as above. rbx is reserved by LLVM, so it is saved
-        // and restored inside the block, which is why the block does
-        // not claim nostack. MWAITX sets CF on return.
-        unsafe {
-            core::arch::asm!(
-                "push rbx",
-                "mov ebx, {ask:e}",
-                ".byte 0x0f, 0x01, 0xfb",
-                "pop rbx",
-                ask = in(reg) ask,
-                inout("eax") 0xF0u32 => _,
-                inout("ecx") 2u32 => _,
-            );
-        }
-        return true;
+        },
     }
-    false
 }
 
-/// Off x86_64 there is no monitor wait, so the caller yields.
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) unsafe fn monitor_wait_once(
-    _line: *const u8,
-    _budget_cycles: u64,
-    _armed: impl FnOnce() -> bool,
-) -> bool {
-    false
+/// Waits on the monitor [`arm`] set until a store to its line, an
+/// interrupt, or `deadline` on the TSC, in the lightest state each pair
+/// offers: C0.1 for `UMWAIT`, C0 for `MWAITX`. Answers whether the
+/// operating system's limit ended the wait, which only `UMWAIT`
+/// reports. `MWAITX`'s count is taken from `now`, a TSC reading from
+/// before the call.
+///
+/// # Safety
+///
+/// This host runs `pair`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn wait_armed(pair: Monitor, now: u64, deadline: u64) -> bool {
+    match pair {
+        Monitor::Waitpkg => {
+            let capped: u8;
+            // SAFETY: the caller's contract. UMWAIT writes CF, which is
+            // read here.
+            unsafe {
+                core::arch::asm!(
+                    "umwait {control:e}",
+                    "setc {capped}",
+                    control = in(reg) 1u32,
+                    capped = out(reg_byte) capped,
+                    in("eax") deadline as u32,
+                    in("edx") (deadline >> 32) as u32,
+                    options(nostack),
+                );
+            }
+            capped != 0
+        }
+        Monitor::Monitorx => {
+            // The remaining TSC cycles, unscaled: an EBX unit is never
+            // longer than a cycle, half of one on a Ryzen 9 7900X, so
+            // the wait ends at or before the deadline. EBX is 32 bits,
+            // so a longer span asks for the most it can hold. Never
+            // zero: a zero count with the timer bit set is an unbounded
+            // wait on Zen 1 and Zen+.
+            let ask = u32::try_from(deadline.saturating_sub(now))
+                .unwrap_or(u32::MAX)
+                .max(1);
+            // SAFETY: the caller's contract. EAX[7:4] is the requested
+            // C-state minus one, so 0xF0 asks for C0; ECX bit 1 enables
+            // the EBX timer. rbx is reserved by LLVM and cannot be an
+            // operand, so it is saved and restored inside the block,
+            // which therefore does not claim `nostack`.
+            unsafe {
+                core::arch::asm!(
+                    "push rbx",
+                    "mov ebx, {ask:e}",
+                    ".byte 0x0f, 0x01, 0xfb",
+                    "pop rbx",
+                    ask = in(reg) ask,
+                    inout("eax") 0xF0u32 => _,
+                    inout("ecx") 2u32 => _,
+                );
+            }
+            false
+        }
+    }
+}
+
+/// Pauses until `deadline` on the TSC or an interrupt, in C0.1.
+///
+/// # Safety
+///
+/// This host runs WAITPKG.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn pause_until(deadline: u64) {
+    // SAFETY: the caller's contract. TPAUSE writes CF.
+    unsafe {
+        core::arch::asm!(
+            "tpause {control:e}",
+            control = in(reg) 1u32,
+            in("eax") deadline as u32,
+            in("edx") (deadline >> 32) as u32,
+            options(nostack),
+        );
+    }
+}
+
+/// One wait that stands in for a spin on one line.
+///
+/// On a WAITPKG host the wait judges its first arms. An arm that
+/// reached its deadline, or that `UMWAIT` reports the operating
+/// system's limit ended, held; [`ARMS_BEFORE_JUDGING`] arms that came
+/// back early with the line unchanged, taking fewer than
+/// [`ARMS_TOO_FAST_CYCLES`] between them, mean `UMONITOR` did not arm,
+/// and the rest of the wait sleeps in `TPAUSE` slices, each as long as
+/// the wait has already run and cut at the step's deadline.
+///
+/// A MONITORX wait is not judged and re-arms through its span. `MWAITX`
+/// counts units no CPUID leaf sizes, half a TSC cycle on a Ryzen 9
+/// 7900X, so a short arm that held ends at its own timer and cannot be
+/// told from one that never armed.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LineWait {
+    pair: Monitor,
+    /// TSC when the wait began, which a slice's length is read from.
+    start: u64,
+    /// Arms counted toward the judgment.
+    judged: u32,
+    /// Cycles those arms took.
+    judged_cycles: u64,
+    stage: LineStage,
+}
+
+/// Where a [`LineWait`] stands.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineStage {
+    /// Its arms are being judged.
+    Judging,
+    /// The monitor held, or is not judged.
+    Holding,
+    /// `UMONITOR` did not arm, and `TPAUSE` covers the rest.
+    Pausing,
+}
+
+/// What one [`LineWait::step`] did.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LineStep {
+    /// It armed the monitor, and waited unless the line had changed.
+    Armed,
+    /// It slept one `TPAUSE` slice.
+    Paused,
+    /// The deadline had passed, so it did nothing.
+    Over,
+}
+
+impl LineWait {
+    /// A wait on this host's monitor, or `None` where it has none.
+    pub(crate) fn begin() -> Option<Self> {
+        monitor_pair().map(Self::on)
+    }
+
+    /// A wait on `pair`, which the caller has checked this host runs.
+    pub(crate) fn on(pair: Monitor) -> Self {
+        Self {
+            pair,
+            start: tsc_now(),
+            judged: 0,
+            judged_cycles: 0,
+            stage: if pair == Monitor::Waitpkg {
+                LineStage::Judging
+            } else {
+                LineStage::Holding
+            },
+        }
+    }
+
+    /// One step of the wait on the line holding `line`, ending by
+    /// `deadline` on the TSC.
+    ///
+    /// `changed` answers whether the awaited store has landed. It runs
+    /// between arming and waiting, so a store that landed before the
+    /// arm is not waited past, and again after an arm still being
+    /// judged, so a wake is not counted as an arm that did not hold.
+    ///
+    /// # Safety
+    ///
+    /// `line` points into a live object for the whole call.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) unsafe fn step(
+        &mut self,
+        line: *const u8,
+        deadline: u64,
+        changed: impl Fn() -> bool,
+    ) -> LineStep {
+        let now = tsc_now();
+        if now >= deadline {
+            return LineStep::Over;
+        }
+        if self.stage == LineStage::Pausing {
+            let slice = now.wrapping_sub(self.start).max(1);
+            // SAFETY: only a WAITPKG wait is judged, so only one reaches
+            // Pausing, and this host runs WAITPKG by the contract of
+            // `on`.
+            unsafe { pause_until(now.saturating_add(slice).min(deadline)) };
+            return LineStep::Paused;
+        }
+        // SAFETY: `line` by the caller's contract, and this host runs
+        // the pair by the contract of `on`.
+        unsafe { arm(self.pair, line) };
+        if changed() {
+            return LineStep::Armed;
+        }
+        // SAFETY: as above.
+        let capped = unsafe { wait_armed(self.pair, now, deadline) };
+        if self.stage == LineStage::Judging {
+            let after = tsc_now();
+            self.judge(capped || after >= deadline, changed(), after.wrapping_sub(now));
+        }
+        LineStep::Armed
+    }
+
+    /// Off x86-64 no host has a monitor, so no `LineWait` is begun.
+    #[cfg(not(target_arch = "x86_64"))]
+    pub(crate) unsafe fn step(
+        &mut self,
+        _line: *const u8,
+        _deadline: u64,
+        _changed: impl Fn() -> bool,
+    ) -> LineStep {
+        LineStep::Over
+    }
+
+    /// Counts one arm of a WAITPKG wait toward the judgment: `held`
+    /// when it reached its deadline or the operating system's limit,
+    /// `changed` when the awaited store landed, and otherwise an early
+    /// return taking `arm_cycles`. Settles the judgment once enough
+    /// early returns are in.
+    #[cfg(target_arch = "x86_64")]
+    fn judge(&mut self, held: bool, changed: bool, arm_cycles: u64) {
+        if held {
+            self.stage = LineStage::Holding;
+            return;
+        }
+        if changed {
+            return;
+        }
+        self.judged += 1;
+        self.judged_cycles = self.judged_cycles.saturating_add(arm_cycles);
+        if self.judged < ARMS_BEFORE_JUDGING {
+            return;
+        }
+        if self.judged_cycles >= ARMS_TOO_FAST_CYCLES {
+            self.stage = LineStage::Holding;
+            return;
+        }
+        note_monitor_does_not_hold(self.judged_cycles);
+        self.stage = LineStage::Pausing;
+    }
+}
+
+thread_local! {
+    /// The wait an idle episode's rounds share, so the episode is
+    /// judged as one wait.
+    static IDLE_WAIT: core::cell::Cell<Option<LineWait>> = const { core::cell::Cell::new(None) };
+}
+
+/// One idle round's wait on the line holding `line`, for at most
+/// `budget_cycles`, judged across the rounds of the episode that
+/// `fresh` starts. `None` where the host has no monitor wait.
+///
+/// # Safety
+///
+/// `line` points into a live object for the whole call.
+pub(crate) unsafe fn idle_round_wait(
+    fresh: bool,
+    line: *const u8,
+    budget_cycles: u64,
+    changed: impl Fn() -> bool,
+) -> Option<LineStep> {
+    IDLE_WAIT.with(|cell| {
+        let mut wait = match cell.get() {
+            Some(wait) if !fresh => wait,
+            _ => LineWait::begin()?,
+        };
+        let deadline = tsc_now().saturating_add(budget_cycles);
+        // SAFETY: the caller's contract.
+        let step = unsafe { wait.step(line, deadline, changed) };
+        cell.set(Some(wait));
+        Some(step)
+    })
 }
 
 impl WaitStrategy {
     /// The strategy a parker built by [`Parker::new`] starts on, and
-    /// the one it returns to whenever the controller has no verdict.
+    /// the one it returns to whenever the controller has no verdict:
+    /// the kernel park on every host, which is what shipped before any
+    /// monitor wait and is therefore the floor a measurement has to
+    /// beat.
     ///
-    /// WAITPKG where the silicon has it, because UMWAIT takes the
-    /// deadline this parker wants directly. Otherwise the kernel
-    /// park, which is what shipped before any of this and is
-    /// therefore the floor a measurement has to beat.
-    ///
-    /// MONITORX is never the starting point even where present. It is
-    /// reached only by [`wait_controller`] measuring it cheaper here,
-    /// because whether it is cheaper depends on the load and not only
-    /// on the part. Wake latency, unpark to observable return, in
-    /// microseconds:
+    /// A monitor wait is reached only by [`wait_controller`] measuring
+    /// it cheaper here, because whether it is cheaper depends on the
+    /// load and not only on the part. Wake latency, unpark to
+    /// observable return, in microseconds, with MWAITX asking for C1:
     ///
     /// ```text
     ///                 7900X                  2700
@@ -399,12 +582,9 @@ impl WaitStrategy {
     /// to nine times, and twenty times worse on a loaded one. No
     /// property of the host settles that, which is why the choice is
     /// measured per process and revisited rather than decided here.
+    /// No WAITPKG part has been measured.
     pub fn baseline() -> Self {
-        if crate::cpu_info::has_waitpkg() {
-            Self::Waitpkg
-        } else {
-            Self::StdPark
-        }
+        Self::StdPark
     }
 
     /// The strategy to use for the next park on this host.
@@ -933,39 +1113,35 @@ fn cycles_to_ns(cycles: u64) -> u64 {
     cycles.saturating_mul(16) / per_ns_16
 }
 
+/// Nanoseconds from an unparker's stamp to `now`, or `None` when the
+/// stamp is later than `now`, which no wake of this park can produce.
+fn timed_wake_ns(stamp: u64, now: u64) -> Option<u64> {
+    now.checked_sub(stamp).map(cycles_to_ns)
+}
+
 /// The monitor wait this host could race against the baseline, or
-/// `None` where it has none or has been found not to hold.
+/// `None` where it has none.
+///
+/// Runs on every unpinned park, so it is one cached load of a line no
+/// thread writes after the first call.
 fn challenger() -> Option<WaitStrategy> {
-    // Capability before standing, and the order is the cost. Both
-    // reads are cheap, but the CPUID answers are cached in a
-    // `OnceLock` written once at startup, while `monitor_holds` is a
-    // static this module writes when it gives up on the monitor and
-    // shares a line with the counters that record the giving up.
-    // This runs on every unpinned park, so a host that can never
-    // reach the challenger leaves here having touched nothing that
-    // any thread writes.
-    if !crate::cpu_info::has_monitorx() || crate::cpu_info::has_waitpkg() {
-        return None;
-    }
-    if !monitor_holds() {
-        return None;
-    }
-    Some(WaitStrategy::Monitorx)
+    monitor_pair().map(|pair| match pair {
+        Monitor::Waitpkg => WaitStrategy::Waitpkg,
+        Monitor::Monitorx => WaitStrategy::Monitorx,
+    })
 }
 
 /// Per-worker park primitive. One `Parker` per worker thread; the
 /// thread that owns it parks via [`Self::park_until`], and any
 /// other thread wakes it via [`Self::unpark`].
 ///
-/// On WAITPKG-capable hosts the wait path bypasses the kernel
-/// condvar entirely - the producer's `unpark` increments
-/// `wake_counter` (one cache-line store), and the parked thread's
-/// `UMWAIT` returns as soon as the cache-line transition is observed
-/// by the hardware monitor. Sub-100ns wake instead of ~1us syscall.
+/// Under a monitor wait the producer's `unpark` increments
+/// `wake_counter`, one store to the parker's line, and the parked
+/// thread's `UMWAIT` or `MWAITX` returns when the monitor sees it,
+/// without a syscall on either side of the wake. Under
+/// [`WaitStrategy::StdPark`] the increment is still issued, one atomic
+/// add, and the wait is `std::thread::park()`.
 ///
-/// On non-WAITPKG hosts the wake_counter increment is still issued
-/// (it costs one atomic add) but the wait path falls through to
-/// `std::thread::park()` as before.
 /// One cache line per parker, because a monitor wait watches the line
 /// `wake_counter` sits in and wakes on any store to it. Without this
 /// two parkers share a line and each one's unpark fires the other's
@@ -1030,12 +1206,14 @@ impl Parker {
 
     /// Construct a Parker pinned to one wait strategy, which the
     /// controller will not move. Used by benches and tests that need
-    /// one arm held still, and by each worker's join parker, whose wait
-    /// must leave the core rather than hold it.
+    /// one arm held still, and pinned to [`WaitStrategy::StdPark`] by
+    /// every park whose wait must leave the core rather than hold it:
+    /// each worker's join parker and its own park, and every notify
+    /// hub consumer.
     ///
     /// Callers must not pass a strategy this host cannot execute:
     /// [`WaitStrategy::Waitpkg`] without
-    /// [`crate::cpu_info::has_waitpkg`], or
+    /// [`crate::cpu_info::waitpkg_runs`], or
     /// [`WaitStrategy::Monitorx`] without
     /// [`crate::cpu_info::has_monitorx`], raise `#UD`.
     pub fn with_strategy(spin_rounds: u32, wait_strategy: WaitStrategy) -> Self {
@@ -1123,9 +1301,9 @@ impl Parker {
         // to `emit` directly computes it on every park and discards it
         // when tracing is off, which is unconditional cost on the
         // shipped path and is the thing the switch exists to gate.
-        // Behind the switch what a park pays is a `Once` guard and one
-        // relaxed load, timed by `examples/trace_predicate_cost`, whose
-        // payload and guard cells separate the two.
+        // Behind the switch what a park pays is one relaxed load, timed
+        // by `examples/trace_predicate_cost`, whose payload and guard
+        // cells separate the two.
         if crate::sched::trace::is_enabled() {
             crate::sched::trace::emit(
                 crate::sched::trace::TraceEvent::ParkEnter,
@@ -1145,21 +1323,25 @@ impl Parker {
             // wake, so the deadline re-reads state and the wait is
             // re-entered. Only a wake, a shutdown or a ready
             // predicate returns to the caller.
-            WaitStrategy::Waitpkg | WaitStrategy::Monitorx => loop {
-                match strategy {
-                    WaitStrategy::Monitorx => self.wait_via_monitorx(initial_wake),
-                    _ => self.wait_via_waitpkg(initial_wake),
+            WaitStrategy::Waitpkg | WaitStrategy::Monitorx => {
+                let pair = if strategy == WaitStrategy::Waitpkg {
+                    Monitor::Waitpkg
+                } else {
+                    Monitor::Monitorx
+                };
+                loop {
+                    self.wait_via_monitor(initial_wake, pair);
+                    if self.wake_counter.load(Ordering::Acquire) != initial_wake {
+                        break;
+                    }
+                    if self.shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if is_ready() {
+                        break;
+                    }
                 }
-                if self.wake_counter.load(Ordering::Acquire) != initial_wake {
-                    break;
-                }
-                if self.shutdown.load(Ordering::Acquire) {
-                    break;
-                }
-                if is_ready() {
-                    break;
-                }
-            },
+            }
         }
 
         // A sampled park reports what its wake cost, measured from
@@ -1167,11 +1349,13 @@ impl Parker {
         // the figure is the wake and not how long there was nothing
         // to do. A park that ended without an unpark leaves the stamp
         // armed and reports nothing, because there is no wake to time.
+        // Neither does a stamp later than this thread's clock: the
+        // unpark it records did not end this park.
         if let Some(slot) = sampling {
             let stamp = self.wake_stamp.swap(0, Ordering::Relaxed);
-            if stamp > SAMPLE_ARMED {
-                let now = tsc_now();
-                let wake_ns = cycles_to_ns(now.wrapping_sub(stamp));
+            if stamp > SAMPLE_ARMED
+                && let Some(wake_ns) = timed_wake_ns(stamp, tsc_now())
+            {
                 // The cost of this one wake, before any mean folds it
                 // away. A report gives two averages; this gives the
                 // draws they were made from, which is what separates
@@ -1232,256 +1416,70 @@ impl Parker {
         self.unpark();
     }
 
-    /// WAITPKG wait path: snapshot wake_counter (caller's), arm
-    /// UMONITOR on its cache line, double-check the counter to
-    /// catch a wake that landed between caller's snapshot and our
-    /// UMONITOR setup, then UMWAIT until the line transitions OR
-    /// a TSC deadline fires (~10ms).
+    /// The monitor wait behind [`WaitStrategy::Waitpkg`] and
+    /// [`WaitStrategy::Monitorx`]: arms `pair`'s monitor on the line
+    /// holding `wake_counter`, and re-arms toward its own deadline of
+    /// about 10 ms rather than trusting one instruction to reach it.
+    /// `MWAITX` counts EBX units, whose length no CPUID leaf reports,
+    /// `UMWAIT` returns at the operating system's limit, 100,000 TSC
+    /// cycles by default on Linux, and a busy host ends either early.
     ///
-    /// Returning here does not mean wake_counter actually changed -
-    /// UMWAIT can return on signals, interrupts, or its hint
-    /// expiry. The caller (`park_until`) re-checks `is_ready` and
-    /// `shutdown` after wake_via_waitpkg returns and decides
-    /// whether to re-park.
+    /// [`ARMS_BEFORE_JUDGING`] arms inside [`ARMS_TOO_FAST_CYCLES`] mean
+    /// the monitor did not hold, and the wait ends in `thread::park`; an
+    /// arm `UMWAIT` reports the operating system's limit ended held. Each
+    /// arm asks for the rest of the deadline, so an arm that held is long
+    /// whatever the pair. Nothing carries over to the next wait.
+    ///
+    /// Returning does not mean `wake_counter` changed: the deadline can
+    /// pass and the monitor can fire on an unrelated store to the line.
+    /// `park_until` re-checks `is_ready` and `shutdown`.
     #[cfg(target_arch = "x86_64")]
-    fn wait_via_waitpkg(&self, initial_wake: u64) {
-        // 10 ms deadline cap so a missed wake (e.g. shutdown raced
-        // with a UMONITOR that armed after the shutdown unpark)
-        // does not block forever. The deadline TSC is computed
-        // assuming a ~2.5 GHz TSC frequency; off-by-2x error is
-        // immaterial because the caller re-enters park_until on
-        // spurious return anyway.
+    fn wait_via_monitor(&self, initial_wake: u64, pair: Monitor) {
+        // A missed wake must not block forever. The rate is an
+        // estimate, and a factor off costs a re-park or is cut short by
+        // the wake and shutdown checks.
         const WAIT_DEADLINE_NS: u64 = 10_000_000;
         const TSC_HZ_ESTIMATE: u64 = 2_500_000_000;
-        let cycles =
-            WAIT_DEADLINE_NS.saturating_mul(TSC_HZ_ESTIMATE / 1_000_000_000);
-        // SAFETY: `_rdtsc` is a no-side-effect read of the TSC
-        // counter; available on every x86_64 CPU produced this
-        // century.
-        let now = unsafe { core::arch::x86_64::_rdtsc() };
-        let deadline = now.wrapping_add(cycles);
-        let lo = deadline as u32;
-        let hi = (deadline >> 32) as u32;
-
-        let addr = (&raw const self.wake_counter).cast::<u8>();
-
-        // UMONITOR rax: arm hardware monitor on the cache line
-        // containing the wake_counter. Any store to that line wakes
-        // UMWAIT, including one to another field of this Parker;
-        // `repr(align(64))` on the struct is what keeps a different
-        // parker's stores out of it.
-        //
-        // SAFETY: caller (Parker::new -> WaitStrategy::pick) only
-        // installs the Waitpkg strategy when has_waitpkg() returned
-        // true, so UMONITOR is not a `#UD`. `addr` is a stable
-        // pointer to a live AtomicU64 field of `self`.
-        unsafe {
-            core::arch::asm!(
-                "umonitor rax",
-                in("rax") addr,
-                options(nostack, preserves_flags),
-            );
-        }
-
-        // Race window: an unpark that fired between the caller's
-        // initial_wake snapshot and the UMONITOR arming would not
-        // wake UMWAIT (the monitor was not yet armed). Re-check
-        // wake_counter; if it advanced, skip UMWAIT entirely.
-        if self.wake_counter.load(Ordering::Acquire) != initial_wake {
-            return;
-        }
-
-        // UMWAIT ecx, edx:eax with ecx = wake hint:
-        //   1 = C0.1 (light wait, fastest wake)
-        //   0 = C0.2 (deeper wait, lower power, slower wake)
-        // We pick C0.1 for the scheduler's latency-sensitive
-        // workload. EDX:EAX carries the absolute TSC deadline.
-        //
-        // SAFETY: same WAITPKG-available reasoning as the UMONITOR
-        // above. UMWAIT modifies CF on return (timeout-vs-wake);
-        // we drop preserves_flags accordingly.
-        unsafe {
-            core::arch::asm!(
-                "umwait {hint:e}",
-                hint = in(reg) 1u32,
-                in("eax") lo,
-                in("edx") hi,
-                options(nostack),
-            );
-        }
-    }
-
-    /// Non-x86_64 stub. The WAITPKG strategy cannot be installed on
-    /// non-x86_64 targets (the CPUID probe in `crate::cpu_info`
-    /// returns false), so this branch is unreachable in practice.
-    /// Fall through to `thread::park()` as a defensive default.
-    #[cfg(not(target_arch = "x86_64"))]
-    fn wait_via_waitpkg(&self, _initial_wake: u64) {
-        thread::park();
-    }
-
-    /// MONITORX wait path: the same protocol
-    /// [`Self::wait_via_waitpkg`] runs, over AMD's user-mode pair, and
-    /// bounded to the same 10 ms.
-    ///
-    /// Re-arms toward the deadline instead of asking one instruction
-    /// to reach it. MWAITX counts EBX units, and how far a unit
-    /// reaches is not in CPUID: half an RDTSC cycle on a Ryzen 9
-    /// 7900X, a whole one on a Ryzen 7 2700. A busy host also returns
-    /// early by a varying amount. Both cost iterations here and
-    /// neither is read.
-    ///
-    /// Returning does not mean `wake_counter` changed: the budget can
-    /// run out and the monitor can fire on an unrelated store to the
-    /// watched line. `park_until` re-checks `is_ready` and
-    /// `shutdown`.
-    #[cfg(target_arch = "x86_64")]
-    fn wait_via_monitorx(&self, initial_wake: u64) {
-        // Matches the WAITPKG arm's cap and its reasoning: a missed
-        // wake must not block forever, and the estimate may be off by
-        // a factor without mattering, because a short budget costs a
-        // re-park and a long one is cut short by the shutdown and
-        // wake checks below.
-        const WAIT_DEADLINE_NS: u64 = 10_000_000;
-        const TSC_HZ_ESTIMATE: u64 = 2_500_000_000;
-        // A monitor that keeps firing on traffic to a neighboring
-        // address would otherwise spin here for the whole budget. The
-        // count bounds that case on its own, without assuming any
-        // iteration actually waits.
+        // Bounds a monitor that keeps firing on traffic to a
+        // neighboring address, without assuming any arm waits.
         const MAX_ARMS: u32 = 256;
-        // This many arms inside `ARMS_TOO_FAST_CYCLES` means the
-        // monitor is not holding, and the wait parks instead. Four
-        // honored budgets take tens of milliseconds; four unheld
-        // ones take about four times the instruction pair, measured
-        // at 2369 cycles on a 7900X and 1606 on a 2700.
-        const ARMS_BEFORE_JUDGING: u32 = 4;
-        // Below this, four arms are impossibly fast for a monitor
-        // that armed at all. Unheld they cost about four times the
-        // pair, 9,500 cycles on a 7900X and 6,400 on a 2700. Armed
-        // and cut short by something else they measured 420,791 on a
-        // 7900X under load, about 22 microseconds each. This sits
-        // roughly eight times clear of both.
-        //
-        // A million was tried, and is why this figure is measured
-        // rather than reasoned: it caught the interrupted case, so a
-        // monitor that was working got condemned for being woken by
-        // the load the arm exists to survive.
-        const ARMS_TOO_FAST_CYCLES: u64 = 50_000;
 
-        // Read before anything else this function does. Whether the
-        // monitor holds is a property of the part, so a finding by any
-        // parker in this process applies to all of them and is never
-        // re-tested; and on a part that has given up, everything below
-        // is cost paid on the way to a kernel park. A clock read alone
-        // measures 206 ns on this project's Windows host and 973 on
-        // its Linux guest.
-        if !monitor_holds() {
-            thread::park();
-            return;
-        }
-
-        let budget = WAIT_DEADLINE_NS.saturating_mul(TSC_HZ_ESTIMATE / 1_000_000_000);
-        // SAFETY: `_rdtsc` is a no-side-effect read of the TSC
-        // counter; available on every x86_64 CPU produced this
-        // century.
-        let start = unsafe { core::arch::x86_64::_rdtsc() };
-
+        let start = tsc_now();
+        let deadline = start
+            .saturating_add(WAIT_DEADLINE_NS.saturating_mul(TSC_HZ_ESTIMATE / 1_000_000_000));
         let addr = (&raw const self.wake_counter).cast::<u8>();
-
-        let mut arms = 0u32;
-        for _ in 0..MAX_ARMS {
-            arms += 1;
-            // MONITORX rax: arm the monitor on the line holding
-            // wake_counter. ECX carries extensions and EDX hints, both
-            // zero, which is the only defined combination.
-            //
-            // SAFETY: Parker::new -> WaitStrategy::pick only installs
-            // this strategy when has_monitorx() returned true, so the
-            // opcode is not a `#UD`. `addr` points at a live AtomicU64
-            // field of `self`. Encoded as bytes because the mnemonic
-            // needs a target feature this crate does not set, and the
-            // encoding is fixed.
-            // The zeros arrive as operands rather than through `xor`,
-            // because `xor` writes flags and this block promises not
-            // to. MONITORX itself leaves them alone, so the promise
-            // holds only while no instruction here breaks it.
-            unsafe {
-                core::arch::asm!(
-                    ".byte 0x0f, 0x01, 0xfa",
-                    in("rax") addr,
-                    in("ecx") 0u32,
-                    in("edx") 0u32,
-                    options(nostack, preserves_flags),
-                );
-            }
-
-            // An unpark between the caller's snapshot and the arming
-            // above would not wake MWAITX, because the monitor was not
-            // yet armed. Checked after every arm, not just the first,
-            // since each iteration re-opens the window.
+        let mut judged = false;
+        for arms in 1..=MAX_ARMS {
+            // SAFETY: `addr` points at a live field of `self`, and a
+            // strategy naming `pair` is installed only where this host
+            // runs it.
+            unsafe { arm(pair, addr) };
+            // An unpark between the caller's snapshot and this arming
+            // would not end the wait, because the monitor was not yet
+            // armed. Checked after every arm, since each re-opens the
+            // window.
             if self.wake_counter.load(Ordering::Acquire) != initial_wake {
                 return;
             }
-
-            let spent = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start);
-            // A budget with nothing left has nothing to wait for, and
-            // the count it would pass is the one MWAITX must never see
-            // with the timer bit set.
-            let left = match budget.checked_sub(spent) {
-                Some(left) if left > 0 => left,
-                _ => return,
-            };
-            // EBX is 32 bits. A remaining budget past that asks for
-            // the longest wait the register can express and the next
-            // iteration asks for the rest.
-            let ask = u32::try_from(left).unwrap_or(u32::MAX);
-
-            // MWAITX: EAX[7:4] is the requested C-state minus one, so
-            // 0xF0 requests C0, the light state matching the WAITPKG
-            // arm's C0.1 hint and the hint the Linux delay loop passes;
-            // EAX = 0 would ask for C1. ECX bit 1 enables the EBX
-            // timer; EBX carries the count and is never zero here,
-            // since a zero count with the timer bit set is an
-            // unbounded wait on Zen 1 and Zen+.
-            //
-            // rbx is reserved by LLVM and cannot be an operand, so it
-            // is saved and restored inside the block. That is why this
-            // block does not claim `nostack`: it pushes, and a red
-            // zone below rsp would be live under that promise.
-            //
-            // SAFETY: same MONITORX-available reasoning as above.
-            // MWAITX reports timer-versus-wake exit in CF, so flags
-            // are not preserved.
-            unsafe {
-                core::arch::asm!(
-                    "push rbx",
-                    "mov ebx, {ask:e}",
-                    ".byte 0x0f, 0x01, 0xfb",
-                    "pop rbx",
-                    ask = in(reg) ask,
-                    inout("eax") 0u32 => _,
-                    inout("ecx") 2u32 => _,
-                );
+            let now = tsc_now();
+            if now >= deadline {
+                return;
             }
-
+            // SAFETY: as above.
+            let capped = unsafe { wait_armed(pair, now, deadline) };
             if self.wake_counter.load(Ordering::Acquire) != initial_wake {
                 return;
             }
             if self.shutdown.load(Ordering::Acquire) {
                 return;
             }
-
-            // Arms and clock together, not the length of any single
-            // return: an interrupt lengthens some returns, so a rule
-            // over consecutive short ones never fires on a host whose
-            // monitor is not holding.
-            // The arm count gates the clock read, not the other way
-            // round: the first arms cannot trip this and a clock read
-            // costs 206 ns on the Windows host here and 973 on the
-            // Linux guest.
-            if arms >= ARMS_BEFORE_JUDGING {
-                let span = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start);
-                if span < ARMS_TOO_FAST_CYCLES {
+            // Arms and clock together rather than any one return,
+            // because an interrupt lengthens some returns. An arm the
+            // operating system's limit ended held.
+            if !judged && (capped || arms >= ARMS_BEFORE_JUDGING) {
+                judged = true;
+                let span = tsc_now().wrapping_sub(start);
+                if !capped && span < ARMS_TOO_FAST_CYCLES {
                     note_monitor_does_not_hold(span);
                     thread::park();
                     return;
@@ -1490,11 +1488,10 @@ impl Parker {
         }
     }
 
-    /// Non-x86_64 stub, for the same reason as the WAITPKG one: the
-    /// CPUID probe cannot report MONITORX off x86_64, so this strategy
-    /// is never installed there.
+    /// Off x86-64 neither pair exists, so neither strategy is
+    /// installed; a defensive kernel park.
     #[cfg(not(target_arch = "x86_64"))]
-    fn wait_via_monitorx(&self, _initial_wake: u64) {
+    fn wait_via_monitor(&self, _initial_wake: u64, _pair: Monitor) {
         thread::park();
     }
 
@@ -1703,17 +1700,19 @@ mod tests {
     }
 
     #[test]
-    fn the_baseline_is_what_the_silicon_supports_and_nothing_learned() {
-        // baseline() is the floor a measurement has to beat, so it
-        // reads CPUID and nothing else. pick() may differ from it
-        // once the controller has evidence, which is the whole point,
-        // and is asserted separately.
-        let want = if crate::cpu_info::has_waitpkg() {
-            WaitStrategy::Waitpkg
-        } else {
-            WaitStrategy::StdPark
-        };
-        assert_eq!(WaitStrategy::baseline(), want);
+    fn a_stamp_later_than_the_clock_times_no_wake() {
+        assert_eq!(timed_wake_ns(1_000_000, 999_999), None);
+        assert_eq!(timed_wake_ns(u64::MAX, 0), None);
+        let ns = timed_wake_ns(1_000_000, 1_000_500).expect("a stamp before the clock is a wake");
+        assert!(ns <= 500, "500 cycles read as {ns} ns");
+    }
+
+    #[test]
+    fn the_baseline_is_the_kernel_park_on_every_host() {
+        // baseline() is the floor a measurement has to beat, whatever
+        // the silicon. pick() may differ from it once the controller
+        // has evidence, and is asserted separately.
+        assert_eq!(WaitStrategy::baseline(), WaitStrategy::StdPark);
     }
 
     /// A controller of its own, so a test can drive the decision
@@ -1903,29 +1902,25 @@ mod tests {
         // which is the direction that catches a challenger chosen for
         // a host that does not have it.
         match WaitStrategy::pick() {
-            WaitStrategy::Waitpkg => assert!(crate::cpu_info::has_waitpkg()),
+            WaitStrategy::Waitpkg => assert!(crate::cpu_info::waitpkg_runs()),
             WaitStrategy::Monitorx => assert!(crate::cpu_info::has_monitorx()),
             WaitStrategy::StdPark => {}
         }
     }
 
     #[test]
-    fn a_challenger_is_only_offered_where_it_could_win() {
-        // No monitor wait, or one already found not to hold, leaves
-        // nothing to race and the controller must not spend sampled
-        // parks exploring it.
-        match challenger() {
-            Some(c) => {
-                assert_eq!(c, WaitStrategy::Monitorx);
-                assert!(crate::cpu_info::has_monitorx());
-                assert!(monitor_wait_held());
-            }
-            None => assert!(
-                !crate::cpu_info::has_monitorx()
-                    || crate::cpu_info::has_waitpkg()
-                    || !monitor_wait_held()
-            ),
-        }
+    fn the_challenger_is_the_hosts_monitor_wait_and_nothing_else() {
+        // WAITPKG where it runs, MONITORX where it does not and CPUID
+        // reports MONITORX, and nothing to race on a host with neither,
+        // where the controller must not spend sampled parks exploring.
+        let want = if crate::cpu_info::waitpkg_runs() {
+            Some(WaitStrategy::Waitpkg)
+        } else if crate::cpu_info::has_monitorx() {
+            Some(WaitStrategy::Monitorx)
+        } else {
+            None
+        };
+        assert_eq!(challenger(), want);
     }
 
     #[test]
@@ -1937,7 +1932,7 @@ mod tests {
         let p = Parker::with_strategy(0, WaitStrategy::StdPark);
         assert_eq!(p.wait_strategy(), WaitStrategy::StdPark);
 
-        if crate::cpu_info::has_monitorx() && !crate::cpu_info::has_waitpkg() {
+        if crate::cpu_info::has_monitorx() {
             let m = Parker::with_strategy(0, WaitStrategy::Monitorx);
             assert_eq!(m.wait_strategy(), WaitStrategy::Monitorx);
         }
@@ -1959,9 +1954,9 @@ mod tests {
         // because the parker is what actually executes the
         // instruction and it has its own pinned path.
         match Parker::new(0).wait_strategy() {
-            WaitStrategy::Waitpkg => assert!(crate::cpu_info::has_waitpkg()),
+            WaitStrategy::Waitpkg => assert!(crate::cpu_info::waitpkg_runs()),
             WaitStrategy::Monitorx => assert!(crate::cpu_info::has_monitorx()),
-            WaitStrategy::StdPark => assert!(!crate::cpu_info::has_waitpkg()),
+            WaitStrategy::StdPark => {}
         }
     }
 
@@ -2047,13 +2042,12 @@ mod tests {
 
     #[test]
     fn waitpkg_strategy_wakes_on_unpark_when_available() {
-        // Skip on hosts without WAITPKG (the UMONITOR/UMWAIT opcodes
-        // would #UD). Per-architecture cpuid check; on Zen+ R7 2700
-        // this returns false and the test is a no-op.
-        if !crate::cpu_info::has_waitpkg() {
+        // Skipped where WAITPKG does not run: no CPUID report, or a
+        // trial that faulted. The opcodes would raise #UD there.
+        if !crate::cpu_info::waitpkg_runs() {
             eprintln!(
                 "skip waitpkg_strategy_wakes_on_unpark_when_available: \
-                 host has no WAITPKG (cpuid leaf 7 ECX bit 5 = 0)"
+                 WAITPKG does not run on this host"
             );
             return;
         }
@@ -2104,8 +2098,8 @@ mod tests {
         // join, so the wait for it can be bounded. A join cannot: the
         // one failure this test exists to catch is a shutdown that does
         // not wake the parked thread, and against that a join blocks
-        // for as long as the suite is allowed to run. Observed on a
-        // guest, where the whole suite sat in futex_wait_queue for over
+        // for as long as the suite is allowed to run. Observed in a
+        // virtual machine, where the whole suite sat in futex_wait_queue for over
         // four hours and reported nothing, so the defect presented as a
         // hung build rather than as a failure naming itself.
         let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
@@ -2127,5 +2121,135 @@ mod tests {
         p_owner.shutdown();
         let ok = parked_result(&done_rx, owner, "the shutdown");
         assert!(!ok, "shutdown must surface as park_until -> false");
+    }
+
+    /// UMWAIT arms that came back early with the line unchanged move
+    /// that wait alone to `TPAUSE`. Judged from given arm lengths, so no
+    /// instruction runs and any host can check it.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn early_umwait_arms_move_that_wait_alone_to_tpause() {
+        let mut wait = LineWait::on(Monitor::Waitpkg);
+        let (doubts_before, _) = monitor_doubts();
+        for _ in 0..ARMS_BEFORE_JUDGING {
+            assert_eq!(wait.stage, LineStage::Judging);
+            wait.judge(false, false, 600);
+        }
+        assert_eq!(wait.stage, LineStage::Pausing);
+        assert!(monitor_doubts().0 > doubts_before, "the wait was not counted");
+        assert_eq!(
+            LineWait::on(Monitor::Waitpkg).stage,
+            LineStage::Judging,
+            "a later wait starts unjudged"
+        );
+    }
+
+    /// An arm cut short by an interrupt is a monitor that held, a woken
+    /// one is no evidence either way, and one that reached its deadline
+    /// or the operating system's limit held.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn arms_that_held_or_were_woken_keep_the_monitor() {
+        // 420,791 cycles across four arms, a 7900X under load.
+        let mut interrupted = LineWait::on(Monitor::Waitpkg);
+        for _ in 0..ARMS_BEFORE_JUDGING {
+            interrupted.judge(false, false, 105_000);
+        }
+        assert_eq!(interrupted.stage, LineStage::Holding);
+
+        let mut woken = LineWait::on(Monitor::Waitpkg);
+        for _ in 0..ARMS_BEFORE_JUDGING * 4 {
+            woken.judge(false, true, 100);
+        }
+        assert_eq!(woken.stage, LineStage::Judging);
+
+        let mut held = LineWait::on(Monitor::Waitpkg);
+        held.judge(true, false, 100);
+        assert_eq!(held.stage, LineStage::Holding);
+    }
+
+    /// A MONITORX wait is never judged: a short arm that held ends at
+    /// its own timer, and cannot be told from one that never armed.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_monitorx_wait_is_never_judged() {
+        assert_eq!(LineWait::on(Monitor::Monitorx).stage, LineStage::Holding);
+    }
+
+    /// A line of its own, so nothing but the test's store lands on it.
+    #[cfg(target_arch = "x86_64")]
+    #[repr(align(64))]
+    struct OwnLine(AtomicU64);
+
+    /// A store from another thread ends a wait on this host's monitor.
+    /// Each step is bounded, so a store the monitor missed costs a step
+    /// rather than hanging the test.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_line_wait_ends_on_a_store_from_another_thread() {
+        let Some(mut wait) = LineWait::begin() else {
+            eprintln!("skip a_line_wait_ends_on_a_store_from_another_thread: no monitor wait");
+            return;
+        };
+        let flag = Arc::new(OwnLine(AtomicU64::new(0)));
+        let storer = {
+            let flag = Arc::clone(&flag);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                flag.0.store(1, Ordering::Release);
+            })
+        };
+        let line = core::ptr::from_ref(&flag.0).cast::<u8>();
+        let give_up = Instant::now() + PARK_DEADLINE;
+        let mut armed = 0u32;
+        while flag.0.load(Ordering::Acquire) == 0 {
+            assert!(Instant::now() < give_up, "the store never ended the wait");
+            // SAFETY: `flag` outlives the loop.
+            let step = unsafe {
+                wait.step(line, tsc_now().saturating_add(2_000_000), || {
+                    flag.0.load(Ordering::Acquire) != 0
+                })
+            };
+            match step {
+                LineStep::Armed => armed += 1,
+                LineStep::Paused | LineStep::Over => {}
+            }
+        }
+        storer.join().expect("the storing thread panicked");
+        assert!(armed > 0, "the wait never armed the monitor, so it tested nothing");
+    }
+
+    /// Where the monitor did not hold on a WAITPKG host, the rest of the
+    /// wait sleeps in `TPAUSE` slices until its deadline. Runs only
+    /// where WAITPKG runs.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_wait_whose_monitor_did_not_hold_pauses_until_its_deadline() {
+        if !crate::cpu_info::waitpkg_runs() {
+            eprintln!(
+                "skip a_wait_whose_monitor_did_not_hold_pauses_until_its_deadline: \
+                 WAITPKG does not run on this host"
+            );
+            return;
+        }
+        let mut wait = LineWait::on(Monitor::Waitpkg);
+        for _ in 0..ARMS_BEFORE_JUDGING {
+            wait.judge(false, false, 1);
+        }
+        assert_eq!(wait.stage, LineStage::Pausing);
+        let flag = OwnLine(AtomicU64::new(0));
+        let line = core::ptr::from_ref(&flag.0).cast::<u8>();
+        let deadline = tsc_now().saturating_add(1_000_000);
+        let mut slices = 0u32;
+        loop {
+            // SAFETY: `flag` outlives the loop.
+            match unsafe { wait.step(line, deadline, || false) } {
+                LineStep::Paused => slices += 1,
+                LineStep::Over => break,
+                other => panic!("a pausing wait stepped {other:?}"),
+            }
+        }
+        assert!(slices > 0, "no slice ran");
+        assert!(tsc_now() >= deadline);
     }
 }

@@ -1,6 +1,6 @@
 """Serve-policy arms compared, from a rotation log.
 
-Reads what pc2_serve_rotation.ps1 writes: an ARM line naming the arm,
+Reads what the Windows serve-rotation harness writes: an ARM line naming the arm,
 its trial, its position in that trial's order and the foreign process
 count, followed by the harness's own control, throughput and retained
 rows.

@@ -46,9 +46,11 @@
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
+use std::sync::Arc;
 
-use crate::sched::chase_lev_local::{self, new_chase_lev};
+use crate::sched::chase_lev_local::{self, chase_lev_ring_bytes, new_chase_lev_in};
 use crate::sched::job::{CompactJobRef, JobRef};
+use crate::sched::ring_block::RingBlock;
 
 /// Items per Fcl slot. 3 is the cache-line-fit number for K_inner=3
 /// (16-byte CompactJobRef * 3 = 48 bytes + 16-byte header = 64 B).
@@ -199,7 +201,17 @@ impl Clone for FclStealer {
 /// up to [`FCL_LINE_ITEMS`] jobs). Returns owner + one thief
 /// handle.
 pub fn new_fcl(capacity: usize) -> (SchedFclDeque, FclStealer) {
-    let (w, s) = new_chase_lev::<FatSlot>(capacity);
+    new_fcl_in(&RingBlock::new(fcl_ring_bytes(capacity)), capacity)
+}
+
+/// Bytes of a [`RingBlock`] an Fcl deque of `capacity` slots takes.
+pub(crate) const fn fcl_ring_bytes(capacity: usize) -> usize {
+    chase_lev_ring_bytes::<FatSlot>(capacity)
+}
+
+/// [`new_fcl`] with the ring carved from `rings`.
+pub(crate) fn new_fcl_in(rings: &Arc<RingBlock>, capacity: usize) -> (SchedFclDeque, FclStealer) {
+    let (w, s) = new_chase_lev_in::<FatSlot>(rings, capacity);
     let acc = UnsafeCell::new(MaybeUninit::new(FatSlot::empty(0, 0, 0)));
     (
         SchedFclDeque {

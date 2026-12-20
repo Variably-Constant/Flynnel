@@ -1,5 +1,6 @@
 //! Wave calibration measures a device's wave costs, keeps them on the peer,
-//! and stores them so the next peer on the device starts with them.
+//! and stores them so the next peer on the device starts with them. A peer
+//! whose ops came as PTX calibrates through the poller the driver linked.
 //!
 //! Requires a CUDA device and NVRTC. The binary holds one test, which points
 //! the calibration table at a directory of its own before any peer starts,
@@ -32,6 +33,18 @@ fn peer(with_user_ops: bool) -> GpuPeer {
         ..GpuPeerConfig::default()
     })
     .expect("a CUDA device and NVRTC are required for this test")
+}
+
+/// OPS as relocatable PTX, as a caller's own toolchain would build it.
+fn ops_ptx() -> String {
+    let opts = cudarc::nvrtc::CompileOptions {
+        options: vec!["-rdc=true".to_string()],
+        arch: Some("compute_75"),
+        ..Default::default()
+    };
+    cudarc::nvrtc::compile_ptx_with_opts(OPS, opts)
+        .expect("NVRTC builds the op as relocatable PTX")
+        .to_src()
 }
 
 #[test]
@@ -105,6 +118,32 @@ fn wave_calibration_measures_keeps_and_stores_the_costs() {
         );
         drop(second);
     }
+
+    let mut watch = common::DeviceMemoryWatch::before_setup();
+    let mut linked = GpuPeer::init(GpuPeerConfig {
+        user_ops_ptx: vec![ops_ptx()],
+        blocks_per_lane: 4,
+        vram_block_bytes: 65_536,
+        vram_blocks: 512,
+        ..GpuPeerConfig::default()
+    })
+    .expect("a CUDA device and NVRTC are required for this test");
+    watch.setup_done();
+    let relinked = linked.calibrate_waves();
+    watch.sample();
+    match relinked {
+        Ok(costs) => {
+            assert_eq!(costs.width, linked.team_size());
+            assert!(costs.fixed_ns > 0, "a slice round trip through the linked poller costs time: {costs:?}");
+        }
+        Err(err) if watch.measurable() => panic!("calibrate through the linked poller: {err:?}"),
+        Err(err) => println!(
+            "UNMEASURED, not asserted: the linked peer's calibration did not finish ({err:?}). {}. \
+             That is a reading of the neighbor rather than of this crate.",
+            watch.describe()
+        ),
+    }
+    drop(linked);
 
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => {}

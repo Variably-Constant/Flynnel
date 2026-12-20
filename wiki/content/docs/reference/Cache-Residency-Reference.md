@@ -19,7 +19,7 @@ On compute capability 8.0 and up, the driver sets aside part of L2 and lets a st
 - `L2Persist::reserve(ctx, bytes)` claims the set-aside (clamped to the ceiling); `pin_window(stream, dev_ptr, num_bytes, hit_ratio)` marks the window; `clear_window` releases it.
 - `benchmark(ctx, hot, pol, iters, runs)` runs a fair A/B - the identical hammer kernel over identical data, timed with the hot set pinned versus streaming, min-of-runs.
 
-The result on an RTX 3070 is instructive and non-monotonic. Pinning wins under moderate contention (1.12x with a 16 MiB polluter) but goes *negative* when the set-aside starves the co-runner (0.89x with a 6 MiB polluter). So the lever is measured and gated, not always-on - the same rule the Fischer and sys-atomics probes follow. Its ceiling is the device's L2 size; it grows on server parts. E2E: [`examples/gpu_l2_persist_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/gpu_l2_persist_demo.rs).
+The result on an RTX 3070 is instructive and non-monotonic. Pinning wins under moderate contention (1.12x with a 16 MiB polluter) but goes *negative* when the set-aside starves the co-runner (0.89x with a 6 MiB polluter). So the lever is measured and gated, not always-on. Its ceiling is the device's L2 size; it grows on server parts. E2E: [`examples/gpu_l2_persist_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/gpu_l2_persist_demo.rs).
 
 ## CPU: L3 way reservation (`sched::cat`)
 

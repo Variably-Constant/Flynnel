@@ -135,15 +135,15 @@ pub fn detect_with_model(ordinal: usize) -> (Result<DriverModel, String>, Watchd
     /// never evicted, and a host has a handful of GPUs.
     const CACHED_ORDINALS: usize = 64;
     type Reading = (Result<DriverModel, String>, WatchdogState);
-    static CACHE: [std::sync::OnceLock<Reading>; CACHED_ORDINALS] =
-        [const { std::sync::OnceLock::new() }; CACHED_ORDINALS];
+    static CACHE: [crate::sched::set_once::SetOnce<Reading>; CACHED_ORDINALS] =
+        [const { crate::sched::set_once::SetOnce::new() }; CACHED_ORDINALS];
 
     // One slot per ordinal rather than one lock over all of them. The
     // NVML load still happens once per device, which is what the slot
     // is for; two ordinals read at the same time no longer wait on
     // each other to do it.
     match CACHE.get(ordinal) {
-        Some(slot) => slot.get_or_init(|| read_watchdog(ordinal)).clone(),
+        Some(slot) => slot.get_or_build(|| read_watchdog(ordinal)).clone(),
         // Past the cache. Reading it uncached is right rather than
         // refusing: the answer is the same, it is just paid for again.
         None => read_watchdog(ordinal),

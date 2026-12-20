@@ -16,9 +16,10 @@
 use core::cell::UnsafeCell;
 
 use crate::sched::chase_lev_local;
-use crate::sched::fcl_local::{FclStealer, PoppedSlot, SchedFclDeque, new_fcl};
+use crate::sched::fcl_local::{FclStealer, PoppedSlot, SchedFclDeque, new_fcl, new_fcl_in};
 use crate::sched::job::{CompactJobRef, JobRef};
 use crate::sched::khl_local::KHL_LINE_ITEMS;
+use crate::sched::ring_block::RingBlock;
 
 /// Per-worker batch stash for the Fcl adapter (mirror of KhlStash
 /// in shape; 0..=2 leftover items after a PoppedSlot drain).
@@ -104,7 +105,18 @@ impl FclWorker {
     /// Construct a new Fcl-backed owner adapter + paired stealer.
     /// Capacity is in SLOTS; each slot carries up to 3 jobs.
     pub fn new(slot_capacity: usize) -> (Self, FclStealer) {
-        let (inner, stealer) = new_fcl(slot_capacity);
+        Self::over(new_fcl(slot_capacity))
+    }
+
+    /// [`Self::new`] with the ring carved from `rings`.
+    pub(crate) fn new_in(
+        rings: &std::sync::Arc<RingBlock>,
+        slot_capacity: usize,
+    ) -> (Self, FclStealer) {
+        Self::over(new_fcl_in(rings, slot_capacity))
+    }
+
+    fn over((inner, stealer): (SchedFclDeque, FclStealer)) -> (Self, FclStealer) {
         (
             Self {
                 inner,

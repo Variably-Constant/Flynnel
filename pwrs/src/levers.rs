@@ -4,7 +4,7 @@
 //! # Every lever is read once and cached, and the cmdlets say so
 //!
 //! Each switch resolves from its environment variable on first read
-//! and is held in a `OnceLock` for the life of the process. Setting
+//! and is held in a set-once cell for the life of the process. Setting
 //! the variable after that changes the variable and not the behavior.
 //!
 //! That is the whole hazard of this family, so `Set-FlynnelLever` does
@@ -19,7 +19,7 @@
 //!
 //! # Reading a lever resolves it
 //!
-//! There is no way to ask a `OnceLock` whether it is initialized from
+//! There is no way to ask a lever's cell whether it is set from
 //! outside the function that owns it, so no cmdlet here can report
 //! "already resolved" directly. What it can report, and does, is
 //! whether the effective value agrees with what the variable says now.
@@ -189,10 +189,11 @@ pub struct Lever {
 
 const ONCORE_PRICE: &str = "Paired at 4096 reps of uniform work on three hosts, 40 trials each: \
     0.9978 at a 0.22 percent bound on a 24-thread Windows bare-metal box with a control of \
-    0.9988 at 0.38; 0.9922 at 4.79 on a 16-core Linux guest; 0.9917 at 11.15 on a 16-core \
-    FreeBSD guest. Not slower on any host and no speed-up claimed on any. It is a correctness \
+    0.9988 at 0.38; 0.9922 at 4.79 on Ubuntu 24.04 in a 16-processor virtual machine on a \
+    Ryzen 7 5700G; 0.9917 at 11.15 on FreeBSD in another on the same chip. Not slower on any \
+    host and no speed-up claimed on any. It is a correctness \
     lever and is judged on the class it produces: the learned class differs between the arms in \
-    29 trials of 40 on a Linux guest, 6 of 40 on FreeBSD and 1 of 40 on bare metal, because \
+    29 trials of 40 on the Ubuntu virtual machine, 6 of 40 on FreeBSD and 1 of 40 on bare metal, because \
     on-core timing excludes descheduled time and a host that does not deschedule has nothing \
     here to correct.";
 
@@ -209,11 +210,13 @@ const REFUSAL_PRICE: &str = "16 draws at each of three load levels on a 12-core 
 const JOIN_PARK_PRICE: &str = "Off, and measured not to be never-slower. Four arms of the \
     oversubscribed caller, three rounds each: on a 24-thread Windows bare-metal box with 18 \
     spinners it took a loaded median from 3.02 to 0.95 ms and a p99 from 31.3 to 1.8 ms, at no \
-    quiet cost, 0.468 against 0.471 ms; on a 16-vCPU Linux guest it raised the quiet median from \
+    quiet cost, 0.468 against 0.471 ms; on Ubuntu 24.04 in a 16-processor virtual machine on a \
+    Ryzen 7 5700G it raised the quiet median from \
     about 1.3 to 3.1 ms, because a parked thread halts its vCPU and the wake goes through the \
     hypervisor.";
 
-const JOIN_PARK_OVERSUBSCRIBED_PRICE: &str = "On a 16-vCPU Linux guest, two runs of 15 rounds \
+const JOIN_PARK_OVERSUBSCRIBED_PRICE: &str = "On Ubuntu 24.04 in a 16-processor virtual machine \
+    on a Ryzen 7 5700G, two runs of 15 rounds \
     of the oversubscribed caller against the same code with it off: the quiet median 0.994 and \
     0.991 of the off arm's, slower in 6 rounds of 15 in each (0.977 to 1.017 and 0.944 to 1.034 \
     across the middle nine), and calls of 5 ms or more under load 0.56 and 0.60 of the off \
@@ -223,7 +226,8 @@ const JOIN_PARK_OVERSUBSCRIBED_PRICE: &str = "On a 16-vCPU Linux guest, two runs
     3.576. Each idle yield pays two clock reads and a counter add while it is on.";
 
 const SLOT_PARK_PRICE: &str = "Off, and measured to change nothing: in four arms of the \
-    oversubscribed caller on a 24-thread Windows bare-metal box and on a 16-vCPU Linux guest it \
+    oversubscribed caller on a 24-thread Windows bare-metal box and on Ubuntu 24.04 in a \
+    16-processor virtual machine on a Ryzen 7 5700G it \
     sat with the arm that had no switch on, quiet and loaded.";
 
 const WASM_STORE_PRICE: &str = "Off, and measured to lose. On a 24-thread Windows host a store \
@@ -445,28 +449,45 @@ fn lever_named(rows: &[Lever], name: &str) -> PsResult<Lever> {
 ///
 /// `Get-FlynnelLever | Where-Object { -not $_.EffectiveMatchesVariable }`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelLever",
     alias = "Get-FlyLever",
+    supports_paging,
     output = ["Flynnel.Lever"]
 )]
 #[derive(Default)]
 pub struct GetFlynnelLever {
-    /// Only the lever with this name.
-    #[param(position = 0)]
+    /// Only the lever with this name, or, when it holds a wildcard
+    /// character, every lever whose name matches it as -like does. A
+    /// name no lever has is an error; a pattern no lever matches writes
+    /// nothing.
+    #[param(
+        position = 0,
+        supports_wildcards,
+        validate_with = crate::wildcard::a_wildcard_pattern
+    )]
     pub name: Option<String>,
 }
 
 impl Cmdlet for GetFlynnelLever {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let rows = all_levers();
-        if let Some(wanted) = &self.name {
-            return ps.write(lever_named(&rows, wanted)?);
+        let Some(wanted) = &self.name else {
+            return crate::paging::write_paged(ps, rows);
+        };
+        if !crate::wildcard::has_wildcards(wanted)? {
+            return crate::paging::write_paged(ps, vec![lever_named(&rows, wanted)?]);
         }
+        let pattern = crate::wildcard::Pattern::new(wanted)?;
+        let mut matched = Vec::new();
         for row in rows {
-            ps.write(row)?;
+            if pattern.matches(&row.name)? {
+                matched.push(row);
+            }
         }
-        Ok(())
+        crate::paging::write_paged(ps, matched)
     }
 }
 
@@ -495,9 +516,12 @@ impl Cmdlet for GetFlynnelLever {
 ///
 /// `Set-FlynnelLever -Name serve_policy -Value spread:150`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Set",
     noun = "FlynnelLever",
     alias = "Set-FlyLever",
+    supports_should_process,
+    confirm_impact = "Low",
     output = ["Flynnel.Lever"]
 )]
 #[derive(Default)]
@@ -515,6 +539,7 @@ pub struct SetFlynnelLever {
 
 impl Cmdlet for SetFlynnelLever {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let before = all_levers();
         let row = lever_named(&before, &self.name)?;
 
@@ -529,6 +554,14 @@ impl Cmdlet for SetFlynnelLever {
                 ),
             )
             .terminating());
+        }
+
+        let action = format!(
+            "write {}={} into the process environment",
+            row.variable, self.value
+        );
+        if !ps.should_process(&row.name, &action)? {
+            return Ok(());
         }
 
         let arena = flynnel::sched::arena::global_local_arena();
@@ -615,6 +648,7 @@ pub struct AllowedWidth {
 ///
 /// `(Get-FlynnelAllowedWidth).IsNarrowed`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelAllowedWidth",
     alias = "Get-FlyAllowedWidth",
@@ -625,6 +659,7 @@ pub struct GetFlynnelAllowedWidth {}
 
 impl Cmdlet for GetFlynnelAllowedWidth {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let width = flynnel::sched::host_width::allowed_parallelism() as u64;
         let (logical, problem) = match std::thread::available_parallelism() {
             Ok(n) => (n.get() as u64, String::new()),
@@ -683,6 +718,7 @@ pub struct ServePolicyState {
 ///
 /// `(Get-FlynnelServePolicy).Policy`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelServePolicy",
     alias = "Get-FlyServePolicy",
@@ -693,6 +729,7 @@ pub struct GetFlynnelServePolicy {}
 
 impl Cmdlet for GetFlynnelServePolicy {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let live = levers::serve_policy();
         let raw = env_text(SERVE_VARIABLE);
         let (want, problem) = policy_asked(&raw);
@@ -727,6 +764,7 @@ impl Cmdlet for GetFlynnelServePolicy {
 ///
 /// `(Get-FlynnelOccupancyFloor).Value`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelOccupancyFloor",
     alias = "Get-FlyOccupancyFloor",
@@ -737,6 +775,7 @@ pub struct GetFlynnelOccupancyFloor {}
 
 impl Cmdlet for GetFlynnelOccupancyFloor {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let rows = all_levers();
         ps.write(lever_named(&rows, "occupancy_floor")?)
     }

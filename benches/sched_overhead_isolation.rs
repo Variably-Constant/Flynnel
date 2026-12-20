@@ -10,14 +10,17 @@
 //! If they're equal, the gap is at the leaf-body boundary
 //! (record_leaf bracket cost, closure shape difference).
 //!
+//! The `indexed_min_leaf` group times `for_each_chunk_indexed_min_leaf`
+//! alone, at the shapes listed by `INDEXED_SHAPES`.
+//!
 //! Run with:
 //!   cargo bench --bench sched_overhead_isolation
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 
-use flynnel::sched::par_iter::for_each_chunk;
-use flynnel::JobPlan;
+use flynnel::sched::par_iter::{for_each_chunk, for_each_chunk_indexed_min_leaf};
+use flynnel::{JobPlan, LeafShape};
 
 // Body weights, expressed as iterations of a sqrt chain per element.
 const WEIGHTS: &[(&str, u32)] = &[
@@ -156,5 +159,44 @@ fn bench_scheduler_overhead(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(sched_overhead, bench_scheduler_overhead);
+/// The indexed entry from a thread outside the pool, at a floor of one
+/// item over a few dozen and a few thousand items, as a caller spreading
+/// a file's pieces over the cores runs it, and at a fine-grain floor
+/// over a hundred thousand, each with the no-op body and a light one.
+/// The plan is the one such a caller builds, so the routing is the
+/// entry's own.
+const INDEXED_SHAPES: &[(usize, usize)] = &[(64, 1), (4_096, 1), (100_000, 256)];
+
+fn bench_indexed_min_leaf(c: &mut Criterion) {
+    let mut g = c.benchmark_group("indexed_min_leaf");
+    g.sample_size(30);
+    for &(n, min_leaf) in INDEXED_SHAPES {
+        for &(weight_name, weight) in &[WEIGHTS[0], WEIGHTS[2]] {
+            let template: Vec<f64> = (1..=n).map(|i| i as f64).collect();
+            let id = format!("{weight_name}_floor{min_leaf}");
+            g.bench_with_input(BenchmarkId::new(id, n), &template, |b, tpl| {
+                let plan = JobPlan::new(0, n as u32).with_leaf_shape(LeafShape::PortCompute);
+                b.iter_batched_ref(
+                    || tpl.clone(),
+                    |v| {
+                        for_each_chunk_indexed_min_leaf(
+                            &plan,
+                            v.as_mut_slice(),
+                            min_leaf,
+                            |_, slice: &mut [f64]| {
+                                for x in slice {
+                                    *x = body_chain(*x, weight);
+                                }
+                            },
+                        );
+                    },
+                    criterion::BatchSize::LargeInput,
+                );
+            });
+        }
+    }
+    g.finish();
+}
+
+criterion_group!(sched_overhead, bench_scheduler_overhead, bench_indexed_min_leaf);
 criterion_main!(sched_overhead);

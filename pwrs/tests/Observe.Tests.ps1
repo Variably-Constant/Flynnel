@@ -28,7 +28,7 @@ Describe 'the types this family exports' {
     It 'shapes the event row the way its cmdlet documents' {
         $properties = @(Get-FlynnelTypeProperty -TypeName 'Flynnel.TraceEvent' |
             ForEach-Object Name)
-        foreach ($wanted in 'Index', 'Event', 'Payload', 'Tsc') {
+        foreach ($wanted in 'Index', 'Event', 'Payload', 'Tsc', 'ElapsedNs') {
             $properties | Should -Contain $wanted
         }
     }
@@ -101,6 +101,27 @@ Describe 'Clear-FlynnelTrace and Request-FlynnelTraceFlush' {
         { Clear-FlynnelTrace } | Should -Not -Throw
     }
 
+    It 'changes nothing under WhatIf' {
+        # The ring is the calling thread's, so the dispatch that fills it
+        # runs here, on the thread that then reads it.
+        Clear-FlynnelTrace
+        $null = Set-FlynnelTraceState -On -WarningVariable ignored
+        try {
+            $null = Invoke-FlynnelMap -InputObject ([double[]](1..20000)) -Operation Square
+        } finally {
+            $null = Set-FlynnelTraceState -On:$false -WarningVariable ignored
+        }
+        $before = @(Get-FlynnelTraceEvent -WarningVariable ignored).Count
+        $before | Should -BeGreaterThan 0
+        Clear-FlynnelTrace -WhatIf
+        @(Get-FlynnelTraceEvent -WarningVariable ignored).Count | Should -Be $before
+        Clear-FlynnelTrace
+    }
+
+    It 'asks no worker and answers nothing under WhatIf' {
+        @(Request-FlynnelTraceFlush -WhatIf).Count | Should -Be 0
+    }
+
     It 'answers the flush count that stood before the request' {
         $before = (Get-FlynnelTraceState).WorkerFlushesDone
         $answered = Request-FlynnelTraceFlush
@@ -144,6 +165,15 @@ Describe 'Get-FlynnelLeafStat' {
         $stats.SumNs | Should -Be 0
         $stats.MeanLeafNs | Should -BeNullOrEmpty
     }
+
+    It 'keeps its statistics when the reset runs under WhatIf' {
+        Reset-FlynnelLeafStat
+        $data = 1..100000 | ForEach-Object { [double]$_ }
+        $null = Invoke-FlynnelMap -InputObject $data -Operation Square
+        $before = (Get-FlynnelLeafStat).Count
+        Reset-FlynnelLeafStat -WhatIf
+        (Get-FlynnelLeafStat).Count | Should -Be $before
+    }
 }
 
 Describe 'Measure-FlynnelOccupancy' {
@@ -161,6 +191,15 @@ Describe 'Measure-FlynnelOccupancy' {
 
     It 'covers a wall window' {
         (Measure-FlynnelOccupancy -Seconds 0.25).WallTicks | Should -BeGreaterThan 0
+    }
+
+    It 'runs as a job, timing the window on the job''s thread' {
+        $job = Measure-FlynnelOccupancy -Seconds 0.25 -AsJob
+        $null = Wait-Job $job
+        $job.State | Should -Be 'Completed'
+        $sample = Receive-Job $job -Wait -AutoRemoveJob
+        $sample.WallTicks | Should -BeGreaterThan 0
+        $sample.ThreadTickUnit | Should -BeIn @('cycles', 'nanoseconds', 'none')
     }
 
     It 'names what a thread tick counts on this platform' {
@@ -258,12 +297,27 @@ Describe 'Get-FlynnelSpread' {
         $stalled.SpreadPerMille | Should -BeGreaterThan $steady.SpreadPerMille
         $stalled.IqrPerMille | Should -BeLessThan $unsteady.IqrPerMille
     }
+
+    It 'takes -Sample from the pipeline, the whole set as one record' {
+        $piped = , @(5, 1, 9, 3, 7) | Get-FlynnelSpread
+        $named = Get-FlynnelSpread -Sample @(5, 1, 9, 3, 7)
+        foreach ($p in $named.PSObject.Properties) {
+            $piped.($p.Name) | Should -Be $p.Value -Because "$($p.Name) must not depend on how the samples arrived"
+        }
+        $piped.Count | Should -Be 5
+    }
 }
 
 Describe 'Set-FlynnelTraceState' {
     AfterAll {
         # Process-wide, so leave it as the suite found it.
         $null = Set-FlynnelTraceState -On:$false -WarningVariable ignored
+    }
+
+    It 'leaves the ring as it was under WhatIf' {
+        $was = (Get-FlynnelTraceState).IsEnabled
+        @(Set-FlynnelTraceState -On:(-not $was) -WhatIf).Count | Should -Be 0
+        (Get-FlynnelTraceState).IsEnabled | Should -Be $was
     }
 
     It 'turns the ring on and reads it back' {
@@ -327,9 +381,9 @@ Describe 'Get-FlynnelTraceEvent' {
         }
     }
 
-    It 'gives a time stamp only where the ring reads a counter' {
-        # Off x86-64 the ring's figure is not a time, and a null says so
-        # where a number would be quoted as one.
+    It 'gives each event one time, in the unit its column names' {
+        # The counter on x86-64 and nanoseconds elsewhere, never both, so
+        # a script reading a column knows the unit of what it read.
         $rows = @(Get-FlynnelTraceEvent)
         if ($rows.Count -eq 0) {
             Set-ItResult -Skipped -Because 'the ring is empty'
@@ -338,8 +392,10 @@ Describe 'Get-FlynnelTraceEvent' {
         $arch = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture
         if ("$arch" -eq 'X64') {
             $rows[0].Tsc | Should -Not -BeNullOrEmpty
+            $rows[0].ElapsedNs | Should -BeNullOrEmpty
         } else {
             $rows[0].Tsc | Should -BeNullOrEmpty
+            $rows[0].ElapsedNs | Should -Not -BeNullOrEmpty
         }
     }
 

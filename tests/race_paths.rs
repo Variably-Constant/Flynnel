@@ -5,16 +5,17 @@
 //! back is the one the reported variant produced, that a quorum is the
 //! size it promised, that every explorer's vote was counted, and that
 //! an empty race answers rather than panicking. Where a test needs a
-//! deterministic winner it removes the race instead of hoping, by
-//! making every other arm decline.
+//! deterministic winner it removes the race instead of hoping: every
+//! other arm declines, or cannot finish until a peer cancels it.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
+use flynnel::sched::pick_tier;
 use flynnel::{
-    Agreement, Anytime, CancelToken, JobPlan, Settled, StatOpts, Variant, explore_select,
-    race_agree, race_any, race_deadline, race_quorum, race_refute, race_statistical,
-    race_tournament, race_variants,
+    Agreement, Anytime, CancelToken, JobPlan, SchedTier, Settled, StatOpts, Variant,
+    explore_select, numa_topology, race_agree, race_any, race_deadline, race_quorum,
+    race_refute, race_statistical, race_tournament, race_variants,
 };
 
 fn plan(n: usize) -> JobPlan {
@@ -323,4 +324,179 @@ fn a_cancel_token_composed_by_hand_carries_the_signal() {
     assert!(clone.is_canceled(), "a clone observes the cancel");
     token.cancel();
     assert!(clone.is_canceled(), "and canceling twice changes nothing");
+}
+
+/// How long an arm built to lose waits for a peer's cancel before it
+/// finishes anyway. An arm a race runs alone first waits all of it, so a
+/// failing test costs this and a passing one costs a dispatch.
+const PEER_WAIT: Duration = Duration::from_secs(5);
+
+/// The budget [`explorers_started_in_time`] gives its explorers: far
+/// past the time a dispatch takes to start them, so only an explorer
+/// held back until the clock ran out misses it.
+const EXPLORE_BUDGET: Duration = Duration::from_secs(1);
+
+/// Waits until a peer cancels `token` or [`PEER_WAIT`] passes, and
+/// reports whether a peer canceled it.
+fn wait_for_a_peer(token: &CancelToken) -> bool {
+    let deadline = Instant::now() + PEER_WAIT;
+    while !token.is_canceled() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    token.is_canceled()
+}
+
+/// A plan the indexed collect's entry probe reads: SMT off, no explicit
+/// cost, routed to the pool.
+fn probed_plan() -> JobPlan {
+    let plan = JobPlan::new(6, 1024);
+    assert!(!plan.use_smt, "the probe reads a plan with SMT off");
+    assert!(!plan.estimated_per_item_ns_explicit, "and no explicit cost");
+    assert_ne!(pick_tier(&plan, numa_topology()), SchedTier::Inline, "routed to the pool");
+    plan
+}
+
+/// A plan the tier pick runs on the calling thread, both halves of
+/// every fork in turn.
+fn inline_plan() -> JobPlan {
+    let plan = JobPlan::new(4, 100);
+    assert_eq!(pick_tier(&plan, numa_topology()), SchedTier::Inline, "routed inline");
+    plan
+}
+
+/// The winner of a race_any of two attempts: attempt 0 cannot finish
+/// until a peer cancels it, attempt 1 returns at once.
+#[track_caller]
+fn race_any_winner(plan: &JobPlan) -> Option<usize> {
+    race_any(plan, 2, |i, token| {
+        if i == 0 {
+            wait_for_a_peer(token);
+        }
+        i
+    })
+    .map(|(i, _)| i)
+}
+
+// Attempt 1 wins only if it started while attempt 0 waited.
+#[test]
+fn race_any_starts_every_attempt_together_under_a_plan_the_probe_reads() {
+    assert_eq!(race_any_winner(&probed_plan()), Some(1));
+}
+
+#[test]
+fn race_any_starts_every_attempt_together_under_a_plan_routed_inline() {
+    assert_eq!(race_any_winner(&inline_plan()), Some(1));
+}
+
+/// The quorum of one from the same two attempts [`race_any_winner`]
+/// races.
+#[track_caller]
+fn race_quorum_of_one(plan: &JobPlan) -> Vec<usize> {
+    race_quorum(plan, 2, 1, |i, token| {
+        if i == 0 {
+            wait_for_a_peer(token);
+        }
+        i
+    })
+    .into_iter()
+    .map(|(i, _)| i)
+    .collect()
+}
+
+#[test]
+fn race_quorum_starts_every_attempt_together_under_a_plan_the_probe_reads() {
+    assert_eq!(race_quorum_of_one(&probed_plan()), [1]);
+}
+
+#[test]
+fn race_quorum_starts_every_attempt_together_under_a_plan_routed_inline() {
+    assert_eq!(race_quorum_of_one(&inline_plan()), [1]);
+}
+
+/// How many of `n` race_deadline explorers started before the clock
+/// ran out.
+#[track_caller]
+fn explorers_started_in_time(plan: &JobPlan, n: usize) -> usize {
+    let started = AtomicUsize::new(0);
+    race_deadline(plan, EXPLORE_BUDGET, n, |i, any: &Anytime<usize>| {
+        if !any.is_expired() {
+            started.fetch_add(1, Ordering::Relaxed);
+            any.submit(i as f64, i);
+        }
+        while !any.is_expired() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    started.load(Ordering::Relaxed)
+}
+
+#[test]
+fn race_deadline_starts_every_explorer_before_its_clock_ends_under_a_plan_the_probe_reads() {
+    assert_eq!(explorers_started_in_time(&probed_plan(), 2), 2);
+}
+
+#[test]
+fn race_deadline_starts_every_explorer_before_its_clock_ends_under_a_plan_routed_inline() {
+    assert_eq!(explorers_started_in_time(&inline_plan(), 2), 2);
+}
+
+/// Whether race_refute's prover, which never settles and gives up only
+/// once a peer cancels it, saw the cancel of a refuter that settles at
+/// once.
+#[track_caller]
+fn refute_ran_both_sides_at_once(plan: &JobPlan) -> bool {
+    let prover_saw_cancel = AtomicBool::new(false);
+    let verdict: Settled<(), ()> = race_refute(
+        plan,
+        |token| {
+            prover_saw_cancel.store(wait_for_a_peer(token), Ordering::Relaxed);
+            None
+        },
+        |_| Some(()),
+    );
+    assert_eq!(verdict, Settled::Refuted(()), "only the refuter settles");
+    prover_saw_cancel.load(Ordering::Relaxed)
+}
+
+#[test]
+fn race_refute_runs_both_sides_at_once_under_a_plan_the_probe_reads() {
+    assert!(refute_ran_both_sides_at_once(&probed_plan()));
+}
+
+#[test]
+fn race_refute_runs_both_sides_at_once_under_a_plan_routed_inline() {
+    assert!(refute_ran_both_sides_at_once(&inline_plan()));
+}
+
+/// Whether race_variants' fast tier, which declines only once a peer
+/// cancels it, saw the cancel of the two tiers that answer at once.
+#[track_caller]
+fn variants_ran_every_tier_at_once(plan: &JobPlan) -> bool {
+    let fast_saw_cancel = AtomicBool::new(false);
+    let (value, variant) = race_variants(
+        plan,
+        |token| {
+            fast_saw_cancel.store(wait_for_a_peer(token), Ordering::Relaxed);
+            None
+        },
+        |_| Some(2u32),
+        |_| 3u32,
+    );
+    let expected = match variant {
+        Variant::Faithful => 2,
+        Variant::Correct => 3,
+        Variant::Fast => panic!("the fast tier declined, so it cannot win"),
+    };
+    assert_eq!(value, expected, "the value must be the one {variant:?} computed");
+    fast_saw_cancel.load(Ordering::Relaxed)
+}
+
+#[test]
+fn race_variants_runs_every_tier_at_once_under_a_plan_the_probe_reads() {
+    assert!(variants_ran_every_tier_at_once(&probed_plan()));
+}
+
+#[test]
+fn race_variants_runs_every_tier_at_once_under_a_plan_routed_inline() {
+    assert!(variants_ran_every_tier_at_once(&inline_plan()));
 }

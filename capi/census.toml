@@ -1,0 +1,23 @@
+# What the C ABI, flynnel-capi, does not bind, and why: the census table
+# pwrs/src/bin/census.rs reads with --surface c, in the form of the
+# module's pwrs/census.toml. An entry names a crate path, which covers the
+# item and everything beneath it, with one of the six reasons the tool
+# accepts (generic-over-caller-type, takes-a-rust-closure,
+# unsafe-or-structural, internal-to-another-surface,
+# not-in-the-shipped-feature-set, pending-on-main) and the optional fields
+# `reaches`, `commit` and `note`:
+#
+# [[entry]]
+# item = "crate::a::b"
+# reason = "unsafe-or-structural"
+# note = "why"
+#
+# This table mirrors the module's, and an entry names an item that is
+# unbound on purpose: C binds every crate item the module binds, and each
+# module entry is copied here with its reason where that reason holds for
+# C, its note naming the C entry that exposes the item. An entry whose
+# reason does not hold for C gets a binding instead; takes-a-rust-closure
+# is the common case, since C passes a function pointer with a context
+# pointer. Each family's copied entries are listed in the commit that
+# binds it. Every public item with no entry is either bound, which
+# capi/src/binds.rs records, or reported.

@@ -20,7 +20,7 @@ use core::cell::Cell;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::sched::hazard::HazardDomain;
+use crate::sched::hazard::{HazardDomain, HazardGuard, ReaderLease, ReaderSlot};
 
 /// One unit of work that can be sent across the ring: a
 /// closure-identifier plus its already-serialized argument blob.
@@ -80,8 +80,9 @@ pub type PassHandler = Arc<dyn Fn(&[u8]) -> PassResult + Send + Sync + 'static>;
 const SLOTS: usize = 256;
 const MASK: usize = SLOTS - 1;
 
-/// Threads that may execute a pass. One slot each, claimed on first
-/// execute and never returned.
+/// Passes that may be executing at once: one slot for each thread that
+/// has executed one, held until it exits, and one more for each pass a
+/// running handler executes on its own thread.
 const READERS: usize = 256;
 
 /// Replaced handlers awaiting a sweep. Only one per live handler can
@@ -125,19 +126,46 @@ fn key_of(id: u32) -> u64 {
     id as u64 + 1
 }
 
-fn reader_slot() -> usize {
-    thread_local! {
-        static READER: Cell<usize> = const { Cell::new(usize::MAX) };
+thread_local! {
+    /// Where this thread publishes in the domain, read on every pass.
+    static SLOT: ReaderSlot<PassHandler> = const { ReaderSlot::new() };
+    /// This thread's reader slot, claimed on its first pass and handed
+    /// back when the thread exits.
+    static READER: ReaderLease<PassHandler, READERS, RETIRED> = DOMAIN.lease_with(&SLOT);
+    /// Whether a handler is running on this thread, holding the lease's
+    /// slot published.
+    static IN_HANDLER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Protect `source` through this thread's lease, or through a slot of
+/// the guard's own when a handler on this thread already holds the
+/// lease's slot or the lease is gone at thread exit. A handler that
+/// executes a pass of its own would otherwise overwrite the slot its own
+/// handler is published in.
+fn protect_handler(
+    source: &AtomicPtr<PassHandler>,
+) -> HazardGuard<'static, PassHandler, READERS, RETIRED> {
+    if IN_HANDLER.with(Cell::get) {
+        return DOMAIN.protect_any(source);
     }
-    READER.with(|cell| {
-        let held = cell.get();
-        if held != usize::MAX {
-            return held;
-        }
-        let fresh = DOMAIN.claim_reader();
-        cell.set(fresh);
-        fresh
-    })
+    DOMAIN.protect_local(&SLOT, &READER, source)
+}
+
+/// Marks a handler running on this thread until dropped, and puts back
+/// what was there before, so a nested pass leaves the outer mark set.
+struct HandlerMark(bool);
+
+impl HandlerMark {
+    fn enter() -> Self {
+        Self(IN_HANDLER.with(|flag| flag.replace(true)))
+    }
+}
+
+impl Drop for HandlerMark {
+    fn drop(&mut self) {
+        let outer = self.0;
+        IN_HANDLER.with(|flag| flag.set(outer));
+    }
 }
 
 /// The slot currently holding `id` live, if any.
@@ -289,7 +317,6 @@ pub fn registered_count() -> usize {
 pub fn execute(pass: &Pass) -> PassResult {
     let id = pass.closure_id;
     let key = key_of(id);
-    let reader = reader_slot();
     let mut idx = (id as usize) & MASK;
     for _ in 0..SLOTS {
         let slot = &TABLE[idx];
@@ -298,7 +325,7 @@ pub fn execute(pass: &Pass) -> PassResult {
             break;
         }
         if state == key | LIVE {
-            let guard = DOMAIN.protect(reader, &slot.handler);
+            let guard = protect_handler(&slot.handler);
             // The slot could have been removed or re-keyed between the
             // state read and the protect, so the state is confirmed
             // again now that the handler cannot be freed. Without this
@@ -307,6 +334,7 @@ pub fn execute(pass: &Pass) -> PassResult {
                 break;
             }
             if let Some(handler) = guard.get() {
+                let _running = HandlerMark::enter();
                 return (**handler)(&pass.args);
             }
             break;
@@ -383,5 +411,26 @@ mod tests {
         let prev = register(id, |_| Ok(vec![2]));
         assert!(prev.is_some(), "second register must surface previous");
         unregister(id);
+    }
+
+    #[test]
+    fn a_handler_that_executes_a_pass_of_its_own_keeps_its_slot() {
+        let inner = hash_name("flynnel_test_nested_inner");
+        let outer = hash_name("flynnel_test_nested_outer");
+        register(inner, |args| Ok(args.iter().map(|b| b + 1).collect()));
+        register(outer, move |args| {
+            let mut got = execute(&Pass { closure_id: inner, args: args.to_vec() })?;
+            // The inner pass ran through a slot of its own, so this
+            // handler's mark is still set and the outer handler is still
+            // published while it finishes.
+            assert!(IN_HANDLER.with(Cell::get));
+            got.push(0xFF);
+            Ok(got)
+        });
+        let got = execute(&Pass { closure_id: outer, args: vec![1, 2] }).expect("outer runs");
+        assert_eq!(got, vec![2, 3, 0xFF]);
+        assert!(!IN_HANDLER.with(Cell::get), "the mark is cleared once the outer pass returns");
+        unregister(outer);
+        unregister(inner);
     }
 }

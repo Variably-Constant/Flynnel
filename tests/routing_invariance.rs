@@ -31,6 +31,13 @@ fn plan(n: usize, per_item_ns: u32) -> JobPlan {
     JobPlan::new(6, n as u32).with_estimated_per_item_ns(per_item_ns)
 }
 
+/// [`plan`] with every body kept off the calling thread, so a call that
+/// reaches the pool shows as a body on another thread: a caller whose job
+/// no worker takes before its spin ends otherwise runs that job itself.
+fn off_the_caller(n: usize, per_item_ns: u32) -> JobPlan {
+    plan(n, per_item_ns).with_caller_runs(false)
+}
+
 /// Both routes are actually taken, so the tests below are not
 /// comparing one route against itself.
 #[test]
@@ -53,7 +60,7 @@ fn the_two_plans_really_do_route_differently() {
 
     let pool_off = AtomicUsize::new(0);
     let mut v2: Vec<u32> = (0..n as u32).collect();
-    for_each_chunk_indexed_min_leaf(&plan(n, DISPATCHES), &mut v2, 1, |_, _| {
+    for_each_chunk_indexed_min_leaf(&off_the_caller(n, DISPATCHES), &mut v2, 1, |_, _| {
         if std::thread::current().id() != calling {
             pool_off.fetch_add(1, Ordering::Relaxed);
         }
@@ -253,7 +260,7 @@ fn a_site_that_latches_after_an_overrun_keeps_answering_correctly() {
     let run = || {
         let off = AtomicUsize::new(0);
         let mut v = vec![0u64; n];
-        for_each_chunk_indexed_min_leaf(&plan(n, COLLAPSES), &mut v, 1, |start, chunk| {
+        for_each_chunk_indexed_min_leaf(&off_the_caller(n, COLLAPSES), &mut v, 1, |start, chunk| {
             if std::thread::current().id() != calling {
                 off.fetch_add(1, Ordering::Relaxed);
             }

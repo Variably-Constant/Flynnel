@@ -105,6 +105,10 @@ pub const ROWS_OFF_OFF: usize = 0xB0;
 pub const ROW_COUNT_OFF: usize = 0xB4;
 /// Segments committed over every row.
 pub const ROB_COMMITTED_OFF: usize = 0xB8;
+/// Wait steps left out of a deadline as pauses of the whole context.
+pub const PAUSES_OFF: usize = 0xBC;
+/// u64: a wait step this long or longer is a pause, ns; 0 counts every step.
+pub const PAUSE_NS_OFF: usize = 0xC0;
 /// Header size.
 pub const HEADER_BYTES: usize = 0x100;
 

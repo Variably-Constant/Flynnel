@@ -133,9 +133,9 @@ impl OccupancySample {
     /// measurement.
     ///
     /// Saturates at 100. A thread cannot be on a core for more of an
-    /// interval than the interval, but the two counters advance for
-    /// different reasons - one per executed cycle, one at a fixed rate -
-    /// so a boosted core reads slightly over.
+    /// interval than the interval, but the two counts are read one after
+    /// the other rather than at one instant, so a thread on its core
+    /// throughout can read slightly over.
     pub fn percent(&self) -> Option<u32> {
         let (thread_ticks, wall_ticks) = match *self {
             Self::Measured { thread_ticks, wall_ticks } => (thread_ticks, wall_ticks),
@@ -221,14 +221,11 @@ impl OccupancyWindow {
 
 /// This thread's on-core count and an elapsed count in the same unit.
 ///
-/// Windows reports thread time in cycles, so the elapsed side is the
-/// timestamp counter rather than a nanosecond clock; dividing cycles by
-/// nanoseconds yields achieved clock rate, not a fraction. The two
-/// counters advance for different reasons - the thread counter per
-/// cycle actually executed, the timestamp counter at a fixed rate - so
-/// a core running above its base frequency reads over 1.0 and is
-/// clamped. Linux reports thread time in nanoseconds, so both sides
-/// there are nanoseconds and the pairing is exact.
+/// Windows reports thread time as timestamp-counter ticks spent on a
+/// core, not nanoseconds, so the elapsed side is the timestamp counter
+/// and both advance at its fixed rate whatever clock the core runs at.
+/// Linux reports thread time in nanoseconds, so both sides there are
+/// nanoseconds.
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn clock_pair() -> (ThreadTicks, u64) {
     // SAFETY: `_rdtsc` reads a counter register and touches no memory.
@@ -242,17 +239,19 @@ pub(crate) fn clock_pair() -> (ThreadTicks, u64) {
     // over: it can step backward, which turns a subtraction into a
     // zero-length interval, and it is the slower read on a path taken
     // once per batch of leaves.
-    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let origin = ORIGIN.get_or_init(std::time::Instant::now);
+    static ORIGIN: crate::sched::set_once::SetOnce<std::time::Instant> =
+        crate::sched::set_once::SetOnce::new();
+    let origin = ORIGIN.get_or_build(std::time::Instant::now);
     (thread_on_core_ticks(), origin.elapsed().as_nanos() as u64)
 }
 
-/// Ticks this thread has spent on a core, in cycles, read from the
-/// thread's cycle counter.
+/// Ticks this thread has spent on a core, read from the thread's cycle
+/// time, which Windows keeps in timestamp-counter ticks.
 ///
-/// The unit differs by platform - cycles on Windows, nanoseconds
-/// elsewhere - so a count is only ever divided by the elapsed count
-/// [`clock_pair`] returns beside it, which carries the same unit.
+/// The unit differs by platform - timestamp-counter ticks on Windows,
+/// nanoseconds elsewhere - so a count is only ever divided by the
+/// elapsed count [`clock_pair`] returns beside it, which carries the
+/// same unit.
 #[cfg(windows)]
 pub fn thread_on_core_ticks() -> ThreadTicks {
     #[link(name = "kernel32")]
@@ -268,10 +267,11 @@ pub fn thread_on_core_ticks() -> ThreadTicks {
     if ok == 0 {
         return ThreadTicks::Absent(NoReading::Unreadable);
     }
-    // Cycles are not nanoseconds and the conversion needs a frequency
-    // this does not have. Both sides of the ratio are scaled by the
-    // same unknown constant, so the ratio is unaffected and the
-    // absolute figure is never read on its own.
+    // Timestamp-counter ticks are not nanoseconds, and the conversion
+    // needs the counter's frequency, which this does not have. Both
+    // sides of the ratio are scaled by the same unknown constant, so the
+    // ratio is unaffected and the absolute figure is never read on its
+    // own.
     ThreadTicks::Measured(cycles)
 }
 

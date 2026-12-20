@@ -26,8 +26,14 @@
 # The control is a fixed arithmetic loop this module cannot reach,
 # benched first and again last. Its drift across the run is the
 # position effect: how much of a row's difference is where the row sat
-# rather than what it did. A control outside a few percent means the
-# box moved under the run and no row in it is readable.
+# rather than what it did. On pwsh 7 that holds the run's effect on the
+# control as well as the box's. With the first reading after 100 calls,
+# past where the control alone stops speeding up, the last reading came
+# in under the first by a median of 7.6 to 15.8 percent per arm on
+# Ubuntu 24.04 and FreeBSD 15.0, each a 16-thread virtual machine on an
+# AMD Ryzen 7 5700G, 42 of 48 runs negative. The control alone holds within 2.6 percent from call 101, so
+# a drift of that size and sign comes from the run rather than the box,
+# and a row is read by its own BoundPct rather than by this figure.
 #
 # The empty cell is the cheapest cmdlet in the module, which does no
 # work. It separates the cost of crossing the boundary from the cost of
@@ -41,8 +47,8 @@
 #
 # The control bounds position inside one run. The anchor bounds drift
 # between builds, which the control cannot see: a branchy microsecond
-# cell in quartz moved 53 percent across a rebuild that touched
-# neither measured function, while that run's controls held inside 6
+# cell in another program moved 53 percent across a rebuild that touched
+# neither measured function, while that run's controls stayed inside 6
 # percent. Stationary cells in the same rebuild moved under 10
 # percent, so the anchor speaks only for the straight-scan rows and each
 # row says whether it is one.
@@ -116,7 +122,7 @@ $dirty = @(& git -C $repoRoot status --porcelain 2>&1).Count
 # kernel dispatches.
 #
 # It is a property of how the bench was launched rather than something
-# it can arrange. global_io_pool() is a OnceLock filled when the pool
+# it can arrange. global_io_pool() is a set-once cell filled when the pool
 # starts, so a process that has already dispatched cannot gain one, and
 # New-FlynnelIoPool hands back its own object instead of installing the
 # global. FLYNNEL_SCHED_SMT_AS_IO has to be set before this process
@@ -134,12 +140,10 @@ if ($hasIoPool) {
 }
 
 # The commit describes the tree this script sits in. It describes the
-# binary only when the module was built from that same tree, and this
-# fleet clones a tree per commit, so pointing -Module at a different
-# clone is easy and silent. It has already happened: a run stamped
-# 54d4238 measured a module built at 5c9be71, and its anchor went into
-# the store under the wrong commit, where a later run would have read
-# it as a cross-build comparison it is not.
+# binary only when the module was built from that same tree, and
+# pointing -Module at another tree's build is easy and silent: the run's
+# anchor then goes into the store under the wrong commit, where a later
+# run would read it as a cross-build comparison it is not.
 #
 # Reported rather than refused, because measuring one build's module
 # with a later build's harness is a legitimate thing to want. What is
@@ -226,7 +230,7 @@ $script:Burners = @()
 # Windows PowerShell is only on Windows, and -WindowStyle is refused
 # outright by every other edition rather than ignored, so naming either
 # unconditionally ends the run before a single cell is timed. That is
-# how this arm first failed on the Linux guest: eight burners asked
+# how this arm first failed on Ubuntu in a virtual machine: eight burners asked
 # for, none started, and the whole bench gone at the load arm.
 $script:BurnerShell = if ($onWindows) { 'powershell' } else { 'pwsh' }
 $script:BurnerHides = $onWindows
@@ -355,14 +359,14 @@ Write-Host ("warmed the box for {0:N1} s over {1} block(s); settled={2}, last tw
 Write-Host 'anchor first, before anything else in this run'
 $anchor = Measure-Cell -Body $anchorBody
 Start-Cooldown
-# PowerShell interprets a script block for its first sixteen calls and
-# compiles it after that, and the control is the one body this run
-# calls more than sixteen times: measured on Windows PowerShell 5.1,
-# its median reads 19.3 ms over calls one to seven, 16.6 over eight to
-# fourteen and 15.8 from the fifteenth call on. The warm-up above
-# already carries it past that threshold; the count here holds whatever
-# the warm-up's duration does not.
-$controlFirst = Measure-Cell -Body $controlBody -Warmup 20
+# The control speeds up with its own calls: alone in a fresh pwsh 7, its
+# median over calls 301-400 reads 9.6% under calls 21-27 on Linux and
+# 17.8% under on FreeBSD, each a 16-thread virtual machine on a Ryzen 7
+# 5700G, and about 3% under on Windows on a 24-thread Ryzen 9 7900X. From
+# call 101 it stays within 2.6% on all
+# three, so its first reading follows 100 calls, which takes the
+# control's own calls out of its drift and leaves the run's in it.
+$controlFirst = Measure-Cell -Body $controlBody -Warmup 100
 Start-Cooldown
 $empty = Measure-Cell -Body $emptyBody
 Start-Cooldown
@@ -989,7 +993,7 @@ Write-Host 'kernel. VsNative is against the PowerShell way to get the same answe
 Write-Host "RowDriftPct is the control measured at both ends of that row's own arms, so it"
 Write-Host 'is how far the box moved while the row was being taken. It is not the error on'
 Write-Host "the row's ratio: the control is a different body, so it carries none of what the"
-Write-Host 'kernel itself brings to a reading. Measured on the Linux guest, thirteen of'
+Write-Host 'kernel itself brings to a reading. Measured on Ubuntu 24.04 in a virtual machine on a Ryzen 7 5700G, thirteen of'
 Write-Host 'sixteen rows moved further between runs than their own control reported, one of'
 Write-Host 'them by 878% against a control that said 11%. The run-wide control drift above'
 Write-Host 'covers minutes and bounds comparisons between rows; reading one row against it'

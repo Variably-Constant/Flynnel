@@ -68,15 +68,23 @@ pub(crate) fn emit(args: core::fmt::Arguments<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use core::sync::atomic::AtomicBool;
 
-    /// Every note the test sink received. Notes from tests running
-    /// beside this one can land here as well while it is installed, so
-    /// the test looks for its own notes rather than counting them.
-    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    /// Which of this test's notes the sink received. Notes from tests
+    /// running beside this one can reach the sink while it is installed,
+    /// so the sink marks only the three it knows and ignores the rest.
+    static FORMATTED: AtomicBool = AtomicBool::new(false);
+    static LITERAL: AtomicBool = AtomicBool::new(false);
+    static STDERR: AtomicBool = AtomicBool::new(false);
 
     fn record(note: &str) {
-        SEEN.lock().expect("the note log").push(note.to_string());
+        let flag = match note {
+            "a note with 42 in it" => &FORMATTED,
+            "a note that is one literal" => &LITERAL,
+            n if n.starts_with("a note for stderr") => &STDERR,
+            _ => return,
+        };
+        flag.store(true, Ordering::Release);
     }
 
     #[test]
@@ -86,9 +94,8 @@ mod tests {
         notice!("a note that is one literal");
         set_sink(None);
         notice!("a note for stderr, which the sink never sees");
-        let seen = SEEN.lock().expect("the note log");
-        assert!(seen.iter().any(|n| n == "a note with 42 in it"));
-        assert!(seen.iter().any(|n| n == "a note that is one literal"));
-        assert!(!seen.iter().any(|n| n.starts_with("a note for stderr")));
+        assert!(FORMATTED.load(Ordering::Acquire));
+        assert!(LITERAL.load(Ordering::Acquire));
+        assert!(!STDERR.load(Ordering::Acquire));
     }
 }

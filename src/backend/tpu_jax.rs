@@ -35,28 +35,32 @@
 //!
 //! Concurrency: the bridge is request-response over one pipe, and a
 //! response carries no request id, so it can only be matched to its
-//! request by order. One thread owns the pipe and performs every
-//! exchange; callers hand it a serialized request and a reply slot
-//! and wait for that slot. Two callers therefore cannot interleave
-//! lines, which is what the protocol needs, and no caller excludes
-//! another from anything but the pipe itself. Throughput-wise the
-//! bridge is single-flight either way, which matches JAX's actual TPU
-//! launch semantics (per-device).
+//! request by order. One state word says who holds the pipe. A caller
+//! that finds it free takes it with one compare-exchange and makes its
+//! own exchange; one that finds it held queues its request with a reply
+//! slot of its own for the thread that owns the bridge, which serves
+//! every queued request in turn. Two callers therefore cannot interleave
+//! lines, which is what the protocol needs, no thread waits for the pipe
+//! itself, only for its own answer, and an uncontended call makes no
+//! thread hand-off. Throughput-wise the bridge is single-flight either
+//! way, which matches JAX's actual TPU launch semantics (per-device).
 
 #![allow(clippy::missing_errors_doc)]
 
+use std::cell::UnsafeCell;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread::JoinHandle;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
+use std::thread::{JoinHandle, Thread};
 
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{
     Backend, BackendCapabilities, BackendError, DispatchBackend, KernelArg, KernelHandle,
 };
-use crate::sched::notify_ring::{NotifyHub, NotifySendResult, NotifySender};
+use crate::sched::injector::{Injector, InjectorSteal};
 
 /// Embedded Python bridge script. Compile-time `include_str!` so the
 /// crate ships as a single artifact (no external file dependency at
@@ -70,17 +74,17 @@ pub struct TpuJaxBackend {
     /// What the handshake reported. Fixed once the child has
     /// answered, so it is read without asking the bridge.
     devices: Vec<String>,
-    /// Requests to the thread that owns the pipe.
-    hub: NotifyHub<BridgeRequest>,
-    /// Cached sender, so a transaction does not clone the hub.
-    tx: NotifySender<BridgeRequest>,
+    /// The pipe, which thread holds it, and the requests queued for it.
+    bridge: Arc<Bridge>,
+    /// The owning thread, unparked when it is handed the pipe.
+    owner_thread: Thread,
     /// The owning thread, taken by `Drop`, which holds this
     /// exclusively and so needs nothing to guard it.
     owner: Option<JoinHandle<()>>,
 }
 
-/// State the owning thread holds. It is reached from that thread
-/// alone, which is what removes the exclusion the pipe used to need.
+/// The child and its pipes, reached only by the thread the bridge's
+/// state word names.
 struct BridgeState {
     child: Option<Child>,
     stdin: ChildStdin,
@@ -89,11 +93,147 @@ struct BridgeState {
     devices: Vec<String>,
 }
 
+/// No thread holds the pipe.
+const FREE: u8 = 0;
+/// A caller holds the pipe for its own exchange.
+const CALLER: u8 = 1;
+/// The owning thread holds the pipe and is serving the queue.
+const OWNER: u8 = 2;
+
+/// The pipe, which thread may use it, and the requests waiting for the
+/// owning thread.
+struct Bridge {
+    /// [`FREE`], [`CALLER`] or [`OWNER`]: the one thread that may reach
+    /// `state`.
+    pipe: AtomicU8,
+    state: UnsafeCell<BridgeState>,
+    /// Requests for the owning thread, in arrival order.
+    queue: Injector<BridgeRequest>,
+    /// Set when the backend is dropped, which ends the owning thread.
+    closing: AtomicBool,
+    /// Exchanges made on the calling thread, for the tests that check an
+    /// uncontended call takes the pipe itself.
+    #[cfg(test)]
+    direct: AtomicU64,
+}
+
+// SAFETY: `state` is reached only by the thread `pipe` names. A thread
+// takes the pipe with a compare-exchange that acquires and gives it back
+// with a store that releases, so no two threads touch `state` at once
+// and each sees what the previous holder wrote.
+unsafe impl Sync for Bridge {}
+
 /// One exchange for the owning thread: a serialized request and the
 /// slot its response goes to.
 struct BridgeRequest {
     body: String,
-    reply: std::sync::mpsc::Sender<Result<String, BackendError>>,
+    reply: Arc<Reply>,
+}
+
+/// Where the owning thread leaves one queued request's answer, and the
+/// thread waiting for it.
+struct Reply {
+    filled: AtomicBool,
+    answer: UnsafeCell<Option<Result<String, BackendError>>>,
+    waiter: Thread,
+}
+
+// SAFETY: `answer` is written once, by the owning thread, before `filled`
+// is stored true with Release, and read only by the waiter after it loads
+// `filled` true with Acquire.
+unsafe impl Sync for Reply {}
+
+impl Reply {
+    /// An empty slot for the calling thread to wait on.
+    fn new() -> Self {
+        Self {
+            filled: AtomicBool::new(false),
+            answer: UnsafeCell::new(None),
+            waiter: std::thread::current(),
+        }
+    }
+
+    /// Leave the answer and wake its waiter. Called once, by the thread
+    /// holding the pipe.
+    fn fill(&self, outcome: Result<String, BackendError>) {
+        // SAFETY: the one write, before the Release store the waiter
+        // acquires.
+        unsafe { *self.answer.get() = Some(outcome) };
+        self.filled.store(true, Ordering::Release);
+        self.waiter.unpark();
+    }
+
+    /// Park until the answer is left, then take it.
+    fn wait(&self) -> Result<String, BackendError> {
+        while !self.filled.load(Ordering::Acquire) {
+            std::thread::park();
+        }
+        // SAFETY: `filled` was stored after the one write, and only this
+        // thread reads.
+        match unsafe { (*self.answer.get()).take() } {
+            Some(answer) => answer,
+            None => Err(BackendError::Launch(
+                "the bridge marked an answer left that was not there".into(),
+            )),
+        }
+    }
+}
+
+impl Bridge {
+    /// One exchange: made on this thread when the pipe is free, else
+    /// queued for the owning thread and waited for.
+    fn round_trip(&self, owner: &Thread, body: String) -> Result<String, BackendError> {
+        // Read before the compare-exchange, so a caller that finds the
+        // pipe held writes no line every waiting caller shares.
+        if self.pipe.load(Ordering::Relaxed) == FREE
+            && self
+                .pipe
+                .compare_exchange(FREE, CALLER, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
+            // SAFETY: CALLER gives this thread `state` alone until the
+            // release below.
+            let outcome = exchange(unsafe { &mut *self.state.get() }, &body);
+            #[cfg(test)]
+            self.direct.fetch_add(1, Ordering::Relaxed);
+            self.release(owner);
+            return outcome;
+        }
+        let reply = Arc::new(Reply::new());
+        self.queue.push(BridgeRequest {
+            body,
+            reply: Arc::clone(&reply),
+        });
+        // Against the fence in `release`: either this thread finds the pipe
+        // free and hands it over, or the holder's release finds this
+        // request queued and does.
+        fence(Ordering::SeqCst);
+        self.hand_over(owner);
+        reply.wait()
+    }
+
+    /// Let the pipe go, and hand it to the owning thread when a request
+    /// is queued.
+    fn release(&self, owner: &Thread) {
+        self.pipe.store(FREE, Ordering::Release);
+        fence(Ordering::SeqCst);
+        if !self.queue.is_empty() {
+            self.hand_over(owner);
+        }
+    }
+
+    /// Give a free pipe to the owning thread and wake it; a pipe already
+    /// held is left to its holder, whose release looks at the queue.
+    fn hand_over(&self, owner: &Thread) {
+        if self.pipe.load(Ordering::Relaxed) == FREE
+            && self
+                .pipe
+                .compare_exchange(FREE, OWNER, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
+            owner.unpark();
+        }
+    }
 }
 
 /// Responses the owning thread produced for a caller that had already
@@ -142,20 +282,27 @@ impl TpuJaxBackend {
         // buys nothing and this is already more than the pool has
         // workers on the hosts here.
         const BRIDGE_RING_CAPACITY: usize = 256;
-        let hub = NotifyHub::<BridgeRequest>::new(BRIDGE_RING_CAPACITY, 1);
-        let tx = hub.sender();
-        let hub_for_owner = hub.clone();
+        let bridge = Arc::new(Bridge {
+            pipe: AtomicU8::new(FREE),
+            state: UnsafeCell::new(state),
+            queue: Injector::with_capacity(BRIDGE_RING_CAPACITY),
+            closing: AtomicBool::new(false),
+            #[cfg(test)]
+            direct: AtomicU64::new(0),
+        });
+        let for_owner = Arc::clone(&bridge);
         let owner = std::thread::Builder::new()
             .name(format!("flynnel-tpu-jax-{device_id}"))
-            .spawn(move || owner_loop(state, &hub_for_owner))
+            .spawn(move || owner_loop(&for_owner))
             .map_err(|_| BackendError::DeviceUnavailable(Backend::Tpu { device_id }))?;
+        let owner_thread = owner.thread().clone();
 
         Ok(Self {
             device_id,
             caps: probe_capabilities(),
             devices,
-            hub,
-            tx,
+            bridge,
+            owner_thread,
             owner: Some(owner),
         })
     }
@@ -167,22 +314,57 @@ impl TpuJaxBackend {
     }
 }
 
-/// The thread that owns the pipe: one exchange at a time, in the order
-/// the requests arrived, then the polite shutdown once the hub closes.
-fn owner_loop(mut state: BridgeState, hub: &NotifyHub<BridgeRequest>) {
-    let rx = hub.register_consumer();
-    while let Some(request) = rx.recv() {
-        let outcome = exchange(&mut state, &request.body);
-        if let Err(unclaimed) = request.reply.send(outcome) {
-            // The caller stopped waiting before its answer arrived.
-            // The exchange itself completed, so the pipe is still in
-            // step; what is lost is one response nobody wants.
-            REPLIES_UNCLAIMED.fetch_add(1, Ordering::Relaxed);
-            drop(unclaimed);
+/// The thread that owns the bridge: parked until it is handed the pipe,
+/// then serving the queue. Returns once the backend is dropped.
+fn owner_loop(bridge: &Bridge) {
+    loop {
+        while bridge.pipe.load(Ordering::Acquire) != OWNER {
+            if bridge.closing.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::park();
+        }
+        serve(bridge);
+    }
+}
+
+/// Serve queued requests in the order they arrived while this thread
+/// holds the pipe, and let it go once the queue is empty; a request
+/// queued meanwhile takes the pipe straight back.
+fn serve(bridge: &Bridge) {
+    loop {
+        {
+            // SAFETY: OWNER gives this thread `state` alone until it
+            // stores FREE below.
+            let state = unsafe { &mut *bridge.state.get() };
+            while let InjectorSteal::Success(request) = bridge.queue.steal() {
+                let outcome = exchange(state, &request.body);
+                if Arc::strong_count(&request.reply) == 1 {
+                    // The caller stopped waiting before its answer arrived.
+                    // The exchange itself completed, so the pipe is still
+                    // in step; what is lost is one response nobody wants.
+                    REPLIES_UNCLAIMED.fetch_add(1, Ordering::Relaxed);
+                }
+                request.reply.fill(outcome);
+            }
+        }
+        bridge.pipe.store(FREE, Ordering::Release);
+        fence(Ordering::SeqCst);
+        if bridge.queue.is_empty()
+            || bridge
+                .pipe
+                .compare_exchange(FREE, OWNER, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
         }
     }
-    // The hub is closed, so no further request can arrive and this
-    // thread is the only one that can still reach the child.
+}
+
+/// The polite shutdown: tell the child to exit, wait for it, and remove
+/// the script. Run by `Drop` once the owning thread has ended, when this
+/// thread is the only one that can still reach the child.
+fn shut_down(state: &mut BridgeState) {
     let farewell = serde_json::json!({"op": "shutdown"});
     match writeln!(state.stdin, "{farewell}") {
         Ok(()) => {}
@@ -215,10 +397,13 @@ fn owner_loop(mut state: BridgeState, hub: &NotifyHub<BridgeRequest>) {
 
 impl Drop for TpuJaxBackend {
     fn drop(&mut self) {
-        // Closing the hub is what ends the owning thread's loop and
-        // starts its shutdown; joining is what makes the child's exit
-        // and the script's removal have happened before this returns.
-        self.hub.shutdown();
+        // Drop holds the backend exclusively, so no caller is inside a
+        // transaction: the pipe is free and the queue empty. Ending the
+        // owning thread first leaves this thread the only one that can
+        // reach the child, and the shutdown below has happened before
+        // this returns.
+        self.bridge.closing.store(true, Ordering::Release);
+        self.owner_thread.unpark();
         if let Some(owner) = self.owner.take() {
             match owner.join() {
                 Ok(()) => {}
@@ -226,6 +411,13 @@ impl Drop for TpuJaxBackend {
                 // the child is reaped by the OS.
                 Err(panicked) => drop(panicked),
             }
+        }
+        match Arc::get_mut(&mut self.bridge) {
+            Some(bridge) => shut_down(bridge.state.get_mut()),
+            None => notice!(
+                "tpu_jax: the bridge was still shared when the backend dropped, so its child was \
+                 not told to shut down"
+            ),
         }
     }
 }
@@ -286,7 +478,7 @@ impl DispatchBackend for TpuJaxBackend {
             name,
             source: source_str,
         };
-        let resp: RegisterResponse = transact(&self.tx, &req)?;
+        let resp: RegisterResponse = transact(&self.bridge, &self.owner_thread, &req)?;
         if !resp.ok {
             return Err(BackendError::KernelCompile(
                 resp.error.unwrap_or_else(|| "register failed".into()),
@@ -313,7 +505,7 @@ impl DispatchBackend for TpuJaxBackend {
             count,
             args: json_args,
         };
-        let resp: PlainResponse = transact(&self.tx, &req)?;
+        let resp: PlainResponse = transact(&self.bridge, &self.owner_thread, &req)?;
         if !resp.ok {
             return Err(BackendError::Launch(
                 resp.error.unwrap_or_else(|| "dispatch failed".into()),
@@ -508,7 +700,7 @@ fn ping_handshake(state: &mut BridgeState) -> Result<PingResponse, BackendError>
 }
 
 /// One request out and one response line back, performed by whichever
-/// thread owns the pipe.
+/// thread holds the pipe.
 fn exchange(state: &mut BridgeState, body: &str) -> Result<String, BackendError> {
     writeln!(state.stdin, "{body}")
         .map_err(|e| BackendError::Launch(format!("stdin write: {e}")))?;
@@ -524,32 +716,17 @@ fn exchange(state: &mut BridgeState, body: &str) -> Result<String, BackendError>
     Ok(line)
 }
 
-/// Hand one request to the thread that owns the pipe and wait for its
-/// answer.
-///
-/// The wait is on this request's own reply slot rather than on the
-/// pipe, so a second caller queues behind this one at the hub instead
-/// of excluding it from anything.
-fn transact<Req, Resp>(tx: &NotifySender<BridgeRequest>, req: &Req) -> Result<Resp, BackendError>
+/// One request through the bridge and its parsed answer: exchanged on
+/// this thread when the pipe is free, else by the owning thread while
+/// this one waits on a reply slot of its own.
+fn transact<Req, Resp>(bridge: &Bridge, owner: &Thread, req: &Req) -> Result<Resp, BackendError>
 where
     Req: Serialize,
     Resp: for<'de> Deserialize<'de>,
 {
     let body = serde_json::to_string(req)
         .map_err(|e| BackendError::Launch(format!("request serialize: {e}")))?;
-    let (reply, answer) = std::sync::mpsc::channel();
-    match tx.send(BridgeRequest { body, reply }) {
-        NotifySendResult::Ok => {}
-        NotifySendResult::Closed(refused) => {
-            drop(refused);
-            return Err(BackendError::Launch(
-                "the bridge is shut down, so this request was not sent".into(),
-            ));
-        }
-    }
-    let line = answer
-        .recv()
-        .map_err(|_| BackendError::Launch("the bridge thread ended before answering".into()))??;
+    let line = bridge.round_trip(owner, body)?;
     serde_json::from_str(line.trim())
         .map_err(|e| BackendError::Launch(format!("response parse `{}`: {e}", line.trim())))
 }
@@ -638,5 +815,185 @@ mod tests {
         assert_eq!(caps.simt_width, 128);
         assert_eq!(caps.h2d_bw_bytes_per_sec, 25_000_000_000);
         assert!(caps.launch_latency_ns >= 10_000);
+    }
+
+    /// The line `EchoBridge::start` sends to decide whether a child echoes.
+    const PROBE: &str = "{\"op\":\"probe\"}";
+
+    /// A bridge around an echo child with its owning thread running, so
+    /// the transport is tested without JAX. An echo answers each line with
+    /// itself, so a caller that gets back exactly what it sent had its own
+    /// exchange and no other caller's.
+    struct EchoBridge {
+        bridge: Arc<Bridge>,
+        owner_thread: Thread,
+        owner: Option<JoinHandle<()>>,
+    }
+
+    impl EchoBridge {
+        /// On the first interpreter that echoes the probe, or `None` when
+        /// none on `PATH` does.
+        fn start() -> Option<Self> {
+            const ECHO: &str = "import sys\nfor line in sys.stdin:\n    sys.stdout.write(line)\n    \
+                                sys.stdout.flush()\n";
+            for interpreter in ["python3", "python"] {
+                let started = Command::new(interpreter)
+                    .arg("-c")
+                    .arg(ECHO)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn();
+                let mut child = match started {
+                    Ok(child) => child,
+                    Err(absent) => {
+                        eprintln!("tpu_jax echo: {interpreter} did not start: {absent}");
+                        continue;
+                    }
+                };
+                let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+                    reap(interpreter, child);
+                    continue;
+                };
+                let mut state = BridgeState {
+                    child: Some(child),
+                    stdin,
+                    stdout: BufReader::new(stdout),
+                    script_path: PathBuf::new(),
+                    devices: Vec::new(),
+                };
+                let refused = match exchange(&mut state, PROBE) {
+                    Ok(back) if back.trim() == PROBE => None,
+                    Ok(other) => Some(format!("answered {:?}", other.trim())),
+                    Err(broken) => Some(format!("did not echo: {broken}")),
+                };
+                if let Some(why) = refused {
+                    eprintln!("tpu_jax echo: {interpreter} {why}");
+                    if let Some(child) = state.child.take() {
+                        reap(interpreter, child);
+                    }
+                    continue;
+                }
+                let bridge = Arc::new(Bridge {
+                    pipe: AtomicU8::new(FREE),
+                    state: UnsafeCell::new(state),
+                    queue: Injector::with_capacity(256),
+                    closing: AtomicBool::new(false),
+                    direct: AtomicU64::new(0),
+                });
+                let for_owner = Arc::clone(&bridge);
+                let owner = std::thread::spawn(move || owner_loop(&for_owner));
+                let owner_thread = owner.thread().clone();
+                return Some(Self {
+                    bridge,
+                    owner_thread,
+                    owner: Some(owner),
+                });
+            }
+            eprintln!(
+                "tpu_jax echo: skipped, no interpreter on PATH echoed a line, so the bridge's \
+                 transport was not exercised"
+            );
+            None
+        }
+    }
+
+    impl Drop for EchoBridge {
+        fn drop(&mut self) {
+            self.bridge.closing.store(true, Ordering::Release);
+            self.owner_thread.unpark();
+            if let Some(owner) = self.owner.take()
+                && let Err(panicked) = owner.join()
+            {
+                eprintln!("tpu_jax echo: the owning thread panicked: {panicked:?}");
+            }
+            match Arc::get_mut(&mut self.bridge) {
+                Some(bridge) => {
+                    if let Some(child) = bridge.state.get_mut().child.take() {
+                        reap("echo", child);
+                    }
+                }
+                None => eprintln!("tpu_jax echo: the bridge was still shared at drop"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_uncontended_call_makes_its_own_exchange() {
+        let Some(echo) = EchoBridge::start() else {
+            return;
+        };
+        for i in 0..50 {
+            let body = format!("{{\"i\":{i}}}");
+            let back = echo
+                .bridge
+                .round_trip(&echo.owner_thread, body.clone())
+                .expect("the echo answers");
+            assert_eq!(back.trim(), body);
+        }
+        assert_eq!(
+            echo.bridge.direct.load(Ordering::Relaxed),
+            50,
+            "every call that found the pipe free took it itself"
+        );
+    }
+
+    #[test]
+    fn a_call_that_finds_the_pipe_held_is_served_by_the_owning_thread() {
+        let Some(echo) = EchoBridge::start() else {
+            return;
+        };
+        // Hold the pipe as a caller does, so the next call has to queue.
+        assert!(
+            echo.bridge
+                .pipe
+                .compare_exchange(FREE, CALLER, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        );
+        let bridge = Arc::clone(&echo.bridge);
+        let owner = echo.owner_thread.clone();
+        let queued =
+            std::thread::spawn(move || bridge.round_trip(&owner, "{\"queued\":1}".to_string()));
+        while echo.bridge.queue.is_empty() {
+            std::thread::yield_now();
+        }
+        // Letting the pipe go hands it to the owning thread, which serves
+        // the queued request.
+        echo.bridge.release(&echo.owner_thread);
+        let back = queued
+            .join()
+            .expect("the queued caller")
+            .expect("the echo answers");
+        assert_eq!(back.trim(), "{\"queued\":1}");
+        assert_eq!(
+            echo.bridge.direct.load(Ordering::Relaxed),
+            0,
+            "the call queued rather than taking the pipe"
+        );
+    }
+
+    #[test]
+    fn concurrent_callers_each_get_their_own_answer() {
+        let Some(echo) = EchoBridge::start() else {
+            return;
+        };
+        const THREADS: usize = 16;
+        const CALLS: usize = 100;
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let bridge = &echo.bridge;
+                let owner = &echo.owner_thread;
+                s.spawn(move || {
+                    for i in 0..CALLS {
+                        let body = format!("{{\"t\":{t},\"i\":{i}}}");
+                        let back = bridge
+                            .round_trip(owner, body.clone())
+                            .expect("the echo answers");
+                        assert_eq!(back.trim(), body, "a caller got another caller's answer");
+                    }
+                });
+            }
+        });
+        assert!(echo.bridge.queue.is_empty(), "every queued request was served");
     }
 }

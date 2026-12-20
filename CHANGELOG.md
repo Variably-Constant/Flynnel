@@ -5,7 +5,1228 @@ measurements from `benches/` and `tests/` on the two bench hosts, an
 RTX 3070 with a Ryzen 7 2700 (16 threads) and an RTX 5070 with a
 Ryzen 9 7900X (24 threads); the wiki carries the full tables.
 
-## 0.6.0 - 2026-09-29
+## 0.7.0
+
+This release is the `flynnel` crate. The PowerShell module in `pwrs/`,
+the Python package in `py/` and the C ABI in `capi/` are described below
+where they changed and are not published with it.
+
+### Known problems
+
+- **A user op's wave loop on the GPU peer can be slower than before the
+  device-memory team protocol.** The poller, the wave helpers and a user
+  op compile into one kernel, and the protocol leaves more of the
+  poller's state live across the op, which changes how the op's own loops
+  are scheduled. On Windows 11 Pro with a Ryzen 9 7900X and an RTX 5070,
+  the wave step of `examples/gpu_peer_serial_slowdown.rs` takes 1.02 to
+  1.26 times as long as before, rising with its K from 4 to 512, and its
+  block step 1.003 to 1.006 times as long at K of 4 and 8. Every other measured
+  GPU peer cell, register-heavy user ops among them, is as fast or faster.
+
+- **Four small GPU peer cells are slower after the wave helpers
+  changed.** On the same machine: a team of four's rebalance copy costs
+  1.2% more for each id it moves, about 3 ps; a calibration's fixed
+  rebalance cost is 9 to 14 ns more at teams of 4 and 16; the convergence
+  example's in-op loop takes 0.1% to 1.1% longer at 32 to 1,024 elements;
+  and the sparse example's 64 KiB slot cell at 0.5% density takes 0.6%
+  longer.
+
+- **A call site's per-call cost with many threads moves with code
+  layout.** On Windows 11 Pro with a Ryzen 9 7900X, the `registry_threads`
+  bench's `accel_dispatch_cpu` cell at 11 and 12 threads, 350 to 430 ns a
+  call, reads about 15% slower than the earlier build in plain builds and
+  the same when both builds align every function, so the difference is
+  where the linker places code.
+
+- **The placement decision alone can cost more per call with every core
+  busy.** On a warm bucket whose backend side is 70 times its CPU side,
+  `CallSiteState::choose_placement` read 1.14 and 1.40 times the earlier
+  per-call cost of a few nanoseconds, in 16-thread FreeBSD and Linux
+  virtual machines on a Ryzen 7 5700G with every logical processor but two
+  spinning, where a second copy of the earlier build read 1.05 and 1.17.
+  The placed dispatches themselves ran faster than before in every cell,
+  by up to 3 times on a quiet machine and up to 50 times on an
+  oversubscribed one.
+
+- **One cell of `for_each_chunk_indexed_min_leaf` is unsettled under
+  oversubscription.** With 64 items of 20 ns each at a leaf floor of one,
+  beside half again as many spinning threads as logical processors, a
+  16-thread Linux virtual machine on a Ryzen 7 5700G read it slower than
+  the earlier build in 18 of 31 rounds, at a median of 1.28 times and
+  with single rounds from 0.13 to 12.6 times, where a second copy of the
+  earlier build read 0.81 in the same rounds. FreeBSD on the same
+  processor did not flag it.
+
+- **The tpu_jax bridge costs more per call at low concurrency.** Its
+  callers share the bridge's pipe through a thread that owns it. On a
+  Ryzen 9 7900X against an echo child that costs 41 us more per call
+  than a lock held across the call with one caller on an idle machine
+  (189 us against 147 us), 16 us more with two, and nothing measurable
+  from 24 callers on.
+
+- **The GPU tests' neighbor watch can miss a busy neighbor on a loaded
+  host.** `tests/gpu_neighbor_watch.rs` checks that a GPU peer running in
+  another process is seen. On Windows 11 Pro with a Ryzen 9 7900X and most
+  processors busy, the watch has missed it, and the test then fails; it
+  passes on a quiet host. A GPU test may then measure beside a neighbor it
+  did not see.
+
+### Fixed
+
+- **A write to a wgpu buffer is never lost to another thread's first
+  launch on it.** wgpu fills a buffer made without contents with zeroes
+  at the first submit that uses it, after that submit's queued writes, so
+  a `WgpuBackend::write` made on one thread while another thread's launch
+  first used the buffer could be lost. `WgpuBackend::alloc` and
+  `alloc_indirect` now clear each buffer on the device before returning
+  it. A test that writes a fresh buffer on one thread while another
+  thread launches on it lost 215 to 321 of 1,000 writes without the clear
+  and none with it, on the Windows software adapter. The clear costs one
+  submit per buffer and nothing per launch: on Windows 11 Pro with a
+  Ryzen 9 7900X, `alloc` went from 0.5 us to a median of 13 to 24 us
+  through Vulkan on an RTX 5070, from 3 to 4 us to 32 to 117 us through
+  Direct3D 12, and from 2 us to 21 to 188 us on the software adapter,
+  over sizes from 4 KiB to 64 MiB. Buffers on OpenGL ES are made by the
+  driver and wgpu does not fill them, so they were never exposed.
+
+- **A GPU peer whose config names no region path opens on Linux.** On
+  Linux the CUDA driver page-locks a shared file mapping only on a
+  shared-memory filesystem, so a default region file in a temp directory
+  on an overlay or disk filesystem failed `cuMemHostRegister_v2` with
+  `CUDA_ERROR_INVALID_VALUE`, and `GpuPeer::init` returned an error. The
+  default region file now goes in `/dev/shm` when statfs reads it as a
+  tmpfs, and in the temp directory otherwise or when the file cannot be
+  made there, which is noted. Its storage is reserved with
+  `posix_fallocate` before its pages are written, so a full tmpfs returns
+  an error instead of stopping the process with SIGBUS. Measured on a
+  Linux 6.8 tmpfs, the reservation cost nothing measurable for the default
+  region of about 1 MiB and added 1.6% to making a 16 MiB region and 1.3%
+  to a 256 MiB one. A registration refused with `CUDA_ERROR_INVALID_VALUE`
+  on Linux names the file and the shared-memory filesystem it needs.
+
+- **The NVRTC fallback builds the bisection and Ozaki kernels.** A driver
+  older than the toolchain that wrote a checked-in PTX module refuses it
+  with `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`, and the peer then compiles
+  that module's source with the host's NVRTC. The fallback gives NVRTC no
+  include path, so it opens no header, and the bisection source included
+  `float.h` and `math.h` and the Ozaki source `cstdint`, `math.h` and
+  `mma.h`: on such a host `LinalgKernels::load` and `OzakiKernels::load`
+  returned a compile error, and on a Kaggle T4 none of the linalg kernels
+  loaded. The bisection source now defines the three binary64 limits it
+  uses, and the Ozaki source writes its int8 tensor-core products as the
+  four PTX `wmma` instructions that `mma.h` compiles to and is compiled
+  for compute_75, the target of its checked-in PTX, since NVRTC 12
+  targets compute_52 when given none. nvcc builds both sources to the
+  same machine code as before, at sm_75 and sm_120. A test compiles every
+  fallback source as its fallback does, and another loads each rebuilt
+  module on the device with every kernel its checked-in PTX declares.
+
+- **The module's help says what `ResolvedPlan.CallerPinned` and the
+  `Streaming` profile are.** `CallerPinned` read as whether the caller
+  pinned the worker count; it answers whether the caller pinned the plan's
+  tuning (a named profile, an explicit per-item cost or a declared leaf
+  shape), and a pinned worker count does not set it. `Streaming` read as
+  not oversubscribed; its default is two leaves per worker.
+
+- **Each `dispatch_accel` call site learns its own placement.** A
+  dispatch whose plan names no site took its site through
+  `Option::unwrap_or_else`, which loses the caller's location that
+  `#[track_caller]` carries, so every such dispatch, from any caller and
+  for any op, learned at one site keyed at a line of the standard
+  library's `core::ops::function`: a layout probe of `registry_lookup`'s
+  threaded accel cell found all 12 threads at that one site. Each call
+  now learns at its own source location, as the documentation says, and
+  the site file stores each under its own key. Dispatches whose plan
+  names a site with `JobPlan::with_site` are unchanged.
+
+- **A hybrid split's share is no longer set by one cold or stalled call.**
+  The split model averaged each side's first eight per-item costs with
+  equal weight, so a cold first call, or one call stalled mid-run, set
+  the CPU and device shares for the calls after it: a tandem gemm whose
+  CPU half ran its first round at 39.2 µs an item, against 2.5-4.8 µs
+  warm, still gave the CPU, about four times faster than the device per
+  item, 463 per mille at its sixth round, and one
+  `Measure-FlynnelHybridSplit` call whose backend half stalled for 10 ms
+  put the share at 708 per mille by the sixth call. Each side's first
+  estimate is now the cheaper of its first two calls, as placement's is,
+  and a call more than twice a side's estimate enters only beside a next
+  call that is as dear, so a side that has really become dearer is
+  followed one call late. Replayed through the model on the recorded
+  calls, the gemm's sixth round reads 727 per mille, and all 80 recorded
+  runs of the module's split case still move their share when the
+  backend becomes four times dearer. Each call site keeps 656 bytes more.
+
+- **A process's first dispatch no longer waits for threads the OS has not
+  scheduled.** Under load a fresh process's first dispatch waited for the
+  pool's start thread to read the stored calibration record, and then for
+  a worker to take its job, and neither runs until the OS schedules it:
+  51.3 ms from the process's start to its first dispatch's end, and
+  20.0 ms for its second dispatch, on the Ryzen 9 7900X with a spinning
+  thread on each of its 24 logical cores. Now the first thread to ask for
+  the dispatch profile reads the pin or the stored record itself, and a
+  caller whose job no worker has taken by the end of its plan's spin runs
+  the job itself, on a stack of a worker's 8 MiB kept for its thread: a
+  fiber on Windows, and on Linux and FreeBSD a mapping with a guard page
+  on each side, entered through `psm`. That caller takes work only from
+  its own slot's deques, so it nests no deeper than a worker does, and
+  under the join park levers its waits park on its own thread's parker
+  as a worker's do. The same start takes 1.40 ms and the second
+  dispatch 75.7 µs, and on a quiet host the time to the first dispatch
+  is 1.00 of what it was. A plan
+  built with `JobPlan::with_caller_runs(false)` keeps every body off the
+  calling thread, which then parks until a worker takes its job; the
+  module's `flynnel_run_chunks_v1` and `flynnel_run_chunks_plan_v1` run
+  their dispatch that way, so no body of theirs runs on the calling
+  thread, as their contract says. The crate depends on `psm` 0.1.32, and
+  on `libc` 0.2.191 on Linux and FreeBSD.
+
+- **A K_gating migration no longer strands work.**
+  `migrate_all_workers_k_gating` and `AdaptiveDispatcher::migrate_k_gating`
+  flipped every deque's backing from the calling thread, so a job already
+  published in the old backing, or a burst buffered there, was reachable
+  by nobody and the join waiting on it hung. The call now asks, and each
+  worker moves its own deques the next time it goes idle, and an external
+  slot when a caller next claims it, so a busy worker keeps its backing
+  until then.
+
+- **A dispatch no longer waits for the dispatch-profile draw.** A process
+  with no stored calibration record to serve from draws its profile as the
+  pool starts, and a dispatch that asked for the profile meanwhile waited
+  for the rest of the draw: 15.7 ms for the first dispatch against 0.40 ms
+  with a settled record, on the Ryzen 9 7900X. While a draw is in flight a
+  dispatch now routes on the stored record's figures, or on zeros when
+  there is none, which `par_iter::routing_dispatch_profile` answers; a
+  caller that finds no record that serves leaves the draw to the pool's
+  start thread, so no dispatch draws on its own thread, and
+  `host_dispatch_profile` still waits for the measured figures.
+
+- `examples/chunk_stack_headroom.rs` builds on FreeBSD, which has no
+  `pthread_getattr_np`: there it reads its thread's stack through
+  `pthread_attr_get_np` on an object `pthread_attr_init` made.
+
+- **A dispatch whose bound backend is unregistered as it starts runs on
+  the CPU.** `dispatch_accel` found its target's backend twice and
+  panicked where an unregister landed between the two lookups. It now
+  runs the op's CPU implementation and reports the dispatch as one with
+  no target.
+
+- **A CPU calibration draw that publishes keeps the table's device
+  records.** A draw that published a new or reproduced CPU record, or any
+  draw with the calibration refusal off, wrote the table with no
+  devices, so a GPU peer's stored calibration and the wave costs stored
+  with it were gone and the next peer measured again. Every outcome now
+  writes back the device records the table already held.
+
+- **The calibration table's writer lease admits one holder at a time.**
+  It let in every holder in its own holder's process, a second thread
+  or a second linked copy of the crate, and the first of them to finish
+  released it for all, so two writers could interleave a publish. A
+  writer from another process took it over from any holder that had not
+  beaten during one yield, as a live holder in the middle of a publish
+  had not. The lease now refuses a second holder, its own process's
+  included, and is taken over only from a holder whose last beat is more
+  than 30 seconds old (`LEASE_STALE_NS`) on the host's monotonic clock; a
+  beat later than now, left before a reboot, counts as stale. A
+  site-file rewrite that waits out a reader beats as it waits. The
+  table's layout version rises to 12, so each host measures once more.
+
+- **A GPU peer on a host without NVRTC returns a driver error where it
+  panicked.** cudarc loads NVRTC at its first call and panics where no
+  library resolves, and five of the peer's paths called it without
+  asking: user ops given as CUDA source, `compile_wide_kernel`, and the
+  NVRTC rebuild of the checked-in poller, ozaki and linalg PTX that a
+  driver older than the toolchain refuses. Each now asks whether NVRTC
+  loads first and returns `GpuPeerError::Driver`, and a refused
+  checked-in PTX's error carries the driver's refusal. The module's GPU
+  cmdlets reach NVRTC only through those rebuilds, and a cmdlet that
+  reached one failed with cudarc's loader message, which PoWerRuSt
+  caught at the cmdlet's boundary; it now fails with the driver error.
+
+- **A stored CPU calibration that no later draw agrees with no longer
+  stands for good.** A record is stored provisional until a second draw
+  agrees with it, and a cheaper one refused every dearer draw, so a
+  spuriously cheap record was never confirmed, served or replaced and
+  every process paid a calibration draw in its first dispatch. On
+  Windows 11 Pro on an AMD Ryzen 9 7900X the stored record read 300 ns,
+  drawn while its measuring thread was on a core under a twentieth of
+  the time, against later draws of 1100 to 1300 ns at 806 to 864 per
+  mille. A confirmed record keeps the cheaper-wins rule. An unconfirmed
+  one now refuses a dearer draw only when its own draw got at least as
+  much core time, and refuses nothing where core time is not recorded;
+  the table keeps the latest refused draw beside it, and a later draw
+  that agrees with that one replaces the record with the cheaper of the
+  pair, confirmed. The table's layout version is 11, so every host
+  measures once more.
+
+- **The placement learner times warm runs only.** The pool now draws
+  its dispatch profile on a thread of its own as it starts, and the
+  PowerShell module starts the pool when it is first imported, so no
+  command's first dispatch carries the draw, which took a first call 16.7
+  ms in pwsh 7.6 and 22.1 ms in Windows PowerShell 5.1 against 0.15 to
+  0.21 ms after, and which was learned as the CPU's cost and could send
+  work to a device the CPU would beat. A placement sample timed across
+  the pool's start or a draw is not learned, and each side's first
+  estimate in a size bucket is the cheaper of its first two samples, so
+  a bucket races twice before it exploits.
+
+- **An unregistered accelerator op goes when its last reader lets go.**
+  An op unregistered while another reader held it (`registered_accel_ops`,
+  `accel_op_name`, `accel_target`, a kernel binding, or an
+  `unregister_accel_op` given an id already removed) was kept by the
+  unregister's own sweep, which found it held, and then waited for
+  whatever sweep the process ran next, so its CPU implementation and what
+  that captured could outlive the unregister for as long as nothing else
+  was unregistered. Each of those readers now sweeps as it lets go of an
+  op unlinked while it held it, as a dispatch already did.
+
+- **The GPU peer's host side reaches the words it shares with the device
+  as atomics.** Slot status, the rings' head and tail, the header's
+  counters and the calibration's ping, pong and device timers were read
+  and written with volatile accesses, which Rust's memory model counts as
+  a data race against the device's concurrent writes, so the fences
+  ordering them paired with nothing in that model. They are Relaxed
+  atomics now, ordered by the same fences, with an acquire fence where
+  the host sees a completion and then reads what the device wrote ahead
+  of it: a lane's tail before a slot's status and results, and the
+  calibration's pong before its device timer.
+
+- **A pause of the whole context no longer spends a GPU peer's barrier
+  deadlines.** Rank 0's wait for its team and a wave's barrier and
+  slice-end waits count a gap between two of the waiter's clock reads
+  only when it is shorter than `GpuPeerConfig::pause_cutoff_ns`
+  (default 64 us, `-PauseCutoffNs` on New-FlynnelGpuPeerConfig); a
+  longer gap is the context's time slice going to the display or to
+  another process, which no awaited block could run through either, and
+  is counted in `GpuPeer::barrier_pauses` and `WaveStats::barrier_pauses`
+  (BarrierPauses on Get-FlynnelGpuPeer and Get-FlynnelGpuWave). On
+  Windows 11 Pro on an AMD Ryzen 9 7900X with an RTX 5070, beside a
+  process holding every multiprocessor in 20 ms kernels, single pauses
+  inside those waits reached 4.94 ms against the 5 ms team deadline,
+  while a waiter's own steps took 128 ns to 33 us and every pause 65 us
+  or more. The poller kernel takes one more parameter and
+  `kernels/gpu_peer.ptx` is regenerated.
+
+- **A Get-FlynnelCallSite row never shows a window count above
+  WindowTicks.** `CallSiteState::window_ticks` and the spread, wall and
+  on-core counts out of it are each kept with a plain load and store, so
+  two classifier ticks that overlap can each store over the other, and the
+  row read the total before the counts: WindowSpreadTicks once read 143
+  against WindowTicks 142. The three counts are now published after the
+  total with `Release` and read with `Acquire`, the row reads them before
+  the total, and it reports each no higher than the total read with it,
+  since overlapping ticks can still miss a window in any count. Locked
+  increments, which keep every count exact, read 8.5 percent slower in
+  dispatch throughput on Ubuntu 24.04 in a 16-processor virtual machine
+  on a Ryzen 7 5700G and stay out.
+
+- **A GPU peer reuses its stored calibration when the device still
+  matches it.** A stored record served only when its round trip's
+  within-draw spread was at most 250 per mille, which no record on an
+  RTX 5070 met (0 of 60), so every init measured in full. An init now
+  probes the device (one untimed launch, 8 timed, 32 round trips) and
+  serves the record when the launch median is within 27x of the
+  record's and the round trip within 500 per mille; otherwise it
+  measures, and the store keeps the cheaper record. Trust follows the
+  later inits that agreed (`AccelCalibration::confirmations`).
+  `GpuPeer::calibration_origin` and Get-FlynnelGpuPeer's
+  CalibrationServed, Stored and Probe columns say what an init did, and
+  Get-FlynnelAccelCalibration shows Confirmations. The table's layout
+  version is raised, so every stored record is measured again once.
+
+- **A resident span keeps its whole length past 4 GiB.** `pin_bulk`
+  stored a span's length in 32 bits, so a span longer than 4 GiB
+  reported a short `len()` and `unpin` returned fewer blocks than it
+  held. Lengths are 64-bit, and a doorbell op on such a span is refused,
+  because the count an op receives is 32-bit.
+
+- **Every race starts its arms together, whatever the plan.**
+  `race_any`, `race_quorum`, `race_deadline`, `race_variants` and
+  `race_refute` fork on a copy of the plan with SMT on and its profile
+  pinned. A plan with SMT off and no declared cost had the indexed
+  walker run the first attempt alone to time it, and a plan small for
+  its K band ran every fork inline, one arm after another; either way
+  attempt 0 could finish, win and cancel the rest before they started,
+  `race_refute`'s prover could run to its end before the refuter began,
+  and `race_deadline`'s explorers could start after its clock had run
+  out. A worker cap of one still runs a fan-out's attempts in turn.
+  `tests/race_paths.rs` races an attempt that cannot finish until a peer
+  cancels it against one that answers at once, under a plan the walker
+  probes and one the tier pick runs inline.
+
+- **An idle `IoPool` gives its processors back on every host.** Every
+  notify hub consumer, `IoPool`'s workers among them, and each pool's
+  parked SMT extension worker now park in the kernel park whatever wait
+  the controller has settled on; the monitor wait stays on latch waits.
+  On a Ryzen 9 7900X with the controller on MONITORX, 24 idle workers
+  used 20.99 processors' worth of time over a 200 ms window and now use
+  0.0001 to 0.0002. `tests/pool_park_is_never_a_monitor_wait.rs` brings
+  the controller to MONITORX before it reads the pool, so it fails where
+  an idle park holds its processor.
+
+- **WAITPKG is used only where it runs, and no WAITPKG wait spins.** The
+  first use of `UMONITOR`, `UMWAIT` and `TPAUSE` in a process is tried
+  where a fault cannot end it: in a forked child on Linux and FreeBSD,
+  after `prctl(PR_GET_TSC)` on Linux, and under a vectored exception
+  handler on Windows. A hypervisor that reports WAITPKG without enabling
+  it for its guest made the parker's first park raise `#UD`; a fault in
+  the trial now leaves WAITPKG unused. The parker's `UMWAIT` wait had no
+  check that it held, so on a part whose microcode leaves `UMONITOR`
+  disarmed (Intel names Sapphire Rapids, Emerald Rapids, Sierra Forest
+  and Granite Rapids) it spun the park; it is now judged as the MONITORX
+  wait is and ends in the kernel park. The WAITPKG documentation named
+  Tiger Lake and AMD Zen 5, neither of which reports it; no AMD part
+  does. No WAITPKG part has been measured here.
+
+- **The GPU tests read another project's CUDA work on the device as
+  unmeasured, including work that was running before setup.** Their
+  watch saw only device memory that arrived during the timed region, so
+  a neighbor already resident was invisible and its slowdown failed the
+  test, and where the driver gave no memory reading it saw nothing at
+  all. It now also names any other process that has the CUDA driver
+  loaded and used one of the device's engines between the end of setup
+  and the reading: on Windows from the per-process GPU engine counters
+  and each such process's loaded modules, on Linux from the driver's
+  compute-process list. On an RTX 5070 under Windows a GPU peer's
+  kernels show on the 3D engine, which desktop processes use too, so
+  the CUDA driver is what tells them apart. The Windows engine reading
+  spans at least 50 ms, waiting out the rest after the region: across
+  shorter spans the counters missed a neighbor busy at 100% of an
+  engine, in 4 of 20 readings at 20 ms and every reading at 2 ms. A
+  team that did not assemble, or a barrier that expired, beside such a
+  process reads as unmeasured too.
+  `tests/gpu_neighbor_watch.rs` runs its own binary as a neighbor that
+  keeps submitting work to a GPU peer and checks that the watch names
+  it.
+
+- **The parker's MONITORX wait asks MWAITX for C0.** It passed EAX=0,
+  which asks for C1, under a comment saying it asked for C0; the latch
+  rung's and the URD thief's waits already passed 0xF0. Every MONITORX
+  figure measured for the parker until now was taken at C1.
+
+- **The occupancy reading's documentation says what Windows counts.**
+  `QueryThreadCycleTime` counts timestamp-counter ticks while the thread
+  is on a core, not executed cycles. On Windows 11 Pro on an AMD Ryzen 9
+  7900X with an RTX 5070, a thread spinning on a core that ran 1.10 to
+  1.15 times the counter's rate read 0.976 to 1.0005 of the counter
+  over windows of 1 ms to 1 s. A reading over 100 percent, which is
+  clamped, comes from the two counts being read one after the other,
+  not from a boosted core.
+
+- **The wait controller's figures stay real when a wake stamp is later
+  than the waking thread's clock.** Such a park reported a span that
+  wrapped to nearly 2^64 cycles, and one of them lifted the report's
+  mean wake cost to about 30 days. It now times no wake, as a park that
+  ended without an unpark already did.
+
+- **`every_source_file_is_a_target` passes again.** Since the
+  `cross_process_wire` entry it read one `[[test]]` block as turning off
+  discovery of `tests/`, which only `autotests = false` does; it now
+  checks a kind only where `[package]` turns its discovery off.
+
+- **Off x86-64 the trace ring's timestamps carry time.** Each event
+  records nanoseconds since the process first read the trace clock,
+  where it recorded a value near zero; `trace::TIMESTAMP_IS_CYCLES`
+  names the unit, true on x86-64, which still reads the time-stamp
+  counter.
+
+- **The library builds for targets other than x86-64 with warnings
+  denied.** Two capability probes there had no documentation and two
+  items of the monitor wait were unused.
+
+- **The module reference names the plan class `Flynnel.JobPlan`** where
+  it described what a `Flynnel.NativePlan` handle names.
+
+- **No registration is permanent.** A backend that `register_backend`
+  replaces, or `unregister_backend` removes, is dropped once no lookup is
+  cloning through it, where the registry leaked it, so a CUDA backend's
+  worker thread and context go with it. `unregister_backend` removes a
+  backend only while it is still the one registered under its id.
+  `unregister_accel_op` removes an accelerator op and gives its slot to
+  the next registration; an `AccelOpId` carries its slot's generation,
+  so a removed id is refused rather than answered for the op that took
+  its slot, and a dispatch already running keeps the op it started with.
+  A hazard domain's reader slot goes back when its thread exits, so a
+  domain serves 256 readers at once rather than 256 threads over a
+  process's life.
+
+- **A pass handler that executes a pass of its own keeps its own
+  handler protected.** The inner pass took the thread's one reader slot,
+  which left the outer handler unpublished while it ran, free to be
+  reclaimed by a concurrent `unregister`; a nested pass now reads
+  through a slot of its own.
+
+- **The PowerShell module holds no lock.** The ring and verify-chain
+  objects hold their own handles, behind each object's gate; the native
+  plan table is a lock-free generational table, so a handle whose object
+  is gone answers `RUN_CHUNKS_NO_PLAN` even after its slot holds another
+  plan; a kernel dispatch's first error and a race's arm rows go into
+  slots a compare-exchange fills. A call that finds the GPU peer free
+  runs on its own thread, and one that finds another runspace's call
+  holding it hands its call to the peer's own thread, which runs queued
+  calls in the order they arrive, and waits only for its own answer. A
+  device context for `Invoke-FlynnelAccelOp` and `New-FlynnelAccelDevice`
+  is built by the caller that finds none and published by
+  compare-exchange. Two callers arriving together on a cold device both
+  build, and the one that publishes second drops its own: on Windows 11
+  Pro on an AMD Ryzen 9 7900X with an RTX 5070 that build costs a median
+  of 7.6 to 8.1 ms and its drop 0.1 ms, three runs of 20 beside a
+  published context. A context registers its backend only once it is
+  published, so the build that is dropped leaves the published one's
+  backend registered. `New-FlynnelGpuPeer` builds its row while it holds
+  the peer and writes it after letting go: the next command in a
+  pipeline runs on the same thread, and one that reached the peer while
+  the row's writer still held it would wait for that writer's answer.
+
+### Added
+
+- **The `link-markers` feature, on by default.** It puts
+  `#[unsafe(no_mangle)]` on the 16 `__flynnel_marker_*` statics in
+  `src/sched`, so `nm` finds each by its name in a binary that links the
+  scheduler, as before. Without it they are ordinary statics, which a
+  shared library built from the crate does not export. The C ABI's crate,
+  `capi`, builds the scheduler with every default feature but this one, so
+  its library exports only the 13 entries its header declares; built on
+  Windows with MSVC it had exported 29 names, those 13 and the 16 markers.
+  `capi/tests/exports.rs` reads the built library's export table and fails
+  on any name the header does not declare, and `capi/tests/features.rs`
+  checks that capi takes every other default feature of the crate.
+
+- **A dependent's build script finds Flynnel's kernel headers in
+  `DEP_FLYNNEL_KERNELS`.** The manifest declares `links = "flynnel"`, and
+  a build script exports the path of `kernels/`, so a crate that builds
+  user ops ahead of time, as PTX or as native code, compiles them against
+  the `flynnel_wave.cuh` of the Flynnel it links. A Cargo dependency is a
+  checkout under Cargo's home with no other stable path to that folder.
+
+- **Flynnel has a C ABI crate, `flynnel-capi`, with its foundation.**
+  `capi/` builds a shared and a static library and a header,
+  `capi/include/flynnel.h`, generated by cbindgen. Every entry returns an
+  `int32_t` code that `flynnel_strerror` names, and a failing call's
+  detail is stored on the calling thread for `flynnel_last_error_detail`.
+  Objects are named by generation-checked 64-bit handles, so a destroyed
+  or made-up handle is refused, and a panic is caught at the boundary and
+  poisons the handle it ran on. The entries so far are those,
+  `flynnel_handle_destroy`, stop flags, and the per-thread background
+  scope (`flynnel_background_scope_enter` and `_leave`). `capi-tests/`
+  runs a C test suite compiled against the header with warnings as
+  errors.
+
+- **User ops as relocatable native code, `GpuPeerConfig::user_ops_native`.**
+  Each entry is a cubin or a fatbinary of cubins compiled with
+  `-rdc=true`, which the driver's linker joins with the poller, taking
+  from a fatbinary the cubin for the device, so that nothing compiles the
+  ops at run time: NVRTC does not run, and the driver compiles only the
+  poller's PTX. A link that finds no code for the device returns an error
+  naming its `sm_XY`. The link keeps the poller under 80 registers a
+  thread and refuses an op built past that with the linker's log, so the
+  ops are built with `-maxrregcount=80`. The field is exclusive with
+  `user_ops_cuda` and `user_ops_ptx`, and the module takes it as
+  `New-FlynnelGpuPeerConfig -UserOpsNative`.
+
+- **A Python package over the crate, `flynnel`, in `py/`.** Built with PyO3
+  and maturin into one abi3 wheel for CPython 3.11 and later, bound to the
+  crate directly. It mirrors the crate's modules: what the crate re-exports
+  at its root sits at the package's root (`flynnel.JobPlan`,
+  `flynnel.Variant`), and every other item in the submodule named for its
+  crate module (`flynnel.kernels.map`, `flynnel.sched.plan.kband_for`). It
+  binds the plan family (`JobPlan` with every option as a keyword,
+  `replace`, and `resolve` into a `ResolvedPlan`), the enums plans and
+  kernels share, the array kernels (`map`, `zip`, `reduce`, `prefix_sum`,
+  `histogram`, `dot_product`, `sort`, with `*_into` forms that write into a
+  caller's buffer), the file kernels (`file_hash`, `file_hash_check`,
+  `search_file`, `file_line`, `file_byte`, each answering a row for every
+  path that read and a refusal for every path that did not, and
+  `file_hash_streamed` for one file), the text kernels (`search_text`,
+  `text_count`, `split_text`, `update_text`, where a match's `index` counts
+  code points and its `byte_index` is the crate's UTF-8 offset), each
+  kernel's job for a caller to drive itself (`map_job` and the rest, a
+  `Job` whose `run` releases the GIL so a thread pool can run one phase's
+  blocks at once, and `drive_serial`), the kernels' descriptions
+  (`DESCRIPTORS`, `descriptor_for`, `REVISION`), `Element`, the
+  scheduler's switches (`flynnel.sched.levers`, each answering what its
+  environment variable set, with the serve policy and the occupancy
+  floor), how the pool's workers wait (the spin window and its
+  controller, and the counts of how waiting workers spent and ended their
+  waits, at the package's root as at the crate's, with the yield line,
+  window and bucket count under `flynnel.sched.oversubscription`), how a
+  thread sleeps (`flynnel.sched.sleep`: the `Parker` one thread waits on
+  and others wake, whose `park_until` releases the GIL and calls its
+  predicate under it, and which refuses a wait strategy the host cannot
+  execute and a park on any thread but the one that built it;
+  `WaitStrategy`; the process's `wait_controller()` and its report;
+  `monitor_doubts`; and `monitor_wait_held`, which warns that it is
+  deprecated as the crate marks it), the split observer
+  (`flynnel.sched.split_observer`: the multiplier the split budget scales
+  by, the leaf-time counters as a `LeafStats` with the readings taken from
+  them, and `spawn_observer`), whether a thread is getting its core
+  (`flynnel.sched.occupancy`: an `OccupancyWindow` whose sample refuses a
+  thread other than the one that started it, the `OccupancySample` and
+  `ThreadTicks` it answers, each carrying why a count is absent as a
+  `NoReading` rather than as a zero, and `thread_on_core_ticks`), the
+  trace ring (`flynnel.sched.trace`: its switch, the calling thread's
+  events as `TraceRecord`s whose `TraceEvent` carries the number a dump
+  writes, the dump and flush to the process's standard error, and the
+  request that has the pool's workers dump theirs), the inter-core
+  latency table (`flynnel.sched.numa_latency`: a fresh
+  `calibrate_table` and the process-wide `topology_latency_table`, both
+  measuring with the GIL released, and the iteration bounds), and the
+  background scope
+  (`with flynnel.background_scope(until=flag):` over a
+  `StopFlag`, raising `BackgroundStopped` when a dispatch stops). A float64
+  buffer crosses as one copy each way, a str is read in place, and a kernel
+  runs on the pool with the GIL released.
+  `flynnel.__binds__` names the crate items each exported name reaches. The
+  package is built and tested beside the module and is not published.
+
+- **`in_background_scope`, `in_background_scope_until` and
+  `BackgroundStopped` at the crate root**, beside `for_each_chunk` and the
+  other workhorse primitives. The `sched::par_iter` paths keep working.
+
+- **`Get-FlynnelSpinWindow` carries how waiting workers end their waits:**
+  `ParkEvents` (workers that committed to a park) and `RescueEvents`
+  (workers that found work inside the spin window), counted from the last
+  `Reset-FlynnelSpinStats`, and `SelfRescues` (workers rescued by their
+  own recheck), `SleeplessBackoffs` (workers that backed off instead of
+  spinning) and `MonitorRounds` (idle rounds in a monitor wait, zero unless
+  the `spin_monitor` lever is on), counted from process start.
+
+- **A wgpu backend: compute on GPUs beyond CUDA.** `wgpu-reference`, on by
+  default, adds `backend::wgpu::WgpuBackend` as `Backend::Wgpu { device_id }`:
+  a GPU wgpu 30 opens through Vulkan, Metal, Direct3D 12 or OpenGL ES, among
+  them AMD, Intel and Apple GPUs and ARM's Mali. Its kernels are WGSL or
+  SPIR-V, and a kernel's arguments are what its entry point uses. Through
+  `dispatch_kernel` buffers bind in group, then binding order and scalars
+  fill the kernel's immediate data; through `WgpuBackend::launch` and
+  `launch_sync` a `Launch` binds them by variable name or `group:binding`,
+  over a whole buffer, a range of one or host bytes, dispatches in up to
+  three dimensions or indirectly, and can time the device's pass. Launches
+  that do not wait go through a submission thread of the backend's when the
+  submit `open` measured costs more than a cold thread hop, in the order they
+  were made: on the Ryzen 9 7900X with the RTX 5070 through Vulkan, 16.2 µs
+  against 9.4 µs, and a call then cost its caller 10.6 to 11.3 µs against 19.9
+  to 20.1 µs inline, with the stream's end at 25.1 to 25.4 µs a launch against
+  25.7 to 26.1 µs. `dispatch_kernel_sync` and `launch_sync` submit on the
+  calling thread and wait with no timeout. On
+  OpenGL ES the backend reads through the driver's own `glMapBufferRange`
+  and completes with `glFinish`, since wgpu's own wait there can return
+  before a compute dispatch finishes and its mapped read waited about 170 ms
+  on a Mali-T820, against 0.1 ms through the driver's map. The adapter list
+  is made once, on the first thread that asks. On Windows the default
+  backends leave OpenGL out, and `psapi.dll` and `dbghelp.dll` are kept
+  loaded before the first instance; both guard against faults of NVIDIA's
+  driver. One backend holds WARP, Direct3D 12's software adapter, at a time,
+  since it faults when two devices on it run work at once, and opening it
+  again while that backend lives is refused. Registered, the backend joins
+  placement learning as any backend does: 65,536 words of a 16-round hash
+  took 76 µs on the RTX 5070 through Vulkan against 464 µs on one CPU thread,
+  and placement kept to the device; on WARP they took 24 ms, and it kept to
+  the CPU. `WgpuBackend::wait` waits for the work submitted so far.
+  `detect::wgpu_available` finds the graphics runtime.
+- **The PowerShell module opens wgpu devices.** `Get-FlynnelWgpuAdapter` lists
+  what can be opened and `New-FlynnelWgpuDevice` opens it, reporting what
+  opening measured. `New-FlynnelWgpuBuffer`, `Write-` and `Read-FlynnelWgpuBuffer`
+  hold memory on it. `New-FlynnelWgpuKernel` compiles WGSL or SPIR-V as written
+  and reads what the kernel declares, and `Invoke-FlynnelWgpuKernel` launches
+  it by name, over a buffer, part of one or bytes, sized by invocations,
+  workgroups or a buffer of counts, or by position. `Set-FlynnelWgpuDevice`,
+  `Wait-FlynnelWgpuDevice` and `Get-FlynnelWgpuLimit` set how launches reach the
+  queue, wait for them and read the limits. `Register-` and
+  `Unregister-FlynnelWgpuDevice` put it in the backend registry and take it out.
+  A buffer and a kernel each hold the device that made them, and a registration
+  goes with the device object. `Flynnel.BackendKind` gains `Wgpu`.
+- **The PowerShell module runs a script's own device code.**
+  `New-FlynnelGpuWideKernel` compiles CUDA C with NVRTC or loads PTX for the GPU
+  peer's wide path, and `Invoke-FlynnelGpuWideKernel` launches it across a grid
+  over resident buffers, waited for or queued, which `Wait-` and
+  `Remove-FlynnelGpuWideKernel` complete. `Register-FlynnelAccelOp` registers an
+  accelerator operation whose CPU side is a script block,
+  `Set-FlynnelAccelKernel` binds a kernel to it on a registered CUDA or wgpu
+  backend, and `Invoke-FlynnelUserAccelOp` dispatches it, racing a cold size
+  bucket as any op does. The text goes to the driver as written.
+- **The PowerShell module reads the crate's constants.** `Get-FlynnelConstant`
+  answers the calibration file's format constants, the tuning constants the
+  routing gate, the migration policy, the split observer and the tandem
+  linear-algebra forms run by, and the linear-algebra kernel text the crate
+  embeds, each by its name in the crate, a number in `Value` and a text in
+  `Text`. `-Name` takes wildcards and names from the pipeline.
+- **A whole call can be background work.**
+  `par_iter::in_background_scope(|| work)` makes every dispatch the calling
+  thread makes in it background work, as `JobPlan::in_background` makes one,
+  and a dispatch that stops for foreground work unwinds to the scope, which
+  answers `BackgroundStopped`. `in_background_scope_until(stop, work)` also
+  stops at the first boundary where the caller's `stop` holds, for
+  foreground work the pool cannot see. A dispatch from inside a pool job
+  runs as it would outside a scope, and the CPU backend's
+  `dispatch_parallel_for` and the tandem linear-algebra forms' CPU runs,
+  which must run every item, run as foreground work. A dispatch unwinding
+  for a stop or a panic records no routing time at its site. In the module,
+  `Invoke-FlynnelBackgroundScope` runs a script that way, writing its output
+  or a `FlynnelBackgroundStopped` error in its place, and `-Until` takes a
+  `Flynnel.StopFlag` a script raises. `Measure-FlynnelPrimitive` under a
+  background plan reports the stop of its indexed primitive rather than a
+  time for items it left unmapped.
+- **A background dispatch stops inside a leaf.** A background or in-scope
+  leaf calls its body once per `min_leaf` items, the last piece taking the
+  remainder so no call has fewer than `min_leaf`, and reads the gate between
+  pieces, so a stop waits for the pieces running rather than for whole
+  leaves. A leaf a stop cuts records nothing at its call site. Foreground
+  leaves run as before.
+- **Identical bytes pinned as shared hold one resident block.**
+  `GpuPeer::pin_shared` and `GpuPeer::pin_bulk_shared` take xxh3-128 over
+  the bytes and, when a live shared pin holds the same bytes, return its
+  handle with one more holder and upload nothing; each holder unpins
+  once and the block goes back with the last. While a shared block has
+  more than one holder, `write_resident` and the bulk writes refuse it,
+  and a sole holder's write ends the sharing. `pin` and `pin_bulk` are
+  unchanged and never hash. On the Ryzen 9 7900X xxh3-128 hashed 44.9 to
+  59.3 GB/s on one thread, against 28.8 GB/s measured for a pinned
+  host-to-device copy on the RTX 5070. In `examples/gpu_shared_pins.rs`,
+  a conjugate-gradient loop that pins its 2048 by 2048 f64 matrix, its
+  right-hand side and four fresh vectors every iteration for 40
+  iterations ships 97.31 percent fewer bytes with the operands pinned as
+  shared (36,192,256 against 1,345,454,080), holds 202 MB of pool against
+  1.55 GB, and takes 0.815 of the loop's wall time, every handle reading
+  back what was pinned into it. The PowerShell module takes
+  `New-FlynnelGpuResident -Shared`, and its rows carry `Shared`.
+- **Resident bytes can be computed on the device instead of shipped.**
+  `GpuPeer::register_recipe` pairs a user op with a host implementation of
+  the same arithmetic, and `GpuPeer::pin_recipe` returns an ordinary
+  resident handle holding what the op computes from resident inputs. An
+  op's first call runs both and compares every byte, and one that differs
+  is refused; `recipe_residual` reports it. Calls then route per op and per
+  power of two of their size: a device materializing at the bus rate or
+  better keeps them, and below that the host route is timed once and the
+  faster route takes them. `recipe_rates` reports what a size routes by. In
+  `examples/gpu_recipe_pins.rs` on an RTX 5070, on a team of 48 blocks, a
+  degree-15 f64 sine pinned 512 MiB at 110.90 GB/s and an f64 square at
+  209.37 GB/s against about 16.6 GB/s shipped, and a 2048 by 2048 f32
+  product pinned 16 MiB at 0.35 GB/s against 0.05 GB/s on the host route,
+  all with no byte differing from the host's. A caller whose host
+  implementation cannot be a Rust closure drives a call through
+  `declare_recipe`, `begin_recipe` and `finish_recipe`.
+- **The PowerShell module runs user ops, waves and recipes.**
+  `New-FlynnelGpuPeerConfig` takes `-UserOpsCuda` with `-UserOpsNvrtcOption`,
+  or `-UserOpsPtx`, and hands that text to the driver as it stands.
+  `Submit-FlynnelGpuOp -UserOp` runs an op, `Submit-FlynnelGpuWave` runs a
+  slice of a wave through one, and `Measure-FlynnelGpuWaveCost` measures what
+  waves cost. `New-FlynnelGpuRecipe` pins bytes a user op computes, with a
+  script block doing the same arithmetic on the pipeline thread, and
+  `Get-FlynnelGpuRecipe` and `Remove-FlynnelGpuRecipe` report on it and forget
+  it.
+
+- **A dispatch can be background work, which gives way to foreground
+  work.** `JobPlan::in_background()` marks a plan's dispatches as
+  background. Through `for_each_chunk_indexed_min_leaf` and the entries
+  built on it, a background dispatch reads
+  `flynnel::sched::foreground_waiting()` before each leaf, probe unit and
+  split, and the first read that answers true stops it: no further leaf
+  starts, the leaves already running finish, and the call returns with
+  `par_iter::last_background_stopped()` answering true on the calling
+  thread. A foreground dispatch is one from a thread outside the pool,
+  with a plan not in the background, that takes the pool's workers; the
+  slot it already claims is the mark, so its own path reads nothing new.
+  A stopped dispatch's skipped leaves and wall time are not recorded at
+  its call site, and a leaf body with long work can read
+  `foreground_waiting()` itself and return early. In
+  `examples/background_lane.rs` on the Ryzen 9 7900X, a foreground
+  dispatch of 192 items of 200 µs that arrives while a dispatch of 2 ms
+  items holds all 24 workers takes 35.9 ms when that dispatch is a plain
+  one, 6.17 ms when it is in the background, and 3.97 ms when its body
+  also reads `foreground_waiting()` before each item, against 4.48 ms
+  alone (medians of 16 rounds). Every other entry runs every leaf of a
+  background plan, and background dispatches do not stop each other.
+  The PowerShell module takes `Update-FlynnelPlan -Background`; a kernel
+  whose background dispatch stopped writes FlynnelBackgroundStopped in
+  place of its answer, and `Get-FlynnelPool` carries
+  `ForegroundWaiting`. The native chunk runner runs a background plan as
+  a foreground one, since its v1 contract answers 0 only when every
+  chunk ran.
+
+- **The PowerShell module's long and input-sized cmdlets run as jobs,
+  and its commands take PowerShell's common surface.** Thirty-six cmdlets
+  take `-AsJob`: the kernels over arrays, text and files, the linear
+  algebra and accelerator calls, the calibration draws, the racing,
+  hybrid and cross-process measurements, `Measure-FlynnelOccupancy`,
+  `Compare-FlynnelVerifyChain`, `Measure-FlynnelGpuL2` and
+  `Invoke-FlynnelGpuMirror`. A job runs the body the command runs inline
+  and writes the same rows, records piped into one call run in order in
+  one job, and the scheduler's notes go to the job's verbose stream.
+  Every cmdlet's help links to the module reference, so `Get-Help
+  <cmdlet> -Online` opens it. A value one parameter cannot take is
+  refused while binding, as ParameterArgumentValidationError naming the
+  parameter, before the command runs or its job starts: counts and
+  dimensions of zero, shares above a thousand parts per thousand,
+  windows outside zero to 600 seconds, costs that are not finite, NUMA
+  nodes the host does not have, ring capacities and handle counts below
+  one, a value that is not one of the module's rings or verify chains,
+  and a wildcard pattern `-like` would refuse; a check that compares two
+  parameters, or a value with a device's state, still runs in the
+  command. The listing cmdlets take `-Skip`, `-First` and
+  `-IncludeTotalCount`, and every cmdlet that changes the pool, a lever,
+  the trace, a calibration setting or a GPU peer's state, reserves a
+  cache allocation or opens an accelerator context takes `-WhatIf` and
+  `-Confirm`, asking before it acts.
+
+- **`with_backend_by_id` runs a closure on a registered backend lent
+  for the call.** It answers `None` where no backend has the id and writes none
+  of the backend's shared count, and a lookup the closure makes takes a
+  hazard slot of its own. A backend unregistered or replaced while it is
+  lent is dropped when the closure returns, unless another holder keeps
+  it. `HazardDomain::with_local` is the domain's form: it lends the
+  thread's lease word for the closure and sweeps when the closure returns
+  over a pointer unlinked meanwhile. `dispatch_accel` reaches its
+  target's backend through it; `backend_by_id` still clones, for a
+  caller that keeps the backend.
+
+- **A GPU peer takes its user ops as PTX, linked by the driver with no
+  NVRTC.** `GpuPeerConfig::user_ops_ptx` takes PTX built ahead of time
+  with `-rdc=true` that defines `flynnel_user_op`, and the CUDA driver's
+  linker joins it with a relocatable poller shipped as
+  `kernels/gpu_peer_linked.ptx`, so the host needs only the driver. A
+  wave op includes `kernels/flynnel_wave.cuh`, which compiles the `flw_`
+  helpers into the op's own module, and `calibrate_waves` runs Flynnel's
+  calibration op from the linked poller. The field is exclusive with
+  `user_ops_cuda`, a failed link returns the linker's log, and a driver
+  older than the toolchain that made the shipped poller gets the poller
+  compiled by NVRTC instead, as the default path does, or a driver error
+  carrying its refusal where the host has no NVRTC. The linker compiles
+  the poller and the ops under a cap of 80 registers a thread, so an SM
+  holds three of the poller's 256-thread blocks: measured on an RTX 5070,
+  ops that run no wave link at 74 registers and wave ops at 80 with a
+  stack of 192 to 240 bytes a thread. A round trip through the linked
+  poller measured 8.5 µs for a NOP and 4.6 µs for the doorbell bench's
+  user op, quiet, against 8.2 and 4.5 µs through the poller composed from
+  source; the bench's `doorbell_linked_*` cells time it.
+
+- **A call site's learned placement carries over to the next process on
+  the host.** Each size bucket's CPU and backend averages are stored per
+  site, device and bucket in a file beside the calibration table, with
+  how many seed races they hold, and a bucket's first placement choice in
+  a later process seeds from them, so a bucket stored after two races
+  exploits from its first call. A seed race is stored on the calling
+  thread, so a process that makes one call and ends leaves its race for
+  the next process, which races once more and finishes the estimate, and
+  a reprobe race is stored by a writer thread at most once a second. A
+  located site is stored under its source location and a keyed
+  one under its key; `hybrid_auto`, accelerator ops and resident mirrors
+  store under the device the call ran on, and the plain `choose_placement`
+  and `record_placement` under the process's active backend. Reading the
+  host stamp no longer starts the worker pool: a copy of the crate whose
+  pool has not started stamps the file from the pool's sizing rule, so a
+  library linking the crate beside the module's pool seeds too. A site
+  reset for an A/B arm never seeds from the file again, and the crate's
+  unit tests use a calibration directory of each test process's own.
+
+- **The PowerShell module's name filters take wildcards, and its drive
+  answers Get-ItemProperty.** `Get-FlynnelAccelOp -Name` and
+  `Get-FlynnelLever -Name` match a name holding a wildcard character as
+  `-like` does, without regard to case, and their help says they take
+  wildcards; a plain text matches anywhere in an operation's name and a
+  lever's name exactly. `Get-ItemProperty` and `Get-ItemPropertyValue`
+  read the properties of an item's object on the `Flynnel:` drive, and
+  `Get-ChildItem -Depth` walks the drive one level at a time.
+
+- **A GPU peer writes into another API's buffers and signals its
+  semaphores.** `GpuPeer::import_external_buffer` maps a buffer that a
+  D3D12 heap or committed resource shares through an NT handle, or that
+  Vulkan exports as an opaque Win32 handle or file descriptor, as a
+  `ResidentHandle`: user ops receive its address as their `block`, wide
+  kernels reach it through `resident_ptr`, the bulk copies read and
+  write it, `submit_copy` fills it from a pool span on that span's lane,
+  and `unpin` releases it, refusing while a task on it has not finished.
+  `import_external_semaphore` takes a shared D3D12 fence or a Vulkan
+  timeline semaphore, which `signal_external` sets to a value on the
+  wide stream. `device_for_luid` and `device_for_uuid` find the device
+  an exporter allocated on. Run on an RTX 5070 under Windows 11 against
+  a CUDA allocation exported as an opaque Win32 handle, a committed D3D12
+  resource, a buffer placed in a shared D3D12 heap, a shared D3D12 fence,
+  and Vulkan host-visible memory with a timeline semaphore; the file
+  descriptor forms compile on Linux and have not run on a device. The
+  module gains `Import-FlynnelGpuBuffer`, `Import-FlynnelGpuSemaphore`,
+  `Copy-FlynnelGpuResident`, `Send-FlynnelGpuSignal` and
+  `Remove-FlynnelGpuSemaphore`, and `Uuid` and `Luid` on
+  `Get-FlynnelCudaDevice`; `Remove-FlynnelGpuResident` releases an
+  imported buffer and keeps holding one whose release was refused.
+
+- **`cpu_info::waitpkg_runs`, and `WaitpkgRuns` on `Get-FlynnelCpuInfo`.**
+  Whether CPUID reports WAITPKG and `UMONITOR`, `UMWAIT` and `TPAUSE`
+  each ran once in this process without a fault. `HasWaitpkg` keeps
+  reporting what CPUID says.
+
+- **`Invoke-FlynnelAccelOp` and `New-FlynnelAccelDevice`.** One dispatch
+  of the crate's batched GEMM, symmetric eigen or SVD, routed to the CPU
+  implementation or the device kernel by where the op's call site
+  learned to send a batch of that size, with both sides timed and
+  `MaxAbsDifference` between their answers when a cold bucket races. A
+  device context, the device's CUDA backend and the three ops bound to
+  it, lives as long as a `Flynnel.AccelDevice` or a running call holds
+  it; operands go into the backend's own device buffers for the call, so
+  no device address reaches a script and no GPU peer is needed. On a
+  host with no CUDA driver the ops run on the CPU and the rows say so.
+
+- Every ring object carries `Kind`, a `Flynnel.RingKind`, which
+  `Send-FlynnelItem` and `Receive-FlynnelItem` read to reach its handle.
+
+- **`Measure-FlynnelPlanRace` and `Measure-FlynnelPlanExplore` race
+  candidate plans.** Every arm maps the same input with one declared
+  kernel under its own plan from `-Plan`, all at once on one pool; the
+  race keeps the first home and stops each loser at the next block it
+  would start, the exploration runs every arm to the end and keeps the
+  fastest. A `Flynnel.PlanArm` row per candidate carries its plan, when
+  it started after the call began, its time, the blocks it ran and
+  whether it won.
+
+- `benches/registry_lookup.rs` times what finding a registered thing
+  costs on the dispatch path: a backend by id, present and absent, a
+  plan's backend with no hint, an accelerator op dispatched to its CPU
+  side and a pass handler run by id, on one thread quiet and beside
+  spinners on every logical processor, and from several threads at once
+  through a team kept for the whole group.
+
+- `HazardDomain::lease`, `ReaderLease`, `HazardDomain::protect_any` and
+  `HazardDomain::release_reader`, for a reader slot held by a thread or
+  by one guard.
+
+- `HazardDomain::protect_local`, `HazardDomain::lease_with` and
+  `ReaderSlot`, for a thread that reads a domain on a hot path: the
+  thread caches where its lease publishes in a constant-initialized
+  thread-local, and a read finds it with one load.
+  `HazardDomain::late_reads` counts the reads that found the thread's
+  lease gone at thread exit. `sched::hazard::asymmetric`, `barriers_run` and
+  `barrier_failures` say which protocol the process runs and how its
+  sweeps' barriers went, and `reader_fence` is the reader's half of a
+  pair whose writer half is an unlink followed by a sweep.
+
+- `Flynnel.HybridJoin` rows carry `CpuStartNs`, `BackendStartNs`,
+  `OverlapNs`, how long both halves ran at once, and
+  `BackendOnOwnThread`, whether the backend half was handed to a thread
+  other than the caller's, so a script reads the hand-off and the
+  overlap rather than inferring either from wall time.
+
+- `Flynnel.TraceEvent` rows carry `ElapsedNs` off x86-64, where `Tsc`
+  stays null.
+
+- **The PowerShell module drives a running GPU peer.** 32 commands:
+  built-in ops on the lanes (`Submit-`, `Wait-`, `Test-FlynnelGpuOp`,
+  `Get-FlynnelGpuLane`), buffers in the resident pool (`New-`, `Write-`,
+  `Read-`, `Remove-FlynnelGpuResident`, bulk by default, through a slot
+  with `-ThroughSlot`), the poller, L2 persistence, device memory, waves
+  created, fed, read and freed from the host, a mirrored buffer stepped
+  on whichever side its call site learned is cheaper, and batched GEMM
+  (exact, Ozaki, or split with the CPU), symmetric eigen, SVD, LU,
+  solve and inverse, and einsum, each with `-OnCpu` for the crate's CPU
+  reference. Every ticket, buffer, wave and mirror carries its peer's
+  epoch and is freed once, a lane's tickets are waited on in submission
+  order, and shapes are checked before anything reaches the device. The
+  drive gains `peer\lanes` and `peer\waves\<id>`. The module census now
+  passes with every public item of the crate bound or recorded.
+
+- **`examples/gpu_peer_serial_slowdown.rs`** times one dependent chain of
+  K-word multiplies on one CPU core, as one doorbell op on a single block
+  and as a one-segment-per-step wave, and checks each device result
+  against the CPU's; the GPU peer reference carries its table.
+
+- **`examples/gpu_peer_converge.rs`** times a Jacobi solve that runs until
+  it converges: on the CPU, as one doorbell op per sweep with the host
+  deciding whether to go on, as one op holding the whole loop, and as a
+  wave on one block and on four, and checks every device solve bit for
+  bit against the CPU's; the GPU peer reference carries its table.
+
+- **`examples/gpu_peer_sparse_ship.rs`** times shipping a sparse block as
+  index-value pairs scattered on the device, on one block and on 16,
+  against shipping the whole block, by density at 64 KiB, 1 MiB and
+  16 MiB; the GPU peer reference carries its table.
+
+- `gpu_peer::linalg::bind_linalg_kernels_on` binds the three
+  linear-algebra ops on a given backend, registered or not.
+
+- `gpu_peer::hybrid::ProgramSite` prices a multi-step program over
+  resident data as whole runs: one placement per run, and the run's
+  total time, transfers included, recorded once.
+
+### Changed
+
+- **Every dependency is at its newest stable release, and the minimum
+  Rust is 1.98.** wasmtime 51.0.2 (from 49.0.1, with cranelift 0.138.2),
+  wgpu and naga 31.0.1, glow 0.18.0, blake3 1.8.9, libloading 0.9.1,
+  memmap2 0.9.12, serde 1.0.230, serde_json 1.0.157, xxhash-rust 0.8.21
+  and libc 0.2.192, with every lock file refreshed. Flynnel's own API does
+  not change with them. `rust-version` rises from 1.96 to 1.98. The
+  PowerShell module moves on to PoWerRuSt 1.2.0 with cargo-pwrs 1.2.0, and
+  its license entries name the wasmtime and cranelift versions the lock
+  now links.
+
+- **A warm placement bucket re-probes on a budget of its own time.**
+  `CallSiteState::choose_placement` raced both sides on every 32nd call of
+  a warm bucket whatever its two estimates were, and a race waits for the
+  slower side, so a backend many times slower than the CPU added about
+  1/32 of its own time to every call. It now races on every 32nd call
+  times the slower side's estimate over the faster side's, rounded up, so
+  a re-probe costs about 1/32 of the bucket's own time at any ratio, and
+  two equal sides race on every 32nd call as before. Measured before the
+  change in a program that places a scan between the cores and a backend,
+  on Windows 11 with a Ryzen 9 7900X: a no-match scan the cores finish in
+  0.148 ms, with the backend side at 10.70 ms, ran 0.48 to 0.52 ms through
+  the placed route, and over its matrix the cores alone beat the placed
+  route in 37 of 80 rows built with one codegen unit and 59 of 80 built
+  for the native processor, by up to 45 and 50 times.
+
+- **`for_each_chunk_indexed_min_leaf` compiles its dispatch once for the
+  whole program.** The function is generic over the caller's item type and
+  closure, so every call site compiled its own copy of the site record,
+  the routing record, the probe and the bisect. The dispatch now runs in
+  one function that is not generic: the scheduler cuts a slice of
+  zero-sized units, and each leaf reaches the caller's items through its
+  first index and count. Each call's site record still comes from the
+  caller's source location. Measured in a program that calls it from many
+  sites: its binary, built with one codegen unit, went from 40,885,248 to
+  17,956,864 bytes, and no cell of its timing set was slower over 11
+  rounds.
+
+- **The census checks every binding surface, re-exports and statics
+  included.** `pwrs/src/bin/census.rs` takes `--surface pwrs`, the
+  module and the default, `--surface python`, the package, or `--surface
+  c`, the C ABI, each with a table of its own (`pwrs/census.toml`,
+  `py/census.toml`, `capi/census.toml`) and the same six reasons. The
+  package's bound items come from `flynnel.__binds__`, and the C ABI's from
+  the table in `capi/src/binds.rs`, which capi's `binds` example prints;
+  both match exactly by crate path. An item that a public module re-exports
+  with `pub use` out of a private one is checked at the re-export's path,
+  such as `crate::kernels::map`, with a re-exported type's methods beneath
+  it, and `pub static` items count as public items. A `pub use` naming
+  nothing the census collects is listed.
+
+- **A wave whose team is one block enters no barrier at a slice's start
+  or around a rebalance.** A generation's end already skipped the
+  barrier and the wait for the others for a team of one; the coupled
+  slice's first barrier, the rebalance's wait for the others and its two
+  barriers now skip them too. A team of one therefore records no barrier
+  wait at those sites, so the span's barrier wait and start skew figures
+  of a one-block wave whose ops enter no barrier of their own, and the
+  wave calibration's `start_skew_ns` at a width of one, read 0.
+
+- **A process's first dispatch no longer spins for the counter's rate.**
+  The rate is read over the pool's own start, on the thread that starts
+  it, and stored before a dispatch can run, where every worker that
+  flushed leaves before the first store spun three rounds of 1 ms each.
+  A first read with no pool behind it spins 100 µs.
+
+- **A pool's start no longer measures the K_gating winner in every
+  process.** A stored dispatch profile carries the winner, and the first
+  `KGating::Auto` a process resolves reads it from the host's calibration
+  table, so `LAYOUT_VERSION` rises to 13 and every host measures once
+  more. A worker's stealer table and peer lists are one shared read-only
+  copy of each, where every worker and external slot held its own. Every
+  ring of a pool is carved from one zeroed allocation, so a start touches
+  none of them and a ring's pages fault in on the thread that first
+  pushes to it.
+
+- **The global pool starts without a lock, off the caller's thread.**
+  First callers that meet each build a pool, one compare-and-swap
+  publishes, and the published pool's release spawns one worker per NUMA
+  node, runnable at once, which starts the others. Every caller gets the
+  pool at once, and a dispatch that arrives before the workers are up
+  queues and runs as they come. A caller whose pool was not published
+  drops it having started no thread. A worker that cannot be started
+  leaves the pool narrower and says so, and a pool whose first worker
+  cannot be started says it has no workers.
+
+- **Nothing waits on a set-once value.** Environment
+  switches, CPU and device probes, the topology tables, time origins and
+  thread handles live in lock-free set-once cells: first callers that
+  meet each work the value out, the first stored stands, and a read is
+  one load. The I/O pool is built the same way, and a pool that is not
+  published shuts its own workers down as it drops. The split observer
+  starts once, and a caller that meets its start goes on. The module's
+  delegated calls share a queue built the same way, and a call that
+  meets the owner thread's start queues for it.
+
+- The backend registry hashes an id with a multiply-shift hash and
+  starts its probe at the hash's top bits, which every word of the id
+  has mixed.
+
+- **The module's text cmdlets answer an empty `-Text`.**
+  `Search-FlynnelText` finds no match in it, `Measure-FlynnelTextCount`
+  measures zero bytes, lines and words, `Split-FlynnelText` splits it into
+  one empty piece or, with `-NoEmpty`, none, and `Update-FlynnelText`
+  rewrites it as an empty text, whether it is named or piped. Each refused
+  it at binding before. A null `-Text` is still refused.
+
+- **The PowerShell module is built on PoWerRuSt 1.0.0 with cargo-pwrs
+  1.0.0.** In Windows PowerShell 5.1 it shares a session with other
+  modules that cargo-pwrs 1.0.0 built, in either import order, and not
+  with one built by cargo-pwrs 0.8.0 or earlier: whichever of the two is
+  imported second fails with a `TypeLoadException`, and the first keeps
+  working. PowerShell 7 imports them together in either order. Its
+  gallery listing takes its paragraph and its tags from the manifest's
+  own description and tags, while the package keeps the registry's one
+  line and five keywords. The pack dry run packages the joined Windows
+  and Linux folder with `cargo pwrs publish --release --folder <folder>
+  --dry-run`, which refuses a platform whose build record is not a
+  release build, names a placeholder, links a crate without its license
+  text, or requires CPU features the manifest does not declare, so both
+  platforms are built for packing at the x86-64 baseline.
+
+- **The PowerShell module writes the scheduler's notes on its commands'
+  verbose stream, never on standard error.** Importing the module
+  installs a notice sink that keeps each note, from any thread, on a
+  lock-free stack. Every command writes the notes kept since the last
+  command as `Flynnel noted: <note>` when it starts and again as it
+  returns, so `-Verbose` on the command whose work raised a note shows
+  it. A command run without `-Verbose` takes the notes and writes none of
+  them, and a note raised after `Remove-Module` waits for the first
+  command after the next import. A session that imported the module no
+  longer prints lines such as the host-dispatch calibration note on its
+  console.
+
+- **A doorbell op on a block team costs about what it costs on one block,
+  and an op on one block costs less.** Rank 0's thread 0 alone reads the
+  lane's ring, which is in host memory: one round trip for the stop flag,
+  the lane's generation and `head`, one for the slot's descriptor. A user
+  op on a team reaches the other ranks through a team record in device
+  memory, where each rank also records its arrival, so they read nothing
+  from host memory to take a slot. On Windows 11 Pro on an AMD Ryzen 9
+  7900X with an RTX 5070, a user op that does nothing took 3.9 us on one
+  block and 5.6 to 5.7 us on teams of 2 to 32 blocks, where it took 18.0,
+  37.0, 71.7, 149.3, 305.8 and 623.7 us at 1, 2, 4, 8, 16 and 32 blocks;
+  the doorbell bench's round-trip cells at one block took 0.22 to 0.70 of
+  their time before. The serial example's wave step takes 1.04 to 1.25 of
+  its time before and its block step 1.003 to 1.006 at K = 4 and 8: its
+  loops compile differently in the kernel the poller is composed into.
+  The poller kernel takes two more parameters, the team records and their
+  stride, and `kernels/gpu_peer.ptx` is regenerated.
+
+- `examples/gpu_peer_sparse_ship.rs`'s scatter op and
+  `examples/gpu_peer_generation_barrier.rs`'s probe read their arguments
+  on one thread a block and share them through shared memory, as the
+  wiki's guidance for user ops now says. The 16-block scatter at 64 KiB
+  takes 34 to 51 us where it took 190 to 209, and the probe's
+  generation-0 wait at 16 blocks 24 us where it took 204 to 211.
+
+- **A wave generation costs less, most of all on one block.** The wave
+  helpers fence at device scope: every word a wave uses is in VRAM, the
+  host reads the span only between slices, and the poller fences at
+  system scope before it retires the slot. A wave on a team of one block
+  no longer arrives at its own barriers, and each block publishes a
+  generation's length only when it is the longest that block has seen.
+  On Windows 11 Pro on an AMD Ryzen 9 7900X with an RTX 5070, a
+  generation of 32 push-only segments took 0.70 of its time before on
+  one block, 0.85 to 0.89 on four and 0.93 on 16; the serial example's
+  wave step 0.70 to 0.96 up to K = 64; the convergence example's waves
+  0.70 to 0.99. Slower: `calibrate_waves`' rebalance copy cost per id at
+  four blocks 1.012 of before, the sparse example's 64 KiB slot arm at
+  0.5 percent density 1.006, and the convergence example's loop in one
+  op 1.001 to 1.002 at n = 64 to 512, whose loops compile differently in
+  the kernel the helpers are composed into.
+
+- **The GPU peer's resident pool is generic compressible memory where
+  the device supports it, up to 256 MiB; a larger pool only with
+  `GpuPeerConfig::compress_large_pool` (`-CompressLargePool` on
+  New-FlynnelGpuPeerConfig).** On an RTX 5070 compressible memory read
+  zero contents 1.46 to 2.44 times faster, and random contents as fast
+  as plain memory up to 256 MiB and 5.3 to 6.5 percent slower at 384 and
+  512 MiB. `GpuPeer::pool_compressed` and Get-FlynnelGpuPeer's
+  PoolCompressed say which; a failed step of the allocation falls back
+  to plain memory with a notice.
+
+- **A park starts on the kernel park on every host, and no wait gives
+  the monitor up for the process.** On a WAITPKG host the parker started
+  on `UMWAIT` unraced; the wait controller now races it against the
+  kernel park, as it races MONITORX. A parker's monitor wait whose first
+  four arms come back inside 50,000 cycles ends that wait in the kernel
+  park and nothing more: the process-wide verdict that, after eight such
+  waits, kept every later wait from trying is gone, and `monitor_doubts`
+  counts them.
+
+- **A WAITPKG wait that stands in for a spin sleeps in `TPAUSE` where
+  `UMONITOR` does not arm.** The latch rung, the foreign caller's slot
+  latch, the backend spin phase, the URD thief and the `spin_monitor`
+  idle round judge their first `UMWAIT` arms: one that reached its
+  deadline or the operating system's limit held, and four that came
+  back early with the line unchanged inside 50,000 cycles move the rest
+  of that wait to `TPAUSE` slices, each as long as the wait has run and
+  cut at its deadline. A MONITORX wait in those places re-arms through
+  its span as before: `MWAITX` counts units no CPUID leaf sizes, half a
+  TSC cycle on a Ryzen 9 7900X, so a short arm that held cannot be told
+  from one that never armed.
+
+- **An uncontended call through the TPU JAX bridge makes no thread
+  hand-off.** A caller that finds the pipe free takes it with one
+  compare-exchange and makes its own exchange; one that finds it held
+  queues for the thread that owns the bridge, and waits on a reply slot
+  of its own rather than a std channel.
+
+- `benches/jax_bridge_transport` times the fast path beside the owning
+  thread alone and a held lock in one process, and `JAX_TRANSPORT_ROTATE`
+  sets the order the three run in. `JAX_TRANSPORT_TRACE=1` adds a line
+  per cell with the gaps the pipe sat idle between round trips, split by
+  whether the owning thread or a caller made the next one.
+
+- **A hazard reader publishes with a relaxed store where the host has a
+  process-wide memory barrier.** A sweep runs the barrier before it
+  reads the published slots: FlushProcessWriteBuffers on Windows,
+  membarrier on Linux for x86-64 and aarch64 and on FreeBSD 14.1 and
+  later; elsewhere every publish stays SeqCst. A sweep whose barrier
+  fails frees nothing and counts the failure. The backend,
+  accelerator-op and pass registries find each thread's slot with one
+  thread-local load.
+
+- A hazard domain's reader slots each sit in a 128-byte block of their
+  own, so readers on different cores write no line between them. A
+  dispatch keeps its accelerator op published for its whole run where it
+  held a reference count every dispatching thread wrote, and an op
+  unregistered while its dispatch ran is dropped as that dispatch
+  returns. A guard's clear is a release store.
+
+- A kernel's per-block range is held by a flag per range rather than a
+  lock per range. A second take of a range already held panics naming
+  the block, which the lock absorbed.
+
+- `benches/notify_hub`'s load arm spins on all but two logical
+  processors, so its cells read the hand-off under contention rather
+  than the time the measured threads spend off every processor.
+
+- Three tests that read parallelism from timing now read it from what
+  the scheduler did. `pipeline_actually_overlaps_stages` asserts that
+  two stages' recorded spans intersect, the two `min_leaf` contracts in
+  `consumer_reported_contracts` assert the leaves the entry cut, and the
+  module's hybrid join test asserts `BackendOnOwnThread`. Each prints the
+  wall time, thread count or overlap it used to assert. All three pass
+  with every logical processor spinning, where the timed forms failed;
+  with every processor busy the join's two CPU-bound halves ran one
+  after the other in two of four loaded runs, on two threads each time.
+
+### Deprecated
+
+- **`sched::sleep::monitor_wait_held`.** No wait gives the monitor up for
+  the process any more, so it is always true. `monitor_doubts` counts
+  the waits that found the monitor not holding.
+
+### Removed
+
+- **The GPU peer's timed lock and its atomics probe.**
+  `GpuPeer::timed_lock_acquire` and `timed_lock_release`, the
+  `gpu_peer::timed_lock` module, `calibration::calibrate_with_prior` and
+  `calibration::derive_delta_ns`, `CalibKernels::fischer` and
+  `cas_probe`, `PeerRegion::load_i32` and `store_i32`;
+  `PeerCalibration`'s `delta_ns`, `timed_lock_ok`, `sys_atomics_ok`,
+  `lock_cpu_contended` and `lock_gpu_contended`; `layout`'s
+  `HDR_DELTA_OFF`, `HDR_FISCHER_*`, `FLAG_TIMED_LOCK_OK` and
+  `FLAG_SYS_ATOMICS_OK`; `calibration_store`'s `ACCEL_TIMED_LOCK_OK`,
+  `ACCEL_SYS_ATOMICS_OK` and `AccelCalibration::delta_ns`, with
+  `AccelCalibration::new`'s margin argument; and the `DeltaNs`,
+  `TimedLockOk`, `SysAtomicsOk`, `LockCpuContended` and
+  `LockGpuContended` columns of `Flynnel.GpuPeer`. No protocol the peer
+  runs needs either: every word the CPU and the GPU share has one
+  writer, and the blocks of a team meet through device-scope atomics.
+  `GpuPeer::init` runs neither the lock's contention self-test nor the
+  CAS conservation probe. On Windows 11 Pro on an AMD Ryzen 9 7900X with
+  an RTX 5070, an init that calibrates in full went from a median of
+  83.3 ms to 59.6 ms, 60 inits a side with the two builds' runs
+  interleaved. The stored calibration record keeps its layout, with the
+  margin's field and the two flag bits unassigned.
+
+## 0.6.0
 
 This release is the `flynnel` crate. The PowerShell module in `pwrs/`
 is described below where it changed and is not published with it.
@@ -246,14 +1467,15 @@ is described below where it changed and is not published with it.
   second file, the three taking the six orders in turn, so the earlier
   build over its own copy is each cell's floor. Against the build before
   the change, 18 trials at 16 and 512 reps, quiet and under load, on a
-  24-thread Ryzen 9 7900X (beside other builds in most trials), a Zen 3
-  Linux guest and a 16-thread Ryzen 7 2700: every cell's median ratio
+  24-thread Ryzen 9 7900X (beside other builds in most trials), Ubuntu
+  24.04 in a 16-processor virtual machine on a Ryzen 7 5700G, and a
+  16-thread Ryzen 7 2700: every cell's median ratio
   lies inside the 95 percent interval of its copy's, the ratios running
-  0.970 to 1.052 on the 7900X, 0.923 to 1.097 on the guest and 0.938 to
+  0.970 to 1.052 on the 7900X, 0.923 to 1.097 on the 5700G and 0.938 to
   1.062 on the 2700, against copies of 0.971 to 1.051, 0.901 to 1.143
   and 0.946 to 1.071. Against the build without the window readers, 36
   trials at 16 reps, quiet: 1.0044 [0.9856, 1.0160] on the 7900X (copy
-  0.9954); on the guest, whose processes land at one of two levels,
+  0.9954); on the 5700G, whose processes land at one of two levels,
   1.002 within the lower and 0.990 within the upper (copy 0.988 and
   0.976); on the 2700, 0.9665 [0.9343, 1.0289] (copy 0.9753 [0.9316,
   1.0307]), where with the locked read-modify-writes the readers had
@@ -343,7 +1565,8 @@ is described below where it changed and is not published with it.
   `trace::emit` computed it on every park and discarded it inside when
   tracing was off.
 
-  Measured by `examples/trace_predicate_cost` on a Zen 3 Linux guest,
+  Measured by `examples/trace_predicate_cost` on Ubuntu 24.04 in a
+  16-processor virtual machine on a Ryzen 7 5700G,
   five cells interleaved in one process, 500,000,000 calls a cell, seven
   repeats, the control interleaved with the rest and its span across its
   own repeats printed as the run's resolution floor. Nanoseconds over
@@ -385,20 +1608,22 @@ is described below where it changed and is not published with it.
   carries its measured price. It swaps the classifier's input from wall
   time to the thread clock, which excludes descheduled time, so what it
   changes is proportional to how much descheduling a host does: the
-  learned class differs between its two arms in 29 trials of 40 on a
-  Linux guest, 6 of 40 on a FreeBSD guest and 1 of 40 on bare metal. A
+  learned class differs between its two arms in 29 trials of 40 on
+  Ubuntu 24.04 in a virtual machine, 6 of 40 on FreeBSD in another on
+  the same Ryzen 7 5700G, and 1 of 40 on bare metal. A
   host that does not deschedule has nothing for it to correct.
 
   Its cost, every figure an upper bound rather than a resolved
   difference: 0.9978 at a 0.22 percent bound on a 24-thread bare-metal
   box over 32 clean pairs of 40, control 0.9988 at 0.38, and 1.3 to 1.9
-  on a Linux guest. That cell was read twice - an earlier rotation gave
+  on the Ubuntu virtual machine. That cell was read twice - an earlier
+  rotation gave
   0.9964 at 1.90 over 7 pairs while an unrelated process held a core
   continuously, putting the box's idle floor at 1.81 cores against the
   harness's 1.4-core gate, so most trials were dropped for a condition
   none of them caused. The difference between the two bounds is the
-  floor, not the lever. On that
-  guest at an 8 second window over 40 trials it reads 0.9814 at a 2.52
+  floor, not the lever. On that virtual machine at an 8 second window
+  over 40 trials it reads 0.9814 at a 2.52
   percent bound in the trials where the class moves and 0.9872 at 4.34
   where it holds - about the same either way. An earlier reading at a 2
   second window put those at 1.0000 and 0.9759 and suggested the routing
@@ -424,8 +1649,8 @@ is described below where it changed and is not published with it.
   parallel suite and single-threaded - which is the shape that gets a
   gate ignored. The decision now takes the window as arguments and the
   wrapper reads the globals, so the three tests replacing it are
-  deterministic: nine consecutive suite runs on the guest that caught it
-  read 749 passed and none failed. The early return still skips
+  deterministic: nine consecutive suite runs on the virtual machine that
+  caught it read 749 passed and none failed. The early return still skips
   `reset_leaf_stats`, which is what lets a window too sparse to read
   accumulate its leaves into the next one.
 
@@ -438,16 +1663,18 @@ is described below where it changed and is not published with it.
   No throughput effect survives a change of host or load. Pinning the
   window directly with `FLYNNEL_SPIN_WINDOW_ROUNDS` - 8 against 500,
   the controller out of the comparison and every trial usable - gives
-  1.0250 and 1.0271 on a Linux guest at half and full load, and 0.9980
-  and 1.0655 on a FreeBSD guest, at bounds of 3.9 to 9.0 percent. The
+  1.0250 and 1.0271 on Ubuntu 24.04 in a virtual machine at half and
+  full load, and 0.9980 and 1.0655 on FreeBSD in another on the same
+  Ryzen 7 5700G, at bounds of 3.9 to 9.0 percent. The
   ratio is flat across load, so the lever cannot show faster-under-load
   whatever its size: there is nothing for load to change.
 
   How often the controller shrinks at all is a host property, not a
-  setting: 1, 17, 18 and 21 arms in 40 on one guest and 39 in 40 on the
-  other, at identical settings.
+  setting: 1, 17, 18 and 21 arms in 40 on one virtual machine and 39 in
+  40 on the other, at identical settings.
 
-- `examples/zen3_lever_ab.sh` runs on FreeBSD as well as Linux. It takes
+- The paired lever harness, kept outside the repository, runs on FreeBSD
+  as well as Linux. It takes
   busy cores from `kern.cp_time` where `/proc/stat` is absent, the core
   count from `hw.ncpu` where `nproc` is, and it strips the padding
   FreeBSD's `wc` puts around a count - which had made every arm line
@@ -456,11 +1683,12 @@ is described below where it changed and is not published with it.
   without which `effective_use_smt` returns on its first line and the
   window lever's two arms are the same arm.
 
-- `examples/zen3_lever_ab.sh` runs a lever A/B paired by trial on Linux,
-  and `examples/paired_arms_report.py` takes an optional field to split
+- A lever A/B runs paired by trial on Linux, from a harness kept outside
+  the repository, and `examples/paired_arms_report.py` takes an optional field to split
   its pairs on. The three-arm rotation compares arms that ran at
   different times, so drift between them lands in the ratio: its null
-  read 11 percent on a quiet 16-core guest where the paired shape reads
+  read 11 percent on a quiet 16-processor virtual machine where the
+  paired shape reads
   0.61 percent on ten pairs on a busier host. Every speed lever here is
   smaller than the first figure and larger than the second.
 
@@ -521,7 +1749,8 @@ is described below where it changed and is not published with it.
   then decide, and still change nothing, and only the third says a
   throughput row is a reading of it.
 
-- `examples/pc2_lever_ab.ps1` takes the engagement markers from its
+- The Windows lever A/B harness, kept outside the repository, takes the
+  engagement markers from its
   caller as `-ReadPattern` and `-ActedPattern`, and reports them as two
   figures rather than one. It counted `oncore_items`, which is one
   lever's marker, so every other lever's rotation passed the check
@@ -860,8 +2089,9 @@ is described below where it changed and is not published with it.
   switch off, `JOIN_PARK` left the loaded median level, 1.17 ms against
   1.13, and cut the tail: p99 15.2 ms against 32.2, and calls of 5 ms or
   more 23 against 128 in the median round. Its quiet median rose 5.8
-  percent beside a serial control that rose 3.7. On a 16-vCPU Linux guest
-  it raised the quiet median from about 1.3 to 3.1 ms in each round,
+  percent beside a serial control that rose 3.7. On Ubuntu 24.04 in a
+  16-processor virtual machine on a Ryzen 7 5700G it raised the
+  quiet median from about 1.3 to 3.1 ms in each round,
   with the serial control level across the arms, because a parked
   thread halts its vCPU and the wake through the hypervisor costs far
   more than the yield it replaced. `SLOT_PARK_NOW` moved nothing on
@@ -880,7 +2110,7 @@ is described below where it changed and is not published with it.
   `total_long_yields()` counts the readings and `yield_histogram()`
   counts every timed yield in log2 buckets of microseconds.
 
-  The line is read from those buckets. On the 16-vCPU guest, processes
+  The line is read from those buckets. On that virtual machine, processes
   with no spinners saw 13 and 37 of about 7.9 million yields reach 2 ms,
   and processes with 12 spinners saw 10,106 and 27,393 of about 7.3
   million. A first line of 100 us did not separate them: the quiet
@@ -888,7 +2118,8 @@ is described below where it changed and is not published with it.
   mid-yield often enough to look like a lost core, and parked 15,400 to
   21,300 times at a quiet cost of about 6 percent.
 
-  At 2 ms it ships on. On the guest, in two runs of 15 rounds of the
+  At 2 ms it ships on. On the virtual machine, in two runs of 15 rounds
+  of the
   reproducer against the same code with it off, each on a fresh
   calibration, the quiet median read 0.994 and 0.991 of the off arm's,
   slower in 6 rounds of 15 in each run (0.977 to 1.017 and 0.944 to
@@ -1172,7 +2403,8 @@ is described below where it changed and is not published with it.
 
   Built on PoWerRuSt 0.2.0. 631 tests pass on Windows under
   PowerShell 7.6.6 and the same 631 under Windows PowerShell 5.1, and
-  628 on a Linux guest under 7.6.5, which skips three more; each suite
+  628 on Ubuntu 24.04 in a virtual machine under 7.6.5, which skips
+  three more; each suite
   prints the host and edition before it
   asserts, because one pipeline record costs three times more on 5.1
   and a figure without its edition cannot be compared with one from
@@ -1205,7 +2437,8 @@ is described below where it changed and is not published with it.
   `allowed_parallelism` follows, that `resolved_workers` caps by it, and
   that both come back when the mask widens - so it measures a pool that
   outlived the change rather than one sized after it. The behavior was
-  measured from outside on a guest before this, which left a ratchet
+  measured from outside on a virtual machine before this, which left a
+  ratchet
   here silent.
 
   It occupies its own test binary because the mask is process-wide: a
@@ -1305,12 +2538,13 @@ is described below where it changed and is not published with it.
   cap at each entry: the build before it against the build with it,
   through one load harness on the heartbeat entry, with a copy of the
   earlier build as every cell's floor, six trials a cell on the
-  24-thread 7900X and the 2700 and eighteen on the Linux guest. No
+  24-thread 7900X and the 2700 and eighteen on Ubuntu 24.04 in a
+  16-processor virtual machine on a Ryzen 7 5700G. No
   cell's interval lies below its copy's. Of 36 cells one median sits
   under its copy's 95 percent interval (the 7900X at 16 reps with no
   load, 0.953 against a copy interval from 0.957) and none over it. The
   medians ran 0.853 to 1.096 on the 7900X, 0.940 to 1.159 on the 2700
-  and 0.920 to 1.138 on the guest.
+  and 0.920 to 1.138 on the 5700G.
 
 - **`join` and the cooperative joins ran a plan capped at one worker on
   the pool.** `join` and `join_context` with a plan, and
@@ -1344,7 +2578,8 @@ is described below where it changed and is not published with it.
   and a mailbox push was served by the deque's wake, which claims
   whichever parked worker it reaches first and, under the cooperative
   fan-out's wake scope, issued nothing at all, so the fan-out's one wake
-  was the broadcast after its push loop. On a 16-vCPU Linux guest, 11
+  was the broadcast after its push loop. On Ubuntu 24.04 in a
+  16-processor virtual machine on a Ryzen 7 5700G, 11
   of 12 runs of `simc_cooperative` at a width of 1024 stopped, usually
   with all fifteen peer mailboxes still holding jobs.
 
@@ -1409,12 +2644,13 @@ is described below where it changed and is not published with it.
   harness on the indexed entry and on the heartbeat entry whose router
   this moves, with a copy of the earlier build as every cell's floor,
   six trials a cell on the 24-thread 7900X and the 2700 and eighteen on
-  the Linux guest. No cell's interval lies below its copy's, and of 72
+  Ubuntu 24.04 in a 16-processor virtual machine on a Ryzen 7 5700G. No
+  cell's interval lies below its copy's, and of 72
   cells one median sits under its copy's 95 percent interval, by a
   tenth of a percent (the 7900X's heartbeat entry at 4,096 reps with
   no load, 0.996 against a copy interval from 0.997), while eight sit
   over theirs. The medians ran 0.975 to 1.594 and 0.960 to 1.242 on the
-  7900X's two entries, 0.939 to 1.241 and 1.023 to 1.112 on the guest's,
+  7900X's two entries, 0.939 to 1.241 and 1.023 to 1.112 on the 5700G's,
   and 0.933 to 1.065 and 0.945 to 1.092 on the 2700's.
 
 - **Heartbeat and token-bucket spans reached a call site's classifier in
@@ -1437,7 +2673,8 @@ is described below where it changed and is not published with it.
   divided the spans' time among the leaves' items: one uniform workload at
   reps 16 read 57 ns an item and class `MemoryBound` through the heartbeat
   collect, against 3 and 4 and `FineGrain` through the indexed and
-  token-bucket collects, in one short run on a Linux guest. The same mean
+  token-bucket collects, in one short run on Ubuntu 24.04 in a virtual
+  machine on a Ryzen 7 5700G. The same mean
   sets a site's smallest leaf, the pool's dispatch cost over the per-item
   cost, so an inflated mean also split the site's leaves finer than its
   items' cost called for. A span now carries the items it covered, those filled before a promotion or all of
@@ -1532,7 +2769,8 @@ is described below where it changed and is not published with it.
   `tests/calibration_first_asked_on_a_worker.rs` asks first from a worker
   whose peers have parked, draws again from outside the pool in the same
   process, and requires the worker's figure to reach half the outside
-  one. On a 16-vCPU Linux guest under the release-test profile it fails
+  one. On Ubuntu 24.04 in a 16-processor virtual machine on a Ryzen 7
+  5700G, under the release-test profile, it fails
   on the previous commit in five runs of five (a worker's draw 131 to 180
   ns against 1203 to 1303 from outside) and passes on this one in five of
   five (1043 to 1202 against 1242 to 1372). A release-test build on the
@@ -1611,7 +2849,7 @@ is described below where it changed and is not published with it.
 - `.gitignore` ignored `/target` only at the workspace root, so
   `pwrs/target` was untracked and unignored.
 
-### Also in 0.6.0, recorded 2026-09-13
+### Also in 0.6.0
 
 #### Removed
 
@@ -1643,7 +2881,8 @@ is described below where it changed and is not published with it.
 - `CallSiteState::window_cv2_range_per_mille()` reports the smallest and
   largest per-window cv^2 across every classifier tick.
   `window_cv2_per_mille` holds the latest tick of what is often
-  thousands, and on a 16-core Linux guest five identical runs of the same
+  thousands, and on Ubuntu 24.04 in a 16-processor virtual machine on a
+  Ryzen 7 5700G five identical runs of the same
   harness cell read 1, 0, 527, 209 and 217 per mille, spanning both the
   uniform edge at 50 and the high-variance edge at 500. So one reading
   cannot say which regimes a run passed through, and a maximum below the
@@ -1814,13 +3053,14 @@ is described below where it changed and is not published with it.
   | host | thread clock | elapsed | bracket | per leaf |
   |---|---|---|---|---|
   | Ryzen 9 7900X, Windows, quiet | 206.8 | 6.1 | 425.7 | 53.2 |
-  | Zen3 Linux guest | 670.6 | 28.6 | 1398.4 | 174.8 |
-  | Zen3 Linux guest, busier | 973.4 | 38.1 | 2022.8 | 252.9 |
+  | Ryzen 7 5700G, Ubuntu in a virtual machine | 670.6 | 28.6 | 1398.4 | 174.8 |
+  | Ryzen 7 5700G, Ubuntu in a virtual machine, busier | 973.4 | 38.1 | 2022.8 | 252.9 |
 
   On Linux and FreeBSD the thread-clock half is
   `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`, which the vDSO fast path
   refuses, so it enters the kernel; on Windows it is
-  `QueryThreadCycleTime` against `rdtsc`. Two readings on one guest
+  `QueryThreadCycleTime` against `rdtsc`. Two readings on that virtual
+  machine
   differ by 1.45x, so the machine and what runs on it vary more than the
   target does. A caller sizing anything against this figure should read
   it on the host rather than assume one.
@@ -1957,7 +3197,8 @@ is described below where it changed and is not published with it.
   load levels on two hosts, both INVERT. Under saturation every sample
   in a draw is slowed by about the same factor, so the samples agree
   with each other while the medians independent draws produce scatter
-  enormously. On a Zen3 guest the interquartile range read 128 per
+  enormously. On Ubuntu 24.04 in a virtual machine on a Ryzen 7 5700G
+  the interquartile range read 128 per
   mille quiet against 86 saturated, while the medians of independent
   draws went from 83 to 432,299.
 
@@ -2051,7 +3292,7 @@ is described below where it changed and is not published with it.
   have an assertion that the hint changes what it names, and the header
   says a round-trip assertion is not coverage.
 
-## 0.5.0 - 2026-09-12
+## 0.5.0
 
 This release is **0.5.0, not 0.4.1**: it changes public signatures under
 `sched::occupancy`, and in a `0.x` version the minor position is where a
@@ -2959,7 +4200,7 @@ Two things a consumer has to do rather than read:
   a process that does not ask still gets the device. A lock left behind
   by a killed process is reclaimed after 120 seconds.
 
-## 0.4.0 - 2026-09-07
+## 0.4.0
 
 ### Breaking
 
@@ -3090,7 +4331,7 @@ Two things a consumer has to do rather than read:
   not parse is reported on stderr and the host measured instead. Unset,
   which is the default, nothing changes.
 
-## 0.3.0 - 2026-09-06
+## 0.3.0
 
 ### Scheduler
 - The dispatch constants a call meets are measured on the running
@@ -3309,7 +4550,7 @@ Two things a consumer has to do rather than read:
 - `GpuPeer::submit_user_on_lane` places a user op on a caller-chosen
   lane, for diagnostics that need a particular lane warm.
 
-## 0.2.3 - 2026-09-05
+## 0.2.3
 
 ### Scheduler
 - `for_each_chunk_triple`, `for_each_chunk_triple_min_leaf`,
@@ -3333,7 +4574,7 @@ Two things a consumer has to do rather than read:
 ### Tests
 - The core-pair ping-pong test takes the best of five measurements.
 
-## 0.2.2 - 2026-09-05
+## 0.2.2
 
 Everything in 0.2.1 (yanked) plus:
 
@@ -3350,7 +4591,7 @@ Everything in 0.2.1 (yanked) plus:
   five).
 - Clippy clean on all targets.
 
-## 0.2.1 - 2026-09-04 (yanked)
+## 0.2.1 (yanked)
 
 Yanked the same day: it shipped while the tandem bench defect above
 was open. All of it is in 0.2.2.
@@ -3394,7 +4635,7 @@ was open. All of it is in 0.2.2.
   read the global profile; the inline-join order test builds an
   inline plan explicitly.
 
-## 0.2.0 - 2026-09-02
+## 0.2.0
 
 ### Scheduler
 - The KHL ring's owner pops newest (Chase-Lev discipline) and thieves
@@ -3430,7 +4671,7 @@ was open. All of it is in 0.2.2.
   every op on both hosts in the wiki.
 - Every repository URL points at `Variably-Constant/Flynnel`.
 
-## 0.1.0 - 2026-09-02
+## 0.1.0
 
 First published crate: the K-aware, NUMA-aware work-stealing
 scheduler with extended-Flynn-taxonomy dispatch (`join`,

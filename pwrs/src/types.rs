@@ -23,7 +23,7 @@ pub enum DispatchProfile {
     /// with the first one's stalls. Siblings active.
     MemoryBound,
     /// Sequential streaming, where two threads on one core halve each
-    /// other's bandwidth. Siblings parked, not oversubscribed.
+    /// other's bandwidth. Siblings parked, twice oversubscribed.
     Streaming,
     /// The caller said nothing. Conservative defaults and no cost
     /// estimate, which also turns off the cost-derived tuning.

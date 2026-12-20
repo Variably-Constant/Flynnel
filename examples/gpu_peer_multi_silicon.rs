@@ -35,9 +35,8 @@ fn main() {
         }
     };
     for (i, c) in group.calibrations().iter().enumerate() {
-        println!("STATUS peer {i} calibrated: doorbell median {} ns | p99 {} ns | Delta {} ns | launch {} ns | timed_lock={} sys_atomics={}",
-                 c.rtt_median_ns, c.rtt_p99_ns, c.delta_ns, c.launch_ns,
-                 c.timed_lock_ok, c.sys_atomics_ok);
+        println!("STATUS peer {i} calibrated: doorbell median {} ns | p99 {} ns | launch {} ns",
+                 c.rtt_median_ns, c.rtt_p99_ns, c.launch_ns);
     }
 
     let n_f32 = 1000usize;

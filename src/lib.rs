@@ -89,12 +89,13 @@ pub mod sched;
 
 pub use backend::{
     Backend, BackendCapabilities, BackendError, BackendRef, DispatchBackend, KernelArg,
-    KernelHandle, backend_by_id, backends, cpu_backend, register_backend,
+    KernelHandle, backend_by_id, backends, cpu_backend, register_backend, unregister_backend,
+    with_backend_by_id,
 };
 pub use backend::accel_op::{
     AccelOpId, AccelReport, RegisteredAccelOp, accel_op_name, accel_target,
     bind_accel_kernel, bind_accel_kernel_handle, dispatch_accel, register_accel_op,
-    registered_accel_ops,
+    registered_accel_ops, unregister_accel_op,
 };
 pub use dispatch_profile::DispatchProfile;
 pub use foundation::{HwClass, SchedTier, Variant};
@@ -128,6 +129,9 @@ pub use sched::hybrid::{
 };
 pub use sched::k_join::{k_join, k_join_with_plan};
 pub use sched::par_iter::{for_each_chunk, for_each_chunk_ref, for_each_indexed};
+pub use sched::par_iter::BackgroundStopped;
+#[cfg(panic = "unwind")]
+pub use sched::par_iter::{in_background_scope, in_background_scope_until};
 pub use sched::race::{
     Agreement, Anytime, CancelToken, Settled, StatOpts, StatOutcome, explore_select, race_agree,
     race_any, race_deadline, race_quorum, race_refute, race_statistical, race_tournament,

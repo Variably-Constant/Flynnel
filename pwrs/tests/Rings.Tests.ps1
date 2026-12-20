@@ -42,11 +42,11 @@ Describe 'the types and enums this family exports' {
         }
     }
 
-    It 'gives every handle class an Id, because that is what reaches its ring' {
-        # Send-FlynnelItem and Receive-FlynnelItem find the Rust handle
-        # by the object's Id and by nothing else, so a class that lost
-        # the property would be unreachable from the pipeline forms
-        # while every method on it still worked.
+    It 'gives every handle class an Id that names it and a Kind that reaches its ring' {
+        # Send-FlynnelItem and Receive-FlynnelItem read the object's Kind
+        # to borrow the handle it holds, so a class that lost the property
+        # would be unreachable from the pipeline forms while every method
+        # on it still worked.
         $handles = @(
             'Flynnel.Ring'
             'Flynnel.SpscProducer'
@@ -65,8 +65,56 @@ Describe 'the types and enums this family exports' {
             # the name is matched at the end rather than compared whole.
             $props = @(Get-FlynnelTypeProperty -TypeName $type)
             @($props | Where-Object { $_ -match '\bId$' }).Count |
-                Should -Be 1 -Because "$type is reached by its Id"
+                Should -Be 1 -Because "$type names itself by its Id"
+            @($props | Where-Object { $_ -match '\bKind$' }).Count |
+                Should -Be 1 -Because "$type is reached by its Kind"
         }
+        [enum]::GetNames([Flynnel.RingKind]).Count | Should -Be $handles.Count
+    }
+
+    It 'reaches every kind of handle through the pipeline forms' {
+        # One object per kind, each reporting its own Kind, and each push
+        # side fed and each pop side read through Send-FlynnelItem and
+        # Receive-FlynnelItem rather than its methods.
+        $ring = New-FlynnelRing -Capacity 8
+        $ring.Kind | Should -Be 'Ring'
+        [byte[]](1) | Send-FlynnelItem -To $ring
+        @(Receive-FlynnelItem -From $ring).Count | Should -Be 1
+
+        $p, $c = New-FlynnelSpscRing -Capacity 8
+        $p.Kind | Should -Be 'SpscProducer'
+        $c.Kind | Should -Be 'SpscConsumer'
+        [byte[]](2) | Send-FlynnelItem -To $p
+        (Receive-FlynnelItem -From $c)[0] | Should -Be 2
+
+        $mc, $mp = New-FlynnelMpscRing -Capacity 8 -Producers 1
+        $mc.Kind | Should -Be 'MpscConsumer'
+        $mp.Kind | Should -Be 'MpscProducer'
+        [byte[]](3) | Send-FlynnelItem -To $mp
+        (Receive-FlynnelItem -From $mc)[0] | Should -Be 3
+
+        $cc, $cp = New-FlynnelComposedMpsc -Capacity 8 -Producers 1
+        $cc.Kind | Should -Be 'ComposedConsumer'
+        $cp.Kind | Should -Be 'SpscProducer'
+        [byte[]](4) | Send-FlynnelItem -To $cp
+        (Receive-FlynnelItem -From $cc)[0] | Should -Be 4
+
+        $grid = @(New-FlynnelComposedMpmc -Capacity 8 -Producers 1 -Consumers 1)
+        $grid[0].Kind | Should -Be 'GridProducer'
+        $grid[1].Kind | Should -Be 'GridConsumer'
+        [byte[]](5) | Send-FlynnelItem -To $grid[0]
+        (Receive-FlynnelItem -From $grid[1])[0] | Should -Be 5
+
+        $inj = New-FlynnelInjector
+        $inj.Kind | Should -Be 'Injector'
+        [byte[]](6) | Send-FlynnelItem -To $inj
+        (Receive-FlynnelItem -From $inj)[0] | Should -Be 6
+
+        $hub = @(New-FlynnelNotifyRing -Capacity 8 -Consumers 1)
+        $hub[0].Kind | Should -Be 'NotifySender'
+        $hub[1].Kind | Should -Be 'NotifyReceiver'
+        [byte[]](7) | Send-FlynnelItem -To $hub[0]
+        (Receive-FlynnelItem -From $hub[1])[0] | Should -Be 7
     }
 
     It 'leaves Dispose to the generated class rather than declaring one' {
@@ -102,9 +150,11 @@ Describe 'New-FlynnelRing' {
         $ring.Role | Should -Be 'Ring'
     }
 
-    It 'refuses a capacity that describes no ring' {
-        { New-FlynnelRing -Capacity 0 } | Should -Throw
-        { New-FlynnelRing -Capacity -8 } | Should -Throw
+    It 'refuses a capacity that describes no ring while binding' {
+        { New-FlynnelRing -Capacity 0 } |
+            Should -Throw -ErrorId 'ParameterArgumentValidationError*' -ExpectedMessage '*describes no ring*'
+        { New-FlynnelRing -Capacity -8 } |
+            Should -Throw -ErrorId 'ParameterArgumentValidationError*' -ExpectedMessage '*describes no ring*'
     }
 
     It 'answers to its Fly alias' {
@@ -322,8 +372,9 @@ Describe 'New-FlynnelMpscRing' {
         }
     }
 
-    It 'refuses a producer count of zero rather than clamping it to one' {
-        { New-FlynnelMpscRing -Capacity 8 -Producers 0 } | Should -Throw
+    It 'refuses a producer count of zero while binding rather than clamping it to one' {
+        { New-FlynnelMpscRing -Capacity 8 -Producers 0 } |
+            Should -Throw -ErrorId 'ParameterArgumentValidationError*' -ExpectedMessage '*at least one*'
     }
 }
 

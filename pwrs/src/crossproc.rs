@@ -34,6 +34,7 @@ use flynnel::backend::shared_mem::variant_dispatch::{
 };
 
 use crate::host::arg_err;
+use crate::validate::{at_least_one_iteration, fits_a_byte};
 
 /// Which cross-process deque a dispatch runs over.
 #[psenum(name = "Flynnel.DequeVariant")]
@@ -98,9 +99,11 @@ pub struct DequeVariantInfo {
 ///
 /// `Get-FlynnelCrossProcessVariant | Sort-Object InlineArgsBytes -Descending`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelCrossProcessVariant",
     alias = "Get-FlyCrossProcessVariant",
+    supports_paging,
     output = ["Flynnel.DequeVariantInfo"]
 )]
 #[derive(Default)]
@@ -108,20 +111,22 @@ pub struct GetFlynnelCrossProcessVariant {}
 
 impl Cmdlet for GetFlynnelCrossProcessVariant {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
-        for v in [
+        let _said = crate::notes::say(ps)?;
+        let rows: Vec<DequeVariantInfo> = [
             CrateVariant::ChaseLev,
             CrateVariant::Loh,
             CrateVariant::Khpd,
             CrateVariant::Urd,
-        ] {
-            ps.write(DequeVariantInfo {
-                variant: DequeVariantKind::from(v),
-                label: v.label().to_string(),
-                inline_args_bytes: v.inline_args_bytes() as u32,
-                is_default: matches!(v, CrateVariant::ChaseLev),
-            })?;
-        }
-        Ok(())
+        ]
+        .into_iter()
+        .map(|v| DequeVariantInfo {
+            variant: DequeVariantKind::from(v),
+            label: v.label().to_string(),
+            inline_args_bytes: v.inline_args_bytes() as u32,
+            is_default: matches!(v, CrateVariant::ChaseLev),
+        })
+        .collect();
+        crate::paging::write_paged(ps, rows)
     }
 }
 
@@ -200,6 +205,7 @@ fn shape_byte(name: &str, value: u32) -> PsResult<u8> {
 ///
 /// `Get-FlynnelCrossProcessRoute -NDrainThreads 8 -ArgsInlineBytes 8 -ExpectedBurstSize 64`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelCrossProcessRoute",
     alias = "Get-FlyCrossProcessRoute",
@@ -208,7 +214,7 @@ fn shape_byte(name: &str, value: u32) -> PsResult<u8> {
 #[derive(Default)]
 pub struct GetFlynnelCrossProcessRoute {
     /// Argument bytes each item carries inline.
-    #[param(mandatory, position = 0)]
+    #[param(mandatory, position = 0, validate_with = fits_a_byte)]
     pub args_inline_bytes: u32,
     /// Peer processes or threads draining from this site. One when
     /// unset. Zero means nobody is draining, which routes as one does.
@@ -221,17 +227,18 @@ pub struct GetFlynnelCrossProcessRoute {
     /// The base-2 logarithm of the cores cooperating as one logical
     /// vector. Part of a shape's identity for an explicitly pinned
     /// cell, and not read by the heuristic.
-    #[param]
+    #[param(validate_with = fits_a_byte)]
     pub k_unified: Option<u32>,
     /// The hardware-class tier the dispatch targets, where zero is
     /// scalar or SMT-shared cores and higher values are further-away
     /// coherence tiers.
-    #[param]
+    #[param(validate_with = fits_a_byte)]
     pub k_hardware_class: Option<u32>,
 }
 
 impl Cmdlet for GetFlynnelCrossProcessRoute {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let args_inline_bytes = shape_byte("ArgsInlineBytes", self.args_inline_bytes)?;
         let k_unified = shape_byte("KUnified", self.k_unified.unwrap_or(0))?;
         let k_hardware_class = shape_byte("KHardwareClass", self.k_hardware_class.unwrap_or(0))?;
@@ -320,15 +327,17 @@ pub struct CrossProcessMeasurement {
 ///
 /// `Measure-FlynnelCrossProcessRouting -ArgsInlineBytes 8 -ExpectedBurstSize 64 -Iterations 256`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Measure",
     noun = "FlynnelCrossProcessRouting",
     alias = "Measure-FlyCrossProcessRouting",
-    output = ["Flynnel.CrossProcessMeasurement"]
+    output = ["Flynnel.CrossProcessMeasurement"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MeasureFlynnelCrossProcessRouting {
     /// Argument bytes each item carries inline.
-    #[param(mandatory, position = 0)]
+    #[param(mandatory, position = 0, validate_with = fits_a_byte)]
     pub args_inline_bytes: u32,
     /// Drain threads the shape declares. One when unset.
     #[param(position = 1)]
@@ -339,31 +348,41 @@ pub struct MeasureFlynnelCrossProcessRouting {
     pub expected_burst_size: Option<u32>,
     /// Rounds timed after the warm-up. 1024 when unset, which is what
     /// the crate's calibration takes.
-    #[param]
+    #[param(validate_with = at_least_one_iteration)]
     pub iterations: Option<u32>,
     /// The base-2 logarithm of the cores cooperating as one logical
     /// vector. Part of a shape's identity for an explicitly pinned
     /// cell, and not read by the heuristic.
-    #[param]
+    #[param(validate_with = fits_a_byte)]
     pub k_unified: Option<u32>,
     /// The hardware-class tier the dispatch targets, where zero is
     /// scalar or SMT-shared cores and higher values are further-away
     /// coherence tiers.
-    #[param]
+    #[param(validate_with = fits_a_byte)]
     pub k_hardware_class: Option<u32>,
 }
 
 impl Cmdlet for MeasureFlynnelCrossProcessRouting {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for MeasureFlynnelCrossProcessRouting {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl MeasureFlynnelCrossProcessRouting {
+    /// Times every variant on the shape, writing a row for each to `out`:
+    /// the pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         let args_inline_bytes = shape_byte("ArgsInlineBytes", self.args_inline_bytes)?;
         let k_unified = shape_byte("KUnified", self.k_unified.unwrap_or(0))?;
         let k_hardware_class = shape_byte("KHardwareClass", self.k_hardware_class.unwrap_or(0))?;
         let iterations = self.iterations.unwrap_or(1024);
-        if iterations == 0 {
-            return Err(
-                arg_err("Iterations must be at least one; zero rounds time nothing").terminating(),
-            );
-        }
         let shape = WorkloadShape {
             n_drain_threads: self.n_drain_threads.unwrap_or(1),
             args_inline_bytes,
@@ -385,7 +404,7 @@ impl Cmdlet for MeasureFlynnelCrossProcessRouting {
             iterations,
         );
         for m in cell.measurements {
-            ps.write(CrossProcessMeasurement {
+            out.write(CrossProcessMeasurement {
                 variant: DequeVariantKind::from(m.variant),
                 label: m.variant.label().to_string(),
                 ns_per_call: m.ns_per_call,
@@ -443,6 +462,7 @@ pub struct PassRegistryRow {
 ///
 /// `Get-FlynnelPassRegistry -Id 12345`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelPassRegistry",
     alias = "Get-FlyPassRegistry",
@@ -461,6 +481,7 @@ pub struct GetFlynnelPassRegistry {
 
 impl Cmdlet for GetFlynnelPassRegistry {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         if self.name.is_some() && self.id.is_some() {
             return Err(arg_err(
                 "give Name or Id, not both; a name hashes to an id and the two could name \

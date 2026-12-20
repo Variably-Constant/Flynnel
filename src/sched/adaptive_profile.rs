@@ -176,8 +176,10 @@ const ACTIVE_PROFILE_TAG_DEFAULT: u8 = TAG_PORT_BOUND;
 /// Linkage confirmation marker. When the binary links this
 /// module, `nm <bin> | grep __flynnel_marker` returns this
 /// symbol, confirming the adaptive profile dispatch path is
-/// present in the build.
-#[unsafe(no_mangle)]
+/// present in the build. It has that symbol name only with the
+/// `link-markers` feature, which is on by default.
+#[cfg_attr(feature = "link-markers", unsafe(no_mangle))]
+#[allow(dead_code, non_upper_case_globals)]
 pub static __flynnel_marker_adaptive_profile: u8 = 0;
 
 /// The profile a stored tag names. Any value that is not a profile's

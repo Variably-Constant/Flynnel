@@ -741,6 +741,24 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_text_is_answered_rather_than_refused() {
+        let found = drive_serial(search_text("", "x").expect("a pattern")).expect("finishes");
+        assert!(found.is_empty(), "an empty text holds no match");
+        assert_eq!(
+            drive_serial(split_text("", ",", true).expect("a separator")).expect("finishes"),
+            Vec::<String>::new(),
+            "its one empty piece is dropped"
+        );
+        for op in [TextTransform::ToUpper, TextTransform::ToLower] {
+            let mapped = drive_serial(update_text("", op, None, None).expect("a transform")).expect("finishes");
+            assert_eq!(mapped, "");
+        }
+        let replaced = drive_serial(update_text("", TextTransform::Replace, Some("x"), Some("y")).expect("a pattern"))
+            .expect("finishes");
+        assert_eq!(replaced, "");
+    }
+
+    #[test]
     fn lowercasing_splits_where_no_final_sigma_can_be_moved() {
         // Σ lowercases to ς at the end of a word and to σ inside one, by
         // the letters around it. A piece boundary between Σ and the letter

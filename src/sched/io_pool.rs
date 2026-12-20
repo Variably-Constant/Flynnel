@@ -23,7 +23,9 @@
 //!
 
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+
+use crate::sched::set_once::SetOnce;
 use std::thread::{self, JoinHandle};
 
 use crate::sched::notify_ring::{NotifyHub, NotifySender};
@@ -169,9 +171,13 @@ fn io_worker_loop(_idx: usize, hub: NotifyHub<IoTask>, shutdown: Arc<AtomicBool>
 /// Worker count = physical core count from
 /// [`crate::cpu_info`]. On Zen+ R7 2700 that's 8 IO
 /// workers, sitting on SMT siblings of the 8 compute cores.
+///
+/// First calls that meet each build a pool; the first published stands,
+/// and each other one shuts its own workers down as it drops, so no call
+/// waits on another's build.
 pub fn global_io_pool() -> Option<&'static Arc<IoPool>> {
-    static POOL: OnceLock<Option<Arc<IoPool>>> = OnceLock::new();
-    POOL.get_or_init(|| {
+    static POOL: SetOnce<Option<Arc<IoPool>>> = SetOnce::new();
+    POOL.get_or_build(|| {
         let enabled = std::env::var("FLYNNEL_SCHED_SMT_AS_IO")
             .map(|v| {
                 let v = v.to_ascii_lowercase();

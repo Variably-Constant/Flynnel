@@ -14,7 +14,7 @@ BeforeAll {
 
 Describe 'the types this family exports' {
     It 'shapes each type the way its cmdlet documents' {
-        foreach ($type in 'Flynnel.NodeCpus', 'Flynnel.HwClassInfo') {
+        foreach ($type in 'Flynnel.NodeCpus', 'Flynnel.HwClassInfo', 'Flynnel.Constant') {
             @(Get-FlynnelTypeProperty -TypeName $type).Count |
                 Should -BeGreaterThan 0 -Because "$type must carry something"
         }
@@ -53,20 +53,29 @@ Describe 'Get-FlynnelCpuInfo' {
         }
     }
 
-    It 'reports both monitor-wait features as booleans' {
-        # Neither can be asserted to a value: this suite runs on hosts
-        # that have one, the other or neither, and pinning an answer
-        # would pin the machine. What is asserted is that the column
-        # exists and is a boolean, which is what a script branches on,
-        # and that the two are independent columns rather than one
-        # flag wearing two names.
+    It 'reports the monitor-wait features as booleans' {
+        # None can be asserted to a value: this suite runs on hosts
+        # that have one pair, the other or neither, and pinning an
+        # answer would pin the machine. What is asserted is that each
+        # column exists and is a boolean, which is what a script
+        # branches on.
         $script:cpu.HasWaitpkg | Should -BeOfType [bool]
+        $script:cpu.WaitpkgRuns | Should -BeOfType [bool]
         $script:cpu.HasMonitorx | Should -BeOfType [bool]
+    }
+
+    It 'never says WAITPKG runs where CPUID does not report it' {
+        # The trial runs only where CPUID reports the pair, so a host
+        # without the report has nothing that could have run.
+        if (-not $script:cpu.HasWaitpkg) {
+            $script:cpu.WaitpkgRuns | Should -BeFalse
+        }
     }
 
     It 'answers the same twice, because it is probed once and cached' {
         (Get-FlynnelCpuInfo).LogicalThreads | Should -Be $script:cpu.LogicalThreads
         (Get-FlynnelCpuInfo).HasMonitorx | Should -Be $script:cpu.HasMonitorx
+        (Get-FlynnelCpuInfo).WaitpkgRuns | Should -Be $script:cpu.WaitpkgRuns
     }
 
     It 'answers to its Fly alias' {
@@ -137,9 +146,9 @@ Describe 'Get-FlynnelNumaDistance' {
         @(Get-FlynnelNumaDistance -From 0 -To 0).Count | Should -Be 1
     }
 
-    It 'refuses a node this host does not have, naming the range' {
+    It 'refuses a node this host does not have while binding, naming the range' {
         { Get-FlynnelNumaDistance -From 9999 -ErrorAction Stop } |
-            Should -Throw -ExpectedMessage '*9999*'
+            Should -Throw -ErrorId 'ParameterArgumentValidationError*' -ExpectedMessage '*9999*numbered 0 to*'
     }
 }
 
@@ -195,6 +204,15 @@ Describe 'Get-FlynnelHwClass' {
     It 'gives every class a short name' {
         foreach ($row in Get-FlynnelHwClass) { $row.Name | Should -Not -BeNullOrEmpty }
     }
+
+    It 'pages the classes with -First, -Skip and -IncludeTotalCount' {
+        $all = @(Get-FlynnelHwClass)
+        @(Get-FlynnelHwClass -First 1).Class | Should -Be $all[0].Class
+        @(Get-FlynnelHwClass -Skip 1 -First 1).Class | Should -Be $all[1].Class
+        $counted = @(Get-FlynnelHwClass -IncludeTotalCount -First 0)
+        $counted.Count | Should -Be 1
+        $counted[0] | Should -Be $all.Count
+    }
 }
 
 Describe 'Get-FlynnelCacheAllocation' {
@@ -241,6 +259,11 @@ Describe 'New-FlynnelCacheReservation' {
             Should -Throw
     }
 
+    It 'reserves nothing and answers nothing under WhatIf' {
+        @(New-FlynnelCacheReservation -Name flynnel_pester_whatif -FirstWay 0 -NumWays 1 -WhatIf).Count |
+            Should -Be 0
+    }
+
     It 'reserves or refuses through its constructor as the cmdlet does' {
         # New-FlynnelCacheReservation reserves through this constructor,
         # so the two routes are one piece of code; this checks the route
@@ -261,5 +284,60 @@ Describe 'New-FlynnelCacheReservation' {
         } finally {
             $ways.Release()
         }
+    }
+}
+
+Describe 'Get-FlynnelConstant' {
+    BeforeAll {
+        $script:constants = @(Get-FlynnelConstant)
+    }
+
+    It 'answers each constant once, as a number or as text' {
+        $script:constants.Count | Should -BeGreaterThan 0
+        ($script:constants.Name | Sort-Object -Unique).Count | Should -Be $script:constants.Count
+        foreach ($row in $script:constants) {
+            $row | Should -BeOfType 'Flynnel.Constant'
+            $row.Module | Should -BeLike 'flynnel::*'
+            (($null -eq $row.Value) -xor ($null -eq $row.Text)) |
+                Should -BeTrue -Because "$($row.Name) carries a value or a text, not both"
+        }
+    }
+
+    It 'reads the calibration file magic by value and a layout version' {
+        (Get-FlynnelConstant -Name CALIBRATION_MAGIC).Value | Should -Be ([uint64]0x464C434200000001)
+        (Get-FlynnelConstant -Name LAYOUT_VERSION).Value | Should -BeGreaterThan 0
+    }
+
+    It 'answers the six embedded kernel texts by wildcard' {
+        $kernels = @(Get-FlynnelConstant -Name 'LINALG_*')
+        $kernels.Count | Should -Be 6
+        foreach ($row in $kernels) {
+            $row.Value | Should -BeNullOrEmpty
+            if ($row.Name -like '*_PTX') {
+                $row.Text | Should -Match '\.entry'
+            } else {
+                $row.Text | Should -Match '__global__'
+            }
+        }
+    }
+
+    It 'refuses a plain name that names no constant' {
+        { Get-FlynnelConstant -Name NO_SUCH_CONSTANT -ErrorAction Stop } |
+            Should -Throw -ErrorId 'FlynnelNoConstant*' -ExpectedMessage "*no constant named 'NO_SUCH_CONSTANT'*"
+    }
+
+    It 'writes nothing for a wildcard that matches nothing' {
+        @(Get-FlynnelConstant -Name 'NO_SUCH_*').Count | Should -Be 0
+    }
+
+    It 'takes names from the pipeline' {
+        $rows = @('MAX_ACCEL', 'NO_WRITER' | Get-FlynnelConstant)
+        ($rows.Name -join ',') | Should -Be 'MAX_ACCEL,NO_WRITER'
+        $rows[1].Value | Should -Be 0
+    }
+
+    It 'pages its rows' {
+        @(Get-FlynnelConstant -First 3).Count | Should -Be 3
+        @(Get-FlynnelConstant -Skip ($script:constants.Count - 2)).Count | Should -Be 2
     }
 }

@@ -10,7 +10,8 @@
 //! # Why this exists rather than a bench arm
 //!
 //! `pwrs/bench/KernelShapes.ps1` times whole kernels. Two runs of the
-//! same build on pc2 put its anchor 3.8 percent apart, so it cannot
+//! same build on Windows on a Ryzen 9 7900X put its anchor 3.8 percent
+//! apart, so it cannot
 //! resolve one atomic load across the ~1560 consulted loads a dispatch
 //! makes. Reading its drift line after this change would report noise
 //! either way. The predicate has to be timed directly.
@@ -22,9 +23,9 @@
 //!
 //!   control  a `black_box` read of a plain `bool`. The floor: what
 //!            the loop and the barrier cost with no predicate at all.
-//!   latch    `OnceLock<bool>::get_or_init`, which is what shipped.
-//!   settable `Once::call_once` plus an `AtomicBool` relaxed load,
-//!            which is what replaces it.
+//!   latch    `OnceLock<bool>::get_or_init`.
+//!   settable a relaxed load of a flag with an unset state, which a
+//!            first read seeds: the shape of `trace::is_enabled`.
 //!   payload  the park path's trace payload with nothing called: a
 //!            three-arm match on the wait strategy, or-ed with the
 //!            bit marking a park as half of a probe pair.
@@ -71,7 +72,7 @@
 
 use std::hint::black_box;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
 use flynnel::sched::trace::{self, TraceEvent};
@@ -93,10 +94,10 @@ const REPEATS: usize = 7;
 
 static LATCH: OnceLock<bool> = OnceLock::new();
 
-static SETTABLE: AtomicBool = AtomicBool::new(false);
-static SETTABLE_FROM_ENV: std::sync::Once = std::sync::Once::new();
+const SETTABLE_UNSET: u8 = 2;
+static SETTABLE: AtomicU8 = AtomicU8::new(SETTABLE_UNSET);
 
-/// The shape that shipped.
+/// A flag read through a `OnceLock`.
 #[inline]
 fn latch_enabled() -> bool {
     *LATCH.get_or_init(|| {
@@ -106,16 +107,32 @@ fn latch_enabled() -> bool {
     })
 }
 
-/// The shape that replaces it.
+/// The shape of `trace::is_enabled`.
 #[inline]
 fn settable_enabled() -> bool {
-    SETTABLE_FROM_ENV.call_once(|| {
-        let on = std::env::var("FLYNNEL_TRACE_PREDICATE_PROBE")
-            .map(|v| v == "1")
-            .unwrap_or(false);
-        SETTABLE.store(on, Ordering::Relaxed);
-    });
-    SETTABLE.load(Ordering::Relaxed)
+    match SETTABLE.load(Ordering::Relaxed) {
+        SETTABLE_UNSET => seed_settable(),
+        held => held == 1,
+    }
+}
+
+/// Seeds the unset flag from the environment; another seed that lands
+/// first stands.
+#[cold]
+fn seed_settable() -> bool {
+    let on = matches!(
+        std::env::var_os("FLYNNEL_TRACE_PREDICATE_PROBE").as_deref(),
+        Some(v) if v == "1"
+    );
+    match SETTABLE.compare_exchange(
+        SETTABLE_UNSET,
+        u8::from(on),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        Ok(_) => on,
+        Err(first) => first == 1,
+    }
 }
 
 /// A predicate that is neither, for the floor.
@@ -339,10 +356,10 @@ fn main() {
         emit_ns - guarded_ns
     );
 
-    // The settable cell and the guard inside emit are the same `Once`
-    // and relaxed load, reached two ways: one through a static this
-    // crate can see through, the other behind an inlined call from the
-    // library. Reading them apart is the check that a cheap answer is
+    // The settable cell and the guard inside emit are the same relaxed
+    // load, reached two ways: one through a static this crate can see
+    // through, the other behind an inlined call from the library.
+    // Reading them apart is the check that a cheap answer is
     // the guard being cheap rather than the compiler having lifted it
     // out of the loop. Where they diverge, the emit figure is the one
     // standing on the shipped path.
@@ -363,7 +380,7 @@ fn main() {
 
     // A park consults this once, so one cell is one park's whole
     // share. Read against 204 ns, the challenger wake cost measured
-    // over 119 samples on pc2 - the smallest measured wake figure
+    // over 119 samples on the 7900X - the smallest measured wake figure
     // there is, which makes the percentage an upper bound rather than
     // a typical one.
     const WAKE_NS: f64 = 204.0;

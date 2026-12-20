@@ -13,9 +13,22 @@
 	// .globl	flynnel_peer_poller
 // _ZZ19flynnel_peer_pollerE5s_run has been demoted
 // _ZZ19flynnel_peer_pollerE6s_slot has been demoted
+// _ZZ19flynnel_peer_pollerE6s_solo has been demoted
+// _ZZ19flynnel_peer_pollerE9s_handoff has been demoted
+// _ZZ19flynnel_peer_pollerE9s_expired has been demoted
+// _ZZ19flynnel_peer_pollerE14s_pause_cutoff has been demoted
 // _ZZ19flynnel_peer_pollerE7partial has been demoted
 // _ZZ19flynnel_peer_pollerE8vpartial has been demoted
 // _ZZ19flynnel_peer_pollerE10s_user_err has been demoted
+// _ZZ19flynnel_peer_pollerE6s_desc_$_0 has been demoted
+// _ZZ19flynnel_peer_pollerE6s_desc_$_1 has been demoted
+// _ZZ19flynnel_peer_pollerE6s_desc_$_2 has been demoted
+// _ZZ19flynnel_peer_pollerE6s_desc_$_3 has been demoted
+// _ZZ19flynnel_peer_pollerE5s_ext_$_0 has been demoted
+// _ZZ19flynnel_peer_pollerE5s_ext_$_1 has been demoted
+// _ZZ19flynnel_peer_pollerE6s_copy_$_0 has been demoted
+// _ZZ19flynnel_peer_pollerE6s_copy_$_1 has been demoted
+// _ZZ19flynnel_peer_pollerE6s_copy_$_2 has been demoted
 
 .visible .entry flynnel_peer_poller(
 	.param .u64 flynnel_peer_poller_param_0,
@@ -30,573 +43,861 @@
 	.param .u32 flynnel_peer_poller_param_9,
 	.param .u64 flynnel_peer_poller_param_10,
 	.param .u32 flynnel_peer_poller_param_11,
-	.param .u32 flynnel_peer_poller_param_12
+	.param .u32 flynnel_peer_poller_param_12,
+	.param .u64 flynnel_peer_poller_param_13,
+	.param .u64 flynnel_peer_poller_param_14,
+	.param .u64 flynnel_peer_poller_param_15
 )
 {
-	.reg .pred 	%p<89>;
+	.reg .pred 	%p<130>;
+	.reg .b16 	%rs<2>;
 	.reg .f32 	%f<5>;
-	.reg .b32 	%r<134>;
-	.reg .b64 	%rd<100>;
+	.reg .b32 	%r<221>;
+	.reg .b64 	%rd<200>;
 	// demoted variable
 	.shared .align 4 .u32 _ZZ19flynnel_peer_pollerE5s_run;
 	// demoted variable
 	.shared .align 4 .u32 _ZZ19flynnel_peer_pollerE6s_slot;
+	// demoted variable
+	.shared .align 4 .u32 _ZZ19flynnel_peer_pollerE6s_solo;
+	// demoted variable
+	.shared .align 8 .u64 _ZZ19flynnel_peer_pollerE9s_handoff;
+	// demoted variable
+	.shared .align 4 .u32 _ZZ19flynnel_peer_pollerE9s_expired;
+	// demoted variable
+	.shared .align 8 .u64 _ZZ19flynnel_peer_pollerE14s_pause_cutoff;
 	// demoted variable
 	.shared .align 8 .b8 _ZZ19flynnel_peer_pollerE7partial[2048];
 	// demoted variable
 	.shared .align 8 .b8 _ZZ19flynnel_peer_pollerE8vpartial[2048];
 	// demoted variable
 	.shared .align 4 .u32 _ZZ19flynnel_peer_pollerE10s_user_err;
+	// demoted variable
+	.shared .align 4 .u32 _ZZ19flynnel_peer_pollerE6s_desc_$_0;
+	// demoted variable
+	.shared .align 4 .u32 _ZZ19flynnel_peer_pollerE6s_desc_$_1;
+	// demoted variable
+	.shared .align 4 .u32 _ZZ19flynnel_peer_pollerE6s_desc_$_2;
+	// demoted variable
+	.shared .align 4 .u32 _ZZ19flynnel_peer_pollerE6s_desc_$_3;
+	// demoted variable
+	.shared .align 8 .u64 _ZZ19flynnel_peer_pollerE5s_ext_$_0;
+	// demoted variable
+	.shared .align 8 .u64 _ZZ19flynnel_peer_pollerE5s_ext_$_1;
+	// demoted variable
+	.shared .align 8 .u64 _ZZ19flynnel_peer_pollerE6s_copy_$_0;
+	// demoted variable
+	.shared .align 8 .u64 _ZZ19flynnel_peer_pollerE6s_copy_$_1;
+	// demoted variable
+	.shared .align 8 .u64 _ZZ19flynnel_peer_pollerE6s_copy_$_2;
 
-	ld.param.u64 	%rd36, [flynnel_peer_poller_param_0];
-	ld.param.u32 	%r53, [flynnel_peer_poller_param_1];
-	ld.param.u32 	%r54, [flynnel_peer_poller_param_2];
-	ld.param.u32 	%r55, [flynnel_peer_poller_param_3];
-	ld.param.u64 	%rd32, [flynnel_peer_poller_param_4];
-	ld.param.u64 	%rd33, [flynnel_peer_poller_param_5];
-	ld.param.u32 	%r56, [flynnel_peer_poller_param_6];
-	ld.param.u64 	%rd34, [flynnel_peer_poller_param_7];
-	ld.param.u32 	%r57, [flynnel_peer_poller_param_8];
-	ld.param.u32 	%r58, [flynnel_peer_poller_param_9];
-	ld.param.u64 	%rd35, [flynnel_peer_poller_param_10];
-	ld.param.u32 	%r59, [flynnel_peer_poller_param_11];
-	ld.param.u32 	%r60, [flynnel_peer_poller_param_12];
-	cvta.to.global.u64 	%rd1, %rd36;
-	setp.eq.s32 	%p3, %r59, 0;
-	selp.b32 	%r1, 1, %r59, %p3;
-	mov.u32 	%r61, %ctaid.x;
-	div.u32 	%r62, %r61, %r1;
-	add.s32 	%r2, %r62, %r60;
-	mul.lo.s32 	%r63, %r62, %r1;
-	sub.s32 	%r3, %r61, %r63;
-	setp.ge.u32 	%p4, %r2, %r53;
-	@%p4 bra 	$L__BB0_13;
+	ld.param.u64 	%rd67, [flynnel_peer_poller_param_0];
+	ld.param.u32 	%r87, [flynnel_peer_poller_param_1];
+	ld.param.u32 	%r88, [flynnel_peer_poller_param_2];
+	ld.param.u32 	%r89, [flynnel_peer_poller_param_3];
+	ld.param.u64 	%rd60, [flynnel_peer_poller_param_4];
+	ld.param.u32 	%r90, [flynnel_peer_poller_param_6];
+	ld.param.u64 	%rd62, [flynnel_peer_poller_param_7];
+	ld.param.u32 	%r91, [flynnel_peer_poller_param_8];
+	ld.param.u32 	%r92, [flynnel_peer_poller_param_9];
+	ld.param.u64 	%rd63, [flynnel_peer_poller_param_10];
+	ld.param.u32 	%r93, [flynnel_peer_poller_param_11];
+	ld.param.u32 	%r94, [flynnel_peer_poller_param_12];
+	ld.param.u64 	%rd64, [flynnel_peer_poller_param_13];
+	ld.param.u64 	%rd65, [flynnel_peer_poller_param_14];
+	ld.param.u64 	%rd66, [flynnel_peer_poller_param_15];
+	cvta.to.global.u64 	%rd1, %rd62;
+	cvta.to.global.u64 	%rd2, %rd67;
+	setp.eq.s32 	%p4, %r93, 0;
+	selp.b32 	%r1, 1, %r93, %p4;
+	mov.u32 	%r95, %ctaid.x;
+	div.u32 	%r96, %r95, %r1;
+	add.s32 	%r2, %r96, %r94;
+	mul.lo.s32 	%r97, %r96, %r1;
+	sub.s32 	%r3, %r95, %r97;
+	setp.ge.u32 	%p5, %r2, %r87;
+	@%p5 bra 	$L__BB0_24;
 
-	cvt.u64.u32 	%rd2, %r2;
+	cvta.to.global.u64 	%rd68, %rd64;
+	cvt.u64.u32 	%rd69, %r2;
 	mul.wide.u32 	%rd3, %r2, 4;
-	mul.wide.u32 	%rd4, %r2, 256;
-	add.s64 	%rd5, %rd1, %rd4;
-	setp.lt.u32 	%p5, %r1, 2;
-	mov.u32 	%r123, 0;
-	@%p5 bra 	$L__BB0_3;
+	mul.wide.u32 	%rd70, %r2, 256;
+	add.s64 	%rd4, %rd2, %rd70;
+	mul.wide.u32 	%rd71, %r87, 256;
+	mul.wide.u32 	%rd72, %r2, %r89;
+	cvt.u64.u32 	%rd5, %r88;
+	mul.lo.s64 	%rd73, %rd72, %rd5;
+	add.s64 	%rd74, %rd73, %rd71;
+	cvt.u64.u32 	%rd75, %r89;
+	add.s64 	%rd6, %rd74, 4096;
+	mul.wide.u32 	%rd76, %r88, %r87;
+	mul.lo.s64 	%rd77, %rd76, %rd75;
+	add.s64 	%rd78, %rd71, %rd77;
+	add.s64 	%rd79, %rd78, 4111;
+	and.b64  	%rd80, %rd79, -16;
+	shl.b64 	%rd81, %rd72, 4;
+	add.s64 	%rd7, %rd81, %rd80;
+	mul.lo.s64 	%rd82, %rd69, %rd65;
+	add.s64 	%rd83, %rd68, %rd82;
+	setp.gt.u32 	%p6, %r1, 1;
+	selp.b64 	%rd8, %rd83, 0, %p6;
+	mov.u32 	%r4, %tid.x;
+	setp.ne.s32 	%p7, %r4, 0;
+	@%p7 bra 	$L__BB0_3;
 
-	ld.volatile.global.u32 	%r123, [%rd5+4288];
+	st.shared.u64 	[_ZZ19flynnel_peer_pollerE14s_pause_cutoff], %rd66;
 
 $L__BB0_3:
-	add.s64 	%rd6, %rd5, 4224;
-	// begin inline asm
-	mov.u64 %rd37, %globaltimer;
-	// end inline asm
-	mov.u32 	%r6, %tid.x;
-	setp.eq.s32 	%p6, %r6, 0;
-	mul.wide.u32 	%rd39, %r53, 256;
-	add.s64 	%rd8, %rd39, 4096;
-	add.s32 	%r7, %r54, -16;
-	setp.ne.s32 	%p7, %r3, 0;
-	setp.gt.u32 	%p8, %r1, 1;
-	and.pred  	%p1, %p8, %p7;
-	selp.u32 	%r8, 1, 0, %p6;
-	shl.b32 	%r65, %r6, 3;
-	mov.u32 	%r66, _ZZ19flynnel_peer_pollerE7partial;
-	add.s32 	%r9, %r66, %r65;
-	mov.u32 	%r10, %ntid.x;
-	shr.u32 	%r11, %r10, 1;
-	cvt.u64.u32 	%rd9, %r57;
-	mov.u32 	%r67, _ZZ19flynnel_peer_pollerE8vpartial;
-	add.s32 	%r12, %r67, %r65;
-	cvta.to.global.u64 	%rd10, %rd34;
-	cvt.u64.u32 	%rd40, %r55;
-	mul.lo.s64 	%rd11, %rd2, %rd40;
-	cvt.u64.u32 	%rd12, %r54;
-	add.s64 	%rd41, %rd1, %rd3;
-	add.s64 	%rd13, %rd41, 3840;
-	mov.u64 	%rd94, %rd37;
-	bra.uni 	$L__BB0_4;
-
-$L__BB0_70:
-	bar.sync 	0;
-
-$L__BB0_4:
-	setp.ne.s32 	%p9, %r6, 0;
-	@%p9 bra 	$L__BB0_10;
-
-	mov.u32 	%r68, 0;
-	st.shared.u32 	[_ZZ19flynnel_peer_pollerE5s_run], %r68;
-	mov.u32 	%r69, -1;
-	st.shared.u32 	[_ZZ19flynnel_peer_pollerE6s_slot], %r69;
-	// begin inline asm
-	mov.u64 %rd42, %globaltimer;
-	// end inline asm
-	ld.volatile.global.u32 	%r70, [%rd1+88];
-	setp.ne.s32 	%p10, %r70, 0;
-	@%p10 bra 	$L__BB0_9;
-
-	ld.volatile.global.u32 	%r71, [%rd13];
-	setp.ne.s32 	%p11, %r71, %r56;
-	sub.s64 	%rd43, %rd42, %rd37;
-	setp.gt.u64 	%p12, %rd43, %rd32;
-	or.pred  	%p13, %p12, %p11;
-	sub.s64 	%rd44, %rd42, %rd94;
-	setp.gt.u64 	%p14, %rd44, %rd33;
-	or.pred  	%p15, %p14, %p13;
-	@%p15 bra 	$L__BB0_9;
-	bra.uni 	$L__BB0_7;
-
-$L__BB0_9:
-	mov.u32 	%r74, 1;
-	st.shared.u32 	[_ZZ19flynnel_peer_pollerE5s_run], %r74;
-
-$L__BB0_10:
-	bar.sync 	0;
-	ld.shared.u32 	%r75, [_ZZ19flynnel_peer_pollerE5s_run];
-	setp.eq.s32 	%p17, %r75, 0;
-	@%p17 bra 	$L__BB0_14;
-	bra.uni 	$L__BB0_11;
-
-$L__BB0_14:
-	ld.shared.u32 	%r15, [_ZZ19flynnel_peer_pollerE6s_slot];
-	setp.eq.s32 	%p19, %r15, -1;
-	@%p19 bra 	$L__BB0_4;
-
-	cvt.u64.u32 	%rd47, %r15;
-	add.s64 	%rd48, %rd11, %rd47;
-	mul.lo.s64 	%rd49, %rd48, %rd12;
-	add.s64 	%rd50, %rd8, %rd49;
-	add.s64 	%rd17, %rd1, %rd50;
-	ld.volatile.global.u32 	%r16, [%rd17+4];
-	setp.gt.u32 	%p20, %r16, %r7;
-	ld.volatile.global.u32 	%r133, [%rd17];
-	selp.b32 	%r18, -1, %r133, %p20;
-	setp.lt.u32 	%p21, %r18, 100;
-	and.pred  	%p22, %p1, %p21;
-	@%p22 bra 	$L__BB0_67;
-	bra.uni 	$L__BB0_16;
-
-$L__BB0_67:
-	bar.sync 	0;
-	membar.sys;
-	@%p8 bra 	$L__BB0_71;
-	bra.uni 	$L__BB0_68;
-
-$L__BB0_71:
-	@%p9 bra 	$L__BB0_73;
-
-	atom.global.add.u32 	%r105, [%rd6], 1;
-
-$L__BB0_73:
-	setp.eq.s32 	%p78, %r3, 0;
-	membar.sys;
-	@%p78 bra 	$L__BB0_78;
-
-	@%p9 bra 	$L__BB0_86;
-
-	add.s32 	%r51, %r123, 1;
 	// begin inline asm
 	mov.u64 %rd84, %globaltimer;
 	// end inline asm
-	add.s64 	%rd29, %rd84, %rd35;
+	or.b32  	%r99, %r3, %r4;
+	setp.ne.s32 	%p8, %r99, 0;
+	mov.u32 	%r195, 0;
+	mov.u32 	%r219, %r195;
+	@%p8 bra 	$L__BB0_5;
 
-$L__BB0_76:
-	ld.volatile.global.u32 	%r106, [%rd5+4288];
-	setp.eq.s32 	%p80, %r106, %r51;
-	@%p80 bra 	$L__BB0_86;
+	ld.volatile.global.u32 	%r219, [%rd4+4160];
 
-	// begin inline asm
-	mov.u64 %rd85, %globaltimer;
-	// end inline asm
-	setp.gt.u64 	%p81, %rd85, %rd29;
-	@%p81 bra 	$L__BB0_86;
-	bra.uni 	$L__BB0_76;
+$L__BB0_5:
+	add.s64 	%rd10, %rd8, 64;
+	add.s64 	%rd86, %rd63, %rd60;
+	setp.lt.u64 	%p9, %rd86, %rd63;
+	selp.b64 	%rd87, -1, %rd86, %p9;
+	setp.eq.s32 	%p10, %r3, 0;
+	selp.b64 	%rd11, %rd60, %rd87, %p10;
+	add.s32 	%r7, %r88, -16;
+	setp.lt.u32 	%p1, %r1, 2;
+	shl.b32 	%r102, %r4, 3;
+	mov.u32 	%r103, _ZZ19flynnel_peer_pollerE7partial;
+	add.s32 	%r8, %r103, %r102;
+	mov.u32 	%r9, %ntid.x;
+	shr.u32 	%r10, %r9, 1;
+	add.s32 	%r11, %r4, 1;
+	mul.wide.u32 	%rd88, %r3, 8;
+	add.s64 	%rd12, %rd10, %rd88;
+	cvt.u64.u32 	%rd13, %r90;
+	cvt.u64.u32 	%rd14, %r91;
+	mov.u32 	%r104, _ZZ19flynnel_peer_pollerE8vpartial;
+	add.s32 	%r12, %r104, %r102;
+	add.s64 	%rd15, %rd2, %rd3;
+	mov.u64 	%rd191, 0;
+	mov.u64 	%rd190, %rd84;
+	mov.u32 	%r216, %r195;
+	bra.uni 	$L__BB0_6;
 
-$L__BB0_16:
-	setp.eq.s32 	%p23, %r18, 1;
-	@%p23 bra 	$L__BB0_64;
-	bra.uni 	$L__BB0_17;
-
-$L__BB0_64:
-	shr.u32 	%r47, %r16, 2;
-	setp.ge.u32 	%p72, %r6, %r47;
-	mov.u32 	%r133, 1;
-	@%p72 bra 	$L__BB0_67;
-
-	add.s64 	%rd28, %rd17, 16;
-	mov.u32 	%r132, %r6;
-
-$L__BB0_66:
-	mul.wide.u32 	%rd82, %r132, 4;
-	add.s64 	%rd83, %rd28, %rd82;
-	ld.volatile.global.f32 	%f3, [%rd83];
-	add.f32 	%f4, %f3, 0f3F800000;
-	st.volatile.global.f32 	[%rd83], %f4;
-	add.s32 	%r132, %r132, %r10;
-	setp.lt.u32 	%p73, %r132, %r47;
-	@%p73 bra 	$L__BB0_66;
-	bra.uni 	$L__BB0_67;
-
-$L__BB0_68:
-	@%p9 bra 	$L__BB0_70;
-
-	setp.eq.s32 	%p76, %r133, -1;
-	selp.b32 	%r102, 2, 1, %p76;
-	st.volatile.global.u32 	[%rd17+12], %r102;
-	membar.sys;
-	ld.volatile.global.u32 	%r103, [%rd5+4160];
-	add.s32 	%r104, %r103, 1;
-	st.volatile.global.u32 	[%rd5+4160], %r104;
-	membar.sys;
-	bra.uni 	$L__BB0_70;
-
-$L__BB0_17:
-	setp.eq.s32 	%p24, %r18, 2;
-	@%p24 bra 	$L__BB0_54;
-	bra.uni 	$L__BB0_18;
-
-$L__BB0_54:
-	shr.u32 	%r42, %r16, 2;
-	setp.ge.u32 	%p66, %r6, %r42;
-	mov.u64 	%rd99, 0;
-	@%p66 bra 	$L__BB0_57;
-
-	add.s64 	%rd24, %rd17, 16;
-	mov.u64 	%rd99, 0;
-	mov.u32 	%r130, %r6;
-
-$L__BB0_56:
-	mul.wide.u32 	%rd75, %r130, 4;
-	add.s64 	%rd76, %rd24, %rd75;
-	ld.volatile.global.u32 	%rd77, [%rd76];
-	add.s64 	%rd99, %rd99, %rd77;
-	add.s32 	%r130, %r130, %r10;
-	setp.lt.u32 	%p67, %r130, %r42;
-	@%p67 bra 	$L__BB0_56;
-
-$L__BB0_57:
-	st.shared.u64 	[%r9], %rd99;
+$L__BB0_115:
 	bar.sync 	0;
-	setp.eq.s32 	%p68, %r11, 0;
-	@%p68 bra 	$L__BB0_62;
 
-	mov.u32 	%r131, %r11;
-
-$L__BB0_59:
-	setp.ge.u32 	%p69, %r6, %r131;
-	@%p69 bra 	$L__BB0_61;
-
-	shl.b32 	%r96, %r131, 3;
-	add.s32 	%r97, %r9, %r96;
-	ld.shared.u64 	%rd78, [%r9];
-	ld.shared.u64 	%rd79, [%r97];
-	add.s64 	%rd80, %rd78, %rd79;
-	st.shared.u64 	[%r9], %rd80;
-
-$L__BB0_61:
-	bar.sync 	0;
-	shr.u32 	%r131, %r131, 1;
-	setp.ne.s32 	%p70, %r131, 0;
-	@%p70 bra 	$L__BB0_59;
-
-$L__BB0_62:
-	mov.u32 	%r133, 2;
-	@%p9 bra 	$L__BB0_67;
-
-	ld.shared.u64 	%rd81, [_ZZ19flynnel_peer_pollerE7partial];
-	st.volatile.global.u64 	[%rd17+16], %rd81;
-	bra.uni 	$L__BB0_67;
-
-$L__BB0_78:
-	@%p9 bra 	$L__BB0_86;
-
-	// begin inline asm
-	mov.u64 %rd86, %globaltimer;
-	// end inline asm
-	add.s64 	%rd31, %rd86, %rd35;
-
-$L__BB0_80:
-	atom.global.add.u32 	%r107, [%rd6], 0;
-	setp.lt.u32 	%p83, %r107, %r1;
-	@%p83 bra 	$L__BB0_82;
-	bra.uni 	$L__BB0_81;
-
-$L__BB0_82:
-	// begin inline asm
-	mov.u64 %rd91, %globaltimer;
-	// end inline asm
-	setp.le.u64 	%p86, %rd91, %rd31;
-	mov.pred 	%p88, 0;
-	@%p86 bra 	$L__BB0_80;
-	bra.uni 	$L__BB0_83;
-
-$L__BB0_7:
-	ld.volatile.global.u32 	%r14, [%rd5+4160];
-	ld.volatile.global.u32 	%r72, [%rd5+4096];
-	setp.eq.s32 	%p16, %r72, %r14;
-	@%p16 bra 	$L__BB0_10;
-
-	rem.u32 	%r73, %r14, %r55;
-	st.shared.u32 	[_ZZ19flynnel_peer_pollerE6s_slot], %r73;
-	mov.u64 	%rd94, %rd42;
-	bra.uni 	$L__BB0_10;
-
-$L__BB0_18:
-	add.s32 	%r77, %r18, -3;
-	setp.lt.u32 	%p25, %r77, 4;
-	@%p25 bra 	$L__BB0_29;
-	bra.uni 	$L__BB0_19;
-
-$L__BB0_29:
-	setp.eq.s64 	%p40, %rd34, 0;
-	ld.volatile.global.u32 	%r25, [%rd17+16];
-	setp.ge.u32 	%p41, %r25, %r58;
-	or.pred  	%p42, %p40, %p41;
-	ld.volatile.global.u32 	%r26, [%rd17+20];
-	setp.gt.u32 	%p43, %r26, %r57;
-	or.pred  	%p44, %p42, %p43;
-	mov.u32 	%r133, -1;
-	@%p44 bra 	$L__BB0_67;
-
-	setp.eq.s32 	%p45, %r18, 3;
-	add.s32 	%r27, %r26, 8;
-	setp.gt.u32 	%p46, %r27, %r7;
-	and.pred  	%p47, %p45, %p46;
-	@%p47 bra 	$L__BB0_67;
-
-	setp.eq.s32 	%p49, %r18, 4;
-	and.pred  	%p50, %p49, %p46;
-	@%p50 bra 	$L__BB0_67;
-
-	cvt.u64.u32 	%rd54, %r25;
-	mul.lo.s64 	%rd55, %rd54, %rd9;
-	add.s64 	%rd18, %rd10, %rd55;
-	@%p45 bra 	$L__BB0_51;
-	bra.uni 	$L__BB0_33;
-
-$L__BB0_51:
-	shr.u32 	%r39, %r26, 2;
-	setp.ge.u32 	%p64, %r6, %r39;
-	mov.u32 	%r133, 3;
-	@%p64 bra 	$L__BB0_67;
-
-	add.s64 	%rd23, %rd17, 24;
-	mov.u32 	%r129, %r6;
-
-$L__BB0_53:
-	mul.wide.u32 	%rd70, %r129, 4;
-	add.s64 	%rd71, %rd23, %rd70;
-	ld.volatile.global.u32 	%r95, [%rd71];
-	add.s64 	%rd72, %rd18, %rd70;
-	st.global.u32 	[%rd72], %r95;
-	add.s32 	%r129, %r129, %r10;
-	setp.lt.u32 	%p65, %r129, %r39;
-	@%p65 bra 	$L__BB0_53;
-	bra.uni 	$L__BB0_67;
-
-$L__BB0_19:
-	setp.gt.u32 	%p26, %r18, 99;
-	setp.ne.s32 	%p27, %r18, -1;
-	and.pred  	%p28, %p26, %p27;
-	@%p28 bra 	$L__BB0_21;
-	bra.uni 	$L__BB0_20;
+$L__BB0_6:
+	@%p7 bra 	$L__BB0_21;
+	bra.uni 	$L__BB0_7;
 
 $L__BB0_21:
-	ld.volatile.global.u32 	%r20, [%rd17+20];
-	ld.volatile.global.u32 	%r21, [%rd17+16];
-	setp.eq.s32 	%p30, %r21, -1;
-	mov.u32 	%r124, %r133;
-	@%p30 bra 	$L__BB0_23;
-
-	setp.eq.s64 	%p31, %rd34, 0;
-	setp.ge.u32 	%p32, %r21, %r58;
-	or.pred  	%p33, %p31, %p32;
-	sub.s32 	%r78, %r58, %r21;
-	cvt.u64.u32 	%rd51, %r78;
-	mul.lo.s64 	%rd52, %rd51, %rd9;
-	cvt.u64.u32 	%rd53, %r20;
-	setp.lt.u64 	%p34, %rd52, %rd53;
-	or.pred  	%p35, %p33, %p34;
-	selp.b32 	%r124, -1, %r18, %p35;
-
-$L__BB0_23:
-	setp.eq.s32 	%p36, %r124, -1;
-	mov.u32 	%r133, -1;
-	@%p36 bra 	$L__BB0_67;
-
-	@%p9 bra 	$L__BB0_26;
-
-	mov.u32 	%r80, 0;
-	st.shared.u32 	[_ZZ19flynnel_peer_pollerE10s_user_err], %r80;
-
-$L__BB0_26:
 	bar.sync 	0;
-	@%p9 bra 	$L__BB0_28;
+	ld.shared.u32 	%r115, [_ZZ19flynnel_peer_pollerE5s_run];
+	setp.eq.s32 	%p38, %r115, 0;
+	@%p38 bra 	$L__BB0_25;
+	bra.uni 	$L__BB0_22;
 
-	mov.u32 	%r81, 1;
-	st.shared.u32 	[_ZZ19flynnel_peer_pollerE10s_user_err], %r81;
+$L__BB0_25:
+	ld.shared.u32 	%rd31, [_ZZ19flynnel_peer_pollerE6s_slot];
+	setp.eq.s64 	%p40, %rd31, 4294967295;
+	@%p40 bra 	$L__BB0_6;
 
-$L__BB0_28:
+	mul.lo.s64 	%rd105, %rd31, %rd5;
+	add.s64 	%rd32, %rd105, %rd6;
+	add.s64 	%rd106, %rd2, %rd32;
+	add.s64 	%rd36, %rd106, 12;
+	ld.shared.u32 	%rd33, [_ZZ19flynnel_peer_pollerE6s_desc_$_2];
+	ld.shared.u32 	%rd34, [_ZZ19flynnel_peer_pollerE6s_desc_$_3];
+	ld.shared.u32 	%r29, [_ZZ19flynnel_peer_pollerE6s_solo];
+	ld.shared.u64 	%rd35, [_ZZ19flynnel_peer_pollerE9s_handoff];
+	ld.shared.u32 	%r30, [_ZZ19flynnel_peer_pollerE6s_desc_$_1];
+	setp.gt.u32 	%p41, %r30, %r7;
+	ld.shared.u32 	%r199, [_ZZ19flynnel_peer_pollerE6s_desc_$_0];
+	selp.b32 	%r32, -1, %r199, %p41;
+	setp.eq.s32 	%p42, %r32, 1;
+	@%p42 bra 	$L__BB0_38;
+
+	setp.ne.s32 	%p43, %r32, 2;
+	@%p43 bra 	$L__BB0_41;
+
+	shr.u32 	%r33, %r30, 2;
+	setp.ge.u32 	%p44, %r4, %r33;
+	mov.u64 	%rd193, 0;
+	@%p44 bra 	$L__BB0_31;
+
+	add.s64 	%rd37, %rd106, 16;
+	mov.u64 	%rd193, 0;
+	mov.u32 	%r196, %r4;
+
+$L__BB0_30:
+	mul.wide.u32 	%rd110, %r196, 4;
+	add.s64 	%rd111, %rd37, %rd110;
+	ld.volatile.global.u32 	%rd112, [%rd111];
+	add.s64 	%rd193, %rd193, %rd112;
+	add.s32 	%r196, %r196, %r9;
+	setp.lt.u32 	%p45, %r196, %r33;
+	@%p45 bra 	$L__BB0_30;
+
+$L__BB0_31:
+	st.shared.u64 	[%r8], %rd193;
 	bar.sync 	0;
-	ld.shared.u32 	%r82, [_ZZ19flynnel_peer_pollerE10s_user_err];
-	setp.eq.s32 	%p39, %r82, 0;
-	selp.b32 	%r133, %r124, -1, %p39;
-	bra.uni 	$L__BB0_67;
+	setp.eq.s32 	%p46, %r10, 0;
+	@%p46 bra 	$L__BB0_36;
 
-$L__BB0_81:
-	// begin inline asm
-	mov.u64 %rd87, %globaltimer;
-	// end inline asm
-	sub.s64 	%rd88, %rd87, %rd86;
-	min.u64 	%rd89, %rd88, 4294967295;
-	cvt.u32.u64 	%r108, %rd89;
-	add.s64 	%rd90, %rd1, 344;
-	atom.global.max.u32 	%r109, [%rd90], %r108;
-	mov.pred 	%p88, -1;
-
-$L__BB0_83:
-	mov.u32 	%r110, 0;
-	st.volatile.global.u32 	[%rd5+4224], %r110;
-	membar.sys;
-	@%p88 bra 	$L__BB0_85;
-
-	ld.volatile.global.u32 	%r111, [%rd5+4096];
-	ld.volatile.global.u32 	%r112, [%rd5+4160];
-	add.s64 	%rd92, %rd1, 336;
-	atom.global.add.u32 	%r113, [%rd92], 1;
-	sub.s32 	%r114, %r111, %r112;
-	add.s64 	%rd93, %rd1, 340;
-	atom.global.max.u32 	%r115, [%rd93], %r114;
-
-$L__BB0_85:
-	setp.eq.s32 	%p87, %r133, -1;
-	selp.b32 	%r116, 1, 3, %p88;
-	selp.b32 	%r117, 2, %r116, %p87;
-	st.volatile.global.u32 	[%rd17+12], %r117;
-	membar.sys;
-	ld.volatile.global.u32 	%r118, [%rd5+4160];
-	add.s32 	%r119, %r118, 1;
-	st.volatile.global.u32 	[%rd5+4160], %r119;
-	membar.sys;
-	ld.volatile.global.u32 	%r120, [%rd5+4288];
-	add.s32 	%r121, %r120, 1;
-	st.volatile.global.u32 	[%rd5+4288], %r121;
-	membar.sys;
-
-$L__BB0_86:
-	add.s32 	%r123, %r123, %r8;
-	bar.sync 	0;
-	bra.uni 	$L__BB0_4;
-
-$L__BB0_20:
-	setp.ne.s32 	%p29, %r18, 0;
-	selp.b32 	%r133, -1, 0, %p29;
-	bra.uni 	$L__BB0_67;
+	mov.u32 	%r197, %r10;
 
 $L__BB0_33:
-	@%p49 bra 	$L__BB0_48;
-	bra.uni 	$L__BB0_34;
+	setp.ge.u32 	%p47, %r4, %r197;
+	@%p47 bra 	$L__BB0_35;
 
-$L__BB0_48:
-	shr.u32 	%r36, %r26, 2;
-	setp.ge.u32 	%p62, %r6, %r36;
-	mov.u32 	%r133, 4;
-	@%p62 bra 	$L__BB0_67;
-
-	add.s64 	%rd22, %rd17, 24;
-	mov.u32 	%r128, %r6;
-
-$L__BB0_50:
-	mul.wide.u32 	%rd67, %r128, 4;
-	add.s64 	%rd68, %rd18, %rd67;
-	ld.global.u32 	%r92, [%rd68];
-	add.s64 	%rd69, %rd22, %rd67;
-	st.volatile.global.u32 	[%rd69], %r92;
-	add.s32 	%r128, %r128, %r10;
-	setp.lt.u32 	%p63, %r128, %r36;
-	@%p63 bra 	$L__BB0_50;
-	bra.uni 	$L__BB0_67;
-
-$L__BB0_34:
-	setp.eq.s32 	%p53, %r18, 5;
-	@%p53 bra 	$L__BB0_45;
-	bra.uni 	$L__BB0_35;
-
-$L__BB0_45:
-	shr.u32 	%r33, %r26, 2;
-	setp.ge.u32 	%p60, %r6, %r33;
-	mov.u32 	%r133, 5;
-	@%p60 bra 	$L__BB0_67;
-
-	mov.u32 	%r127, %r6;
-
-$L__BB0_47:
-	mul.wide.u32 	%rd65, %r127, 4;
-	add.s64 	%rd66, %rd18, %rd65;
-	ld.global.f32 	%f1, [%rd66];
-	add.f32 	%f2, %f1, 0f3F800000;
-	st.global.f32 	[%rd66], %f2;
-	add.s32 	%r127, %r127, %r10;
-	setp.lt.u32 	%p61, %r127, %r33;
-	@%p61 bra 	$L__BB0_47;
-	bra.uni 	$L__BB0_67;
+	shl.b32 	%r117, %r197, 3;
+	add.s32 	%r118, %r8, %r117;
+	ld.shared.u64 	%rd113, [%r8];
+	ld.shared.u64 	%rd114, [%r118];
+	add.s64 	%rd115, %rd113, %rd114;
+	st.shared.u64 	[%r8], %rd115;
 
 $L__BB0_35:
-	shr.u32 	%r28, %r26, 2;
-	setp.ge.u32 	%p54, %r6, %r28;
-	mov.u64 	%rd97, 0;
-	@%p54 bra 	$L__BB0_38;
+	bar.sync 	0;
+	shr.u32 	%r197, %r197, 1;
+	setp.ne.s32 	%p48, %r197, 0;
+	@%p48 bra 	$L__BB0_33;
 
-	mov.u64 	%rd97, 0;
-	mov.u32 	%r125, %r6;
+$L__BB0_36:
+	mov.u32 	%r208, 2;
+	@%p7 bra 	$L__BB0_93;
 
-$L__BB0_37:
-	mul.wide.u32 	%rd58, %r125, 4;
-	add.s64 	%rd59, %rd18, %rd58;
-	ld.global.u32 	%rd60, [%rd59];
-	add.s64 	%rd97, %rd97, %rd60;
-	add.s32 	%r125, %r125, %r10;
-	setp.lt.u32 	%p55, %r125, %r28;
-	@%p55 bra 	$L__BB0_37;
+	ld.shared.u64 	%rd116, [_ZZ19flynnel_peer_pollerE7partial];
+	st.volatile.global.u64 	[%rd36+4], %rd116;
+	bra.uni 	$L__BB0_93;
+
+$L__BB0_7:
+	mov.u32 	%r105, 0;
+	st.shared.u32 	[_ZZ19flynnel_peer_pollerE5s_run], %r105;
+	mov.u32 	%r106, -1;
+	st.shared.u32 	[_ZZ19flynnel_peer_pollerE6s_slot], %r106;
+	// begin inline asm
+	mov.u64 %rd89, %globaltimer;
+	// end inline asm
+	sub.s64 	%rd19, %rd89, %rd84;
+	@%p10 bra 	$L__BB0_13;
+
+	setp.gt.u64 	%p13, %rd19, %rd11;
+	ld.volatile.global.u64 	%rd21, [%rd8];
+	ld.volatile.global.u32 	%r107, [%rd8+8];
+	setp.eq.s32 	%p14, %r107, %r90;
+	or.pred  	%p15, %p13, %p14;
+	@%p15 bra 	$L__BB0_12;
+	bra.uni 	$L__BB0_9;
+
+$L__BB0_12:
+	mov.u32 	%r110, 1;
+	st.shared.u32 	[_ZZ19flynnel_peer_pollerE5s_run], %r110;
+	bra.uni 	$L__BB0_21;
 
 $L__BB0_38:
-	st.shared.u64 	[%r12], %rd97;
-	bar.sync 	0;
-	setp.eq.s32 	%p56, %r11, 0;
-	@%p56 bra 	$L__BB0_43;
+	shr.u32 	%r38, %r30, 2;
+	setp.ge.u32 	%p50, %r4, %r38;
+	mov.u32 	%r208, 1;
+	@%p50 bra 	$L__BB0_93;
 
-	mov.u32 	%r126, %r11;
+	add.s64 	%rd41, %rd106, 16;
+	mov.u32 	%r198, %r4;
 
 $L__BB0_40:
-	setp.ge.u32 	%p57, %r6, %r126;
-	@%p57 bra 	$L__BB0_42;
+	mov.u32 	%r208, 1;
+	mul.wide.u32 	%rd118, %r198, 4;
+	add.s64 	%rd119, %rd41, %rd118;
+	ld.volatile.global.f32 	%f1, [%rd119];
+	add.f32 	%f2, %f1, 0f3F800000;
+	st.volatile.global.f32 	[%rd119], %f2;
+	add.s32 	%r198, %r198, %r9;
+	setp.lt.u32 	%p51, %r198, %r38;
+	@%p51 bra 	$L__BB0_40;
+	bra.uni 	$L__BB0_93;
 
-	shl.b32 	%r86, %r126, 3;
-	add.s32 	%r87, %r12, %r86;
-	ld.shared.u64 	%rd61, [%r12];
-	ld.shared.u64 	%rd62, [%r87];
-	add.s64 	%rd63, %rd61, %rd62;
-	st.shared.u64 	[%r12], %rd63;
+$L__BB0_41:
+	add.s32 	%r41, %r32, -3;
+	setp.lt.u32 	%p52, %r41, 4;
+	@%p52 bra 	$L__BB0_69;
+	bra.uni 	$L__BB0_42;
 
-$L__BB0_42:
-	bar.sync 	0;
-	shr.u32 	%r126, %r126, 1;
-	setp.ne.s32 	%p58, %r126, 0;
-	@%p58 bra 	$L__BB0_40;
+$L__BB0_69:
+	ld.param.u32 	%r182, [flynnel_peer_poller_param_8];
+	cvt.u32.u64 	%r144, %rd34;
+	cvt.u32.u64 	%r145, %rd33;
+	setp.ge.u32 	%p88, %r145, %r92;
+	setp.eq.s64 	%p89, %rd62, 0;
+	or.pred  	%p90, %p89, %p88;
+	setp.gt.u32 	%p91, %r144, %r182;
+	or.pred  	%p92, %p90, %p91;
+	mov.u32 	%r208, -1;
+	@%p92 bra 	$L__BB0_93;
 
-$L__BB0_43:
-	mov.u32 	%r133, %r18;
-	@%p9 bra 	$L__BB0_67;
+	add.s32 	%r184, %r32, -3;
+	add.s32 	%r148, %r144, 8;
+	setp.gt.u32 	%p93, %r148, %r7;
+	setp.lt.u32 	%p94, %r184, 2;
+	and.pred  	%p95, %p94, %p93;
+	@%p95 bra 	$L__BB0_93;
 
-	ld.shared.u64 	%rd64, [_ZZ19flynnel_peer_pollerE8vpartial];
-	st.volatile.global.u64 	[%rd17+24], %rd64;
-	mov.u32 	%r133, %r18;
-	bra.uni 	$L__BB0_67;
+	mul.lo.s64 	%rd146, %rd33, %rd14;
+	add.s64 	%rd47, %rd1, %rd146;
+	setp.eq.s32 	%p96, %r32, 3;
+	@%p96 bra 	$L__BB0_80;
 
-$L__BB0_11:
-	@%p9 bra 	$L__BB0_13;
+	setp.eq.s32 	%p97, %r32, 4;
+	@%p97 bra 	$L__BB0_77;
 
-	add.s64 	%rd46, %rd41, 3584;
-	atom.global.add.u32 	%r76, [%rd46], 1;
-	membar.sys;
+	setp.ne.s32 	%p98, %r32, 5;
+	@%p98 bra 	$L__BB0_83;
+
+	shr.u32 	%r55, %r144, 2;
+	setp.ge.u32 	%p99, %r4, %r55;
+	mov.u32 	%r208, 5;
+	@%p99 bra 	$L__BB0_93;
+
+	mov.u32 	%r203, %r4;
+
+$L__BB0_76:
+	mov.u32 	%r208, 5;
+	mul.wide.u32 	%rd147, %r203, 4;
+	add.s64 	%rd148, %rd47, %rd147;
+	ld.global.f32 	%f3, [%rd148];
+	add.f32 	%f4, %f3, 0f3F800000;
+	st.global.f32 	[%rd148], %f4;
+	add.s32 	%r203, %r203, %r9;
+	setp.lt.u32 	%p100, %r203, %r55;
+	@%p100 bra 	$L__BB0_76;
+	bra.uni 	$L__BB0_93;
 
 $L__BB0_13:
+	ld.param.u64 	%rd183, [flynnel_peer_poller_param_5];
+	setp.gt.u64 	%p20, %rd19, %rd11;
+	ld.volatile.global.u32 	%r21, [%rd4+4096];
+	ld.volatile.global.u32 	%r111, [%rd2+88];
+	setp.ne.s32 	%p21, %r111, 0;
+	ld.volatile.global.u32 	%r112, [%rd15+3840];
+	setp.ne.s32 	%p22, %r112, %r90;
+	or.pred  	%p23, %p21, %p22;
+	or.pred  	%p24, %p20, %p23;
+	sub.s64 	%rd91, %rd89, %rd190;
+	setp.gt.u64 	%p25, %rd91, %rd183;
+	or.pred  	%p26, %p25, %p24;
+	@%p26 bra 	$L__BB0_19;
+	bra.uni 	$L__BB0_14;
+
+$L__BB0_19:
+	mov.u32 	%r114, 1;
+	st.shared.u32 	[_ZZ19flynnel_peer_pollerE5s_run], %r114;
+	@%p1 bra 	$L__BB0_21;
+
+	st.volatile.global.u32 	[%rd8+8], %r90;
+	membar.gl;
+	bra.uni 	$L__BB0_21;
+
+$L__BB0_9:
+	cvt.u32.u64 	%r108, %rd21;
+	setp.ne.s32 	%p16, %r108, %r90;
+	setp.eq.s64 	%p17, %rd21, %rd191;
+	or.pred  	%p18, %p17, %p16;
+	@%p18 bra 	$L__BB0_21;
+
+	membar.gl;
+	ld.volatile.global.u32 	%r16, [%rd8+24];
+	ld.volatile.global.u32 	%r17, [%rd8+28];
+	ld.volatile.global.u32 	%r18, [%rd8+32];
+	ld.volatile.global.u32 	%r19, [%rd8+36];
+	ld.volatile.global.u32 	%r20, [%rd8+40];
+	ld.volatile.global.u64 	%rd22, [%rd8+48];
+	ld.volatile.global.u64 	%rd23, [%rd8+56];
+	membar.gl;
+	ld.volatile.global.u64 	%rd90, [%rd8+16];
+	setp.ne.s64 	%p19, %rd90, %rd21;
+	@%p19 bra 	$L__BB0_21;
+
+	mov.u32 	%r109, 0;
+	st.shared.u32 	[_ZZ19flynnel_peer_pollerE6s_slot], %r16;
+	st.shared.u32 	[_ZZ19flynnel_peer_pollerE6s_desc_$_0], %r17;
+	st.shared.u32 	[_ZZ19flynnel_peer_pollerE6s_desc_$_1], %r18;
+	st.shared.u32 	[_ZZ19flynnel_peer_pollerE6s_desc_$_2], %r19;
+	st.shared.u32 	[_ZZ19flynnel_peer_pollerE6s_desc_$_3], %r20;
+	st.shared.u64 	[_ZZ19flynnel_peer_pollerE5s_ext_$_0], %rd22;
+	st.shared.u64 	[_ZZ19flynnel_peer_pollerE5s_ext_$_1], %rd23;
+	st.shared.u32 	[_ZZ19flynnel_peer_pollerE6s_solo], %r109;
+	st.shared.u64 	[_ZZ19flynnel_peer_pollerE9s_handoff], %rd21;
+	mov.u64 	%rd191, %rd21;
+	bra.uni 	$L__BB0_21;
+
+$L__BB0_42:
+	setp.eq.s32 	%p53, %r32, 7;
+	@%p53 bra 	$L__BB0_56;
+	bra.uni 	$L__BB0_43;
+
+$L__BB0_56:
+	@%p7 bra 	$L__BB0_58;
+
+	shl.b64 	%rd124, %rd31, 4;
+	add.s64 	%rd125, %rd124, %rd7;
+	add.s64 	%rd126, %rd2, %rd125;
+	ld.volatile.global.u64 	%rd127, [%rd126];
+	ld.volatile.global.u64 	%rd128, [%rd126+8];
+	ld.volatile.global.u32 	%rd129, [%rd36+12];
+	ld.volatile.global.u32 	%rd130, [%rd36+16];
+	bfi.b64 	%rd131, %rd130, %rd129, 32, 32;
+	st.shared.u64 	[_ZZ19flynnel_peer_pollerE6s_copy_$_0], %rd131;
+	st.shared.u64 	[_ZZ19flynnel_peer_pollerE6s_copy_$_1], %rd127;
+	st.shared.u64 	[_ZZ19flynnel_peer_pollerE6s_copy_$_2], %rd128;
+
+$L__BB0_58:
+	cvt.u32.u64 	%r131, %rd33;
+	bar.sync 	0;
+	ld.shared.u64 	%rd42, [_ZZ19flynnel_peer_pollerE6s_copy_$_0];
+	ld.shared.u64 	%rd43, [_ZZ19flynnel_peer_pollerE6s_copy_$_1];
+	ld.shared.u64 	%rd44, [_ZZ19flynnel_peer_pollerE6s_copy_$_2];
+	setp.lt.u32 	%p73, %r30, 16;
+	setp.eq.s64 	%p74, %rd62, 0;
+	or.pred  	%p75, %p74, %p73;
+	setp.ge.u32 	%p76, %r131, %r92;
+	or.pred  	%p77, %p75, %p76;
+	mov.pred 	%p129, -1;
+	@%p77 bra 	$L__BB0_60;
+
+	sub.s32 	%r133, %r92, %r131;
+	cvt.u64.u32 	%rd132, %r133;
+	mul.lo.s64 	%rd133, %rd132, %rd14;
+	setp.lt.u64 	%p129, %rd133, %rd34;
+
+$L__BB0_60:
+	setp.eq.s64 	%p78, %rd43, 0;
+	or.pred  	%p79, %p78, %p129;
+	setp.lt.u64 	%p80, %rd44, %rd42;
+	or.pred  	%p81, %p80, %p79;
+	mov.u32 	%r208, -1;
+	@%p81 bra 	$L__BB0_93;
+
+	sub.s64 	%rd134, %rd44, %rd42;
+	setp.lt.u64 	%p82, %rd134, %rd34;
+	@%p82 bra 	$L__BB0_93;
+
+	mul.lo.s64 	%rd135, %rd33, %rd14;
+	add.s64 	%rd45, %rd1, %rd135;
+	add.s64 	%rd136, %rd62, %rd135;
+	add.s64 	%rd46, %rd43, %rd42;
+	or.b64  	%rd137, %rd46, %rd136;
+	and.b64  	%rd138, %rd137, 7;
+	setp.ne.s64 	%p83, %rd138, 0;
+	mov.u32 	%r201, 0;
+	@%p83 bra 	$L__BB0_67;
+
+	cvt.u32.u64 	%r137, %rd34;
+	shr.u32 	%r47, %r137, 3;
+	setp.ge.u32 	%p84, %r4, %r47;
+	@%p84 bra 	$L__BB0_66;
+
+	mov.u32 	%r200, %r4;
+
+$L__BB0_65:
+	cvt.u32.u64 	%r186, %rd34;
+	shr.u32 	%r185, %r186, 3;
+	mul.wide.u32 	%rd139, %r200, 8;
+	add.s64 	%rd140, %rd45, %rd139;
+	ld.global.u64 	%rd141, [%rd140];
+	add.s64 	%rd142, %rd46, %rd139;
+	st.u64 	[%rd142], %rd141;
+	add.s32 	%r200, %r200, %r9;
+	setp.lt.u32 	%p85, %r200, %r185;
+	@%p85 bra 	$L__BB0_65;
+
+$L__BB0_66:
+	and.b32  	%r201, %r137, -8;
+
+$L__BB0_67:
+	add.s32 	%r202, %r201, %r4;
+	cvt.u32.u64 	%r140, %rd34;
+	setp.ge.u32 	%p86, %r202, %r140;
+	mov.u32 	%r208, 7;
+	@%p86 bra 	$L__BB0_93;
+
+$L__BB0_68:
+	mov.u32 	%r208, 7;
+	cvt.u64.u32 	%rd143, %r202;
+	add.s64 	%rd144, %rd45, %rd143;
+	ld.global.u8 	%rs1, [%rd144];
+	add.s64 	%rd145, %rd46, %rd143;
+	st.u8 	[%rd145], %rs1;
+	add.s32 	%r202, %r202, %r9;
+	setp.lt.u32 	%p87, %r202, %r140;
+	@%p87 bra 	$L__BB0_68;
+	bra.uni 	$L__BB0_93;
+
+$L__BB0_14:
+	setp.eq.s32 	%p27, %r21, %r219;
+	@%p27 bra 	$L__BB0_21;
+
+	ld.param.u32 	%r181, [flynnel_peer_poller_param_3];
+	rem.u32 	%r22, %r219, %r181;
+	cvt.u64.u32 	%rd24, %r22;
+	mul.lo.s64 	%rd94, %rd24, %rd5;
+	add.s64 	%rd95, %rd94, %rd6;
+	add.s64 	%rd96, %rd2, %rd95;
+	ld.volatile.global.u32 	%r23, [%rd96+4];
+	mov.u64 	%rd188, 0;
+	ld.volatile.global.u32 	%r24, [%rd96+20];
+	ld.volatile.global.u32 	%r25, [%rd96];
+	setp.lt.u32 	%p28, %r25, 100;
+	ld.volatile.global.u32 	%r26, [%rd96+16];
+	setp.ne.s32 	%p29, %r26, -2;
+	or.pred  	%p30, %p28, %p29;
+	mov.u64 	%rd189, %rd188;
+	@%p30 bra 	$L__BB0_17;
+
+	shl.b64 	%rd97, %rd24, 4;
+	add.s64 	%rd98, %rd97, %rd7;
+	add.s64 	%rd99, %rd2, %rd98;
+	ld.volatile.global.u64 	%rd188, [%rd99];
+	ld.volatile.global.u64 	%rd189, [%rd99+8];
+
+$L__BB0_17:
+	or.pred  	%p32, %p28, %p1;
+	setp.eq.s32 	%p33, %r25, -1;
+	or.pred  	%p34, %p33, %p32;
+	setp.gt.u32 	%p35, %r23, %r7;
+	or.pred  	%p36, %p34, %p35;
+	selp.u32 	%r113, 1, 0, %p36;
+	st.shared.u32 	[_ZZ19flynnel_peer_pollerE6s_slot], %r22;
+	st.shared.u32 	[_ZZ19flynnel_peer_pollerE6s_desc_$_0], %r25;
+	st.shared.u32 	[_ZZ19flynnel_peer_pollerE6s_desc_$_1], %r23;
+	st.shared.u32 	[_ZZ19flynnel_peer_pollerE6s_desc_$_2], %r26;
+	st.shared.u32 	[_ZZ19flynnel_peer_pollerE6s_desc_$_3], %r24;
+	st.shared.u64 	[_ZZ19flynnel_peer_pollerE5s_ext_$_0], %rd188;
+	st.shared.u64 	[_ZZ19flynnel_peer_pollerE5s_ext_$_1], %rd189;
+	st.shared.u32 	[_ZZ19flynnel_peer_pollerE6s_solo], %r113;
+	mov.u64 	%rd190, %rd89;
+	@%p36 bra 	$L__BB0_21;
+
+	add.s32 	%r195, %r195, 1;
+	cvt.u64.u32 	%rd100, %r195;
+	shl.b64 	%rd101, %rd100, 32;
+	or.b64  	%rd102, %rd101, %rd13;
+	st.volatile.global.u64 	[%rd8+16], %rd102;
+	membar.gl;
+	st.volatile.global.u32 	[%rd8+24], %r22;
+	st.volatile.global.u32 	[%rd8+28], %r25;
+	st.volatile.global.u32 	[%rd8+32], %r23;
+	st.volatile.global.u32 	[%rd8+36], %r26;
+	st.volatile.global.u32 	[%rd8+40], %r24;
+	st.volatile.global.u64 	[%rd8+48], %rd188;
+	st.volatile.global.u64 	[%rd8+56], %rd189;
+	membar.gl;
+	st.volatile.global.u64 	[%rd8], %rd102;
+	st.shared.u64 	[_ZZ19flynnel_peer_pollerE9s_handoff], %rd102;
+	mov.u64 	%rd190, %rd89;
+	bra.uni 	$L__BB0_21;
+
+$L__BB0_43:
+	setp.gt.u32 	%p54, %r32, 99;
+	setp.ne.s32 	%p55, %r32, -1;
+	and.pred  	%p56, %p54, %p55;
+	@%p56 bra 	$L__BB0_45;
+	bra.uni 	$L__BB0_44;
+
+$L__BB0_45:
+	cvt.u32.u64 	%r123, %rd33;
+	setp.eq.s32 	%p58, %r123, -1;
+	@%p58 bra 	$L__BB0_50;
+
+	setp.ne.s32 	%p59, %r123, -2;
+	@%p59 bra 	$L__BB0_49;
+
+	ld.shared.u64 	%rd120, [_ZZ19flynnel_peer_pollerE5s_ext_$_0];
+	setp.eq.s64 	%p60, %rd120, 0;
+	mov.u32 	%r199, -1;
+	@%p60 bra 	$L__BB0_50;
+
+	ld.shared.u64 	%rd121, [_ZZ19flynnel_peer_pollerE5s_ext_$_1];
+	setp.lt.u64 	%p61, %rd121, %rd34;
+	selp.b32 	%r199, -1, %r32, %p61;
+	bra.uni 	$L__BB0_50;
+
+$L__BB0_44:
+	setp.ne.s32 	%p57, %r32, 0;
+	selp.b32 	%r208, -1, 0, %p57;
+	bra.uni 	$L__BB0_93;
+
+$L__BB0_49:
+	setp.ge.u32 	%p62, %r123, %r92;
+	setp.eq.s64 	%p63, %rd62, 0;
+	or.pred  	%p64, %p63, %p62;
+	sub.s32 	%r126, %r92, %r123;
+	cvt.u64.u32 	%rd122, %r126;
+	mul.lo.s64 	%rd123, %rd122, %rd14;
+	setp.lt.u64 	%p65, %rd123, %rd34;
+	or.pred  	%p66, %p64, %p65;
+	selp.b32 	%r199, -1, %r32, %p66;
+
+$L__BB0_50:
+	setp.eq.s32 	%p67, %r199, -1;
+	mov.u32 	%r208, -1;
+	@%p67 bra 	$L__BB0_93;
+
+	@%p7 bra 	$L__BB0_53;
+
+	mov.u32 	%r128, 0;
+	st.shared.u32 	[_ZZ19flynnel_peer_pollerE10s_user_err], %r128;
+
+$L__BB0_53:
+	bar.sync 	0;
+	@%p7 bra 	$L__BB0_55;
+
+	mov.u32 	%r129, 1;
+	st.shared.u32 	[_ZZ19flynnel_peer_pollerE10s_user_err], %r129;
+
+$L__BB0_55:
+	bar.sync 	0;
+	ld.shared.u32 	%r130, [_ZZ19flynnel_peer_pollerE10s_user_err];
+	setp.eq.s32 	%p70, %r130, 0;
+	selp.b32 	%r208, %r199, -1, %p70;
+	bra.uni 	$L__BB0_93;
+
+$L__BB0_80:
+	shr.u32 	%r61, %r144, 2;
+	setp.ge.u32 	%p103, %r4, %r61;
+	mov.u32 	%r208, 3;
+	@%p103 bra 	$L__BB0_93;
+
+	add.s64 	%rd49, %rd106, 24;
+	mov.u32 	%r205, %r4;
+
+$L__BB0_82:
+	mov.u32 	%r208, 3;
+	mul.wide.u32 	%rd154, %r205, 4;
+	add.s64 	%rd155, %rd49, %rd154;
+	ld.volatile.global.u32 	%r159, [%rd155];
+	add.s64 	%rd156, %rd47, %rd154;
+	st.global.u32 	[%rd156], %r159;
+	add.s32 	%r205, %r205, %r9;
+	setp.lt.u32 	%p104, %r205, %r61;
+	@%p104 bra 	$L__BB0_82;
+	bra.uni 	$L__BB0_93;
+
+$L__BB0_77:
+	shr.u32 	%r58, %r144, 2;
+	setp.ge.u32 	%p101, %r4, %r58;
+	mov.u32 	%r208, 4;
+	@%p101 bra 	$L__BB0_93;
+
+	add.s64 	%rd48, %rd106, 24;
+	mov.u32 	%r204, %r4;
+
+$L__BB0_79:
+	mov.u32 	%r208, 4;
+	mul.wide.u32 	%rd150, %r204, 4;
+	add.s64 	%rd151, %rd47, %rd150;
+	ld.global.u32 	%r155, [%rd151];
+	add.s64 	%rd152, %rd48, %rd150;
+	st.volatile.global.u32 	[%rd152], %r155;
+	add.s32 	%r204, %r204, %r9;
+	setp.lt.u32 	%p102, %r204, %r58;
+	@%p102 bra 	$L__BB0_79;
+	bra.uni 	$L__BB0_93;
+
+$L__BB0_83:
+	shr.u32 	%r64, %r144, 2;
+	setp.ge.u32 	%p105, %r4, %r64;
+	mov.u64 	%rd195, 0;
+	@%p105 bra 	$L__BB0_86;
+
+	mov.u64 	%rd195, 0;
+	mov.u32 	%r206, %r4;
+
+$L__BB0_85:
+	mul.wide.u32 	%rd159, %r206, 4;
+	add.s64 	%rd160, %rd47, %rd159;
+	ld.global.u32 	%rd161, [%rd160];
+	add.s64 	%rd195, %rd195, %rd161;
+	add.s32 	%r206, %r206, %r9;
+	setp.lt.u32 	%p106, %r206, %r64;
+	@%p106 bra 	$L__BB0_85;
+
+$L__BB0_86:
+	st.shared.u64 	[%r12], %rd195;
+	bar.sync 	0;
+	setp.eq.s32 	%p107, %r10, 0;
+	@%p107 bra 	$L__BB0_91;
+
+	mov.u32 	%r207, %r10;
+
+$L__BB0_88:
+	setp.ge.u32 	%p108, %r4, %r207;
+	@%p108 bra 	$L__BB0_90;
+
+	shl.b32 	%r161, %r207, 3;
+	add.s32 	%r162, %r12, %r161;
+	ld.shared.u64 	%rd162, [%r12];
+	ld.shared.u64 	%rd163, [%r162];
+	add.s64 	%rd164, %rd162, %rd163;
+	st.shared.u64 	[%r12], %rd164;
+
+$L__BB0_90:
+	bar.sync 	0;
+	shr.u32 	%r207, %r207, 1;
+	setp.ne.s32 	%p109, %r207, 0;
+	@%p109 bra 	$L__BB0_88;
+
+$L__BB0_91:
+	mov.u32 	%r208, %r32;
+	@%p7 bra 	$L__BB0_93;
+
+	ld.shared.u64 	%rd165, [_ZZ19flynnel_peer_pollerE8vpartial];
+	st.volatile.global.u64 	[%rd36+12], %rd165;
+	mov.u32 	%r208, %r32;
+
+$L__BB0_93:
+	bar.sync 	0;
+	membar.sys;
+	@%p10 bra 	$L__BB0_96;
+
+	@%p7 bra 	$L__BB0_115;
+
+	st.volatile.global.u64 	[%rd12], %rd35;
+	bra.uni 	$L__BB0_115;
+
+$L__BB0_96:
+	setp.eq.s32 	%p113, %r29, 0;
+	@%p113 bra 	$L__BB0_98;
+
+	setp.eq.s32 	%p114, %r4, 0;
+	mov.u32 	%r217, 1;
+	@%p114 bra 	$L__BB0_114;
+	bra.uni 	$L__BB0_115;
+
+$L__BB0_98:
+	// begin inline asm
+	mov.u64 %rd166, %globaltimer;
+	// end inline asm
+	mov.u64 	%rd196, 0;
+	mov.u32 	%r214, 0;
+	mov.u64 	%rd197, %rd166;
+
+$L__BB0_99:
+	setp.ge.u32 	%p115, %r11, %r1;
+	mov.u32 	%r217, 1;
+	mov.u32 	%r212, %r217;
+	@%p115 bra 	$L__BB0_102;
+
+	mov.u32 	%r212, 1;
+	mov.u32 	%r210, %r11;
+
+$L__BB0_101:
+	add.s64 	%rd185, %rd8, 64;
+	mul.wide.u32 	%rd168, %r210, 8;
+	add.s64 	%rd169, %rd185, %rd168;
+	ld.volatile.global.u64 	%rd170, [%rd169];
+	setp.eq.s64 	%p116, %rd170, %rd35;
+	selp.b32 	%r212, %r212, 0, %p116;
+	add.s32 	%r210, %r210, %r9;
+	setp.lt.u32 	%p117, %r210, %r1;
+	@%p117 bra 	$L__BB0_101;
+
+$L__BB0_102:
+	{ 
+	.reg .pred 	%p1; 
+	.reg .pred 	%p2; 
+	setp.ne.u32 	%p1, %r212, 0; 
+	bar.red.and.pred 	%p2, 0, %p1; 
+	selp.u32 	%r168, 1, 0, %p2; 
+	}
+	setp.ne.s32 	%p118, %r168, 0;
+	@%p118 bra 	$L__BB0_106;
+
+	@%p7 bra 	$L__BB0_105;
+
+	ld.param.u64 	%rd184, [flynnel_peer_poller_param_10];
+	ld.shared.u64 	%rd172, [_ZZ19flynnel_peer_pollerE14s_pause_cutoff];
+	// begin inline asm
+	mov.u64 %rd171, %globaltimer;
+	// end inline asm
+	sub.s64 	%rd173, %rd171, %rd197;
+	add.s64 	%rd174, %rd172, -1;
+	setp.lt.u64 	%p120, %rd174, %rd173;
+	selp.u32 	%r169, 1, 0, %p120;
+	add.s32 	%r214, %r214, %r169;
+	selp.b64 	%rd175, 0, %rd173, %p120;
+	add.s64 	%rd196, %rd175, %rd196;
+	setp.gt.u64 	%p121, %rd196, %rd184;
+	selp.u32 	%r170, 1, 0, %p121;
+	st.shared.u32 	[_ZZ19flynnel_peer_pollerE9s_expired], %r170;
+	mov.u64 	%rd197, %rd171;
+
+$L__BB0_105:
+	bar.sync 	0;
+	mov.u32 	%r217, 0;
+	ld.shared.u32 	%r172, [_ZZ19flynnel_peer_pollerE9s_expired];
+	setp.eq.s32 	%p122, %r172, 0;
+	@%p122 bra 	$L__BB0_99;
+
+$L__BB0_106:
+	@%p7 bra 	$L__BB0_115;
+
+	setp.eq.s32 	%p124, %r214, 0;
+	@%p124 bra 	$L__BB0_109;
+
+	add.s64 	%rd176, %rd2, 348;
+	atom.global.add.u32 	%r173, [%rd176], %r214;
+
+$L__BB0_109:
+	setp.eq.s32 	%p125, %r217, 0;
+	@%p125 bra 	$L__BB0_112;
+
+	// begin inline asm
+	mov.u64 %rd177, %globaltimer;
+	// end inline asm
+	sub.s64 	%rd178, %rd177, %rd166;
+	min.u64 	%rd179, %rd178, 4294967295;
+	cvt.u32.u64 	%r80, %rd179;
+	setp.ge.u32 	%p126, %r216, %r80;
+	@%p126 bra 	$L__BB0_113;
+
+	add.s64 	%rd180, %rd2, 344;
+	atom.global.max.u32 	%r174, [%rd180], %r80;
+	mov.u32 	%r216, %r80;
+	bra.uni 	$L__BB0_113;
+
+$L__BB0_112:
+	ld.volatile.global.u32 	%r175, [%rd4+4096];
+	add.s64 	%rd181, %rd2, 336;
+	atom.global.add.u32 	%r176, [%rd181], 1;
+	sub.s32 	%r177, %r175, %r219;
+	add.s64 	%rd182, %rd2, 340;
+	atom.global.max.u32 	%r178, [%rd182], %r177;
+
+$L__BB0_113:
+	membar.sys;
+
+$L__BB0_114:
+	setp.eq.s32 	%p127, %r217, 0;
+	selp.b32 	%r179, 3, 1, %p127;
+	setp.eq.s32 	%p128, %r208, -1;
+	selp.b32 	%r180, 2, %r179, %p128;
+	st.volatile.global.u32 	[%rd36], %r180;
+	membar.sys;
+	add.s32 	%r219, %r219, 1;
+	st.volatile.global.u32 	[%rd4+4160], %r219;
+	membar.sys;
+	bra.uni 	$L__BB0_115;
+
+$L__BB0_22:
+	@%p7 bra 	$L__BB0_24;
+
+	add.s64 	%rd104, %rd15, 3584;
+	atom.global.add.u32 	%r116, [%rd104], 1;
+	membar.sys;
+
+$L__BB0_24:
 	ret;
 
 }
@@ -648,144 +949,6 @@ $L__BB1_5:
 	ret;
 
 }
-	// .globl	flynnel_peer_fischer
-.visible .entry flynnel_peer_fischer(
-	.param .u64 flynnel_peer_fischer_param_0,
-	.param .u32 flynnel_peer_fischer_param_1,
-	.param .u64 flynnel_peer_fischer_param_2,
-	.param .u64 flynnel_peer_fischer_param_3
-)
-{
-	.reg .pred 	%p<12>;
-	.reg .b32 	%r<28>;
-	.reg .b64 	%rd<19>;
-
-
-	ld.param.u64 	%rd8, [flynnel_peer_fischer_param_0];
-	ld.param.u32 	%r5, [flynnel_peer_fischer_param_1];
-	ld.param.u64 	%rd5, [flynnel_peer_fischer_param_2];
-	ld.param.u64 	%rd6, [flynnel_peer_fischer_param_3];
-	cvta.to.global.u64 	%rd1, %rd8;
-	mov.u32 	%r6, 1;
-	st.volatile.global.u32 	[%rd1+328], %r6;
-	membar.sys;
-	// begin inline asm
-	mov.u64 %rd7, %globaltimer;
-	// end inline asm
-	setp.eq.s32 	%p1, %r5, 0;
-	@%p1 bra 	$L__BB2_18;
-
-	mov.u32 	%r7, 0;
-	mov.u32 	%r25, %r7;
-
-$L__BB2_2:
-	mov.u32 	%r27, %r7;
-
-$L__BB2_3:
-	// begin inline asm
-	mov.u64 %rd9, %globaltimer;
-	// end inline asm
-	sub.s64 	%rd10, %rd9, %rd7;
-	setp.gt.u64 	%p2, %rd10, 3000000000;
-	@%p2 bra 	$L__BB2_17;
-
-	ld.volatile.global.u32 	%r9, [%rd1+128];
-	setp.eq.s32 	%p3, %r9, 0;
-	@%p3 bra 	$L__BB2_7;
-
-$L__BB2_5:
-	// begin inline asm
-	mov.u64 %rd11, %globaltimer;
-	// end inline asm
-	sub.s64 	%rd12, %rd11, %rd7;
-	setp.gt.u64 	%p4, %rd12, 3000000000;
-	@%p4 bra 	$L__BB2_19;
-
-	ld.volatile.global.u32 	%r11, [%rd1+128];
-	setp.eq.s32 	%p5, %r11, 0;
-	mov.u32 	%r27, 1;
-	@%p5 bra 	$L__BB2_7;
-	bra.uni 	$L__BB2_5;
-
-$L__BB2_7:
-	mov.u32 	%r3, %r27;
-	mov.u32 	%r12, 2;
-	st.volatile.global.u32 	[%rd1+128], %r12;
-	membar.sys;
-	// begin inline asm
-	mov.u64 %rd13, %globaltimer;
-	// end inline asm
-
-$L__BB2_8:
-	// begin inline asm
-	mov.u64 %rd14, %globaltimer;
-	// end inline asm
-	sub.s64 	%rd15, %rd14, %rd13;
-	setp.lt.u64 	%p6, %rd15, %rd5;
-	@%p6 bra 	$L__BB2_8;
-
-	ld.volatile.global.u32 	%r14, [%rd1+128];
-	setp.ne.s32 	%p7, %r14, 2;
-	mov.u32 	%r27, 1;
-	@%p7 bra 	$L__BB2_3;
-
-	setp.eq.s32 	%p8, %r3, 0;
-	@%p8 bra 	$L__BB2_12;
-
-	ld.volatile.global.u32 	%r15, [%rd1+332];
-	add.s32 	%r16, %r15, 1;
-	st.volatile.global.u32 	[%rd1+332], %r16;
-
-$L__BB2_12:
-	ld.volatile.global.u32 	%r17, [%rd1+192];
-	add.s32 	%r18, %r17, 1;
-	st.volatile.global.u32 	[%rd1+192], %r18;
-	membar.sys;
-	ld.volatile.global.u32 	%r19, [%rd1+192];
-	setp.eq.s32 	%p9, %r19, 1;
-	@%p9 bra 	$L__BB2_14;
-
-	ld.volatile.global.u32 	%r20, [%rd1+256];
-	add.s32 	%r21, %r20, 1;
-	st.volatile.global.u32 	[%rd1+256], %r21;
-
-$L__BB2_14:
-	// begin inline asm
-	mov.u64 %rd16, %globaltimer;
-	// end inline asm
-
-$L__BB2_15:
-	// begin inline asm
-	mov.u64 %rd17, %globaltimer;
-	// end inline asm
-	sub.s64 	%rd18, %rd17, %rd16;
-	setp.lt.u64 	%p10, %rd18, %rd6;
-	@%p10 bra 	$L__BB2_15;
-
-	ld.volatile.global.u32 	%r22, [%rd1+192];
-	add.s32 	%r23, %r22, -1;
-	st.volatile.global.u32 	[%rd1+192], %r23;
-	membar.sys;
-	mov.u32 	%r24, 0;
-	st.volatile.global.u32 	[%rd1+128], %r24;
-	membar.sys;
-	add.s32 	%r25, %r25, 1;
-	st.volatile.global.u32 	[%rd1+320], %r25;
-	setp.lt.u32 	%p11, %r25, %r5;
-	@%p11 bra 	$L__BB2_2;
-	bra.uni 	$L__BB2_18;
-
-$L__BB2_19:
-	membar.sys;
-
-$L__BB2_18:
-	ret;
-
-$L__BB2_17:
-	membar.sys;
-	bra.uni 	$L__BB2_18;
-
-}
 	// .globl	flynnel_l2_hammer
 .visible .entry flynnel_l2_hammer(
 	.param .u64 flynnel_l2_hammer_param_0,
@@ -815,108 +978,51 @@ $L__BB2_17:
 	mul.lo.s32 	%r2, %r15, %r12;
 	setp.eq.s32 	%p1, %r11, 0;
 	mov.u64 	%rd26, 0;
-	@%p1 bra 	$L__BB3_9;
+	@%p1 bra 	$L__BB2_9;
 
 	cvta.to.global.u64 	%rd1, %rd12;
 	cvta.to.global.u64 	%rd2, %rd11;
 	mov.u64 	%rd26, 0;
 	mov.u32 	%r17, 0;
 
-$L__BB3_2:
+$L__BB2_2:
 	setp.ge.u32 	%p2, %r1, %r9;
-	@%p2 bra 	$L__BB3_5;
+	@%p2 bra 	$L__BB2_5;
 
 	mov.u32 	%r18, %r1;
 
-$L__BB3_4:
+$L__BB2_4:
 	mul.wide.u32 	%rd16, %r18, 4;
 	add.s64 	%rd17, %rd2, %rd16;
 	ld.global.u32 	%rd18, [%rd17];
 	add.s64 	%rd26, %rd26, %rd18;
 	add.s32 	%r18, %r18, %r2;
 	setp.lt.u32 	%p3, %r18, %r9;
-	@%p3 bra 	$L__BB3_4;
+	@%p3 bra 	$L__BB2_4;
 
-$L__BB3_5:
+$L__BB2_5:
 	setp.ge.u32 	%p4, %r1, %r10;
-	@%p4 bra 	$L__BB3_8;
+	@%p4 bra 	$L__BB2_8;
 
 	mov.u32 	%r19, %r1;
 
-$L__BB3_7:
+$L__BB2_7:
 	mul.wide.u32 	%rd19, %r19, 4;
 	add.s64 	%rd20, %rd1, %rd19;
 	ld.global.u32 	%rd21, [%rd20];
 	add.s64 	%rd26, %rd26, %rd21;
 	add.s32 	%r19, %r19, %r2;
 	setp.lt.u32 	%p5, %r19, %r10;
-	@%p5 bra 	$L__BB3_7;
+	@%p5 bra 	$L__BB2_7;
 
-$L__BB3_8:
+$L__BB2_8:
 	add.s32 	%r17, %r17, 1;
 	setp.lt.u32 	%p6, %r17, %r11;
-	@%p6 bra 	$L__BB3_2;
+	@%p6 bra 	$L__BB2_2;
 
-$L__BB3_9:
+$L__BB2_9:
 	cvta.to.global.u64 	%rd22, %rd13;
 	atom.global.add.u64 	%rd23, [%rd22], %rd26;
-	ret;
-
-}
-	// .globl	flynnel_peer_cas_probe
-.visible .entry flynnel_peer_cas_probe(
-	.param .u64 flynnel_peer_cas_probe_param_0,
-	.param .u32 flynnel_peer_cas_probe_param_1,
-	.param .u64 flynnel_peer_cas_probe_param_2,
-	.param .u64 flynnel_peer_cas_probe_param_3
-)
-{
-	.reg .pred 	%p<5>;
-	.reg .b32 	%r<23>;
-	.reg .b64 	%rd<9>;
-
-
-	ld.param.u64 	%rd2, [flynnel_peer_cas_probe_param_0];
-	ld.param.u32 	%r11, [flynnel_peer_cas_probe_param_1];
-	ld.param.u64 	%rd3, [flynnel_peer_cas_probe_param_2];
-	ld.param.u64 	%rd4, [flynnel_peer_cas_probe_param_3];
-	mov.u32 	%r1, %tid.x;
-	mov.u32 	%r2, %ctaid.x;
-	or.b32  	%r12, %r2, %r1;
-	setp.ne.s32 	%p1, %r12, 0;
-	@%p1 bra 	$L__BB4_2;
-
-	cvta.to.global.u64 	%rd5, %rd4;
-	mov.u32 	%r13, 1;
-	st.volatile.global.u32 	[%rd5], %r13;
-	membar.sys;
-
-$L__BB4_2:
-	mov.u32 	%r3, %ntid.x;
-	mad.lo.s32 	%r20, %r2, %r3, %r1;
-	setp.ge.u32 	%p2, %r20, %r11;
-	mov.u32 	%r22, 0;
-	@%p2 bra 	$L__BB4_5;
-
-	mov.u32 	%r16, %nctaid.x;
-	mul.lo.s32 	%r5, %r16, %r3;
-	cvta.to.global.u64 	%rd1, %rd2;
-	mov.u32 	%r22, 0;
-
-$L__BB4_4:
-	mul.wide.u32 	%rd6, %r20, 4;
-	add.s64 	%rd7, %rd1, %rd6;
-	atom.global.sys.cas.b32 	%r17, [%rd7], 0, 2;
-	setp.eq.s32 	%p3, %r17, 0;
-	selp.u32 	%r18, 1, 0, %p3;
-	add.s32 	%r22, %r22, %r18;
-	add.s32 	%r20, %r20, %r5;
-	setp.lt.u32 	%p4, %r20, %r11;
-	@%p4 bra 	$L__BB4_4;
-
-$L__BB4_5:
-	cvta.to.global.u64 	%rd8, %rd3;
-	atom.global.add.u32 	%r19, [%rd8], %r22;
 	ret;
 
 }

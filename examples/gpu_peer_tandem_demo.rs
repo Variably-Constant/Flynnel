@@ -27,8 +27,8 @@ fn main() {
         }
     };
     let cal = peer.calibration();
-    println!("calibrated: doorbell median {} ns, Delta {} ns, launch {} ns\n",
-             cal.rtt_median_ns, cal.delta_ns, cal.launch_ns);
+    println!("calibrated: doorbell median {} ns, launch {} ns\n",
+             cal.rtt_median_ns, cal.launch_ns);
 
     // Workload: `BLOCKS` blocks of f32s; each round adds 1.0 everywhere.
     let block_f32 = (peer.geometry().payload_max() / 4).min(1000);

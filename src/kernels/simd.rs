@@ -21,7 +21,7 @@
 //! `x86-64-v2`, `x86-64-v3` or `x86-64-v4` names a cap, and `native`,
 //! empty, unset or any other value is none.
 
-use std::sync::OnceLock;
+use crate::sched::set_once::SetOnce;
 
 /// One job's block work, which [`run_at`] runs at a level.
 ///
@@ -131,8 +131,8 @@ fn offered() -> Level {
 /// The level this process runs blocks at: the highest the CPU offers,
 /// capped by `PWRS_CPU_MAX`, read once.
 pub(crate) fn process_level() -> Level {
-    static LEVEL: OnceLock<Level> = OnceLock::new();
-    *LEVEL.get_or_init(|| match cap() {
+    static LEVEL: SetOnce<Level> = SetOnce::new();
+    *LEVEL.get_or_build(|| match cap() {
         Some(cap) => offered().min(cap),
         None => offered(),
     })

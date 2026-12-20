@@ -23,13 +23,14 @@
 use core::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::Arc;
 
-use cudarc::nvrtc::Ptx;
-
 use crate::sched::hybrid::{SplitReport, hybrid_auto_split_ranges};
 
 use super::{GpuPeer, GpuPeerError, WideKernel};
-use crate::backend::accel_op::{AccelOpId, AccelReport, bind_accel_kernel, dispatch_accel, register_accel_op};
-use crate::backend::{Backend, BackendError, KernelArg};
+use crate::backend::accel_op::{
+    AccelOpId, AccelReport, bind_accel_kernel_handle, dispatch_accel, register_accel_op,
+    unregister_accel_op,
+};
+use crate::backend::{Backend, BackendError, DispatchBackend, KernelArg, backend_by_id};
 use crate::sched::plan::JobPlan;
 
 /// The failure the device half of a tandem split reported, if it
@@ -198,30 +199,15 @@ pub struct LinalgKernels {
 }
 
 /// Load one PTX module, compiling `cu` with NVRTC when the driver
-/// rejects the checked-in text.
+/// rejects the checked-in text, and a driver error carrying the refusal
+/// where the host has no NVRTC.
 fn load_module(
     peer: &GpuPeer,
     what: &str,
     ptx: &str,
     cu: &str,
 ) -> Result<std::sync::Arc<cudarc::driver::CudaModule>, GpuPeerError> {
-    match peer.context().load_module(Ptx::from_src(ptx)) {
-        Ok(m) => Ok(m),
-        Err(ptx_err) => {
-            notice!(
-                "flynnel gpu_peer {what}: checked-in PTX rejected ({ptx_err:?}); \
-                 compiling the {what} kernels with NVRTC instead"
-            );
-            let ptx = cudarc::nvrtc::compile_ptx(cu).map_err(|e| {
-                GpuPeerError::Driver(format!(
-                    "{what} PTX load: {ptx_err:?}; NVRTC fallback compile: {e:?}"
-                ))
-            })?;
-            peer.context()
-                .load_module(ptx)
-                .map_err(|e| GpuPeerError::Driver(format!("{what} NVRTC-fallback load: {e:?}")))
-        }
-    }
+    super::checked_in_module(peer.context(), what, ptx, cu, None, super::nvrtc_loadable)
 }
 
 impl LinalgKernels {
@@ -1201,6 +1187,9 @@ where
     // hundreds of milliseconds: a latency-bound plan dispatches all
     // runs at once instead of timing one inline first.
     let plan = JobPlan::set_profile(0, runs as u32, crate::DispatchProfile::LatencyBound);
+    // The device half is in flight beside these runs, so every run goes
+    // ahead whatever background scope the caller has open.
+    let _every_run = crate::sched::par_iter::ScopesHeldShut::if_open();
     crate::sched::par_iter::for_each_indexed(&plan, runs, 1, |ri| {
         let lo = start + ri * width;
         let hi = (lo + width).min(end);
@@ -2050,6 +2039,18 @@ pub struct LinalgAccelOps {
     pub gesvd: AccelOpId,
 }
 
+impl LinalgAccelOps {
+    /// Unregister all three, so their slots go back and their bindings
+    /// and CPU implementations are dropped once no dispatch holds them.
+    /// Answers whether every one was still registered.
+    pub fn unregister(&self) -> bool {
+        let gemm = unregister_accel_op(self.gemm);
+        let syev = unregister_accel_op(self.syev);
+        let gesvd = unregister_accel_op(self.gesvd);
+        gemm && syev && gesvd
+    }
+}
+
 /// Argument layout shared by the CPU side and the kernel side of the
 /// registered ops. Host pointers travel as `U64`, device addresses as
 /// `DevicePtr`; the scalar tail is identical on both sides.
@@ -2142,10 +2143,25 @@ pub fn register_linalg_accel_ops() -> LinalgAccelOps {
 /// on `backend` (a registered CUDA backend). After this,
 /// [`dispatch_accel`] can route each op to the device.
 pub fn bind_linalg_kernels(ops: &LinalgAccelOps, backend: Backend) -> Result<(), BackendError> {
+    let be = backend_by_id(&backend).ok_or(BackendError::DeviceUnavailable(backend))?;
+    bind_linalg_kernels_on(ops, &*be)
+}
+
+/// Bind the same kernels to `ops` on `be`, registered or not; a dispatch
+/// reaches them while `be` is registered under its id.
+pub fn bind_linalg_kernels_on(
+    ops: &LinalgAccelOps,
+    be: &dyn DispatchBackend,
+) -> Result<(), BackendError> {
     let ptx = LINALG_PTX.as_bytes();
-    bind_accel_kernel(ops.gemm, backend, "flynnel_gemm_batched_f64", ptx)?;
-    bind_accel_kernel(ops.syev, backend, "flynnel_syev_jacobi_f64_blk", ptx)?;
-    bind_accel_kernel(ops.gesvd, backend, "flynnel_gesvd_jacobi_f64_blk", ptx)?;
+    let backend = be.id();
+    for (op, entry) in [
+        (ops.gemm, "flynnel_gemm_batched_f64"),
+        (ops.syev, "flynnel_syev_jacobi_f64_blk"),
+        (ops.gesvd, "flynnel_gesvd_jacobi_f64_blk"),
+    ] {
+        bind_accel_kernel_handle(op, backend, be.register_kernel(entry, ptx)?);
+    }
     Ok(())
 }
 

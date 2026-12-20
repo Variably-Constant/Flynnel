@@ -48,13 +48,24 @@ fn band_for(n: usize) -> u8 {
 /// The lowest address of this thread's stack.
 #[cfg(unix)]
 fn stack_low() -> usize {
-    // SAFETY: pthread_getattr_np fills an attribute object for the
-    // calling thread, which is then read and destroyed here and nowhere
-    // else.
+    // SAFETY: the attribute object is filled for the calling thread, then
+    // read and destroyed here and nowhere else.
     unsafe {
         let mut attr: libc::pthread_attr_t = std::mem::zeroed();
-        let got = libc::pthread_getattr_np(libc::pthread_self(), &mut attr);
-        assert_eq!(got, 0, "pthread_getattr_np failed with {got}");
+        // FreeBSD's call fills an object pthread_attr_init has made, where
+        // pthread_getattr_np makes its own.
+        #[cfg(target_os = "freebsd")]
+        {
+            let made = libc::pthread_attr_init(&mut attr);
+            assert_eq!(made, 0, "pthread_attr_init failed with {made}");
+            let got = libc::pthread_attr_get_np(libc::pthread_self(), &mut attr);
+            assert_eq!(got, 0, "pthread_attr_get_np failed with {got}");
+        }
+        #[cfg(not(target_os = "freebsd"))]
+        {
+            let got = libc::pthread_getattr_np(libc::pthread_self(), &mut attr);
+            assert_eq!(got, 0, "pthread_getattr_np failed with {got}");
+        }
         let mut addr: *mut libc::c_void = std::ptr::null_mut();
         let mut size: libc::size_t = 0;
         let read = libc::pthread_attr_getstack(&attr, &mut addr, &mut size);
@@ -77,11 +88,29 @@ fn stack_low() -> usize {
     low
 }
 
-/// Bytes of stack left below the caller's frame on this thread.
+/// Bytes of stack left below the caller's frame on this thread. The
+/// thread information block describes whichever stack a Windows thread
+/// is on, a fiber's included.
+#[cfg(windows)]
 #[inline(never)]
 fn stack_left() -> usize {
     let marker = std::hint::black_box(0u8);
     (&marker as *const u8 as usize).saturating_sub(stack_low())
+}
+
+/// Bytes of stack left below the caller's frame on this thread: on the
+/// stack a caller keeps for running its own job, from that stack's low
+/// end, which the thread's attributes do not describe; otherwise from
+/// the thread's own.
+#[cfg(unix)]
+#[inline(never)]
+fn stack_left() -> usize {
+    let marker = std::hint::black_box(0u8);
+    let here = &marker as *const u8 as usize;
+    match flynnel::sched::caller_stack_low() {
+        Some(low) => here.saturating_sub(low),
+        None => here.saturating_sub(stack_low()),
+    }
 }
 
 /// The key this run's dispatches pass, as a caller of the chunk runner
@@ -122,7 +151,9 @@ type PlanRow = (&'static str, fn(usize) -> JobPlan, &'static [usize]);
 /// return the least stack any body was left with.
 fn one_dispatch(n: usize, min_leaf: usize, plan_for: fn(usize) -> JobPlan) -> usize {
     let least = AtomicUsize::new(usize::MAX);
-    let onto_a_worker = JobPlan::new(0, 8).with_leaf_shape(LeafShape::PortCompute);
+    let onto_a_worker = JobPlan::new(0, 8)
+        .with_leaf_shape(LeafShape::PortCompute)
+        .with_caller_runs(false);
     join(
         &onto_a_worker,
         || {

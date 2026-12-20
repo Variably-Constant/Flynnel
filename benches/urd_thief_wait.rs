@@ -270,13 +270,14 @@ fn bench_all(c: &mut Criterion) {
         env!("CARGO_PKG_VERSION")
     );
 
-    let waitpkg = flynnel::cpu_info::has_waitpkg();
+    let waitpkg = flynnel::cpu_info::waitpkg_runs();
     let monitorx = flynnel::cpu_info::has_monitorx();
 
     if !waitpkg {
         eprintln!(
-            "urd_thief_wait: WAITPKG arm skipped - host has no WAITPKG \
-             (cpuid leaf 7 ECX bit 5 = 0)."
+            "urd_thief_wait: WAITPKG arm skipped - WAITPKG does not run on \
+             this host (cpuid leaf 7 ECX bit 5 = {}).",
+            u8::from(flynnel::cpu_info::has_waitpkg())
         );
     }
     if !monitorx {

@@ -19,19 +19,28 @@
 //! and a caller comparator picks by result quality, which is the
 //! contract for episode racing / population search.
 //!
-//! A race forks its arms with [`crate::sched::join`] on a copy of the
-//! plan without its worker cap, so a cap of one
-//! ([`JobPlan::with_workers`]`(1)`) never runs [`race_variants`]'
-//! tiers, [`race_refute`]'s two sides or [`race_deadline`]'s clock and
-//! explorers one after another: running them at once is what a race
-//! is. A fan-out through the indexed walker follows the cap as that
-//! walker does, so under a cap of one the explorers of
-//! [`race_deadline`], and the attempts of the races that fan out
-//! through it alone, run in turn on one thread.
+//! The races whose answer depends on which arm finishes first,
+//! [`race_variants`], [`race_any`], [`race_quorum`], [`race_refute`]
+//! and [`race_deadline`], fork on a copy of the plan with SMT on and its
+//! profile pinned, so no arm runs before the others start: the indexed
+//! walker does not time a first item alone, the tier pick does not run
+//! the forks inline, and a class the call site has learned does not
+//! turn either back on. The fixed forks, [`race_variants`]' tiers,
+//! [`race_refute`]'s two sides and [`race_deadline`]'s clock beside its
+//! explorers, also drop the plan's worker cap, so a cap of one
+//! ([`JobPlan::with_workers`]`(1)`) never runs them one after another:
+//! running them at once is what a race is. A fan-out through the indexed
+//! walker follows the cap as that walker does, so under a cap of one
+//! the explorers of [`race_deadline`] and the attempts of [`race_any`]
+//! and [`race_quorum`] run in turn on one thread. The races that run
+//! every arm to completion, [`explore_select`], [`race_agree`],
+//! [`race_tournament`] and [`race_statistical`], take the plan as given.
 
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+
+use crate::sched::set_once::SetOnce;
 use std::time::Duration;
 
 use crate::foundation::Variant;
@@ -101,8 +110,8 @@ impl Default for CancelToken {
 ///
 /// The Correct closure always runs to completion (it ignores
 /// cancel). When multiple variants finish "simultaneously," the
-/// `OnceLock` semantics guarantee a single deterministic winner:
-/// whichever atomic CAS fired first.
+/// winner cell guarantees a single deterministic winner: whichever
+/// compare-and-swap fired first.
 pub fn race_variants<R, Ff, Fa, Fc>(
     plan: &JobPlan,
     fast: Ff,
@@ -110,10 +119,10 @@ pub fn race_variants<R, Ff, Fa, Fc>(
     correct: Fc,
 ) -> (R, Variant)
 where
-    // R: Sync is needed because the shared OnceLock<(R, Variant)>
+    // R: Sync is needed because the shared SetOnce<(R, Variant)>
     // is accessed across worker threads (winning thread writes,
     // losing threads observe via cancel). Send carries the value
-    // into the closures; Sync allows reads of the OnceLock across
+    // into the closures; Sync allows reads of the cell across
     // threads even though only the winner writes.
     R: Send + Sync + 'static,
     Ff: FnOnce(&CancelToken) -> Option<R> + Send,
@@ -121,7 +130,7 @@ where
     Fc: FnOnce(&CancelToken) -> R + Send,
 {
     let cancel = Arc::new(AtomicBool::new(false));
-    let winner: Arc<OnceLock<(R, Variant)>> = Arc::new(OnceLock::new());
+    let winner: Arc<SetOnce<(R, Variant)>> = Arc::new(SetOnce::new());
 
     let token_f = CancelToken { flag: Arc::clone(&cancel) };
     let token_a = CancelToken { flag: Arc::clone(&cancel) };
@@ -143,11 +152,11 @@ where
     //
     // `move` keywords are critical: without them the closures
     // capture winner_f/winner_a/winner_c by reference (since
-    // OnceLock::set takes &self), leaving the outer Arc bindings
+    // SetOnce::set takes &self), leaving the outer Arc bindings
     // alive after join returns. That breaks Arc::try_unwrap
     // below. With `move`, each closure owns its Arc clone and
     // drops it on return.
-    let arms = plan.without_worker_cap();
+    let arms = plan.without_worker_cap().for_race_arms();
     join(
         &arms,
         move || {
@@ -155,13 +164,19 @@ where
                 &arms,
                 move || {
                     if let Some(r) = fast(&token_f) {
-                        let _ = winner_f.set((r, Variant::Fast));
+                        // A result that finished after the winner loses
+                        // and is dropped.
+                        if let Err(late) = winner_f.set((r, Variant::Fast)) {
+                            drop(late);
+                        }
                         cancel_f.store(true, Ordering::Release);
                     }
                 },
                 move || {
                     if let Some(r) = faithful(&token_a) {
-                        let _ = winner_a.set((r, Variant::Faithful));
+                        if let Err(late) = winner_a.set((r, Variant::Faithful)) {
+                            drop(late);
+                        }
                         cancel_a.store(true, Ordering::Release);
                     }
                 },
@@ -169,7 +184,9 @@ where
         },
         move || {
             let r = correct(&token_c);
-            let _ = winner_c.set((r, Variant::Correct));
+            if let Err(late) = winner_c.set((r, Variant::Correct)) {
+                drop(late);
+            }
             cancel_c.store(true, Ordering::Release);
         },
     );
@@ -177,7 +194,7 @@ where
     // so try_unwrap sees only the inner winner Arc reference.
     drop(cancel);
 
-    // SAFETY: at least Correct always sets the OnceLock (it
+    // SAFETY: at least Correct always sets the cell (it
     // returns R, not Option<R>), so the take below cannot panic.
     Arc::try_unwrap(winner)
         .ok()
@@ -266,10 +283,10 @@ where
         return None;
     }
     let cancel = Arc::new(AtomicBool::new(false));
-    let winner: Arc<OnceLock<(usize, P)>> = Arc::new(OnceLock::new());
+    let winner: Arc<SetOnce<(usize, P)>> = Arc::new(SetOnce::new());
     let cancel_inner = Arc::clone(&cancel);
     let winner_inner = Arc::clone(&winner);
-    collect_indexed(plan, n, 1, move |i| {
+    collect_indexed(&plan.for_race_arms(), n, 1, move |i| {
         let token = CancelToken { flag: Arc::clone(&cancel_inner) };
         let r = attempt(i, &token);
         // First to finish its work claims the slot and cancels peers.
@@ -316,7 +333,7 @@ where
     let claimed = Arc::new(AtomicUsize::new(0));
     let cancel_inner = Arc::clone(&cancel);
     let claimed_inner = Arc::clone(&claimed);
-    let mut finished: Vec<(usize, usize, P)> = collect_indexed(plan, n, 1, move |i| {
+    let mut finished: Vec<(usize, usize, P)> = collect_indexed(&plan.for_race_arms(), n, 1, move |i| {
         let token = CancelToken { flag: Arc::clone(&cancel_inner) };
         let r = attempt(i, &token);
         let ticket = claimed_inner.fetch_add(1, Ordering::AcqRel);
@@ -370,7 +387,7 @@ where
     FR: FnOnce(&CancelToken) -> Option<R> + Send,
 {
     let cancel = Arc::new(AtomicBool::new(false));
-    let verdict: Arc<OnceLock<Settled<P, R>>> = Arc::new(OnceLock::new());
+    let verdict: Arc<SetOnce<Settled<P, R>>> = Arc::new(SetOnce::new());
 
     let token_p = CancelToken { flag: Arc::clone(&cancel) };
     let token_r = CancelToken { flag: Arc::clone(&cancel) };
@@ -380,7 +397,7 @@ where
     let verdict_r = Arc::clone(&verdict);
 
     join(
-        &plan.without_worker_cap(),
+        &plan.without_worker_cap().for_race_arms(),
         move || {
             if let Some(p) = prove(&token_p)
                 && verdict_p.set(Settled::Proved(p)).is_ok()
@@ -541,14 +558,15 @@ where
     // clock arm flips the flag, the explorers observe it and return.
     // The two arms run at once whatever the plan caps; the explorers'
     // fan-out follows the cap.
+    let explorers = plan.for_race_arms();
     let (_timer, published) = join(
-        &plan.without_worker_cap(),
+        &plan.without_worker_cap().for_race_arms(),
         move || {
             std::thread::sleep(budget);
             timer_flag.store(true, Ordering::Release);
         },
         move || {
-            collect_indexed(plan, n, 1, |i| {
+            collect_indexed(&explorers, n, 1, |i| {
                 let ctx = Anytime {
                     expired: Arc::clone(&explorer_flag),
                     best: Cell::new(None),
@@ -762,7 +780,7 @@ mod tests {
     #[test]
     fn race_returns_correct_when_all_succeed() {
         // All three return the same value; winner is whoever set
-        // the OnceLock first, but the result value is identical.
+        // the cell first, but the result value is identical.
         let plan = JobPlan::new(6, 1024);
         let (r, v) = race_variants::<u32, _, _, _>(
             &plan,
@@ -791,7 +809,7 @@ mod tests {
     fn race_returns_faithful_when_fast_returns_none() {
         let plan = JobPlan::new(6, 1024);
         // Make Correct slow so Faithful is more likely to win;
-        // OnceLock's first-writer-wins semantics make this
+        // the cell's first-writer-wins semantics make this
         // deterministic-modulo-scheduling, but Faithful should
         // typically win on most schedulers.
         let (r, _v) = race_variants::<u32, _, _, _>(

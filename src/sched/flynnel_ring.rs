@@ -362,10 +362,12 @@ impl<T> Drop for Header<T> {
 // ---------------------------------------------------------------------------
 
 /// Marker symbol confirming the FlynnelRing push code path linked.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "link-markers", unsafe(no_mangle))]
+#[allow(dead_code, non_upper_case_globals)]
 pub static __flynnel_marker_ring_push: u8 = 0;
 /// Marker symbol confirming the FlynnelRing pop code path linked.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "link-markers", unsafe(no_mangle))]
+#[allow(dead_code, non_upper_case_globals)]
 pub static __flynnel_marker_ring_pop: u8 = 0;
 
 // ---------------------------------------------------------------------------

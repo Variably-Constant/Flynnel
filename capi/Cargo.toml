@@ -1,0 +1,55 @@
+[package]
+name = "flynnel-capi"
+# Tracks the flynnel crate, so a built library says which scheduler is
+# inside it.
+version = "0.7.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+repository = "https://github.com/Variably-Constant/Flynnel"
+authors = ["Mark Newton"]
+description = "The C ABI for Flynnel: its scheduler, kernels, rings, backends and GPU peer behind generation-checked handles and integer codes, for C, C++ and every language that binds through C."
+publish = false
+build = "build.rs"
+
+[lib]
+name = "flynnel_capi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+# The scheduler. A path dependency on the tree this crate is in, and not
+# a workspace member, as the module's crate and the Python crate are not.
+# Every default feature but link-markers: the library ships as one
+# artifact, and every backend loads its driver at run time and reports
+# FLYNNEL_E_NOT_SUPPORTED where the host lacks the device. Without
+# link-markers the crate's link markers are ordinary statics, so the
+# library exports only the entries its header declares. tests/features.rs
+# checks this list against the crate's defaults.
+flynnel = { path = "..", default-features = false, features = [
+    "verify-chain",
+    "cuda-reference",
+    "gpu-peer",
+    "persisted-calibration",
+    "shared-memory-worker-reference",
+    "tpu-jax-reference",
+    "wasm-reference",
+    "wgpu-reference",
+] }
+
+[dev-dependencies]
+# Regenerates include/flynnel.h in tests/header.rs, which fails when the
+# committed header differs from it.
+cbindgen = "0.29.4"
+# Reads the built library's export table in tests/exports.rs.
+object = { version = "0.41.1", default-features = false, features = ["read"] }
+# Reads both manifests' feature lists in tests/features.rs.
+toml = "1.2.3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# A panic is caught at every entry and returned as FLYNNEL_E_PANIC, and
+# the crate's background scope stops a dispatch by unwinding, so the
+# profile unwinds rather than aborts.
+panic = "unwind"

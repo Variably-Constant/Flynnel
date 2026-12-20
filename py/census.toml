@@ -1,0 +1,51 @@
+# What the Python package, flynnel, does not bind, and why: the census
+# table pwrs/src/bin/census.rs reads with --surface python, in the form
+# of the module's pwrs/census.toml. An entry names a crate path, which
+# covers the item and everything beneath it, with one of the six reasons
+# the tool accepts (generic-over-caller-type, takes-a-rust-closure,
+# unsafe-or-structural, internal-to-another-surface,
+# not-in-the-shipped-feature-set, pending-on-main) and an optional
+# reaches, commit and note:
+#
+# [[entry]]
+# item = "crate::a::b"
+# reason = "unsafe-or-structural"
+# note = "why"
+#
+# An entry names an item that is unbound on purpose. Every public item with no
+# entry is either bound, which flynnel.__binds__ records, or reported.
+
+[[entry]]
+item = "crate::sched::split_observer::record_leaf_time_ns"
+reason = "unsafe-or-structural"
+note = "the pool's own recording hook, called by a worker as it finishes a leaf. A Python caller has no leaf and would be injecting invented samples into the window the split multiplier is derived from. The module's entry keeps it internal, and this one mirrors it"
+
+[[entry]]
+item = "crate::sched::split_observer::record_leaf_batch"
+reason = "unsafe-or-structural"
+note = "the same hook for a batch of leaves, on the same reasoning and under the same ruling"
+
+[[entry]]
+item = "crate::sched::split_observer::sample_and_compute"
+reason = "unsafe-or-structural"
+note = "one step of the observer's own loop: it closes the current window and retunes the split multiplier from it. Called out of band it would end a window the observer is midway through, so the next sample describes part of one window and part of another. Internal with the observer's hooks, as the module's entry keeps it"
+
+[[entry]]
+item = "crate::sched::trace::emit"
+reason = "unsafe-or-structural"
+note = "the pool's recording hook, which writes the calling thread's ring. A Python caller emitting would mix events no dispatch produced among the ones its dispatches did, which snapshot_current_thread then answers as recorded"
+
+[[entry]]
+item = "crate::sched::trace::register_thread"
+reason = "unsafe-or-structural"
+note = "the pool registers each worker at spawn; a registration from a Python thread takes an id from the pool's sequence for a thread that is not a worker. The module's entry keeps it internal, and this one mirrors it"
+
+[[entry]]
+item = "crate::sched::trace::worker_loop_maybe_flush"
+reason = "unsafe-or-structural"
+note = "the worker loop's own flush check, run between steals. From a Python thread it would answer a flush request meant for the pool's workers and count a worker dump no worker made, which worker_flushes_done then reports to the requester waiting on it"
+
+[[entry]]
+item = "crate::sched::numa_latency::force_calibrate"
+reason = "unsafe-or-structural"
+note = "compiled only under cfg(test), so no build the package links against has it. calibrate_table(DEFAULT_PING_PONG_ITERS) is the same measurement, bound as flynnel.sched.numa_latency.calibrate_table"

@@ -154,6 +154,16 @@ Describe 'Measure-FlynnelHostDispatch' {
         $result = Measure-FlynnelHostDispatch
         [Math]::Abs($result.MeasuredAt - $now) | Should -BeLessThan 300
     }
+
+    It 'runs as a job, and the getter sees what the job measured' {
+        $job = Measure-FlynnelHostDispatch -AsJob
+        $null = Wait-Job $job
+        $job.State | Should -Be 'Completed'
+        $result = Receive-Job $job -Wait -AutoRemoveJob
+        $result.Source | Should -Be ([Flynnel.Source]::Measured)
+        $result.ThisCallMeasured | Should -BeTrue
+        (Get-FlynnelHostDispatch).MeasuredAt | Should -Be $result.MeasuredAt
+    }
 }
 
 Describe 'Measure-FlynnelClassThreshold' {
@@ -171,6 +181,15 @@ Describe 'Measure-FlynnelClassThreshold' {
         $t = Get-FlynnelClassThreshold
         $t.Source | Should -Be ([Flynnel.Source]::Measured)
         $t.MeasuredAt | Should -Not -BeNullOrEmpty
+    }
+
+    It 'runs as a job, writing every figure it measured from the job' {
+        $job = Measure-FlynnelClassThreshold -AsJob
+        $null = Wait-Job $job
+        $job.State | Should -Be 'Completed'
+        $result = Receive-Job $job -Wait -AutoRemoveJob
+        $result.JoinNs | Should -BeGreaterThan 0
+        $result.MeasuredAt | Should -BeGreaterThan 0
     }
 
     It 'installs boundaries that still order correctly' {
@@ -224,6 +243,16 @@ Describe 'Measure-FlynnelKGating' {
         $result.Source | Should -Be ([Flynnel.Source]::Measured)
         $result.MeasuredAt | Should -BeGreaterThan 0
     }
+
+    It 'runs as a job, writing the measurement from the job' {
+        $job = Measure-FlynnelKGating -AsJob
+        $null = Wait-Job $job
+        $job.State | Should -Be 'Completed'
+        $result = Receive-Job $job -Wait -AutoRemoveJob
+        $result.Source | Should -Be ([Flynnel.Source]::Measured)
+        $result.PerSlotNs | Should -BeGreaterThan 0
+        $result.CounterOnlyNs | Should -BeGreaterThan 0
+    }
 }
 
 Describe 'Get-FlynnelKGating' {
@@ -259,6 +288,12 @@ Describe 'Get-FlynnelSeedHysteresis and Set-FlynnelSeedHysteresis' {
         $null = Set-FlynnelSeedHysteresis -On:$false
         Get-FlynnelSeedHysteresis | Should -BeFalse
         $null = Set-FlynnelSeedHysteresis -On
+        Get-FlynnelSeedHysteresis | Should -BeTrue
+    }
+
+    It 'changes nothing and answers nothing under WhatIf' {
+        $null = Set-FlynnelSeedHysteresis -On
+        @(Set-FlynnelSeedHysteresis -On:$false -WhatIf).Count | Should -Be 0
         Get-FlynnelSeedHysteresis | Should -BeTrue
     }
 }

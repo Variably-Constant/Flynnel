@@ -34,7 +34,7 @@ BeforeAll {
 Describe 'the types and enums this family exports' {
     It 'shapes each type the way its cmdlet documents' {
         foreach ($type in 'Flynnel.Backend', 'Flynnel.BackendProbe', 'Flynnel.CudaDevice',
-                          'Flynnel.AccelOp', 'Flynnel.AccelTarget') {
+                          'Flynnel.WgpuAdapter', 'Flynnel.AccelOp', 'Flynnel.AccelTarget') {
             @(Get-FlynnelTypeProperty -TypeName $type).Count |
                 Should -BeGreaterThan 0 -Because "$type must carry something"
         }
@@ -43,7 +43,7 @@ Describe 'the types and enums this family exports' {
     It 'names every backend kind the taxonomy has' {
         $names = [enum]::GetNames([Flynnel.BackendKind])
         foreach ($kind in 'Cpu', 'Cuda', 'Rocm', 'Metal', 'Tpu', 'Ane',
-                          'Wasm', 'SharedMemoryWorker', 'Custom') {
+                          'Wasm', 'SharedMemoryWorker', 'Custom', 'Wgpu') {
             $names | Should -Contain $kind
         }
     }
@@ -57,7 +57,7 @@ Describe 'Get-FlynnelBackend' {
         # always a runtime fact rather than a build one.
         $kinds = @($script:Rows | ForEach-Object { $_.Kind.ToString() })
         foreach ($kind in 'Cpu', 'Cuda', 'Rocm', 'Metal', 'Tpu', 'Ane',
-                          'Wasm', 'SharedMemoryWorker') {
+                          'Wasm', 'SharedMemoryWorker', 'Wgpu') {
             $kinds | Should -Contain $kind -Because "$kind needs a row even where it is absent"
         }
     }
@@ -134,6 +134,14 @@ Describe 'Get-FlynnelBackend' {
         @(Get-FlyBackend).Count | Should -Be $script:Rows.Count
     }
 
+    It 'pages its rows with -First, -Skip and -IncludeTotalCount' {
+        @(Get-FlynnelBackend -First 1).Kind | Should -Be $script:Rows[0].Kind
+        @(Get-FlynnelBackend -Skip ($script:Rows.Count - 1)).Count | Should -Be 1
+        $counted = @(Get-FlynnelBackend -IncludeTotalCount -First 0)
+        $counted.Count | Should -Be 1
+        $counted[0] | Should -Be $script:Rows.Count
+    }
+
     It 'throws on nothing, whatever the host has' {
         { Get-FlynnelBackend } | Should -Not -Throw
         { Get-FlynnelBackend -Kind Tpu } | Should -Not -Throw
@@ -168,6 +176,37 @@ Describe 'Test-FlynnelBackend' {
 
     It 'throws on nothing' {
         { Test-FlynnelBackend } | Should -Not -Throw
+    }
+}
+
+Describe 'Get-FlynnelWgpuAdapter' {
+    BeforeAll {
+        $script:Adapters = @(Get-FlynnelWgpuAdapter)
+        Write-Host ("BACKEND_SUITE wgpu_adapters={0}" -f $script:Adapters.Count)
+    }
+
+    It 'numbers its rows by their place in the list and fills each one' {
+        for ($i = 0; $i -lt $script:Adapters.Count; $i++) {
+            $row = $script:Adapters[$i]
+            $row.DeviceId | Should -Be $i
+            $row.Name | Should -Not -BeNullOrEmpty
+            $row.Api | Should -BeIn 'Vulkan', 'Metal', 'Dx12', 'Gl'
+            $row.DeviceType | Should -BeIn 'DiscreteGpu', 'IntegratedGpu', 'VirtualGpu', 'Cpu', 'Other'
+        }
+    }
+
+    It 'takes one adapter by its id, and refuses one the host does not list' {
+        if ($script:Adapters.Count -gt 0) {
+            (Get-FlynnelWgpuAdapter -DeviceId 0).Name | Should -Be $script:Adapters[0].Name
+        }
+        { Get-FlynnelWgpuAdapter -DeviceId 99999 } | Should -Throw -ErrorId 'FlynnelNoWgpuAdapter*'
+    }
+
+    It 'answers to its alias and pages' {
+        @(Get-FlyWgpuAdapter).Count | Should -Be $script:Adapters.Count
+        @(Get-FlynnelWgpuAdapter -Skip $script:Adapters.Count).Count | Should -Be 0
+        $counted = @(Get-FlynnelWgpuAdapter -IncludeTotalCount -First 0)
+        $counted.Count | Should -Be 1
     }
 }
 
@@ -229,6 +268,18 @@ Describe 'Get-FlynnelCudaDevice' {
     It 'answers to its Fly alias' {
         @(Get-FlyCudaDevice -WarningAction SilentlyContinue).Count | Should -Be $script:Devices.Count
     }
+
+    It 'pages by ordinal with -First, -Skip and -IncludeTotalCount' {
+        if ($script:Devices.Count -eq 0) {
+            Set-ItResult -Skipped -Because 'no CUDA device on this host'
+            return
+        }
+        @(Get-FlynnelCudaDevice -First 1).DeviceId | Should -Be 0
+        @(Get-FlynnelCudaDevice -Skip $script:Devices.Count).Count | Should -Be 0
+        $counted = @(Get-FlynnelCudaDevice -IncludeTotalCount -First 0)
+        $counted.Count | Should -Be 1
+        $counted[0] | Should -Be $script:Devices.Count
+    }
 }
 
 Describe 'Get-FlynnelAccelOp' {
@@ -252,6 +303,32 @@ Describe 'Get-FlynnelAccelOp' {
     It 'filters by name' {
         { Get-FlynnelAccelOp -Name 'no-such-operation-anywhere' } | Should -Not -Throw
         @(Get-FlynnelAccelOp -Name 'no-such-operation-anywhere').Count | Should -Be 0
+    }
+
+    It 'matches plain text anywhere in a name, and a wildcard pattern against the whole name without regard to case' {
+        # A device context registers the three linear-algebra operations
+        # for as long as it is held, so there are names to match.
+        $dev = New-FlynnelAccelDevice
+        try {
+            $gemm = 'flynnel.linalg.gemm_batched_f64'
+            @(Get-FlynnelAccelOp -Name 'gemm_batched' | ForEach-Object Name) | Should -Contain $gemm
+            $linalg = @(Get-FlynnelAccelOp -Name 'FLYNNEL.LINALG.*' | ForEach-Object Name)
+            foreach ($op in $gemm, 'flynnel.linalg.syev_jacobi_f64', 'flynnel.linalg.gesvd_jacobi_f64') {
+                $linalg | Should -Contain $op
+            }
+            @(Get-FlynnelAccelOp -Name 'gemm_*').Count | Should -Be 0
+            @(Get-FlynnelAccelOp -Name '*').Count | Should -Be @(Get-FlynnelAccelOp).Count
+            { Get-FlynnelAccelOp -Name 'flynnel.[' } |
+                Should -Throw -ExpectedMessage '*not a wildcard pattern*'
+        } finally {
+            $dev.Dispose()
+        }
+    }
+
+    It 'says in its help that -Name takes wildcards' {
+        $attributes = (Get-Command Get-FlynnelAccelOp).Parameters['Name'].Attributes
+        @($attributes | Where-Object { $_ -is [System.Management.Automation.SupportsWildcardsAttribute] }).Count |
+            Should -Be 1
     }
 }
 

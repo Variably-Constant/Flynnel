@@ -272,8 +272,15 @@ fn nanos_within(d: Duration, limit: u64, too_long: &'static str) -> Result<u64, 
 }
 
 /// The bytes of a new wave span: header, table, first generation and, with
-/// a ROB, its rows and records.
-pub fn initial_span(spec: &WaveSpec, layout: &WaveLayout, budget_ns: u64) -> Result<Vec<u8>, GpuPeerError> {
+/// a ROB, its rows and records. `pause_ns` is the wait step at and past
+/// which the wave's waits treat the step as a pause of the whole context;
+/// zero counts every step.
+pub fn initial_span(
+    spec: &WaveSpec,
+    layout: &WaveLayout,
+    budget_ns: u64,
+    pause_ns: u64,
+) -> Result<Vec<u8>, GpuPeerError> {
     let width = layout.width;
     let barrier_ns = nanos_within(
         spec.barrier_deadline,
@@ -323,6 +330,7 @@ pub fn initial_span(spec: &WaveSpec, layout: &WaveLayout, budget_ns: u64) -> Res
     put_u32(&mut span, TABLE_OFF_OFF, layout.table_off);
     put_u32(&mut span, BARRIER_DEADLINE_OFF, barrier_ns as u32);
     put_u64(&mut span, DONE_DEADLINE_NS_OFF, done_ns);
+    put_u64(&mut span, PAUSE_NS_OFF, pause_ns);
 
     if let Some(rob) = spec.rob {
         let mut sorted = spec.roots.clone();
@@ -447,6 +455,10 @@ pub struct WaveStats {
     pub barrier_wait_sum_ns: u64,
     /// Barriers a block left on its deadline.
     pub barrier_timeouts: u32,
+    /// Steps of the wave's barrier and slice-end waits left out of their
+    /// deadlines as pauses of the whole context, each at least
+    /// [`GpuPeerConfig::pause_cutoff_ns`](super::GpuPeerConfig::pause_cutoff_ns) long.
+    pub barrier_pauses: u32,
     /// Longest first-barrier wait of a slice, ns.
     pub start_skew_max_ns: u32,
     /// Longest generation, ns.
@@ -547,6 +559,7 @@ impl WaveStats {
             barrier_wait_max_ns: get_u32(bytes, WAIT_MAX_OFF),
             barrier_wait_sum_ns: u64::from(get_u32(bytes, WAIT_SUM_KNS_OFF)) << 10,
             barrier_timeouts: get_u32(bytes, TIMEOUTS_OFF),
+            barrier_pauses: get_u32(bytes, PAUSES_OFF),
             start_skew_max_ns: get_u32(bytes, SKEW_MAX_OFF),
             longest_generation_ns: get_u32(bytes, LONGEST_GEN_OFF),
             imbalance_per_mille: get_u32(bytes, IMBALANCE_OFF),
@@ -663,7 +676,8 @@ pub struct WaveCosts {
     /// Rebalance cost of moving one pending id, ps.
     pub copy_ps_per_id: u64,
     /// First-barrier wait of a coupled slice as its blocks pick up the
-    /// slot, ns; paid once per slice.
+    /// slot, ns; paid once per slice, and 0 for a team of one, which
+    /// enters no barrier there.
     pub start_skew_ns: u64,
     /// Longest generation of the calibration waves, ns.
     pub generation_ns: u64,
@@ -847,7 +861,7 @@ impl GpuPeer {
             ),
         };
         let layout = WaveLayout::new(width, spec)?;
-        let bytes = initial_span(spec, &layout, budget_ns)?;
+        let bytes = initial_span(spec, &layout, budget_ns, self.pause_cutoff_ns)?;
         let handle = match lane {
             Some(chosen) => self.pin_bulk_on_lane(&bytes, chosen)?,
             None => self.pin_bulk(&bytes)?,
@@ -1134,13 +1148,15 @@ impl GpuPeer {
     /// written to the device's stored record, where the next peer on the
     /// device reads them.
     ///
-    /// Needs user ops composed through [`super::GpuPeerConfig::user_ops_cuda`],
-    /// which is what brings the helpers and the calibration op into the
-    /// poller module.
+    /// Needs user ops, through [`super::GpuPeerConfig::user_ops_cuda`],
+    /// [`super::GpuPeerConfig::user_ops_ptx`] or
+    /// [`super::GpuPeerConfig::user_ops_native`], any of which brings the
+    /// helpers and the calibration op into the poller module.
     pub fn calibrate_waves(&mut self) -> Result<WaveCosts, GpuPeerError> {
         if !self.user_ops {
             return Err(GpuPeerError::Unavailable(
-                "wave calibration needs user ops composed through GpuPeerConfig::user_ops_cuda",
+                "wave calibration needs user ops, through GpuPeerConfig::user_ops_cuda, user_ops_ptx or \
+                 user_ops_native",
             ));
         }
         let width = self.team_size();
@@ -1396,6 +1412,8 @@ mod tests {
             ("FLW_WAIT_MAX_OFF", WAIT_MAX_OFF as u64),
             ("FLW_WAIT_SUM_KNS_OFF", WAIT_SUM_KNS_OFF as u64),
             ("FLW_TIMEOUTS_OFF", TIMEOUTS_OFF as u64),
+            ("FLW_PAUSES_OFF", PAUSES_OFF as u64),
+            ("FLW_PAUSE_NS_OFF", PAUSE_NS_OFF as u64),
             ("FLW_SKEW_MAX_OFF", SKEW_MAX_OFF as u64),
             ("FLW_DONE_OFF", DONE_OFF as u64),
             ("FLW_FAIL_COMP_OFF", FAIL_COMP_OFF as u64),
@@ -1539,7 +1557,7 @@ mod tests {
     fn a_global_span_holds_the_roots_as_the_first_generation() {
         let s = spec(Frontier::Global, 3, 10);
         let layout = WaveLayout::new(2, &s).expect("fits");
-        let span = initial_span(&s, &layout, 7).expect("encodes");
+        let span = initial_span(&s, &layout, 7, 64_000).expect("encodes");
         assert_eq!(get_u32(&span, MAGIC_OFF), MAGIC);
         assert_eq!(get_u32(&span, WIDTH_OFF), 2);
         assert_eq!(get_u32(&span, START_OFF), 0);
@@ -1548,13 +1566,15 @@ mod tests {
         let ids = layout.ids_off as usize;
         assert_eq!((0..3).map(|i| get_u32(&span, ids + i * 4)).collect::<Vec<_>>(), vec![1000, 1001, 1002]);
         assert_eq!(get_u64(&span, BUDGET_NS_OFF), 7);
+        assert_eq!(get_u64(&span, PAUSE_NS_OFF), 64_000);
+        assert_eq!(get_u32(&span, PAUSES_OFF), 0);
     }
 
     #[test]
     fn a_partition_span_deals_the_roots_evenly_across_block_regions() {
         let s = spec(Frontier::Partition { rebalance_every: None }, 7, 12);
         let layout = WaveLayout::new(3, &s).expect("fits");
-        let span = initial_span(&s, &layout, 0).expect("encodes");
+        let span = initial_span(&s, &layout, 0, 0).expect("encodes");
         let per_block = (layout.id_capacity / 3) as usize;
         let mut seen = Vec::new();
         for b in 0..3usize {
@@ -1572,7 +1592,7 @@ mod tests {
     fn roots_beyond_the_capacity_are_refused() {
         let s = spec(Frontier::Global, 11, 10);
         let layout = WaveLayout::new(1, &s).expect("fits");
-        assert!(initial_span(&s, &layout, 0).is_err());
+        assert!(initial_span(&s, &layout, 0, 0).is_err());
     }
 
     #[test]
@@ -1589,7 +1609,7 @@ mod tests {
     fn stats_decode_the_lowest_failing_segment_and_each_block() {
         let s = spec(Frontier::Global, 2, 10);
         let layout = WaveLayout::new(2, &s).expect("fits");
-        let mut span = initial_span(&s, &layout, 0).expect("encodes");
+        let mut span = initial_span(&s, &layout, 0, 0).expect("encodes");
         put_u32(&mut span, SLICE_STATE_OFF, SLICE_FAILED);
         put_u32(&mut span, FAIL_COMP_OFF, u32::MAX - 7);
         put_u32(&mut span, FAIL_CODE_OFF, 42);
@@ -1660,7 +1680,7 @@ mod tests {
         };
         let s = spec(Frontier::Global, 2, 10);
         let layout = WaveLayout::new(4, &s).expect("fits");
-        let mut span = initial_span(&s, &layout, 0).expect("encodes");
+        let mut span = initial_span(&s, &layout, 0, 0).expect("encodes");
         put_u32(&mut span, GENERATIONS_OFF, 10);
         put_u32(&mut span, PUSH_OFF, 1_000);
         put_u32(&mut span, IMBALANCE_OFF, 1_500);
@@ -1705,7 +1725,7 @@ mod tests {
     fn a_rob_span_starts_each_row_at_its_root_with_every_link_empty() {
         let s = rob_spec(vec![4, 1], 8);
         let layout = WaveLayout::new(1, &s).expect("fits");
-        let span = initial_span(&s, &layout, 0).expect("encodes");
+        let span = initial_span(&s, &layout, 0, 0).expect("encodes");
         assert_eq!(get_u32(&span, ROB_OFF_OFF), layout.rob_off);
         assert_eq!(get_u32(&span, ROB_CAPACITY_OFF), 8);
         assert_eq!(get_u32(&span, ROWS_OFF_OFF), layout.rows_off);
@@ -1732,10 +1752,10 @@ mod tests {
     fn a_rob_refuses_repeated_roots_roots_past_its_capacity_and_an_unusable_capacity() {
         let repeated = rob_spec(vec![2, 2], 8);
         let layout = WaveLayout::new(1, &repeated).expect("fits");
-        assert!(initial_span(&repeated, &layout, 0).is_err());
+        assert!(initial_span(&repeated, &layout, 0, 0).is_err());
         let past = rob_spec(vec![8], 8);
         let layout = WaveLayout::new(1, &past).expect("fits");
-        assert!(initial_span(&past, &layout, 0).is_err());
+        assert!(initial_span(&past, &layout, 0, 0).is_err());
         assert!(WaveLayout::new(1, &rob_spec(vec![0], 0)).is_err());
         assert!(WaveLayout::new(1, &rob_spec(vec![0], ROB_NONE)).is_err());
     }

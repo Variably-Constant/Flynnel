@@ -9,7 +9,7 @@
 [![crates.io](https://img.shields.io/crates/v/flynnel.svg?style=flat-square&color=fc8d62)](https://crates.io/crates/flynnel)
 [![docs.rs](https://img.shields.io/docsrs/flynnel?style=flat-square&color=66c2a5)](https://docs.rs/flynnel)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
-[![MSRV](https://img.shields.io/badge/MSRV-1.96-orange.svg?style=flat-square)](https://www.rust-lang.org)
+[![MSRV](https://img.shields.io/badge/MSRV-1.98-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![Edition](https://img.shields.io/badge/edition-2024-8da0cb.svg?style=flat-square)](https://doc.rust-lang.org/edition-guide/rust-2024/)
 
 Parallel schedulers usually treat every job the same: fork it, join it, done. Flynnel asks one extra question per call - *what shape of parallel is this?* - and routes the work to the primitive that fits: independent fork-join, cooperative cross-core vector, hybrid CPU + accelerator pipeline (GPU, TPU, or any registered backend), or speculative variant race. One [`JobPlan`](#dispatch-profiles) carries the hint; the dispatcher handles the rest.
@@ -70,7 +70,7 @@ A layered pun on **Flynn + flannel**. [Michael J. Flynn](https://en.wikipedia.or
 
 ```toml
 [dependencies]
-flynnel = "0.6"
+flynnel = "0.7"
 ```
 
 ### Plan-driven surface (adaptive by default; override when you know better)
@@ -246,7 +246,7 @@ flowchart LR
 
 **3. Variance-driven SMT suppression.** A per-leaf cv-squared observer feeds back into `JobPlan::effective_use_smt()`. Uniform-cost work (low variance) keeps siblings parked even when the dispatch profile would otherwise enable them, because SMT helps when sibling threads can fill stall bubbles in heterogeneous workloads - not when every leaf is the same shape.
 
-**4. Adaptive dispatch at zero per-op cost.** The plan-driven surface is adaptive by default along five orthogonal atomic-tag axes, each implemented as an atomic read so the per-op hot path stays bare. (a) **K_gating** picks between the KHL (per-slot Vyukov) and Fcl (counter-only Chase-Lev) K_inner=3 backings; the choice is per-worker, swapped via a single `AtomicU32::Release-store` from the calibration cell at startup or from `migrate_all_workers_k_gating()` at runtime. Each push / pop reads the tag with one `Relaxed` load (~1 ns) before branching to the active backing. (b) **WorkloadClass** (FineGrain / PortBound / LatencyBound / MemoryBound / Streaming): `JobPlan::new` picks it statically from `(K, batch)` for call-1 routing, per-call-site learned classes refine unpinned plans at the dispatch entries, and the process-global tag drives the `AdaptiveDispatcher` surface. The closing-loop observer `tick_auto_classify()` ingests the per-leaf time variance counters and migrates the active class automatically when observed shape diverges from active by bucket distance >= 2 (instant migrate) or holds steady for 2 consecutive ticks at adjacent distance (hysteresis migrate); `migrate_workload_class()` is the explicit override, one atomic store. (c) **CooperativeRouting** picks tree-bisect / flat-deque / flat-mailbox for `cooperative_join_n` via `active_cooperative_routing()`. (d) **VariantRouting** picks the active bisect-variant override for `for_each_chunk` via `active_variant_routing()`. (e) **Backend** picks CPU vs accelerator via `active_backend_id()`. `JobPlan::set_profile(...)` and `with_workload_shape(...)` are explicit per-call overrides that pin the WorkloadClass choice for one dispatch only; both leave `K_gating: Auto` so the backing selection stays runtime-swappable.
+**4. Adaptive dispatch at zero per-op cost.** The plan-driven surface is adaptive by default along five orthogonal atomic-tag axes, each implemented as an atomic read so the per-op hot path stays bare. (a) **K_gating** picks between the KHL (per-slot Vyukov) and Fcl (counter-only Chase-Lev) K_inner=3 backings; the choice is per-worker, swapped via a single `AtomicU32::Release-store` from the calibration cell at startup, or by each worker at its next idle once `migrate_all_workers_k_gating()` asks at runtime. Each push / pop reads the tag with one `Relaxed` load (~1 ns) before branching to the active backing. (b) **WorkloadClass** (FineGrain / PortBound / LatencyBound / MemoryBound / Streaming): `JobPlan::new` picks it statically from `(K, batch)` for call-1 routing, per-call-site learned classes refine unpinned plans at the dispatch entries, and the process-global tag drives the `AdaptiveDispatcher` surface. The closing-loop observer `tick_auto_classify()` ingests the per-leaf time variance counters and migrates the active class automatically when observed shape diverges from active by bucket distance >= 2 (instant migrate) or holds steady for 2 consecutive ticks at adjacent distance (hysteresis migrate); `migrate_workload_class()` is the explicit override, one atomic store. (c) **CooperativeRouting** picks tree-bisect / flat-deque / flat-mailbox for `cooperative_join_n` via `active_cooperative_routing()`. (d) **VariantRouting** picks the active bisect-variant override for `for_each_chunk` via `active_variant_routing()`. (e) **Backend** picks CPU vs accelerator via `active_backend_id()`. `JobPlan::set_profile(...)` and `with_workload_shape(...)` are explicit per-call overrides that pin the WorkloadClass choice for one dispatch only; both leave `K_gating: Auto` so the backing selection stays runtime-swappable.
 
 </details>
 
@@ -319,7 +319,7 @@ Flynnel maintains an internal bench harness under [`benches/`](benches/) organiz
 | Dispatch overhead isolation | `sched_overhead_isolation`, `join_overhead`, `dispatcher_routing` | Per-call scheduler cost (nanoseconds) on empty / near-empty closures. Isolates the plumbing cost from the workload cost. |
 | Data-parallel workloads | `inline_collapse`, `parameter_sweep`, `cold_workloads` | End-to-end wall-clock on realistic parallel workloads across per-item-cost and batch-size axes. |
 | Cross-process backend | `chase_lev_mmf` | Per-op cost of the memory-mapped Chase-Lev deque that backs the `shared-memory-worker-reference` cross-process dispatch. |
-| Wait-strategy A/B | `parker_wait_strategy` | Parker wake-latency across yield / park / WAITPKG modes; the input to `WaitStrategy::pick`. |
+| Wait-strategy A/B | `parker_wait_strategy` | Parker wake latency on the kernel park, MONITORX and WAITPKG, beside the wait controller's adaptive arm. |
 | Cross-mode dispatch | `flynn_axes`, `mimt_coupled`, `simc_cooperative`, `simc_n12_bisect` | The SIMD / SIMC / MIMD / MIMT / MISD extended-Flynn-taxonomy path costs, including CPU+GPU hybrid dispatch (`join_hybrid`, `hybrid_pipeline`, `cooperative_join_n`, `race_variants`). |
 
 ### Workload class taxonomy
@@ -465,12 +465,12 @@ Per-call cost sits at 20-52x the in-process scheduler depending on which coheren
 | `tpu-jax-reference`                  | `serde`, `serde_json`             | Python-JAX TPU backend; needs python3 + jax at runtime               |
 | `wasm-reference`                     | `wasmtime` (cranelift + runtime)  | Reference WebAssembly backend; pure-Rust, no host runtime library    |
 | `shared-memory-worker-reference`     | `memmap2`                         | Reference shared-memory worker backend; lock-free MMF ring for cross-process dispatch |
-| `gpu-peer`                           | `cudarc` (dynamic-loading), `memmap2` | GPU-as-peer substrate: CUDA-registered memory-mapped region, doorbell SPSC lanes, host-calibrated timing constants (doorbell RTT, clock error, validated Fischer margin), bounded-quantum poller kernel shipped as embedded PTX, device-resident VRAM pool, and L2-persistence cache residency (`l2_persist`) |
+| `gpu-peer`                           | `cudarc` (dynamic-loading), `memmap2` | GPU-as-peer substrate: CUDA-registered memory-mapped region, doorbell SPSC lanes, host-calibrated timing constants (doorbell RTT, clock error, launch cost), bounded-quantum poller kernel shipped as embedded PTX, device-resident VRAM pool, L2-persistence cache residency (`l2_persist`), and buffers and semaphores that D3D12 or Vulkan exported, imported for the peer's ops to write into and signal (`gpu_peer::external`) |
 
 **Every feature above is ON by default.** None needs a toolkit at build time: cudarc dlopens libcuda at runtime, and the JAX and WASM backends degrade gracefully when their runtimes are absent. Opt OUT for a lean CPU-only build:
 
 ```toml
-flynnel = { version = "0.6", default-features = false, features = ["verify-chain"] }
+flynnel = { version = "0.7", default-features = false, features = ["verify-chain"] }
 ```
 
 ## Portability and MSRV

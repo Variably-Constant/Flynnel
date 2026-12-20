@@ -1,6 +1,6 @@
 //! GPU-peer substrate demo: host-calibrated constants, doorbell
 //! dispatch through a registered memory-mapped region, verified
-//! streaming, and the Fischer timed lock.
+//! streaming, and a reduction on the device.
 //!
 //! Run with:
 //!   cargo run --release --features gpu-peer --example gpu_peer_demo
@@ -23,16 +23,13 @@ fn main() {
     };
 
     let cal = peer.calibration();
-    println!("[1] HOST-MEASURED calibration (nothing baked in):");
+    println!("[1] host-measured calibration (nothing baked in):");
     println!("    doorbell RTT       min {} ns | median {} ns | p99 {} ns",
              cal.rtt_min_ns, cal.rtt_median_ns, cal.rtt_p99_ns);
     println!("    one-way visibility {} ns | clock error +-{} ns",
              cal.one_way_ns, cal.clock_err_ns);
-    println!("    Fischer Delta      {} ns (validated by live self-test; contended {}cpu/{}gpu of 150)",
-             cal.delta_ns, cal.lock_cpu_contended, cal.lock_gpu_contended);
     println!("    launch baseline    {} ns (the cost the doorbell path avoids)", cal.launch_ns);
-    println!("    capabilities: doorbell={} timed_lock={} sys_atomics={}\n",
-             cal.doorbell_ok, cal.timed_lock_ok, cal.sys_atomics_ok);
+    println!("    doorbell answered: {}\n", cal.doorbell_ok);
 
     // [2] Verified ADD1 streaming: payload of f32s, GPU adds 1.0 to
     // each in place, CPU verifies every element of every block.
@@ -114,24 +111,8 @@ fn main() {
     let got = u64::from_le_bytes(sum_bytes);
     peer.reap(ticket).expect("reap");
     assert_eq!(got, expect);
-    println!("    sum(0..{n_u32}) = {got} (expected {expect}): VERIFIED\n");
+    println!("    sum(0..{n_u32}) = {got} (expected {expect}): verified\n");
 
-    // [4] Fischer timed lock at the calibrated margin.
-    println!("[4] Fischer timed lock (cross-device mutual exclusion, no atomics):");
-    if cal.timed_lock_ok {
-        let t0 = Instant::now();
-        let rounds = 200;
-        for _ in 0..rounds {
-            peer.timed_lock_acquire(Duration::from_secs(2)).expect("acquire");
-            peer.timed_lock_release();
-        }
-        println!("    {} uncontended acquire/release cycles at Delta={} ns: {:.1} us each\n",
-                 rounds, cal.delta_ns,
-                 t0.elapsed().as_micros() as f64 / rounds as f64);
-    } else {
-        println!("    capability refused by calibration on this host\n");
-    }
-
-    println!("VERIFIED: doorbell dispatch, in-place transform, GPU reduction,");
-    println!("and the timed lock all ran against host-measured constants.");
+    println!("verified: doorbell dispatch, in-place transform and GPU reduction");
+    println!("all ran against host-measured constants.");
 }

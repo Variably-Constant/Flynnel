@@ -3,8 +3,9 @@
 //! `khpd`, `urd_backend` and `lcrq_lifo` each hold a `Mutex<Vec<_>>`
 //! that an owner pushes into and a publish drains. Every other lock
 //! removed in this campaign was on a read path many threads reach at
-//! once, and the call-site registry measured at 1.27 us on zen3 and
-//! 2.51 us on pc2 under that shape. These three are different: khpd
+//! once, and the call-site registry measured at 1.27 us on Ubuntu in a
+//! virtual machine on a Ryzen 7 5700G and 2.51 us on Windows on a Ryzen 9
+//! 7900X under that shape. These three are different: khpd
 //! documents its buffer as owner-side only ("Only the owner process
 //! may stage") and its `unsafe impl Sync` names the mutex as part of
 //! the soundness argument. So the question is not whether a lock-free

@@ -126,8 +126,32 @@ pwrs::export_module! {
         backends::GetFlynnelBackend,
         backends::TestFlynnelBackend,
         backends::GetFlynnelCudaDevice,
+        backends::GetFlynnelWgpuAdapter,
         backends::GetFlynnelAccelOp,
         backends::GetFlynnelAccelTarget,
+        constants::GetFlynnelConstant,
+        scope::InvokeFlynnelBackgroundScope,
+        wgpudev::NewFlynnelWgpuDevice,
+        wgpudev::SetFlynnelWgpuDevice,
+        wgpudev::RegisterFlynnelWgpuDevice,
+        wgpudev::UnregisterFlynnelWgpuDevice,
+        wgpudev::WaitFlynnelWgpuDevice,
+        wgpudev::GetFlynnelWgpuLimit,
+        wgpudev::NewFlynnelWgpuBuffer,
+        wgpudev::WriteFlynnelWgpuBuffer,
+        wgpudev::ReadFlynnelWgpuBuffer,
+        wgpudev::NewFlynnelWgpuKernel,
+        wgpudev::InvokeFlynnelWgpuKernel,
+        accel::NewFlynnelAccelDevice,
+        accel::InvokeFlynnelAccelOp,
+        useraccel::RegisterFlynnelAccelOp,
+        useraccel::UnregisterFlynnelAccelOp,
+        useraccel::SetFlynnelAccelKernel,
+        useraccel::InvokeFlynnelUserAccelOp,
+        gpuwide::NewFlynnelGpuWideKernel,
+        gpuwide::InvokeFlynnelGpuWideKernel,
+        gpuwide::WaitFlynnelGpuWideKernel,
+        gpuwide::RemoveFlynnelGpuWideKernel,
         levers::GetFlynnelLever,
         levers::SetFlynnelLever,
         levers::GetFlynnelAllowedWidth,
@@ -148,12 +172,56 @@ pwrs::export_module! {
         gpupeer::GetFlynnelGpuPeer,
         gpupeer::RemoveFlynnelGpuPeer,
         gpupeer::GetFlynnelLinalgMethod,
+        gpuops::SubmitFlynnelGpuOp,
+        gpuops::WaitFlynnelGpuOp,
+        gpuops::TestFlynnelGpuOp,
+        gpuops::GetFlynnelGpuLane,
+        gpuops::NewFlynnelGpuResident,
+        gpuops::WriteFlynnelGpuResident,
+        gpuops::ReadFlynnelGpuResident,
+        gpuops::RemoveFlynnelGpuResident,
+        gpuops::NewFlynnelGpuRecipe,
+        gpuops::GetFlynnelGpuRecipe,
+        gpuops::RemoveFlynnelGpuRecipe,
+        gpuops::ImportFlynnelGpuBuffer,
+        gpuops::ImportFlynnelGpuSemaphore,
+        gpuops::CopyFlynnelGpuResident,
+        gpuops::SendFlynnelGpuSignal,
+        gpuops::RemoveFlynnelGpuSemaphore,
+        gpuops::SuspendFlynnelGpuPoller,
+        gpuops::ResumeFlynnelGpuPoller,
+        gpuops::GetFlynnelGpuL2,
+        gpuops::MeasureFlynnelGpuL2,
+        gpuops::GetFlynnelGpuMemory,
+        gpuops::NewFlynnelGpuWave,
+        gpuops::SubmitFlynnelGpuWave,
+        gpuops::MeasureFlynnelGpuWaveCost,
+        gpuops::GetFlynnelGpuWave,
+        gpuops::GetFlynnelGpuWaveBlock,
+        gpuops::GetFlynnelGpuWaveRow,
+        gpuops::AddFlynnelGpuWaveSegment,
+        gpuops::SetFlynnelGpuWaveSegment,
+        gpuops::GetFlynnelGpuWaveCost,
+        gpuops::RemoveFlynnelGpuWave,
+        gpuops::NewFlynnelGpuMirror,
+        gpuops::InvokeFlynnelGpuMirror,
+        gpuops::ReadFlynnelGpuMirror,
+        gpuops::RemoveFlynnelGpuMirror,
+        linalg::InvokeFlynnelGpuGemm,
+        linalg::InvokeFlynnelGpuEigen,
+        linalg::InvokeFlynnelGpuSvd,
+        linalg::InvokeFlynnelGpuLu,
+        linalg::InvokeFlynnelGpuSolve,
+        linalg::InvokeFlynnelGpuEinsum,
+        linalg::GetFlynnelEinsumSpec,
         crossproc::GetFlynnelCrossProcessVariant,
         crossproc::GetFlynnelCrossProcessRoute,
         crossproc::MeasureFlynnelCrossProcessRouting,
         crossproc::GetFlynnelPassRegistry,
         racing::MeasureFlynnelRaceAny,
         racing::MeasureFlynnelExploreSelect,
+        racing::MeasureFlynnelPlanRace,
+        racing::MeasureFlynnelPlanExplore,
         native::GetFlynnelNativeEntry,
         native::NewFlynnelNativePlan,
     ],
@@ -220,8 +288,23 @@ pwrs::export_module! {
         backends::BackendRow,
         backends::BackendProbe,
         backends::CudaDevice,
+        backends::WgpuAdapter,
         backends::AccelOp,
         backends::AccelTarget,
+        constants::Constant,
+        scope::StopFlag,
+        wgpudev::WgpuDevice,
+        wgpudev::WgpuLimit,
+        wgpudev::WgpuBuffer,
+        wgpudev::WgpuKernelBinding,
+        wgpudev::WgpuKernel,
+        wgpudev::WgpuLaunch,
+        useraccel::UserAccelOp,
+        useraccel::AccelDispatch,
+        gpuwide::GpuWideKernel,
+        gpuwide::GpuWideLaunch,
+        accel::AccelDevice,
+        accel::AccelRun,
         levers::Lever,
         levers::AllowedWidth,
         levers::ServePolicyState,
@@ -238,12 +321,35 @@ pwrs::export_module! {
         gpupeer::PeerConfig,
         gpupeer::PeerRow,
         gpupeer::LinalgChoice,
+        gpuops::GpuTicket,
+        gpuops::GpuOpResult,
+        gpuops::GpuLane,
+        gpuops::GpuResident,
+        gpuops::GpuRecipe,
+        gpuops::GpuSemaphore,
+        gpuops::GpuL2,
+        gpuops::GpuL2Benchmark,
+        gpuops::GpuMemory,
+        gpuops::GpuWave,
+        gpuops::GpuWaveStats,
+        gpuops::GpuWaveBlock,
+        gpuops::GpuWaveRow,
+        gpuops::GpuWaveCosts,
+        gpuops::GpuMirror,
+        gpuops::GpuMirrorStep,
+        linalg::GpuGemm,
+        linalg::GpuEigen,
+        linalg::GpuSvd,
+        linalg::GpuLu,
+        linalg::GpuEinsum,
+        linalg::EinsumSpecRow,
         crossproc::DequeVariantInfo,
         crossproc::CrossProcessRoute,
         crossproc::CrossProcessMeasurement,
         crossproc::PassRegistryRow,
         racing::RaceArm,
         racing::RaceOutcome,
+        racing::PlanArm,
     ],
     enums: [
         host::Vendor,
@@ -274,7 +380,10 @@ pwrs::export_module! {
         rings::PushKind,
         rings::PopKind,
         rings::RingRole,
+        rings::RingKind,
+        accel::AccelSide,
         backends::BackendKind,
+        wgpudev::WgpuSubmitMode,
         levers::ServePolicy,
         verify::VerifyHasherKind,
         hybrid::PlacementKind,
@@ -283,6 +392,18 @@ pwrs::export_module! {
         gpupeer::LinalgMethodKind,
         gpupeer::JacobiShapeKind,
         gpupeer::LinalgOpKind,
+        gpuops::GpuOpKind,
+        gpuops::GpuResidentOpKind,
+        gpuops::GpuMemoryHandleKind,
+        gpuops::GpuSemaphoreHandleKind,
+        gpuops::GpuOpStatusKind,
+        gpuops::WaveResumeKind,
+        gpuops::WaveSliceBudgetKind,
+        gpuops::WaveSliceStateKind,
+        gpuops::WaveSegmentReportKind,
+        gpuops::MirrorStateKind,
+        linalg::GpuGemmMethodKind,
+        linalg::GpuSolverKind,
         crossproc::DequeVariantKind,
     ],
     transforms: [
@@ -306,23 +427,52 @@ pwrs::export_module! {
         suffix::explore_select_count,
     ],
     providers: [provider::FlynnelDrive],
+    on_load: loaded,
 }
 
+/// Sends the crate's notes to the verbose stream of the module's
+/// commands rather than stderr, then starts the pool, whose start runs
+/// the dispatch calibration on a thread of its own so no command's first
+/// dispatch carries it. Runs when the module is first imported into any
+/// runspace of the process. The sink stays installed after the last
+/// removal, so a note raised then waits for the next import.
+#[pwrs::on_load]
+fn loaded() -> pwrs::PsResult<()> {
+    notes::route();
+    flynnel::sched::arena::global_local_arena();
+    Ok(())
+}
+
+mod accel;
 mod backends;
 mod calibration;
+mod constants;
 mod crossproc;
+mod delegated;
+mod gpuops;
 mod gpupeer;
+mod gpuwide;
+mod handles;
 mod host;
 mod hybrid;
 mod kernels;
 mod levers;
+mod linalg;
 mod native;
+mod notes;
 mod observe;
+mod paging;
 mod plan;
 mod pool;
 mod provider;
 mod racing;
 mod rings;
+mod scope;
+mod slot;
 mod suffix;
 mod types;
+mod useraccel;
+mod validate;
 mod verify;
+mod wgpudev;
+mod wildcard;

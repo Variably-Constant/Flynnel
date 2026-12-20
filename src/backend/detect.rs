@@ -4,7 +4,7 @@
 //! Every probe is a single `libloading::Library::new` call on the
 //! platform-specific shared library name, or a filesystem / env-var
 //! check for runtimes that ship as device files or driver shims.
-//! Results are cached per process via `OnceLock` because the
+//! Results are cached per process in a set-once flag because the
 //! probes do not change between calls within a single run.
 //!
 //! ## Why dlopen-probe instead of link-and-probe
@@ -32,16 +32,15 @@
 //! contract holds: a caller sizing a launch geometry to the device
 //! gets a number on a CUDA host and nothing to size by elsewhere.
 
-use std::sync::OnceLock;
-
 use crate::backend::Backend;
+use crate::sched::set_once::FlagOnce;
 
 /// True when the NVIDIA CUDA driver is loadable on this host.
 /// Probes `nvcuda.dll` (Windows), `libcuda.so.1` / `libcuda.so`
 /// (Linux), `libcuda.dylib` (macOS). Cached per process.
 pub fn cuda_available() -> bool {
-    static CACHE: OnceLock<bool> = OnceLock::new();
-    *CACHE.get_or_init(|| {
+    static CACHE: FlagOnce = FlagOnce::new();
+    CACHE.get_or_find(|| {
         probe_lib(&["nvcuda.dll", "libcuda.so.1", "libcuda.so", "libcuda.dylib"])
     })
 }
@@ -50,8 +49,8 @@ pub fn cuda_available() -> bool {
 /// Probes `amdhip64.dll` (Windows) and several `libamdhip64.so*`
 /// variants on Linux. Cached per process.
 pub fn rocm_available() -> bool {
-    static CACHE: OnceLock<bool> = OnceLock::new();
-    *CACHE.get_or_init(|| {
+    static CACHE: FlagOnce = FlagOnce::new();
+    CACHE.get_or_find(|| {
         probe_lib(&[
             "amdhip64.dll",
             "libamdhip64.so",
@@ -64,8 +63,8 @@ pub fn rocm_available() -> bool {
 /// True when the Apple Metal compute runtime is present. macOS-only
 /// (any macOS host since 10.11 has Metal).
 pub fn metal_available() -> bool {
-    static CACHE: OnceLock<bool> = OnceLock::new();
-    *CACHE.get_or_init(|| {
+    static CACHE: FlagOnce = FlagOnce::new();
+    CACHE.get_or_find(|| {
         #[cfg(target_os = "macos")]
         {
             std::path::Path::new("/System/Library/Frameworks/Metal.framework").exists()
@@ -82,8 +81,8 @@ pub fn metal_available() -> bool {
 /// device-file presence (`/dev/accel0` for vfio-bound TPUs;
 /// `/dev/apex_0` for Coral Edge TPUs). Cached per process.
 pub fn tpu_available() -> bool {
-    static CACHE: OnceLock<bool> = OnceLock::new();
-    *CACHE.get_or_init(|| {
+    static CACHE: FlagOnce = FlagOnce::new();
+    CACHE.get_or_find(|| {
         if std::env::var("TPU_NAME").is_ok() {
             return true;
         }
@@ -105,12 +104,9 @@ pub fn tpu_available() -> bool {
 }
 
 /// True when Apple Neural Engine is available. Always true on
-/// macOS arm64 (M-series), false elsewhere. Cached per process.
+/// macOS arm64 (M-series), false elsewhere; fixed at build time.
 pub fn ane_available() -> bool {
-    static CACHE: OnceLock<bool> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        cfg!(all(target_os = "macos", target_arch = "aarch64"))
-    })
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
 }
 
 /// True when a WebAssembly runtime is compiled into this build.
@@ -131,6 +127,27 @@ pub fn wasm_available() -> bool {
 /// `SharedMemoryChaseLevBackend::open`.
 pub fn shared_memory_worker_available() -> bool {
     cfg!(feature = "shared-memory-worker-reference")
+}
+
+/// True when this build carries the wgpu backend (`wgpu-reference`) and
+/// the host has a graphics runtime wgpu opens: Vulkan's loader or
+/// Direct3D 12 on Windows, Vulkan's loader or EGL elsewhere, Metal on
+/// macOS. A runtime that loads can still list no adapter, which
+/// `backend::wgpu::adapters` answers. Cached per process.
+pub fn wgpu_available() -> bool {
+    static CACHE: FlagOnce = FlagOnce::new();
+    cfg!(feature = "wgpu-reference")
+        && CACHE.get_or_find(|| {
+            metal_available()
+                || probe_lib(&[
+                    "vulkan-1.dll",
+                    "d3d12.dll",
+                    "libvulkan.so.1",
+                    "libvulkan.so",
+                    "libEGL.so.1",
+                    "libEGL.so",
+                ])
+        })
 }
 
 /// The streaming-multiprocessor count of CUDA device `device_ordinal`,
@@ -217,8 +234,8 @@ pub fn cuda_sm_count(_device_ordinal: usize) -> Option<u32> {
 /// Returns every backend variant detection finds on this host.
 /// Always includes [`Backend::Cpu`] (Flynnel always has the CPU
 /// backend available). Order: CPU first, then the detected
-/// hardware variants in fixed order (Cuda, Rocm, Metal, Tpu, Ane),
-/// then the software-runtime variants when their feature flags
+/// hardware variants in fixed order (Cuda, Rocm, Metal, Tpu, Ane,
+/// Wgpu under `wgpu-reference`), then the software-runtime variants when their feature flags
 /// are on (Wasm under `wasm-reference`, SharedMemoryWorker under
 /// `shared-memory-worker-reference`).
 pub fn detect_all() -> Vec<Backend> {
@@ -237,6 +254,9 @@ pub fn detect_all() -> Vec<Backend> {
     }
     if ane_available() {
         out.push(Backend::Ane);
+    }
+    if wgpu_available() {
+        out.push(Backend::Wgpu { device_id: 0 });
     }
     if wasm_available() {
         out.push(Backend::Wasm { device_id: 0 });

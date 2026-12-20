@@ -20,11 +20,14 @@
 //! ```text
 //! +-------------------------------+
 //! | Header  (64 bytes, aligned)   |  magic, versions, SeqLock,
-//! |                               |  writer pid, heartbeat, stamp
+//! |                               |  writer pid, last beat, stamp
 //! +-------------------------------+
 //! | CpuCalibration (64 bytes)     |  the three dispatch thresholds
 //! +-------------------------------+
 //! | AccelCalibration * MAX_ACCEL  |  one per device, 64 bytes each
+//! +-------------------------------+
+//! | CpuCalibration (64 bytes)     |  the challenger: the latest draw
+//! |                               |  an unconfirmed record refused
 //! +-------------------------------+
 //! ```
 //!
@@ -41,11 +44,14 @@
 //! a different version either side of its copy, retries. So a record is
 //! never half old and half new.
 //!
-//! A writer that dies mid-measurement leaves its pid in the header and
-//! stops beating. A later start whose heartbeat has not advanced within
-//! [`LEASE_GRACE_EPOCHS`] takes the lease from it. Without that, one
-//! killed process would stop every later start on the host from ever
-//! calibrating.
+//! The writer lease admits one holder at a time, a second thread or a
+//! second linked copy of the crate in the holder's own process included.
+//! A writer that dies holding it leaves its pid in the header and stops
+//! beating, and a later writer takes the lease from a holder whose last
+//! beat is more than [`LEASE_STALE_NS`] old. That is longer than any
+//! hold, so a live holder is never taken over, and one killed process
+//! does not stop every later start on the host from storing what it
+//! measures.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -54,6 +60,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use memmap2::{MmapMut, MmapOptions};
 
+use crate::sched::k_gating::KGating;
+
 /// ASCII "FLCB" then a layout byte. A file whose first eight bytes are
 /// anything else is not this table.
 pub const CALIBRATION_MAGIC: u64 = 0x464C_4342_0000_0001;
@@ -61,22 +69,24 @@ pub const CALIBRATION_MAGIC: u64 = 0x464C_4342_0000_0001;
 /// Raising this changes every host stamp, so the next start on any host
 /// measures again. Raise it whenever a stored field changes meaning.
 ///
-/// It is also what displaces a standing record that nothing else can.
-/// A stored record is the cheapest dispatch cost seen for its stamp, so
-/// a spuriously fast reading stands for the life of the stamp: nothing
-/// later can be cheaper than a wrong floor, and neither a fresh draw nor
-/// `FLYNNEL_CALIBRATION_MAX_AGE_S` aging one out will beat it.
-pub const LAYOUT_VERSION: u32 = 9;
+/// It is also what displaces a standing record that nothing else can. An
+/// unconfirmed record yields to a dearer draw drawn with more core time,
+/// and to a pair of later draws that agree with each other, but a
+/// confirmed record is the cheapest dispatch cost seen for its stamp, so
+/// a spuriously fast reading that a second one agreed with stands for the
+/// life of the stamp: nothing later can be cheaper than a wrong floor.
+pub const LAYOUT_VERSION: u32 = 13;
 
 /// Devices a table records. A host with more reports the first
 /// [`MAX_ACCEL`] and the rest go unrecorded rather than overflowing.
 pub const MAX_ACCEL: usize = 8;
 
-/// Heartbeat ticks a writer may miss before a starting process takes
-/// the lease. The writer beats before each probe, and a start ticks
-/// once, so one missed beat is a writer that has not run a probe in the
-/// time it takes another process to start and look.
-pub const LEASE_GRACE_EPOCHS: u64 = 2;
+/// How long a holder's last beat may lie in the past before another
+/// writer takes the lease. A hold is a record's publish or a site-file
+/// rewrite, microseconds to milliseconds, so a live holder is never this
+/// stale. A beat later than now was taken before the host's monotonic
+/// clock restarted at a boot, and counts as stale.
+pub const LEASE_STALE_NS: u64 = 30_000_000_000;
 
 /// No process holds the writer lease.
 pub const NO_WRITER: u32 = 0;
@@ -89,6 +99,14 @@ pub const NO_WRITER: u32 = 0;
 /// apart, median 74. The within-draw spread over those same forty draws
 /// ran 273 to 7429, median 1136.
 pub const PROVISIONAL_SPREAD_PER_MILLE: u32 = 250;
+
+/// Most one launch median may be times another of the same device and
+/// still agree. Idle probes read up to 12.4x; contended re-measures 63x.
+pub const ACCEL_LAUNCH_AGREEMENT_RATIO: u64 = 27;
+
+/// Most two round-trip medians may differ, per mille of their mean, and
+/// still agree. Idle drift reaches 451.
+pub const ACCEL_RTT_AGREEMENT_PER_MILLE: u64 = 500;
 
 /// FNV-1a over bytes. The stamp hashes a short canonical string, so the
 /// only property needed is that different strings differ.
@@ -126,18 +144,20 @@ pub struct HostStamp {
 }
 
 impl HostStamp {
-    /// The stamp of the running host, from the arena that is already
-    /// built rather than from a fresh topology probe.
+    /// The stamp of the running host. The worker counts are the running
+    /// pool's, or, where this copy of the crate has not started one, the
+    /// counts the pool's sizing rule gives; reading the stamp starts
+    /// nothing.
     pub fn detect() -> Self {
-        let arena = crate::sched::arena::global_local_arena();
+        let (primary_workers, total_workers) = crate::sched::arena::worker_counts();
         let (vendor, cpuid_signature) = cpuid_identity();
         Self {
             vendor,
             cpuid_signature,
             arch: std::env::consts::ARCH,
             os: std::env::consts::OS,
-            primary_workers: arena.primary_workers() as u32,
-            total_workers: arena.total_workers() as u32,
+            primary_workers: primary_workers as u32,
+            total_workers: total_workers as u32,
             layout_version: LAYOUT_VERSION,
         }
     }
@@ -210,9 +230,9 @@ pub struct CpuCalibration {
     /// cannot say whether they agreed on the wrong number, which is what
     /// a draw taken while a neighbor held half the machine produces:
     /// every sample slow, and slow by about the same amount. This is the
-    /// figure that separates those, and it gates nothing - a reader with
-    /// two records can prefer the better-drawn one, which is a
-    /// comparison rather than a cutoff.
+    /// figure that separates those. It is compared, never held against a
+    /// cutoff: an unconfirmed record refuses a dearer draw only when its
+    /// own draw got at least as much core time.
     pub occupancy_per_mille: u32,
     /// Independent draws of this host whose dispatch median agreed with
     /// this record's, to within [`PROVISIONAL_SPREAD_PER_MILLE`].
@@ -221,8 +241,16 @@ pub struct CpuCalibration {
     /// something to agree with, and not served, because one draw cannot
     /// say whether its own median reproduces.
     pub confirmations: u32,
-    _pad: [u8; 16],
+    /// The K_gating calibration's winner on this host, or
+    /// [`GATING_UNRECORDED`].
+    pub gating: u32,
+    _pad: [u8; 12],
 }
+
+/// No K_gating winner was stored with this record.
+pub const GATING_UNRECORDED: u32 = 0;
+const GATING_PER_SLOT: u32 = 1;
+const GATING_COUNTER_ONLY: u32 = 2;
 
 /// No thread clock on this platform, so nothing was recorded.
 ///
@@ -261,7 +289,28 @@ impl CpuCalibration {
             occupancy_per_mille: occupancy_per_mille.unwrap_or(OCCUPANCY_UNRECORDED),
             // Raised only where two records are in hand.
             confirmations: 0,
-            _pad: [0; 16],
+            gating: GATING_UNRECORDED,
+            _pad: [0; 12],
+        }
+    }
+
+    /// This record carrying `gating` as the host's K_gating winner. An
+    /// `Auto` has no winner to store and records none.
+    pub fn with_gating(mut self, gating: KGating) -> Self {
+        self.gating = match gating {
+            KGating::PerSlot => GATING_PER_SLOT,
+            KGating::CounterOnly => GATING_COUNTER_ONLY,
+            KGating::Auto => GATING_UNRECORDED,
+        };
+        self
+    }
+
+    /// The K_gating winner stored with this record, if one was.
+    pub fn stored_gating(&self) -> Option<KGating> {
+        match self.gating {
+            GATING_PER_SLOT => Some(KGating::PerSlot),
+            GATING_COUNTER_ONLY => Some(KGating::CounterOnly),
+            _ => None,
         }
     }
 
@@ -300,11 +349,7 @@ pub enum AccelKind {
 
 /// The doorbell handshake completed and was measured.
 pub const ACCEL_DOORBELL_OK: u32 = 1 << 0;
-/// The Fischer lock self-test passed at the recorded margin.
-pub const ACCEL_TIMED_LOCK_OK: u32 = 1 << 1;
-/// Cross-device compare-and-swap conserved claims, which a coherent
-/// link allows and a PCIe one does not.
-pub const ACCEL_SYS_ATOMICS_OK: u32 = 1 << 2;
+// Bits 1 and 2 of the flags word are unassigned.
 
 /// The segmented-wave costs measured on one device at one team size.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -330,15 +375,13 @@ pub struct WaveCostRecord {
 /// One device's capabilities and the timings measured against it.
 ///
 /// The capability fields are read from the driver and do not vary with
-/// what else is running. The timing fields are measured and do, which
-/// is why the record carries the spread of the samples behind them on
-/// the same scale the CPU record uses.
+/// what else is running. The timing fields are measured and do.
 ///
 /// The fields mirror what the GPU peer already measures at every init:
 /// a doorbell round trip at three points of its distribution, the
 /// cross-device clock error, the visibility bound derived from them,
-/// the validated Fischer margin, and a launch-and-synchronize baseline
-/// the doorbell path is competing against.
+/// and a launch-and-synchronize baseline the doorbell path is competing
+/// against.
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct AccelCalibration {
@@ -354,11 +397,11 @@ pub struct AccelCalibration {
     pub clock_khz: u32,
     /// Device memory in mebibytes.
     pub memory_mib: u32,
-    /// `ACCEL_*` capability bits established by the self-tests.
+    /// `ACCEL_*` capability bits.
     pub flags: u32,
     /// Spread of the round-trip distribution in parts per thousand of
     /// its median, on the same scale as
-    /// [`CpuCalibration::spread_per_mille`].
+    /// [`CpuCalibration::spread_per_mille`]. It gates nothing.
     pub spread_per_mille: u32,
     /// Doorbell round trip, minimum observed.
     pub rtt_min_ns: u64,
@@ -370,8 +413,9 @@ pub struct AccelCalibration {
     pub one_way_ns: u64,
     /// Cross-device clock alignment error.
     pub clock_err_ns: u64,
-    /// Fischer margin the self-test validated.
-    pub delta_ns: u64,
+    /// Unassigned, written as zero; it holds the stored layout's offsets
+    /// where they are.
+    _unassigned: u64,
     /// Kernel launch and synchronize baseline.
     pub launch_ns: u64,
     /// Team size the wave costs below were measured at; 0 when none have
@@ -392,7 +436,9 @@ pub struct AccelCalibration {
     /// Fixed cost of one rebalance at `wave_width` apart from the ids it
     /// moves, ns.
     pub wave_rebalance_fixed_ns: u64,
-    _pad: [u8; 48],
+    /// Later inits on this device that agreed with this record.
+    pub confirmations: u32,
+    _pad: [u8; 44],
 }
 
 impl Default for AccelCalibration {
@@ -411,7 +457,7 @@ impl Default for AccelCalibration {
             rtt_p99_ns: 0,
             one_way_ns: 0,
             clock_err_ns: 0,
-            delta_ns: 0,
+            _unassigned: 0,
             launch_ns: 0,
             wave_width: 0,
             wave_skew_ns: 0,
@@ -421,20 +467,14 @@ impl Default for AccelCalibration {
             wave_copy_ps_per_id: 0,
             wave_generation_ns: 0,
             wave_rebalance_fixed_ns: 0,
-            _pad: [0; 48],
+            confirmations: 0,
+            _pad: [0; 44],
         }
     }
 }
 
 impl AccelCalibration {
-    /// A device record whose spread is derived from the round-trip
-    /// distribution it already carries.
-    ///
-    /// The peer measures the round trip at three points, so how far
-    /// apart they fell is the device's equivalent of the CPU sweep's
-    /// sample spread, and it costs nothing extra: a device with another
-    /// process resident on it stretches the tail without moving the
-    /// minimum, which is exactly what this reads.
+    /// A device record nothing has agreed with yet.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         kind: AccelKind,
@@ -449,7 +489,6 @@ impl AccelCalibration {
         rtt_p99_ns: u64,
         one_way_ns: u64,
         clock_err_ns: u64,
-        delta_ns: u64,
         launch_ns: u64,
     ) -> Self {
         let spread_per_mille = crate::sched::par_iter::sample_spread_per_mille(&[
@@ -471,7 +510,7 @@ impl AccelCalibration {
             rtt_p99_ns,
             one_way_ns,
             clock_err_ns,
-            delta_ns,
+            _unassigned: 0,
             launch_ns,
             wave_width: 0,
             wave_skew_ns: 0,
@@ -481,7 +520,8 @@ impl AccelCalibration {
             wave_copy_ps_per_id: 0,
             wave_generation_ns: 0,
             wave_rebalance_fixed_ns: 0,
-            _pad: [0; 48],
+            confirmations: 0,
+            _pad: [0; 44],
         }
     }
 
@@ -490,10 +530,9 @@ impl AccelCalibration {
         self.kind != AccelKind::None as u32
     }
 
-    /// Whether the device was idle enough for the timings to describe
-    /// it rather than whatever else was resident on it.
+    /// Whether a later init has agreed with this record.
     pub fn is_trustworthy(&self) -> bool {
-        self.is_present() && self.spread_per_mille <= PROVISIONAL_SPREAD_PER_MILLE
+        self.is_present() && self.confirmations > 0
     }
 
     /// Whether a capability bit is set.
@@ -546,11 +585,11 @@ struct Header {
     record_bytes: u32,
     /// SeqLock: odd while a writer is in the payload, even otherwise.
     seq_version: AtomicU32,
-    /// Pid of the process measuring, or [`NO_WRITER`].
+    /// Pid of the process holding the writer lease, or [`NO_WRITER`].
     writer_pid: AtomicU32,
-    /// Raised by the writer before each probe. A holder that stops
-    /// beating is taken over.
-    heartbeat_epoch: AtomicU64,
+    /// When the holder last beat, in nanoseconds of [`host_clock_ns`]. A
+    /// holder whose beat is more than [`LEASE_STALE_NS`] old is taken over.
+    beat_ns: AtomicU64,
     /// [`HostStamp::hash`] this table was measured for.
     stamp_hash: u64,
     /// Devices described in the accelerator array.
@@ -561,7 +600,12 @@ struct Header {
 /// Bytes the mapped region occupies.
 const FILE_SIZE: usize = size_of::<Header>()
     + size_of::<CpuCalibration>()
-    + MAX_ACCEL * size_of::<AccelCalibration>();
+    + MAX_ACCEL * size_of::<AccelCalibration>()
+    + size_of::<CpuCalibration>();
+
+/// Where the challenger record starts, after the device array.
+const CHALLENGER_OFFSET: usize =
+    size_of::<Header>() + size_of::<CpuCalibration>() + MAX_ACCEL * size_of::<AccelCalibration>();
 
 /// What went wrong reaching the table. Every variant leaves the caller
 /// able to measure for itself, which is what it would have done without
@@ -585,7 +629,9 @@ impl From<io::Error> for StoreError {
 }
 
 /// The calibration directory, from `FLYNNEL_CALIBRATION_DIR` or the
-/// per-user cache location. Not created here.
+/// per-user cache location. Not created here. In this crate's own unit
+/// tests the default is a temporary directory per test process, so no run
+/// reads a table or a site another run stored.
 ///
 /// A test suite, a gate or anything else running while the host is busy
 /// should point this at a throwaway path of its own. Such a run
@@ -599,6 +645,13 @@ pub fn calibration_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("FLYNNEL_CALIBRATION_DIR") {
         return Some(PathBuf::from(dir));
     }
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join(format!(
+            "flynnel-test-calibration-{}-{:x}",
+            std::process::id(),
+            process_nonce()
+        )));
+    }
     #[cfg(windows)]
     {
         std::env::var_os("LOCALAPPDATA")
@@ -611,6 +664,43 @@ pub fn calibration_dir() -> Option<PathBuf> {
         }
         std::env::var_os("HOME")
             .map(|h| PathBuf::from(h).join(".cache").join("flynnel").join("calibration"))
+    }
+}
+
+/// The K_gating winner this host's table holds, read without measuring
+/// anything, or `None` where no table or no record holds one.
+pub(crate) fn stored_gating() -> Option<KGating> {
+    let dir = calibration_dir()?;
+    match CalibrationStore::open_or_create(&dir, &HostStamp::detect()) {
+        Ok(store) => store.read()?.0.stored_gating(),
+        Err(e) => {
+            notice!(
+                "flynnel: the calibration table under {} is unusable ({e:?}); this process \
+                 measures its own K_gating winner",
+                dir.display()
+            );
+            None
+        }
+    }
+}
+
+/// A number fixed for the life of this process and unlikely to repeat in
+/// a later process given the same pid: the clock in nanoseconds at its
+/// first call.
+fn process_nonce() -> u64 {
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    let seen = NONCE.load(Ordering::Acquire);
+    if seen != 0 {
+        return seen;
+    }
+    let since_epoch = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) => since,
+        Err(before) => before.duration(),
+    };
+    let fresh = (since_epoch.as_nanos() as u64).max(1);
+    match NONCE.compare_exchange(0, fresh, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => fresh,
+        Err(first) => first,
     }
 }
 
@@ -710,7 +800,7 @@ impl CalibrationStore {
     /// told to try again.
     pub fn clear(&self) -> Result<(), StoreError> {
         let guard = self.try_acquire_writer()?;
-        guard.publish(&CpuCalibration::default(), &[]);
+        guard.publish_with_challenger(&CpuCalibration::default(), &CpuCalibration::default(), &[]);
         Ok(())
     }
 
@@ -735,6 +825,11 @@ impl CalibrationStore {
         unsafe { self.mmap.as_ptr().add(off) as *const AccelCalibration }
     }
 
+    fn challenger_ptr(&self) -> *const CpuCalibration {
+        // SAFETY: the challenger is the last record within the mapping.
+        unsafe { self.mmap.as_ptr().add(CHALLENGER_OFFSET) as *const CpuCalibration }
+    }
+
     /// Read the CPU record and the devices, retrying while a writer is
     /// in the payload.
     ///
@@ -742,6 +837,13 @@ impl CalibrationStore {
     /// not that the table is empty: a fresh table reads back as a
     /// zeroed record, which `is_trustworthy` refuses.
     pub fn read(&self) -> Option<(CpuCalibration, Vec<AccelCalibration>)> {
+        self.read_all().map(|(cpu, _, accel)| (cpu, accel))
+    }
+
+    /// [`Self::read`] with the challenger, the latest draw an unconfirmed
+    /// record refused, taken from the same snapshot. A table holding none
+    /// reads back an empty one.
+    fn read_all(&self) -> Option<(CpuCalibration, CpuCalibration, Vec<AccelCalibration>)> {
         let hdr = self.header();
         // A writer holds the payload for the length of one memcpy, so a
         // bounded retry is enough; a reader that loses this many races
@@ -757,6 +859,7 @@ impl CalibrationStore {
             // data; the SeqLock check below decides whether what was
             // read is a consistent snapshot.
             let cpu = unsafe { std::ptr::read_volatile(self.cpu_ptr()) };
+            let challenger = unsafe { std::ptr::read_volatile(self.challenger_ptr()) };
             let mut accel = Vec::with_capacity(n);
             for i in 0..n {
                 accel.push(unsafe { std::ptr::read_volatile(self.accel_ptr(i)) });
@@ -768,54 +871,35 @@ impl CalibrationStore {
                 // reporting nothing would lose them. Whether either
                 // half is worth using is `is_trustworthy`'s answer, not
                 // this one's.
-                return Some((cpu, accel));
+                return Some((cpu, challenger, accel));
             }
         }
         None
     }
 
-    /// Take the writer lease, or report who holds it.
+    /// Take the writer lease, or report [`StoreError::WriterActive`] while
+    /// another holder has it: another process, or another thread or linked
+    /// copy of the crate in this one, since a process's pid is all the
+    /// header records.
     ///
-    /// A holder whose heartbeat has not advanced within
-    /// [`LEASE_GRACE_EPOCHS`] is taken over: it died mid-measurement,
-    /// and without the takeover no later start on this host would ever
-    /// calibrate.
+    /// A holder whose last beat is more than [`LEASE_STALE_NS`] old is
+    /// taken over: it died holding the lease, and without the takeover no
+    /// later start on this host would ever store what it measured.
     pub fn try_acquire_writer(&self) -> Result<WriterGuard<'_>, StoreError> {
         let hdr = self.header();
         let me = std::process::id();
         loop {
             let holder = hdr.writer_pid.load(Ordering::Acquire);
-            if holder == me {
-                return Ok(WriterGuard { store: self });
-            }
-            if holder != NO_WRITER {
-                let first = hdr.heartbeat_epoch.load(Ordering::Acquire);
-                // One tick of our own gives a live holder time to beat.
-                std::thread::yield_now();
-                let second = hdr.heartbeat_epoch.load(Ordering::Acquire);
-                if second.wrapping_sub(first) > 0 || second == 0 {
-                    return Err(StoreError::WriterActive);
-                }
-                if second.wrapping_sub(first) < LEASE_GRACE_EPOCHS
-                    && hdr.writer_pid.load(Ordering::Acquire) == holder
-                {
-                    // The holder is quiet. Take it only by winning the
-                    // same compare-exchange every other waiter races,
-                    // so exactly one process succeeds.
-                    if hdr
-                        .writer_pid
-                        .compare_exchange(holder, me, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        return Ok(WriterGuard { store: self });
-                    }
-                    continue;
-                }
+            if holder != NO_WRITER && !beat_is_stale(hdr.beat_ns.load(Ordering::Acquire), host_clock_ns()) {
                 return Err(StoreError::WriterActive);
             }
+            // The beat goes in before the claim, so a process that sees the
+            // new pid sees a fresh beat beside it. Should the claim lose,
+            // the beat lands on whoever won it, who is live.
+            hdr.beat_ns.store(host_clock_ns(), Ordering::Release);
             if hdr
                 .writer_pid
-                .compare_exchange(NO_WRITER, me, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(holder, me, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
                 return Ok(WriterGuard { store: self });
@@ -831,27 +915,6 @@ pub struct WriterGuard<'a> {
     store: &'a CalibrationStore,
 }
 
-/// Whether a stored record should stand against one being offered, and
-/// `None` where it should not.
-///
-/// The cheaper dispatch cost stands. Load only ever adds time, so the
-/// smallest cost seen for a stamp is the quietest observation of that
-/// host, and the table converges on it as more draws arrive. A tie goes
-/// to the offer, since the fresher draw describes the host now.
-///
-/// Measured on a 12-core host, 16 draws at each level: dispatch costs
-/// 1300 to 1500 ns idle against 3.2 to 7.0 million saturated. The two
-/// conditions do not overlap, so the ordering needs no threshold and no
-/// measure of spread.
-///
-/// The known weakness is that one spuriously fast reading stands for
-/// the life of the stamp, because nothing later can be cheaper than a
-/// wrong floor. Raising [`LAYOUT_VERSION`] is what displaces it.
-///
-/// Separate from the write so the decision can be exercised without a
-/// mapped file, a writer lease, or the process-wide switch that gates
-/// it: a switch read once per process cannot be moved between tests, so
-/// a test that needed it on would fix the value for every test after it.
 /// Per-mille disagreement between two draws of the same host, on each
 /// of the three dispatch figures, in the order dispatch, collapse,
 /// wake.
@@ -860,32 +923,78 @@ pub struct WriterGuard<'a> {
 /// the figure does not depend on which of the two is called the
 /// incumbent. A figure both draws report as zero disagrees by zero.
 ///
-/// [`confirmations_after`] decides on the dispatch figure. The other
-/// two are reported beside it, so a pair that agrees on dispatch and
-/// parts company on the thresholds derived from it stays visible.
+/// [`draws_agree`] holds all three to one bound, and the publish site
+/// reports all three, so a pair that agrees on dispatch and parts
+/// company on the thresholds derived from it stays visible.
 fn two_draw_disagreement_per_mille(a: &CpuCalibration, b: &CpuCalibration) -> [u64; 3] {
-    fn gap(x: u64, y: u64) -> u64 {
-        let sum = x.saturating_add(y);
-        if sum == 0 {
-            return 0;
-        }
-        x.abs_diff(y).saturating_mul(2_000) / sum
-    }
     [
-        gap(a.dispatch_cost_ns, b.dispatch_cost_ns),
-        gap(a.collapse_threshold_ns, b.collapse_threshold_ns),
-        gap(a.jec_wake_threshold_ns, b.jec_wake_threshold_ns),
+        disagreement_per_mille(a.dispatch_cost_ns, b.dispatch_cost_ns),
+        disagreement_per_mille(a.collapse_threshold_ns, b.collapse_threshold_ns),
+        disagreement_per_mille(a.jec_wake_threshold_ns, b.jec_wake_threshold_ns),
     ]
 }
 
-/// Agreements the record that ends up stored should carry.
+/// How far apart two readings are, per mille of their mean.
+pub(crate) fn disagreement_per_mille(x: u64, y: u64) -> u64 {
+    let sum = x.saturating_add(y);
+    if sum == 0 {
+        return 0;
+    }
+    x.abs_diff(y).saturating_mul(2_000) / sum
+}
+
+/// Whether two launch medians agree: the larger within
+/// [`ACCEL_LAUNCH_AGREEMENT_RATIO`] times the smaller.
+pub fn launch_agrees(a_ns: u64, b_ns: u64) -> bool {
+    a_ns.max(b_ns) <= a_ns.min(b_ns).saturating_mul(ACCEL_LAUNCH_AGREEMENT_RATIO)
+}
+
+/// Whether two doorbell round-trip medians of one device agree.
+pub fn round_trip_agrees(a_ns: u64, b_ns: u64) -> bool {
+    disagreement_per_mille(a_ns, b_ns) <= ACCEL_RTT_AGREEMENT_PER_MILLE
+}
+
+impl AccelCalibration {
+    /// The record to keep once `offered`, a later init's figures, is set
+    /// beside this one. Agreeing figures confirm it and keep the cheaper
+    /// launch; otherwise the cheaper record stays, an offered one starting
+    /// unconfirmed. Wave costs are kept either way.
+    pub fn settled_with(self, offered: AccelCalibration) -> AccelCalibration {
+        let launch_ok = launch_agrees(self.launch_ns, offered.launch_ns);
+        let rtt_ok = round_trip_agrees(self.rtt_median_ns, offered.rtt_median_ns);
+        let (mut kept, confirmations) = if launch_ok && rtt_ok {
+            let kept = if offered.launch_ns < self.launch_ns { offered } else { self };
+            (kept, self.confirmations.saturating_add(1))
+        } else {
+            let offered_cheaper = if launch_ok {
+                offered.rtt_median_ns < self.rtt_median_ns
+            } else {
+                offered.launch_ns < self.launch_ns
+            };
+            if offered_cheaper { (offered, 0) } else { (self, self.confirmations) }
+        };
+        kept.confirmations = confirmations;
+        match self.wave() {
+            Some(wave) => kept.with_wave(wave),
+            None => kept,
+        }
+    }
+}
+
+/// Whether two draws reproduce each other: all three figures within
+/// [`PROVISIONAL_SPREAD_PER_MILLE`], because all three are served.
 ///
-/// All three figures must land within [`PROVISIONAL_SPREAD_PER_MILLE`],
-/// because all three are served. On one quiet 12-core host, 42
-/// consecutive pairs agreed on dispatch 40 times, on collapse 38 and on
-/// wake 37, so requiring the three costs few confirmations; a pair
-/// agreeing on dispatch alone published a collapse of 29183 against a
-/// 10733 median of the same 43 draws.
+/// On one quiet 12-core host, 42 consecutive pairs agreed on dispatch 40
+/// times, on collapse 38 and on wake 37, so requiring the three costs
+/// few confirmations; a pair agreeing on dispatch alone published a
+/// collapse of 29183 against a 10733 median of the same 43 draws.
+fn draws_agree(a: &CpuCalibration, b: &CpuCalibration) -> bool {
+    two_draw_disagreement_per_mille(a, b)
+        .iter()
+        .all(|gap| *gap <= PROVISIONAL_SPREAD_PER_MILLE as u64)
+}
+
+/// Agreements the record that ends up stored should carry.
 ///
 /// Agreement raises the count whichever record is kept. Otherwise a
 /// dearer offer leaves it alone, since load only adds time, and a
@@ -894,10 +1003,7 @@ fn confirmations_after(incumbent: &CpuCalibration, offered: &CpuCalibration) -> 
     if incumbent.samples == 0 {
         return 0;
     }
-    let agreed = two_draw_disagreement_per_mille(incumbent, offered)
-        .iter()
-        .all(|gap| *gap <= PROVISIONAL_SPREAD_PER_MILLE as u64);
-    if agreed {
+    if draws_agree(incumbent, offered) {
         incumbent.confirmations.saturating_add(1)
     } else if incumbent.dispatch_cost_ns < offered.dispatch_cost_ns {
         incumbent.confirmations
@@ -906,21 +1012,101 @@ fn confirmations_after(incumbent: &CpuCalibration, offered: &CpuCalibration) -> 
     }
 }
 
-fn prefers_incumbent(
-    incumbent: &CpuCalibration,
-    offered: &CpuCalibration,
-) -> Option<PublishOutcome> {
+/// `record` carrying `confirmations` agreements.
+fn with_confirmations(mut record: CpuCalibration, confirmations: u32) -> CpuCalibration {
+    record.confirmations = confirmations;
+    record
+}
+
+/// What the table holds once a draw has been offered against it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct Settled {
+    /// The record that stands.
+    record: CpuCalibration,
+    /// The latest draw an unconfirmed record refused, or an empty record.
+    challenger: CpuCalibration,
+    /// What happened, for the publish site to say.
+    outcome: PublishOutcome,
+}
+
+/// The table's next state once `offered`, a fresh draw, meets the stored
+/// record `held` and `challenger`, the latest draw an unconfirmed `held`
+/// refused.
+///
+/// A confirmed record stands while it is the cheaper of the two, keeping
+/// its agreements, and clears the challenger. Load only ever adds time,
+/// so the cheapest cost seen for a stamp is the quietest observation of
+/// that host: measured on a 12-core host, 16 draws at each level, the
+/// dispatch cost read 1300 to 1500 ns idle against 3.2 to 7.0 million
+/// saturated, so the ordering needs no threshold. A tie goes to the
+/// offer, since the fresher draw describes the host now.
+///
+/// An unconfirmed record has not reproduced, so it is not taken on cost
+/// alone. A draw that agrees with it confirms it. A draw that agrees
+/// with the challenger instead replaces it with the cheaper of that
+/// pair, confirmed, since a reading that reproduced outranks one that
+/// never did. Otherwise it refuses a dearer draw only when its own draw
+/// got at least as much core time, never when either draw's core time
+/// went unrecorded, and the draw it refuses becomes the challenger.
+///
+/// Separate from the write so the decision can be exercised without a
+/// mapped file, a writer lease, or the process-wide switch that gates
+/// it: a switch read once per process cannot be moved between tests, so
+/// a test that needed it on would fix the value for every test after it.
+fn settle(held: &CpuCalibration, challenger: &CpuCalibration, offered: &CpuCalibration) -> Settled {
+    let empty = CpuCalibration::default();
+    let published = |record: CpuCalibration, challenger: CpuCalibration| Settled {
+        record,
+        challenger,
+        outcome: PublishOutcome::Published { confirmations: record.confirmations },
+    };
+    let kept = |confirmations: u32, challenger: CpuCalibration| Settled {
+        record: with_confirmations(*held, confirmations),
+        challenger,
+        outcome: PublishOutcome::KeptIncumbent {
+            incumbent: held.dispatch_cost_ns,
+            offered: offered.dispatch_cost_ns,
+            confirmations,
+        },
+    };
     // A table nobody has published reads back zeroed, and a zero
     // dispatch cost would win every comparison forever.
-    if incumbent.samples == 0 {
-        return None;
+    if held.samples == 0 {
+        return published(with_confirmations(*offered, 0), empty);
     }
-    let (held, new) = (incumbent.dispatch_cost_ns, offered.dispatch_cost_ns);
-    (held < new).then_some(PublishOutcome::KeptIncumbent {
-        incumbent: held,
-        offered: new,
-        confirmations: confirmations_after(incumbent, offered),
-    })
+    let held_cheaper = held.dispatch_cost_ns < offered.dispatch_cost_ns;
+    if held.is_trustworthy() || draws_agree(held, offered) {
+        let confirmations = confirmations_after(held, offered);
+        return if held_cheaper {
+            kept(confirmations, empty)
+        } else {
+            published(with_confirmations(*offered, confirmations), empty)
+        };
+    }
+    if challenger.samples > 0 && draws_agree(challenger, offered) {
+        let cheaper = if offered.dispatch_cost_ns <= challenger.dispatch_cost_ns {
+            offered
+        } else {
+            challenger
+        };
+        let confirmations = challenger.confirmations.saturating_add(1);
+        return Settled {
+            record: with_confirmations(*cheaper, confirmations),
+            challenger: empty,
+            outcome: PublishOutcome::Reproduced {
+                displaced: held.dispatch_cost_ns,
+                kept: cheaper.dispatch_cost_ns,
+                confirmations,
+            },
+        };
+    }
+    let defends = held_cheaper
+        && matches!((held.occupancy(), offered.occupancy()), (Some(h), Some(o)) if h >= o);
+    if defends {
+        kept(held.confirmations, with_confirmations(*offered, 0))
+    } else {
+        published(with_confirmations(*offered, 0), *challenger)
+    }
 }
 
 /// What [`WriterGuard::publish_if_better`] did with the record it was
@@ -939,7 +1125,9 @@ pub enum PublishOutcome {
         confirmations: u32,
     },
     /// The table held a cheaper dispatch cost, and it stands. Both
-    /// figures are nanoseconds.
+    /// figures are nanoseconds. A record with no agreements stands only
+    /// when its draw got at least as much core time, and this draw is
+    /// then kept as the challenger.
     KeptIncumbent {
         /// The stored record's dispatch cost.
         incumbent: u64,
@@ -949,43 +1137,46 @@ pub enum PublishOutcome {
         /// counted. A draw that is refused on cost can still confirm.
         confirmations: u32,
     },
+    /// This draw agreed with the challenger, so the cheaper of the two
+    /// replaced a record nothing had agreed with. Costs are nanoseconds.
+    Reproduced {
+        /// The replaced record's dispatch cost.
+        displaced: u64,
+        /// The dispatch cost now stored.
+        kept: u64,
+        /// Agreements the stored record carries.
+        confirmations: u32,
+    },
 }
 
 impl WriterGuard<'_> {
-    /// Raise the heartbeat. A writer calls this before each probe so a
-    /// starting process can tell a slow measurement from a dead one.
+    /// Record that the holder is alive now. Taking the lease beats once; a
+    /// holder whose hold could near [`LEASE_STALE_NS`] beats as it goes,
+    /// so another process can tell a slow holder from a dead one.
     pub fn beat(&self) {
-        self.store
-            .header()
-            .heartbeat_epoch
-            .fetch_add(1, Ordering::Release);
+        self.store.header().beat_ns.store(host_clock_ns(), Ordering::Release);
     }
 
-    /// Publish unless the table already holds a cheaper dispatch cost.
+    /// Publish unless the table's record stands against this draw, as
+    /// [`settle`] decides.
     ///
-    /// An ordering between two records, not a threshold on either. No
-    /// cost is called good or bad and no cutoff separates a contended
-    /// draw from a clean one, because the share of free cores is a
-    /// continuous property of a host rather than a state it is in. Two
-    /// records can still be compared without any of that being settled.
+    /// Orderings between records, never a threshold on one. No cost is
+    /// called good or bad and no cutoff separates a contended draw from
+    /// a clean one, because the share of free cores is a continuous
+    /// property of a host rather than a state it is in. Two records can
+    /// still be compared without any of that being settled.
     ///
-    /// Load only ever adds time, so the cheapest cost seen for a stamp
-    /// is the quietest observation of that host and the table converges
-    /// on it. A tie publishes, since the fresher draw describes the host
-    /// now. A table nobody has published reads back zeroed and is not
-    /// allowed to defend its zero.
+    /// The spread enters none of it: measured across three load levels,
+    /// it moves 1.3x between an idle host and a saturated one and the
+    /// interquartile range 1.1x, while the dispatch cost moves by a
+    /// factor of thousands. Every dispersion figure tried divides by the
+    /// median, and the difference between the conditions is in the
+    /// median. Occupancy enters only as one record's figure against
+    /// another's, when the cheaper record has not reproduced.
     ///
-    /// Neither the spread nor the occupancy enters this. Both were
-    /// measured across three load levels: the spread moves 1.3x between
-    /// an idle host and a saturated one and the interquartile range
-    /// 1.1x, while the dispatch cost moves by a factor of thousands.
-    /// Every dispersion figure tried divides by the median, and the
-    /// difference between the conditions is in the median.
-    pub fn publish_if_better(
-        &self,
-        cpu: &CpuCalibration,
-        accel: &[AccelCalibration],
-    ) -> PublishOutcome {
+    /// The table's device records stay as they stand whatever is settled:
+    /// this is a CPU draw, and carries none of its own.
+    pub fn publish_if_better(&self, cpu: &CpuCalibration) -> PublishOutcome {
         // Reported whether or not the refusal is on, because this is the
         // only point in a running process where two draws of one host
         // are both in hand. Reporting only when the refusal fires would
@@ -996,17 +1187,17 @@ impl WriterGuard<'_> {
         // run against fresh directories reported 2000 per mille
         // forty-eight times and looked like a host that agrees with
         // itself about nothing.
+        let stored = self.store.read_all();
         if std::env::var_os("FLYNNEL_OCCUPANCY").is_some()
-            && let Some((incumbent, _)) = self.store.read()
+            && let Some((incumbent, _, _)) = &stored
             && incumbent.samples > 0
         {
-            let [dispatch, collapse, wake] = two_draw_disagreement_per_mille(&incumbent, cpu);
-            // The incumbent is the cheapest cost seen for this stamp, so
-            // it is the host's known floor rather than merely another
-            // draw, and what this run cost against that floor is the
-            // load reading the campaign spent its length looking for. It
-            // needs no bound: on a 12-core host a saturated draw reads
-            // some thousands of times its own floor.
+            let [dispatch, collapse, wake] = two_draw_disagreement_per_mille(incumbent, cpu);
+            // The incumbent is the stored record, the host's floor once
+            // a draw agrees with it, and what this run cost against it is
+            // the load reading the campaign spent its length looking
+            // for. It needs no bound: on a 12-core host a saturated draw
+            // reads some thousands of times its own floor.
             //
             // The symmetric figure stays beside it because that is what
             // profile_draws_report computes over arbitrary pairs, and a
@@ -1028,50 +1219,82 @@ impl WriterGuard<'_> {
             );
         }
         if crate::sched::levers::calibration_refusal()
-            && let Some((held, held_accel)) = self.store.read()
-            && let Some(kept) = prefers_incumbent(&held, cpu)
+            && let Some((held, challenger, held_accel)) = &stored
         {
-            // A draw refused on cost can still confirm, so a raised
-            // count is written back. It carries the stored record's own
-            // accelerators: `publish` takes the device count from what
-            // it is handed.
-            if let PublishOutcome::KeptIncumbent { confirmations, .. } = kept
-                && confirmations != held.confirmations
-            {
-                let mut raised = held;
-                raised.confirmations = confirmations;
-                self.publish(&raised, &held_accel);
+            let settled = settle(held, challenger, cpu);
+            // A draw refused on cost can still confirm or become the
+            // challenger, so what moved is written back. Every write
+            // carries the stored devices: `write_payload` takes the device
+            // count from what it is handed.
+            let moved = match settled.outcome {
+                PublishOutcome::KeptIncumbent { .. } => {
+                    settled.record != *held || settled.challenger != *challenger
+                }
+                _ => true,
+            };
+            if moved {
+                self.publish_with_challenger(&settled.record, &settled.challenger, held_accel);
             }
-            return kept;
+            return settled.outcome;
         }
         // Computed whether or not the refusal is on: that lever decides
         // which record stands, this decides whether it has been seen to
         // reproduce.
         let mut record = *cpu;
-        record.confirmations = match self.store.read() {
-            Some((held, _)) => confirmations_after(&held, cpu),
-            None => 0,
+        let devices: &[AccelCalibration] = match &stored {
+            Some((held, _, held_accel)) => {
+                record.confirmations = confirmations_after(held, cpu);
+                held_accel
+            }
+            None => {
+                record.confirmations = 0;
+                &[]
+            }
         };
-        self.publish(&record, accel);
+        self.publish(&record, devices);
         PublishOutcome::Published { confirmations: record.confirmations }
     }
 
-    /// Publish a measurement under the SeqLock.
+    /// Publish a measurement under the SeqLock, leaving the challenger
+    /// as it stands.
     ///
     /// The version goes odd, the payload is written, then it goes to
     /// the next even value, so a concurrent reader either takes the
     /// whole previous record or the whole new one.
     pub fn publish(&self, cpu: &CpuCalibration, accel: &[AccelCalibration]) {
+        self.write_payload(cpu, None, accel);
+    }
+
+    /// [`Self::publish`], writing the challenger in the same window.
+    fn publish_with_challenger(
+        &self,
+        cpu: &CpuCalibration,
+        challenger: &CpuCalibration,
+        accel: &[AccelCalibration],
+    ) {
+        self.write_payload(cpu, Some(challenger), accel);
+    }
+
+    fn write_payload(
+        &self,
+        cpu: &CpuCalibration,
+        challenger: Option<&CpuCalibration>,
+        accel: &[AccelCalibration],
+    ) {
         let hdr = self.store.header();
         let n = accel.len().min(MAX_ACCEL);
         hdr.seq_version.fetch_add(1, Ordering::AcqRel);
         fence(Ordering::Release);
-        // SAFETY: the lease makes this the only writer, and both
-        // records sit inside the mapping. Readers are excluded by the
+        // SAFETY: the lease makes this the only writer, and every
+        // record sits inside the mapping. Readers are excluded by the
         // odd SeqLock version rather than by exclusion of the mapping.
         unsafe {
             let cpu_dst = self.store.cpu_ptr() as *mut CpuCalibration;
             std::ptr::write_volatile(cpu_dst, *cpu);
+            if let Some(challenger) = challenger {
+                let dst = self.store.challenger_ptr() as *mut CpuCalibration;
+                std::ptr::write_volatile(dst, *challenger);
+            }
             for (i, a) in accel.iter().take(n).enumerate() {
                 let dst = self.store.accel_ptr(i) as *mut AccelCalibration;
                 std::ptr::write_volatile(dst, *a);
@@ -1103,6 +1326,72 @@ impl Drop for WriterGuard<'_> {
     }
 }
 
+/// Whether a holder that last beat at `beat` is past [`LEASE_STALE_NS`] at
+/// `now`, or beat later than `now`, before the clock restarted.
+fn beat_is_stale(beat: u64, now: u64) -> bool {
+    beat > now || now - beat > LEASE_STALE_NS
+}
+
+/// Nanoseconds on the host's monotonic clock, which every process on the
+/// host reads alike and wall-clock changes do not move: milliseconds since
+/// boot on Windows, `CLOCK_MONOTONIC` on Linux and FreeBSD. It restarts
+/// when the host boots.
+#[cfg(windows)]
+fn host_clock_ns() -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTickCount64() -> u64;
+    }
+    // SAFETY: no arguments and no failure; it reads the system's tick count.
+    let ms = unsafe { GetTickCount64() };
+    ms.saturating_mul(1_000_000)
+}
+
+/// Nanoseconds on the host's monotonic clock, which every process on the
+/// host reads alike and wall-clock changes do not move: milliseconds since
+/// boot on Windows, `CLOCK_MONOTONIC` on Linux and FreeBSD. It restarts
+/// when the host boots. Where the clock cannot be read, the wall clock
+/// stands in.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn host_clock_ns() -> u64 {
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    #[link(name = "c")]
+    unsafe extern "C" {
+        fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+    }
+    // CLOCK_MONOTONIC's id, which each kernel numbers for itself.
+    #[cfg(target_os = "linux")]
+    const CLOCK_MONOTONIC: i32 = 1;
+    #[cfg(target_os = "freebsd")]
+    const CLOCK_MONOTONIC: i32 = 4;
+    let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: an out parameter this stack frame owns and a clock id every
+    // target this arm covers defines.
+    if unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return wall_clock_ns();
+    }
+    (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64)
+}
+
+/// The wall clock, on a platform whose monotonic clock this does not read.
+#[cfg(not(any(windows, target_os = "linux", target_os = "freebsd")))]
+fn host_clock_ns() -> u64 {
+    wall_clock_ns()
+}
+
+/// Nanoseconds since the Unix epoch, or zero for a clock set before it.
+#[cfg(not(windows))]
+fn wall_clock_ns() -> u64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) => u64::try_from(since.as_nanos()).unwrap_or(u64::MAX),
+        Err(_before_the_epoch) => 0,
+    }
+}
+
 /// Write the header and a zeroed payload, then publish the magic.
 ///
 /// The magic goes last because it is what an attacher checks: a region
@@ -1123,7 +1412,7 @@ unsafe fn lay_out(ptr: *mut u8, stamp_hash: u64) {
                 record_bytes: size_of::<CpuCalibration>() as u32,
                 seq_version: AtomicU32::new(0),
                 writer_pid: AtomicU32::new(NO_WRITER),
-                heartbeat_epoch: AtomicU64::new(0),
+                beat_ns: AtomicU64::new(0),
                 stamp_hash,
                 accel_count: AtomicU32::new(0),
                 _pad: [0; 20],
@@ -1137,6 +1426,7 @@ unsafe fn lay_out(ptr: *mut u8, stamp_hash: u64) {
                 + i * size_of::<AccelCalibration>();
             std::ptr::write(ptr.add(off) as *mut AccelCalibration, AccelCalibration::default());
         }
+        std::ptr::write(ptr.add(CHALLENGER_OFFSET) as *mut CpuCalibration, CpuCalibration::default());
         fence(Ordering::Release);
         std::ptr::write_volatile(std::ptr::addr_of_mut!((*hdr).magic), CALIBRATION_MAGIC);
     }
@@ -1193,7 +1483,8 @@ mod tests {
             samples: 9,
             occupancy_per_mille: 970,
             confirmations: 1,
-            _pad: [0; 16],
+            gating: GATING_UNRECORDED,
+            _pad: [0; 12],
         }
     }
 
@@ -1201,6 +1492,15 @@ mod tests {
     fn confirmed(mut cpu: CpuCalibration) -> CpuCalibration {
         cpu.confirmations = 1;
         cpu
+    }
+
+    #[test]
+    fn a_record_answers_the_gating_winner_it_stored_and_none_otherwise() {
+        assert_eq!(sample_cpu().stored_gating(), None);
+        assert_eq!(sample_cpu().with_gating(KGating::Auto).stored_gating(), None);
+        for winner in [KGating::PerSlot, KGating::CounterOnly] {
+            assert_eq!(sample_cpu().with_gating(winner).stored_gating(), Some(winner));
+        }
     }
 
     #[test]
@@ -1217,13 +1517,20 @@ mod tests {
         assert_eq!(starved.occupancy(), Some(0));
     }
 
+    /// The decision for a table holding `held` and no challenger.
+    fn outcome(held: &CpuCalibration, offered: &CpuCalibration) -> PublishOutcome {
+        settle(held, &CpuCalibration::default(), offered).outcome
+    }
+
+    const STORED_UNCONFIRMED: PublishOutcome = PublishOutcome::Published { confirmations: 0 };
+
     #[test]
-    fn occupancy_is_provenance_and_gates_nothing() {
+    fn occupancy_never_decides_trust() {
         // The share of free cores is a continuous property of the host
         // rather than a state it is in, so no cutoff separates a
-        // contended draw from a clean one. The figure records what a
-        // draw ran under and decides nothing on its own; a reader
-        // holding two records can prefer the better-drawn one.
+        // contended draw from a clean one. Trust is agreement between
+        // draws; occupancy only orders two disagreeing draws whose
+        // cheaper one has not reproduced.
         let quiet = confirmed(CpuCalibration::new(1_000, 70_000, 40_000, 41, 9, Some(990)));
         let loaded = confirmed(CpuCalibration::new(1_000, 70_000, 40_000, 41, 9, Some(210)));
         assert!(quiet.is_trustworthy());
@@ -1247,7 +1554,7 @@ mod tests {
         }
         let outcome = {
             let w = store.try_acquire_writer().expect("still the only writer");
-            w.publish_if_better(&second, &[])
+            w.publish_if_better(&second)
         };
         let (held, _) = store.read().expect("a record is present either way");
         (outcome, held, dir)
@@ -1259,7 +1566,7 @@ mod tests {
     fn a_cheaper_draw_displaces_a_more_expensive_one() {
         let loaded = CpuCalibration::new(9_000, 70_000, 40_000, 41, 9, Some(210));
         let quiet = CpuCalibration::new(1_000, 70_000, 40_000, 41, 9, Some(990));
-        assert_eq!(prefers_incumbent(&loaded, &quiet), None, "the cheaper draw wins");
+        assert_eq!(outcome(&loaded, &quiet), STORED_UNCONFIRMED, "the cheaper draw wins");
     }
 
     #[test]
@@ -1269,24 +1576,23 @@ mod tests {
         let quiet = CpuCalibration::new(1_000, 70_000, 40_000, 41, 9, Some(990));
         let loaded = CpuCalibration::new(9_000, 70_000, 40_000, 41, 9, Some(210));
         assert_eq!(
-            prefers_incumbent(&quiet, &loaded),
-            Some(PublishOutcome::KeptIncumbent {
+            outcome(&quiet, &loaded),
+            PublishOutcome::KeptIncumbent {
                 incumbent: 1_000,
                 offered: 9_000,
                 confirmations: 0,
-            }),
+            },
             "the refusal names both costs so a caller can say why"
         );
     }
 
     #[test]
     fn a_scattered_incumbent_stands_while_it_is_the_cheapest_seen() {
-        // The spread no longer participates. It was measured across
-        // three load levels and moves 1.3x between an idle host and a
-        // saturated one, so it cannot order two records; the cost moves
-        // by thousands. A record whose samples disagreed is still the
-        // cheapest observation of this host until something cheaper
-        // arrives.
+        // The spread does not participate. Measured across three load
+        // levels it moves 1.3x between an idle host and a saturated one,
+        // so it cannot order two records; the cost moves by thousands. A
+        // record whose samples disagreed, drawn with more core time than
+        // the dearer offer, stands until something cheaper arrives.
         let scattered = CpuCalibration::new(
             1_000,
             70_000,
@@ -1298,37 +1604,41 @@ mod tests {
         assert!(!scattered.is_trustworthy(), "nothing has agreed with it");
         let dearer = CpuCalibration::new(9_000, 70_000, 40_000, 41, 9, Some(210));
         assert_eq!(
-            prefers_incumbent(&scattered, &dearer),
-            Some(PublishOutcome::KeptIncumbent {
+            outcome(&scattered, &dearer),
+            PublishOutcome::KeptIncumbent {
                 incumbent: 1_000,
                 offered: 9_000,
                 confirmations: 0,
-            }),
+            },
             "cost orders them, and the incumbent's spread does not enter it"
         );
     }
 
     #[test]
-    fn a_record_with_no_occupancy_is_ordered_like_any_other() {
-        // Occupancy no longer orders anything, so a platform with no
-        // thread clock is not a special case and cannot freeze or lose
-        // the table. Both directions are asserted, because a rule that
-        // read the absent field would fail in exactly one of them.
+    fn an_unconfirmed_record_with_no_occupancy_refuses_nothing() {
+        // A platform with no thread clock cannot say which draw got more
+        // of the machine, so an unconfirmed record there defends nothing
+        // and a stuck one cannot freeze the table. Both directions are
+        // asserted, because a rule that read the absent field would fail
+        // in exactly one of them.
         let dear = CpuCalibration::new(9_000, 70_000, 40_000, 41, 9, Some(990));
         let cheap_unmeasured = CpuCalibration::new(1_000, 70_000, 40_000, 41, 9, None);
         assert_eq!(
-            prefers_incumbent(&cheap_unmeasured, &dear),
-            Some(PublishOutcome::KeptIncumbent {
-                incumbent: 1_000,
-                offered: 9_000,
-                confirmations: 0,
-            }),
-            "a cheaper incumbent stands without an occupancy of its own"
+            outcome(&cheap_unmeasured, &dear),
+            STORED_UNCONFIRMED,
+            "a cheaper incumbent with no occupancy of its own yields"
         );
         assert_eq!(
-            prefers_incumbent(&dear, &cheap_unmeasured),
-            None,
+            outcome(&dear, &cheap_unmeasured),
+            STORED_UNCONFIRMED,
             "and a cheaper offer displaces without one either"
+        );
+        let dear_unmeasured = CpuCalibration::new(9_000, 70_000, 40_000, 41, 9, None);
+        let cheap = CpuCalibration::new(1_000, 70_000, 40_000, 41, 9, Some(990));
+        assert_eq!(
+            outcome(&cheap, &dear_unmeasured),
+            STORED_UNCONFIRMED,
+            "nor does one whose offer recorded none"
         );
     }
 
@@ -1338,7 +1648,7 @@ mod tests {
         // better claim to describe the host now.
         let first = CpuCalibration::new(4_000, 70_000, 40_000, 41, 9, Some(700));
         let second = CpuCalibration::new(4_000, 12_000, 9_000, 41, 9, Some(700));
-        assert_eq!(prefers_incumbent(&first, &second), None);
+        assert_eq!(outcome(&first, &second), STORED_UNCONFIRMED);
     }
 
     #[test]
@@ -1350,27 +1660,18 @@ mod tests {
         let empty = CpuCalibration::new(0, 0, 0, 0, 0, None);
         let measured = CpuCalibration::new(4_000, 70_000, 40_000, 41, 9, Some(990));
         assert_eq!(
-            prefers_incumbent(&empty, &measured),
-            None,
+            outcome(&empty, &measured),
+            STORED_UNCONFIRMED,
             "an unpublished table has no draw to defend"
         );
     }
 
     #[test]
-    fn the_only_incumbent_the_caller_delivers_is_one_the_refusal_declines() {
-        // Holds at the shipped default of no age bound. The caller in
-        // par_iter returns the stored record whenever it clears
-        // `is_trustworthy` and only measures and offers when it does
-        // not, so the incumbent arriving here has failed that check,
-        // and `prefers_incumbent` returns `None` for exactly those.
-        //
-        // One half now, not two. The guard used to reject an
-        // untrustworthy incumbent on its first line, which was the other
-        // half of the contradiction; cost orders the two records without
-        // consulting the spread, so that half is gone and only the
-        // caller's early return keeps the comparison unreached.
-        // `an_aged_incumbent_is_ordered_rather_than_dismissed` covers the
-        // case a configured bound opens.
+    fn a_trustworthy_record_is_served_rather_than_offered_against() {
+        // The caller in par_iter returns the stored record whenever it
+        // serves and measures only when it does not, so a confirmed record
+        // reaches `settle` only once an age bound has aged it out, which
+        // `an_aged_incumbent_is_ordered_rather_than_dismissed` covers.
         let passes = confirmed(CpuCalibration::new(1_000, 70_000, 40_000, 41, 9, Some(990)));
         assert!(
             passes.is_trustworthy(),
@@ -1419,14 +1720,108 @@ mod tests {
 
         let offered = CpuCalibration::new(9_000, 70_000, 40_000, 41, 9, Some(210));
         assert_eq!(
-            prefers_incumbent(&aged, &offered),
-            Some(PublishOutcome::KeptIncumbent {
+            outcome(&aged, &offered),
+            PublishOutcome::KeptIncumbent {
                 incumbent: 1_000,
                 offered: 9_000,
                 confirmations: 1,
-            }),
+            },
             "the cheaper of the two stands, keeping its agreement against a dearer offer"
         );
+    }
+
+    /// A cheap record whose measuring thread was on a core under a
+    /// twentieth of its draw, and well-drawn draws that disagree with it.
+    fn starved_cheap() -> CpuCalibration {
+        CpuCalibration::new(300, 3_100, 4_420, 1_764, 9, Some(49))
+    }
+
+    fn well_drawn(dispatch_ns: u64) -> CpuCalibration {
+        CpuCalibration::new(dispatch_ns, 9_000, 5_000, 552, 9, Some(864))
+    }
+
+    #[test]
+    fn an_unconfirmed_record_drawn_with_less_core_time_yields_to_a_dearer_draw() {
+        // Cheaper and starved of the machine at once is not the quiet
+        // draw load-only-adds-time assumes, and nothing ever agreed with
+        // it, so it does not hold the table against a draw that ran.
+        let settled = settle(&starved_cheap(), &CpuCalibration::default(), &well_drawn(1_200));
+        assert_eq!(settled.outcome, STORED_UNCONFIRMED);
+        assert_eq!(settled.record, well_drawn(1_200));
+        assert_eq!(settled.challenger, CpuCalibration::default(), "nothing was refused");
+    }
+
+    #[test]
+    fn an_unconfirmed_record_keeps_the_dearer_draw_it_refuses_as_the_challenger() {
+        let quiet = CpuCalibration::new(1_000, 70_000, 40_000, 41, 9, Some(990));
+        let loaded = CpuCalibration::new(9_000, 70_000, 40_000, 41, 9, Some(210));
+        let settled = settle(&quiet, &CpuCalibration::default(), &loaded);
+        assert_eq!(settled.record, quiet, "drawn with more core time, it stands");
+        assert_eq!(settled.challenger, loaded, "and what it refused waits beside it");
+    }
+
+    #[test]
+    fn a_draw_that_agrees_with_the_challenger_replaces_an_unconfirmed_record() {
+        // The incumbent refused the challenger on core time, and nothing
+        // has agreed with the incumbent; the pair reproduced, so it
+        // outranks it whatever either drew.
+        let incumbent = CpuCalibration::new(300, 3_100, 4_420, 1_764, 9, Some(990));
+        let challenger = well_drawn(1_200);
+        let offered = CpuCalibration::new(1_100, 8_800, 4_900, 620, 9, Some(848));
+        let settled = settle(&incumbent, &challenger, &offered);
+        assert_eq!(
+            settled.outcome,
+            PublishOutcome::Reproduced { displaced: 300, kept: 1_100, confirmations: 1 }
+        );
+        assert_eq!(settled.record, with_confirmations(offered, 1), "the cheaper of the pair");
+        assert!(settled.record.is_trustworthy(), "so the next start is served");
+        assert_eq!(settled.challenger, CpuCalibration::default());
+    }
+
+    #[test]
+    fn a_confirmed_record_stands_on_cost_whatever_its_core_time() {
+        let settled = settle(&confirmed(starved_cheap()), &well_drawn(1_250), &well_drawn(1_200));
+        assert_eq!(
+            settled.outcome,
+            PublishOutcome::KeptIncumbent { incumbent: 300, offered: 1_200, confirmations: 1 },
+            "a record that reproduced keeps the cheaper-wins rule"
+        );
+        assert_eq!(settled.challenger, CpuCalibration::default(), "and needs no challenger");
+    }
+
+    #[test]
+    fn the_challenger_round_trips_through_the_table() {
+        // The decision above, through a mapped table and the switch that
+        // gates it: a refused draw is stored beside the record, and the
+        // next draw that agrees with it replaces the record.
+        let incumbent = CpuCalibration::new(300, 3_100, 4_420, 1_764, 9, Some(990));
+        let refused = well_drawn(1_200);
+        let (first, _, dir) = offer_after("challenger", incumbent, refused);
+        let s = stamp(12, 24);
+        let store = CalibrationStore::open_or_create(&dir, &s).expect("reopen");
+        let after = {
+            let w = store.try_acquire_writer().expect("the only writer");
+            w.publish_if_better(&CpuCalibration::new(1_100, 8_800, 4_900, 620, 9, Some(848)))
+        };
+        let (held, challenger, _) = store.read_all().expect("a record is present");
+        if crate::sched::levers::calibration_refusal() {
+            assert_eq!(
+                first,
+                PublishOutcome::KeptIncumbent { incumbent: 300, offered: 1_200, confirmations: 0 }
+            );
+            assert_eq!(
+                after,
+                PublishOutcome::Reproduced { displaced: 300, kept: 1_100, confirmations: 1 }
+            );
+            assert_eq!(held.dispatch_cost_ns, 1_100);
+            assert!(held.is_trustworthy());
+            assert_eq!(challenger.samples, 0, "the pair took its place");
+        } else {
+            assert_eq!(first, STORED_UNCONFIRMED, "off publishes every draw");
+            assert_eq!(after, PublishOutcome::Published { confirmations: 1 });
+            assert_eq!(held.dispatch_cost_ns, 1_100);
+        }
+        cleanup(&dir);
     }
 
     #[test]
@@ -1480,22 +1875,23 @@ mod tests {
         let s = stamp(12, 24);
         let store = CalibrationStore::open_or_create(&dir, &s).expect("create");
         let cpu = sample_cpu();
-        let accel = [AccelCalibration::new(
+        let mut device = AccelCalibration::new(
             AccelKind::GpuPeer,
             0,
             89,
             46,
             2_505_000,
             12_282,
-            ACCEL_DOORBELL_OK | ACCEL_TIMED_LOCK_OK,
+            ACCEL_DOORBELL_OK,
             3_000,
             3_400,
             3_700,
             1_970,
             120,
-            19_700,
             41_000,
-        )];
+        );
+        device.confirmations = 2;
+        let accel = [device];
         {
             let w = store.try_acquire_writer().expect("no other writer");
             w.beat();
@@ -1506,43 +1902,92 @@ mod tests {
         assert_eq!(got_accel.len(), 1, "one device was published");
         assert_eq!(got_accel[0], accel[0], "the device record survives too");
         assert!(got_cpu.is_trustworthy(), "41 per mille is a quiet host");
+        assert_eq!(got_accel[0].confirmations, 2, "its confirmations survive too");
+        assert!(got_accel[0].is_trustworthy(), "two later inits agreed with it");
         assert!(
-            got_accel[0].is_trustworthy(),
-            "a round trip of 3000/3400/3700 is a device nothing else is resident on"
+            got_accel[0].has(ACCEL_DOORBELL_OK),
+            "the capability bit survives the round trip"
         );
         assert!(
-            got_accel[0].has(ACCEL_DOORBELL_OK) && got_accel[0].has(ACCEL_TIMED_LOCK_OK),
-            "the capability bits survive the round trip"
-        );
-        assert!(
-            !got_accel[0].has(ACCEL_SYS_ATOMICS_OK),
+            !got_accel[0].has(1 << 1),
             "a bit that was not set does not read as set"
         );
         cleanup(&dir);
     }
 
-    /// A device carrying someone else's work stretches the tail of the
-    /// round trip without moving its minimum, and that is what makes
-    /// the record provisional rather than the host's calibration.
+    /// Trust follows confirmations, not the spread.
     #[test]
-    fn a_device_timed_under_load_is_not_trustworthy() {
-        let quiet = AccelCalibration::new(
+    fn a_device_record_is_trusted_once_a_later_init_agrees_with_it() {
+        let tight = AccelCalibration::new(
             AccelKind::GpuPeer, 0, 89, 46, 2_505_000, 12_282,
-            ACCEL_DOORBELL_OK, 3_000, 3_400, 3_700, 1_970, 120, 19_700, 41_000,
+            ACCEL_DOORBELL_OK, 3_000, 3_400, 3_700, 1_970, 120, 41_000,
         );
-        let loaded = AccelCalibration::new(
-            AccelKind::GpuPeer, 0, 89, 46, 2_505_000, 12_282,
-            ACCEL_DOORBELL_OK, 3_000, 3_400, 9_400, 4_820, 120, 48_200, 41_000,
+        assert!(!tight.is_trustworthy(), "nothing has agreed with it yet");
+        let mut stretched = AccelCalibration::new(
+            AccelKind::GpuPeer, 0, 120, 48, 2_505_000, 12_227,
+            ACCEL_DOORBELL_OK, 1_100, 1_200, 1_700, 970, 120, 7_100,
         );
-        assert!(quiet.is_trustworthy(), "a tight distribution describes the device");
-        assert!(
-            !loaded.is_trustworthy(),
-            "a p99 nearly three times the minimum describes what else was running"
-        );
+        stretched.confirmations = 1;
+        assert!(stretched.spread_per_mille > PROVISIONAL_SPREAD_PER_MILLE);
+        assert!(stretched.is_trustworthy(), "a later init agreed with it");
         assert!(
             !AccelCalibration::default().is_trustworthy(),
             "an empty slot describes no device at all"
         );
+    }
+
+    /// A device record with the given launch and round-trip medians.
+    fn device_at(launch_ns: u64, rtt_median_ns: u64) -> AccelCalibration {
+        AccelCalibration::new(
+            AccelKind::GpuPeer, 0, 120, 48, 2_505_000, 12_227,
+            ACCEL_DOORBELL_OK, 1_100, rtt_median_ns, 1_700, 970, 120, launch_ns,
+        )
+    }
+
+    /// Measured probe medians against their stored ones: idle, and with
+    /// another process holding most launches.
+    #[test]
+    fn a_probe_whose_typical_launch_waited_out_a_time_slice_does_not_agree() {
+        assert!(launch_agrees(7_200, 10_300), "an idle probe");
+        assert!(!launch_agrees(7_200, 1_586_900), "most launches held for a time slice");
+        assert!(launch_agrees(1_000, 27_000) && !launch_agrees(1_000, 27_001));
+        assert!(launch_agrees(0, 0) && !launch_agrees(0, 1));
+        assert!(round_trip_agrees(1_200, 1_900), "draw-to-draw drift, 451 per mille");
+        assert!(!round_trip_agrees(1_200, 2_100), "545 per mille");
+    }
+
+    /// Each way a later init settles against a stored record.
+    #[test]
+    fn a_later_init_confirms_replaces_or_leaves_the_stored_record() {
+        let mut idle = device_at(7_200, 1_200);
+        idle.confirmations = 3;
+
+        let served = idle.settled_with(device_at(7_200, 1_200));
+        assert_eq!(served.confirmations, 4, "a served init's figures are the record's own");
+        assert_eq!(served.launch_ns, 7_200);
+
+        let redrawn = device_at(8_100, 1_200).settled_with(device_at(7_100, 1_300));
+        assert_eq!(redrawn.confirmations, 1, "an agreeing draw confirms");
+        assert_eq!(redrawn.launch_ns, 7_100, "and the cheaper of the two is kept");
+
+        let contended = idle.settled_with(device_at(1_843_600, 1_200));
+        assert_eq!(contended, idle, "a dearer draw leaves the record and its count");
+
+        let wave = WaveCostRecord {
+            width: 48,
+            barrier_ns: 3_100,
+            fixed_ns: 41_000,
+            segment_ps: 1_200,
+            copy_ps_per_id: 900,
+            skew_ns: 1_500,
+            rebalance_fixed_ns: 2_000,
+            generation_ns: 1_800,
+        };
+        let held = device_at(1_843_600, 1_200).with_wave(wave);
+        let replaced = held.settled_with(device_at(7_100, 1_200));
+        assert_eq!(replaced.launch_ns, 7_100, "a cheaper draw replaces a contended one");
+        assert_eq!(replaced.confirmations, 0, "and starts unconfirmed");
+        assert_eq!(replaced.wave(), Some(wave), "the wave costs stay");
     }
 
     #[test]
@@ -1562,7 +2007,7 @@ mod tests {
         };
         let device = AccelCalibration::new(
             AccelKind::GpuPeer, 0, 120, 48, 2_505_000, 12_227,
-            ACCEL_DOORBELL_OK, 3_000, 3_400, 3_700, 1_970, 120, 19_700, 41_000,
+            ACCEL_DOORBELL_OK, 3_000, 3_400, 3_700, 1_970, 120, 41_000,
         );
         assert_eq!(device.wave(), None, "a device record starts with no wave costs");
         let carried = device.with_wave(wave);
@@ -1573,6 +2018,112 @@ mod tests {
         let (_cpu, accel) = store.read().expect("a published record reads back");
         assert_eq!(accel[0].wave(), Some(wave), "the wave costs survive the round trip");
         assert_eq!(accel[0].rtt_median_ns, 3_400, "and leave the device timings as they were");
+        cleanup(&dir);
+    }
+
+    /// A GPU peer's device record carrying wave costs, as the peer's
+    /// calibration and its wave costs leave it in the table.
+    fn device_with_wave() -> AccelCalibration {
+        AccelCalibration::new(
+            AccelKind::GpuPeer, 0, 120, 48, 2_505_000, 12_227,
+            ACCEL_DOORBELL_OK, 3_000, 3_400, 3_700, 1_970, 120, 41_000,
+        )
+        .with_wave(WaveCostRecord {
+            width: 32,
+            barrier_ns: 2_100,
+            fixed_ns: 180_000,
+            segment_ps: 450,
+            copy_ps_per_id: 1_900,
+            skew_ns: 490_000,
+            rebalance_fixed_ns: 5_200,
+            generation_ns: 1_800,
+        })
+    }
+
+    /// A table in `dir` holding `held` beside [`device_with_wave`].
+    fn table_with_device(dir: &Path, held: &CpuCalibration) -> CalibrationStore {
+        let store = CalibrationStore::open_or_create(dir, &stamp(12, 24)).expect("create");
+        {
+            let w = store.try_acquire_writer().expect("no other writer");
+            w.publish(held, &[device_with_wave()]);
+        }
+        store
+    }
+
+    /// What offering `draw` settles, and the devices the table holds after.
+    fn devices_after(store: &CalibrationStore, draw: &CpuCalibration) -> (PublishOutcome, Vec<AccelCalibration>) {
+        let outcome = {
+            let w = store.try_acquire_writer().expect("the only writer");
+            w.publish_if_better(draw)
+        };
+        let (_, accel) = store.read().expect("a record reads back");
+        (outcome, accel)
+    }
+
+    #[test]
+    fn a_cpu_draw_keeps_the_stored_device_records_whatever_it_settles() {
+        let dir = temp_dir("devices-kept");
+        let store = table_with_device(&dir, &CpuCalibration::new(300, 3_100, 4_420, 1_764, 9, Some(990)));
+        let refused = devices_after(&store, &well_drawn(1_200));
+        let reproduced = devices_after(&store, &CpuCalibration::new(1_100, 8_800, 4_900, 620, 9, Some(848)));
+        if crate::sched::levers::calibration_refusal() {
+            assert!(matches!(refused.0, PublishOutcome::KeptIncumbent { .. }), "{:?}", refused.0);
+            assert!(matches!(reproduced.0, PublishOutcome::Reproduced { .. }), "{:?}", reproduced.0);
+        }
+        for (what, (outcome, accel)) in [("a refused draw", refused), ("a reproduced pair", reproduced)] {
+            assert_eq!(accel, vec![device_with_wave()], "{what} ({outcome:?}) keeps the device record and its wave costs");
+        }
+        cleanup(&dir);
+
+        let dir = temp_dir("devices-kept-published");
+        let store = table_with_device(&dir, &CpuCalibration::new(9_000, 70_000, 40_000, 41, 9, Some(210)));
+        let (outcome, accel) = devices_after(&store, &CpuCalibration::new(1_000, 70_000, 40_000, 41, 9, Some(990)));
+        assert!(matches!(outcome, PublishOutcome::Published { .. }), "{outcome:?}");
+        assert_eq!(accel, vec![device_with_wave()], "a draw that displaces the record keeps the device record");
+        cleanup(&dir);
+    }
+
+    /// Set to `child` in the environment of the process
+    /// [`a_cpu_draw_keeps_the_stored_device_records_with_the_refusal_off`]
+    /// starts, the one process in which
+    /// [`a_cpu_draw_keeps_the_stored_device_records_with_the_refusal_off_child`]
+    /// runs its body.
+    const REFUSAL_OFF_ROLE: &str = "FLYNNEL_REFUSAL_OFF_ROLE";
+
+    /// The refusal lever is read once per process, so its off branch runs
+    /// in a child of this binary started with the lever off.
+    #[test]
+    fn a_cpu_draw_keeps_the_stored_device_records_with_the_refusal_off() {
+        let output = std::process::Command::new(std::env::current_exe().expect("this test binary's path"))
+            .args([
+                "sched::calibration_store::tests::a_cpu_draw_keeps_the_stored_device_records_with_the_refusal_off_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(REFUSAL_OFF_ROLE, "child")
+            .env("FLYNNEL_LEVER_CALIBRATION_REFUSAL", "0")
+            .output()
+            .expect("the child starts");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "the child failed:\n{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "the child ran its one test:\n{stdout}");
+    }
+
+    /// The body the test above runs in its child; anywhere else it returns
+    /// at once.
+    #[test]
+    fn a_cpu_draw_keeps_the_stored_device_records_with_the_refusal_off_child() {
+        if std::env::var_os(REFUSAL_OFF_ROLE).is_none() {
+            return;
+        }
+        assert!(!crate::sched::levers::calibration_refusal(), "the lever reads off in this child");
+        let dir = temp_dir("devices-kept-refusal-off");
+        let store = table_with_device(&dir, &CpuCalibration::new(300, 3_100, 4_420, 1_764, 9, Some(990)));
+        let (outcome, accel) = devices_after(&store, &well_drawn(1_200));
+        assert!(matches!(outcome, PublishOutcome::Published { .. }), "{outcome:?}");
+        assert_eq!(accel, vec![device_with_wave()], "a draw published with the refusal off keeps the device record");
         cleanup(&dir);
     }
 
@@ -1619,6 +2170,113 @@ mod tests {
             .try_acquire_writer()
             .expect("a dropped guard leaves the lease free");
         cleanup(&dir);
+    }
+
+    #[test]
+    fn a_second_holder_in_the_holders_process_is_refused() {
+        let dir = temp_dir("lease-exclusive");
+        let s = stamp(12, 24);
+        let store = CalibrationStore::open_or_create(&dir, &s).expect("create");
+        let held = store.try_acquire_writer().expect("free lease");
+        let other_thread = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    // A mapping of its own, as a linked copy of the crate has.
+                    let mine = CalibrationStore::open_or_create(&dir, &s).expect("open the same table");
+                    mine.try_acquire_writer().map(drop)
+                })
+                .join()
+                .expect("the thread runs")
+        });
+        assert_eq!(other_thread, Err(StoreError::WriterActive), "another thread of the holder's process is refused");
+        assert_eq!(store.try_acquire_writer().map(drop), Err(StoreError::WriterActive), "and so is the holder's own");
+        drop(held);
+        let _again = store.try_acquire_writer().expect("the lease is free once its holder lets go");
+        cleanup(&dir);
+    }
+
+    /// The lease as a holder that died would leave it: pid `pid`, last
+    /// beat at `beat_ns`.
+    fn leave_lease(store: &CalibrationStore, pid: u32, beat_ns: u64) {
+        let hdr = store.header();
+        hdr.beat_ns.store(beat_ns, Ordering::Release);
+        hdr.writer_pid.store(pid, Ordering::Release);
+    }
+
+    #[test]
+    fn a_holder_silent_past_the_bound_is_taken_over() {
+        let dir = temp_dir("lease-stale");
+        let s = stamp(12, 24);
+        let store = CalibrationStore::open_or_create(&dir, &s).expect("create");
+        let now = host_clock_ns();
+        let gone = u32::MAX;
+        leave_lease(&store, gone, now.saturating_sub(1_000_000));
+        assert_eq!(store.try_acquire_writer().map(drop), Err(StoreError::WriterActive), "a holder that beat a millisecond ago is live");
+        let old = now
+            .checked_sub(LEASE_STALE_NS + 1_000_000_000)
+            .expect("the host has been up longer than the bound");
+        leave_lease(&store, gone, old);
+        let taken = store.try_acquire_writer().expect("a holder silent past the bound is taken over");
+        assert_eq!(store.header().writer_pid.load(Ordering::Acquire), std::process::id());
+        drop(taken);
+        leave_lease(&store, std::process::id(), old);
+        let reused = store
+            .try_acquire_writer()
+            .expect("a dead holder whose pid this process now has is taken over as well");
+        drop(reused);
+        leave_lease(&store, gone, now + LEASE_STALE_NS);
+        let restarted = store
+            .try_acquire_writer()
+            .expect("a beat later than now was taken before the clock restarted, and is stale");
+        drop(restarted);
+        assert_eq!(store.header().writer_pid.load(Ordering::Acquire), NO_WRITER, "each guard released the lease");
+        cleanup(&dir);
+    }
+
+    /// The table directory of the parent in
+    /// [`another_process_is_refused_while_this_one_holds`], set only in its
+    /// child, which is the one process where
+    /// [`another_process_is_refused_child`] runs its body.
+    const LEASE_CHILD_DIR: &str = "FLYNNEL_LEASE_CHILD_DIR";
+
+    #[test]
+    fn another_process_is_refused_while_this_one_holds() {
+        let dir = temp_dir("lease-child");
+        let s = stamp(12, 24);
+        let store = CalibrationStore::open_or_create(&dir, &s).expect("create");
+        let held = store.try_acquire_writer().expect("free lease");
+        let output = std::process::Command::new(std::env::current_exe().expect("this test binary's path"))
+            .args([
+                "sched::calibration_store::tests::another_process_is_refused_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(LEASE_CHILD_DIR, &dir)
+            .output()
+            .expect("the child starts");
+        drop(held);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "the child failed:\n{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "the child ran its one test:\n{stdout}");
+        cleanup(&dir);
+    }
+
+    /// The body [`another_process_is_refused_while_this_one_holds`] runs
+    /// in its child; anywhere else it returns at once.
+    #[test]
+    fn another_process_is_refused_child() {
+        let Some(dir) = std::env::var_os(LEASE_CHILD_DIR) else {
+            return;
+        };
+        let store =
+            CalibrationStore::open_or_create(Path::new(&dir), &stamp(12, 24)).expect("open the parent's table");
+        assert_eq!(
+            store.try_acquire_writer().map(drop),
+            Err(StoreError::WriterActive),
+            "the parent holds the lease and beat as it took it"
+        );
     }
 
     #[test]

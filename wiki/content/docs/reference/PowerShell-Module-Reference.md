@@ -5,11 +5,11 @@ weight: 10
 
 Every command the Flynnel PowerShell module exports, by family, with the objects and enumerations each one deals in. For the task-oriented introduction see [How To Use The PowerShell Module](../how-to/How-To-Use-The-PowerShell-Module/).
 
-115 commands, 86 object types, 38 enumerations. Every command answers to a shorter name with the `Fly` prefix; the alias is listed beside each.
+183 commands, 124 object types, 53 enumerations. Every command answers to a shorter name with the `Fly` prefix; the alias is listed beside each.
 
 `Get-Help <command> -Full` carries the parameters, the examples and what each parameter means. This page is the map, not a substitute for it.
 
-## The host - 8 commands
+## The host - 9 commands
 
 What the scheduler reads before it sizes anything.
 
@@ -23,8 +23,9 @@ What the scheduler reads before it sizes anything.
 | `Get-FlynnelHwClass` | `Get-FlyHwClass` |
 | `Get-FlynnelCacheAllocation` | `Get-FlyCacheAllocation` |
 | `New-FlynnelCacheReservation` | `New-FlyCacheReservation` |
+| `Get-FlynnelConstant` | `Get-FlyConstant` |
 
-Objects: `Flynnel.CpuInfo`, `Flynnel.Topology`, `Flynnel.NumaDistance`, `Flynnel.NodeCpus`, `Flynnel.LatencyTable`, `Flynnel.HwClassInfo`, `Flynnel.CacheAllocation`, `Flynnel.CacheReservation`.
+Objects: `Flynnel.CpuInfo`, `Flynnel.Topology`, `Flynnel.NumaDistance`, `Flynnel.NodeCpus`, `Flynnel.LatencyTable`, `Flynnel.HwClassInfo`, `Flynnel.CacheAllocation`, `Flynnel.CacheReservation`, `Flynnel.Constant`.
 
 Enumerations: `Flynnel.Vendor`, `Flynnel.NumaSource`, `Flynnel.ClusterSource`, `Flynnel.HwClass`.
 
@@ -32,7 +33,9 @@ Enumerations: `Flynnel.Vendor`, `Flynnel.NumaSource`, `Flynnel.ClusterSource`, `
 
 A host with no resctrl is not an error: `Get-FlynnelCacheAllocation` comes back with `Supported` false and zero counts, because an absent row and an absent facility read alike to a script. `New-FlynnelCacheReservation` returns the ways when the reservation is released, disposed or collected, so a session that ends without releasing does not leave a class of service standing.
 
-## Plans - 5 commands
+`Get-FlynnelConstant` reads the crate's format and tuning constants, such as the calibration file's layout version and the routing gate's launch amortization factor, and the linear-algebra kernel text it embeds, by their names in the crate. A number comes back in `Value` and a text in `Text`; `-Name` takes wildcards, and a name without one that matches no constant is refused.
+
+## Plans - 6 commands
 
 A plan is the unit every other family takes. Each `With` method answers a fresh plan and leaves the one it was called on alone, so a base plan can be varied without being consumed.
 
@@ -43,10 +46,15 @@ A plan is the unit every other family takes. Each `With` method answers a fresh 
 | `Resolve-FlynnelPlan` | `Resolve-FlyPlan` |
 | `Get-FlynnelKBand` | `Get-FlyKBand` |
 | `Get-FlynnelDispatchProfile` | `Get-FlyDispatchProfile` |
+| `Invoke-FlynnelBackgroundScope` | `Invoke-FlyBackgroundScope` |
 
-Objects: `Flynnel.JobPlan`, `Flynnel.ResolvedPlan`, `Flynnel.ProfileRow`.
+Objects: `Flynnel.JobPlan`, `Flynnel.ResolvedPlan`, `Flynnel.ProfileRow`, `Flynnel.StopFlag`.
 
 Enumerations: `Flynnel.DispatchProfile`, `Flynnel.SchedTier`, `Flynnel.Variant`, `Flynnel.BisectVariant`, `Flynnel.DequeTier`, `Flynnel.LeafShape`, `Flynnel.CooperativeRouting`, `Flynnel.VariantRouting`, `Flynnel.WorkloadShape`.
+
+**A plan can be background work.** `Update-FlynnelPlan -Background` sets the plan's `Background`, and `-Background:$false` clears it. A kernel run under such a plan stops at the first boundary, between leaves or between the blocks a leaf runs one at a time, that finds a foreground dispatch running on the pool (the crate's [`JobPlan::in_background`](JobPlan-Reference.md#background-bool)) and writes a non-terminating `FlynnelBackgroundStopped` error, category `OperationStopped`, in place of its answer, since a phase with blocks unrun has nothing true to answer. A racing arm under such a plan gives the stop as its refusal. The native chunk runner runs a background plan as a foreground one, because its v1 contract answers 0 only when every chunk ran.
+
+**A script can be background work.** `Invoke-FlynnelBackgroundScope { ... }` runs a script with the work its commands put on the pool from the calling thread in the background lane, as the crate's `in_background_scope` does for Rust. The first kernel dispatch that stops ends the script there: its output is discarded and the command writes `FlynnelBackgroundStopped` in its place, while a script that runs through writes its output. The racing, accelerator, hybrid and linear-algebra commands run every leaf of their dispatches in the lane, so a race still starts every attempt together; the native chunk runner runs every chunk as foreground work, as its v1 contract fixes; and a command run with `-AsJob` runs on a job's own thread, where its dispatches are foreground work. Scopes nest, and a stop ends the innermost. `-Until` takes a `Flynnel.StopFlag`, made with `[Flynnel.StopFlag]::new()` and set with `Raise()` and `Lower()`, whose raising stops the script's dispatches at their next boundary as a foreground dispatch on the pool would. It is for foreground work the pool cannot see, such as a script in another runspace that makes no dispatch, and a scope's flag reaches the scopes inside it.
 
 ## The pool - 13 commands
 
@@ -74,7 +82,9 @@ Objects: `Flynnel.Pool`, `Flynnel.WorkerStat`, `Flynnel.SpinState`, `Flynnel.Spl
 
 `Get-FlynnelWorker` writes one row per worker in one call rather than one call per worker. The table runs past the pool's workers into the external slots a foreign thread pushes through; `IsWorker` tells them apart, and emitting them unmarked would give a caller a set of permanently idle workers that do not exist.
 
-`Get-FlynnelSpinWindow` carries `TotalIdleYields` beside the window, so the counter and the window it is judged against come back together.
+`Get-FlynnelSpinWindow` carries `TotalIdleYields` beside the window, so the counter and the window it is judged against come back together. It also carries how waiting workers end their waits: `ParkEvents` and `RescueEvents`, counted from the last `Reset-FlynnelSpinStats`, and `SelfRescues`, `SleeplessBackoffs` and `MonitorRounds`, counted from process start. `MonitorRounds` stays at zero unless the `spin_monitor` lever is on.
+
+`Flynnel.Pool` carries `ForegroundWaiting`: whether, at the read, a dispatch from a thread outside the pool with a plan not in the background holds the pool's workers, which is what a background plan's dispatch stops for. The pool's start-up calibration dispatches from a thread of its own, so it can read true while a pool is starting.
 
 `Start-FlynnelSplitObserver` runs on the IO pool and resubmits itself each window, so without an IO pool it cannot start. The crate's own start is a silent no-op in that case; this warns instead, because a multiplier nothing is retuning reads exactly like one that is.
 
@@ -163,7 +173,7 @@ Enumerations: `Flynnel.NoReading`, `Flynnel.ReducePath`, `Flynnel.TraceEventKind
 
 `Set-FlynnelTraceState` could not exist until the crate stopped latching its flag: the ring was armed by an environment variable read once, and a module cannot set the environment of a process it is already inside. `Get-FlynnelTraceState` reports `EnabledBy` as real provenance: the variable until a setter has decided, and the command after.
 
-`Get-FlynnelTraceEvent` reads the trace ring of the thread running the command, oldest event first, and leaves it as it was; `Clear-FlynnelTrace` empties it. A dispatch is entered on the thread that runs it, so the ring holds the caller's side of the dispatches that thread entered: a slot push and the wait after it, the leaves it ran itself, any park the wait took. Each worker's ring is its own and reaches stderr through `Request-FlynnelTraceFlush`. `Tsc` is null off x86-64, where the ring reads no counter.
+`Get-FlynnelTraceEvent` reads the trace ring of the thread running the command, oldest event first, and leaves it as it was; `Clear-FlynnelTrace` empties it. A dispatch is entered on the thread that runs it, so the ring holds the caller's side of the dispatches that thread entered: a slot push and the wait after it, the leaves it ran itself, any park the wait took. Each worker's ring is its own and reaches stderr through `Request-FlynnelTraceFlush`. Each event carries one time: `Tsc`, the time-stamp counter, on x86-64, and `ElapsedNs`, nanoseconds since the process first read the trace clock, elsewhere; the other column is null.
 
 `Get-FlynnelSpread` answers two statistics rather than one. The spread reads the extremes and one stalled sample moves it; the interquartile range reads the middle half and does not. A run with a wide spread and a narrow range was steady with an interruption in it, which is a different finding from one that was not steady.
 
@@ -219,9 +229,9 @@ The scheduler's own in-process queues, each bound over a byte payload because a 
 
 Objects: `Flynnel.Ring`, `Flynnel.SpscProducer`, `Flynnel.SpscConsumer`, `Flynnel.MpscProducer`, `Flynnel.MpscConsumer`, `Flynnel.ComposedConsumer`, `Flynnel.GridProducer`, `Flynnel.GridConsumer`, `Flynnel.Injector`, `Flynnel.NotifySender`, `Flynnel.NotifyReceiver`, plus `Flynnel.PushOutcome`, `Flynnel.PopOutcome` and `Flynnel.RingStat`, and `Flynnel.Rings`, whose statics build the shapes that come as several objects in the order their `New-` command writes them, so `$p, $c = [Flynnel.Rings]::Spsc(1024)` unpacks as `New-FlynnelSpscRing -Capacity 1024` does.
 
-Enumerations: `Flynnel.PushKind`, `Flynnel.PopKind`, `Flynnel.RingRole`.
+Enumerations: `Flynnel.PushKind`, `Flynnel.PopKind`, `Flynnel.RingRole`, `Flynnel.RingKind`.
 
-Methods on a push side: `Push`, `PushMany`, `Stat`. On a pop side: `Pop`, `PopMany`, `Stat`. A ring or an injector, which drives both ends, also has `Len`, `IsEmpty` and `IsFull`. A notify sender adds `Shutdown`. Every handle carries `Id`, `Role` and, where it is one of a set, `Index`.
+Methods on a push side: `Push`, `PushMany`, `Stat`. On a pop side: `Pop`, `PopMany`, `Stat`. A ring or an injector, which drives both ends, also has `Len`, `IsEmpty` and `IsFull`. A notify sender adds `Shutdown`. Every handle carries `Id`, `Role`, `Kind` and, where it is one of a set, `Index`. `Kind` names the object's class, and it is what `Send-FlynnelItem` and `Receive-FlynnelItem` read to reach the handle inside whichever of the eleven they are handed.
 
 **A ring refuses; it does not park.** A full ring hands the item back and the caller decides. A push answers `Accepted`, and when it did not, carries the item it refused, so a full ring costs a retry and never costs data, including through `Send-FlynnelItem`, which writes a refused item back to the pipeline instead of dropping it.
 
@@ -233,29 +243,84 @@ Methods on a push side: `Push`, `PushMany`, `Stat`. On a pop side: `Pop`, `PopMa
 
 **`DepthKnown` on a stat row** says whether `Depth`, `IsEmpty` and `IsFull` mean anything for that shape. Only the general ring, the injector and the notify handles expose a reader for the ring behind them; on the rest a zero depth would otherwise read as an empty ring.
 
-The single-owner shapes are a contract the module cannot enforce. An SPSC producer and consumer carry a `Cell` cursor and no synchronization because the crate expects exactly one thread on each; handing the same producer to two runspaces corrupts the ring and nothing here can detect it. The two ends come back as two objects for that reason.
+An SPSC producer and consumer carry a `Cell` cursor and no synchronization because the crate expects exactly one thread on each. Each ring object holds its handle and admits one call into it at a time, so a second runspace calling the same object waits for the first call to return, and the one-thread-at-a-time contract holds however many runspaces share an object. A batch holds the object for the whole batch. The two ends come back as two objects so a producer and a consumer can run on two threads at once.
 
-## Backends and accelerator ops - 5 commands
+## Backends and accelerator ops - 12 commands
 
-What devices this host has, and where an operation would run. This family inspects; it launches nothing.
+What devices this host has, where an operation would run, one dispatch of the crate's linear-algebra accelerator ops, and accelerator ops a script registers.
 
 | command | alias | answers |
 |---|---|---|
 | `Get-FlynnelBackend` | `Get-FlyBackend` | a row per backend kind, on every host |
 | `Test-FlynnelBackend` | `Test-FlyBackend` | runs the probe now rather than at startup |
 | `Get-FlynnelCudaDevice` | `Get-FlyCudaDevice` | a row per CUDA device the driver counts, read without a context |
-| `Get-FlynnelAccelOp` | `Get-FlyAccelOp` | every registered operation and its bindings |
+| `Get-FlynnelWgpuAdapter` | `Get-FlyWgpuAdapter` | a row per adapter wgpu lists on the host, read without opening a device |
+| `Get-FlynnelAccelOp` | `Get-FlyAccelOp` | every registered operation and its bindings, or those `-Name` picks |
 | `Get-FlynnelAccelTarget` | `Get-FlyAccelTarget` | where one would route under a plan |
+| `New-FlynnelAccelDevice` | `New-FlyAccelDevice` | holds a device's accelerator context while the object lives |
+| `Invoke-FlynnelAccelOp` | `Invoke-FlyAccelOp` | one batched GEMM, eigen or SVD, routed by the op's learned placement |
+| `Register-FlynnelAccelOp` | `Register-FlyAccelOp` | registers an op whose CPU side is a script block |
+| `Unregister-FlynnelAccelOp` | `Unregister-FlyAccelOp` | unregisters it now rather than when its object goes |
+| `Set-FlynnelAccelKernel` | `Set-FlyAccelKernel` | binds a kernel to an op on one backend |
+| `Invoke-FlynnelUserAccelOp` | `Invoke-FlyUserAccelOp` | one dispatch of a script's op, routed by its learned placement |
 
-Objects: `Flynnel.Backend`, `Flynnel.BackendProbe`, `Flynnel.CudaDevice`, `Flynnel.AccelOp`, `Flynnel.AccelTarget`. Enumeration: `Flynnel.BackendKind`.
+Objects: `Flynnel.Backend`, `Flynnel.BackendProbe`, `Flynnel.CudaDevice`, `Flynnel.WgpuAdapter`, `Flynnel.AccelOp`, `Flynnel.AccelTarget`, `Flynnel.AccelDevice`, `Flynnel.AccelRun`, `Flynnel.UserAccelOp`, `Flynnel.AccelDispatch`. Enumerations: `Flynnel.BackendKind`, `Flynnel.AccelSide`.
+
+**A device context lives as long as something holds it.** A context is one CUDA device's backend, registered, and the crate's three linear-algebra ops, registered and bound to it. A `Flynnel.AccelDevice` holds one until it is disposed or collected; `Invoke-FlynnelAccelOp` without `-Device` holds one for its own duration. Holders of one device share one context. When the last lets go, the ops are unregistered and their slots go back, and the backend is unregistered and dropped, so `Get-FlynnelAccelOp` and the `Registered` column of `Get-FlynnelBackend` show the context exactly while it is held. On a host with no CUDA driver the context holds the ops alone and every dispatch runs the CPU implementation.
+
+**One dispatch, routed by what the op's site has learned.** `Invoke-FlynnelAccelOp` uploads the operands into the backend's own device buffers for the call, so no device address reaches a script and no GPU peer is needed. A size bucket nothing has dispatched races: the kernel runs, then the CPU implementation, and the `Flynnel.AccelRun` row carries both times and `MaxAbsDifference` between the two answers. A warm bucket runs on the side that measured faster, and races again on the site's re-probe cadence. `ResultFrom` says whose answer `Values`, `Vectors` and `U` hold. Each op learns at a site of its own per device; a `-Plan` carrying its own site learns there.
 
 **An absent device is a row, never a missing row.** The module ships with every backend feature on, so the code for each is present everywhere and absence is always a runtime fact.
+
+**`-Name` takes a text or a pattern.** `Get-FlynnelAccelOp -Name gemm` lists every operation whose name contains `gemm`. A name with a wildcard character is matched against the whole name as `-like` matches it, without regard to case, so `Get-FlynnelAccelOp -Name 'flynnel.linalg.*'` lists the three linear-algebra ops while a device context holds them.
+
+**`Uuid` and `Luid` name a CUDA device to another API.** `Uuid` holds the sixteen bytes Vulkan reports as a physical device's `deviceUUID`, null where the driver gives none; `Luid` holds the eight bytes of the LUID D3D12 and DXGI report for an adapter, null outside Windows. They find the device that made a buffer or semaphore for `Import-FlynnelGpuBuffer` or `Import-FlynnelGpuSemaphore`.
 
 **Registered, Available and Detected are three questions.** Registered is whether an implementation is in the process registry; Available is whether the host's probe found the runtime; Detected is whether the crate's own sweep listed it. They come apart in both directions: a CUDA runtime loads on a machine with no card, and a consumer-registered backend is registered with no probe having passed. Each row also carries the text of what its probe looked at.
 
 **A capability of zero is not a capability.** An unregistered backend has no implementation to ask, so its capability columns are zeros; `CapabilitiesKnown` separates that from a measured zero, which the CPU backend genuinely has for host-to-device bandwidth.
 
-There is no Register cmdlet for either a backend or an accelerator op. `register_backend` takes an `Arc<dyn DispatchBackend>` and `register_accel_op` takes a Rust closure; a script has neither, and the Get that replaces each says so.
+`Register-FlynnelWgpuDevice` registers a wgpu device. There is no cmdlet that registers a backend implementation of a script's own, since `register_backend` takes an `Arc<dyn DispatchBackend>`. The ops a device context registers are the crate's own linear-algebra ops, which the module holds for the context's lifetime.
+
+**An accelerator op of a script's own.** `Register-FlynnelAccelOp` registers an op whose CPU side is a script block, and the op stays registered until its `Flynnel.UserAccelOp` is disposed or collected, or `Unregister-FlynnelAccelOp` takes it back. `Set-FlynnelAccelKernel` binds a kernel to it on one backend: source compiled on the backend registered under `-Kind` and `-DeviceId`, or a `Flynnel.WgpuKernel` whose device is the backend registered under its id. `Invoke-FlynnelUserAccelOp` dispatches it once. The script runs on the pipeline thread inside the dispatch, with the count and `-CpuArguments`; the kernel receives `-Arguments` by position, as `Invoke-FlynnelWgpuKernel -Count` passes them. A cold size bucket races, running the kernel and then the script, so the two must leave the same result and tolerate running one after the other. An error the script raises is raised after the `Flynnel.AccelDispatch` row is written.
+
+## The wgpu device - 11 commands
+
+A GPU or a software device wgpu opens, through Vulkan, Metal, Direct3D 12 or OpenGL ES: its buffers, kernels compiled from WGSL or SPIR-V, and launches. `Get-FlynnelWgpuAdapter` lists what can be opened.
+
+| command | alias | answers |
+|---|---|---|
+| `New-FlynnelWgpuDevice` | `New-FlyWgpuDevice` | opens an adapter as a device and measures its launch latency, upload rate and submit cost |
+| `Set-FlynnelWgpuDevice` | `Set-FlyWgpuDevice` | sets how its launches that do not wait reach the queue |
+| `Register-FlynnelWgpuDevice` | `Register-FlyWgpuDevice` | puts it in the process's backend registry under its id |
+| `Unregister-FlynnelWgpuDevice` | `Unregister-FlyWgpuDevice` | takes it out, if it is still the backend registered there |
+| `Wait-FlynnelWgpuDevice` | `Wait-FlyWgpuDevice` | waits until the work submitted so far has finished |
+| `Get-FlynnelWgpuLimit` | `Get-FlyWgpuLimit` | a row per limit it was opened with, or those `-Name` picks |
+| `New-FlynnelWgpuBuffer` | `New-FlyWgpuBuffer` | allocates memory on it |
+| `Write-FlynnelWgpuBuffer` | `Write-FlyWgpuBuffer` | writes bytes into a buffer |
+| `Read-FlynnelWgpuBuffer` | `Read-FlyWgpuBuffer` | reads bytes of a buffer back as one byte array |
+| `New-FlynnelWgpuKernel` | `New-FlyWgpuKernel` | compiles a kernel from WGSL or SPIR-V and reads what it declares |
+| `Invoke-FlynnelWgpuKernel` | `Invoke-FlyWgpuKernel` | launches a kernel, by name or by position |
+
+Objects: `Flynnel.WgpuDevice`, `Flynnel.WgpuLimit`, `Flynnel.WgpuBuffer`, `Flynnel.WgpuKernelBinding`, `Flynnel.WgpuKernel`, `Flynnel.WgpuLaunch`. Enumeration: `Flynnel.WgpuSubmitMode`.
+
+**A device closes with the last object that holds it.** A `Flynnel.WgpuBuffer` and a `Flynnel.WgpuKernel` each hold the device that made them, so a device stays open after its own object goes while any of them is held. Dispose them, or let them be collected. WARP takes one device at a time, and a second `New-FlynnelWgpuDevice` on it is refused until they are gone. A registration lasts until `Unregister-FlynnelWgpuDevice` or until the device object goes, whichever is first.
+
+**A launch by name.** `-Binding` maps each binding the kernel uses, by its variable name or `group:binding`, to a resource:
+
+| value | binds |
+|---|---|
+| a `Flynnel.WgpuBuffer` | the whole buffer |
+| a table of `Buffer`, `Size` and `Offset` if it is not 0 | that part of it, the offset a multiple of the device's alignment for the binding's kind, which `Get-FlynnelWgpuLimit` reads |
+| a byte array | a copy made for this launch, zero-filled to what the binding needs |
+
+The size is `-Invocations`, rounded up to whole workgroups, `-Workgroups`, or `-IndirectBuffer` with `-IndirectOffset`, whose buffer was made with `-Indirect` and holds three u32 counts. Fewer than three numbers leave the other axes at 1. `-Immediates` is the immediate data the kernel reads, from its first byte, and zeros fill the rest.
+
+**A launch by position.** `-Count` with `-Arguments` launches as a dispatch through the backend trait does. Buffers and byte arrays bind in the kernel's group, then binding order, and `[int]`, `[uint32]`, `[long]`, `[uint64]`, `[single]` and `[double]` values fill its immediate data in order. Count is the invocations in x.
+
+**Waiting.** A launch waits with no timeout unless `-NoWait` says otherwise. After `-NoWait`, `Wait-FlynnelWgpuDevice` or a read of a buffer waits. `-Timed` reads how long the device spent in the pass into `DeviceNs`, which stays null on a device with no timestamp queries, and it cannot take `-NoWait`. `-AsJob` runs the launch and its wait as a job.
+
+**A kernel goes to the driver as written.** A kernel that faults or hangs the device can lose it, and a lost device answers every later call on it with a refusal. A kernel stays compiled until the device closes, and a device holds 1024 of them.
 
 ## Hybrid - 4 commands
 
@@ -278,7 +343,7 @@ Objects: `Flynnel.HybridJoin`, `Flynnel.HybridPlacement`, `Flynnel.HybridSplit`,
 
 **The learned state belongs to the cmdlet, not to your script.** The site is this module's own source location, so every caller in a session shares one per size bucket. `Get-FlynnelCallSite` reads it and `Reset-FlynnelCallSite` clears it.
 
-**A cold size does not start even.** `Measure-FlynnelHybridSplit` reads the site's overall ratio at a size it has no data for, so an even first share means the site as a whole is even. The model records per-item cost as a whole number of nanoseconds, so at the default of one repetition both sides truncate to the same integer and no difference can be resolved; `-BackendRepetitions` makes the backend side dearer per item, which is how the model can be seen to respond on a host with no device.
+**A cold size does not start even.** `Measure-FlynnelHybridSplit` reads the site's overall ratio at a size it has no data for, so an even first share means the site as a whole is even. The model records per-item cost as a whole number of nanoseconds, so at the default of one repetition both sides truncate to the same integer and no difference can be resolved; `-BackendRepetitions` makes the backend side dearer per item, which is how the model can be seen to respond on a host with no device. A call more than twice as dear per item as a side's figure counts only when the next call is that dear too, so a lone stalled call leaves the share where it was and a side that has become dearer moves it one call late.
 
 ## The GPU peer - 7 commands
 
@@ -308,6 +373,99 @@ Objects: `Flynnel.PeerWatchdog`, `Flynnel.WavePlan`, `Flynnel.LinalgChoice`, `Fl
 
 **The team width is clamped to the device.** A team wider than the device loses ranks at its barrier. `TeamSize` is what ran, `BlocksPerLaneRequested` is what was asked for, and `TeamNarrowed` says whether the clamp fired.
 
+**A start serves the device's stored calibration when a probe agrees with it.** `CalibrationServed` says whether it did. `StoredLaunchNs` and `StoredRttMedianNs` are the stored record's medians and `ProbeLaunchNs` and `ProbeRttMedianNs` the probe's, each null where nothing was read.
+
+**The resident pool is compressible up to 256 MiB.** On a device that offers generic compression, a pool of at most 256 MiB is compressible memory, and a larger one is with `-CompressLargePool`. `PoolCompressed` says which.
+
+## The GPU device - 46 commands
+
+Work on the running peer: ops on its lanes, buffers resident on the device, buffers and semaphores another API exported, the poller, L2 persistence, device memory, waves, kernels launched across the whole device, a buffer mirrored between host and device, and batched linear algebra.
+
+| command | alias | answers |
+|---|---|---|
+| `Submit-FlynnelGpuOp` | `Submit-FlyGpuOp` | submits a payload or a resident buffer to a built-in op or a user op |
+| `Wait-FlynnelGpuOp` | `Wait-FlyGpuOp` | waits on a ticket, reads its result and frees its slot |
+| `Test-FlynnelGpuOp` | `Test-FlyGpuOp` | whether a ticket has completed, without waiting |
+| `Get-FlynnelGpuLane` | `Get-FlyGpuLane` | each lane's team and outstanding tickets |
+| `New-FlynnelGpuResident` | `New-FlyGpuResident` | copies bytes into the resident pool |
+| `Write-FlynnelGpuResident` | `Write-FlyGpuResident` | overwrites a resident buffer |
+| `Read-FlynnelGpuResident` | `Read-FlyGpuResident` | reads a resident buffer back |
+| `Remove-FlynnelGpuResident` | `Remove-FlyGpuResident` | frees a resident buffer |
+| `New-FlynnelGpuRecipe` | `New-FlyGpuRecipe` | pins bytes a user op computes on the device from resident buffers |
+| `Get-FlynnelGpuRecipe` | `Get-FlyGpuRecipe` | what a recipe's op has shown and what its calls route by |
+| `Remove-FlynnelGpuRecipe` | `Remove-FlyGpuRecipe` | forgets what was measured for a recipe's op |
+| `Import-FlynnelGpuBuffer` | `Import-FlyGpuBuffer` | maps a buffer D3D12 or Vulkan exported as a resident buffer |
+| `Copy-FlynnelGpuResident` | `Copy-FlyGpuResident` | copies a pool buffer into an imported one, as an op on its lane |
+| `Import-FlynnelGpuSemaphore` | `Import-FlyGpuSemaphore` | imports a fence or timeline semaphore D3D12 or Vulkan exported |
+| `Send-FlynnelGpuSignal` | `Send-FlyGpuSignal` | sets an imported semaphore to a value |
+| `Remove-FlynnelGpuSemaphore` | `Remove-FlyGpuSemaphore` | releases an imported semaphore |
+| `Suspend-FlynnelGpuPoller` | `Suspend-FlyGpuPoller` | pauses the poller |
+| `Resume-FlynnelGpuPoller` | `Resume-FlyGpuPoller` | lets it relaunch |
+| `Get-FlynnelGpuL2` | `Get-FlyGpuL2` | the device's L2-persistence ceilings |
+| `Measure-FlynnelGpuL2` | `Measure-FlyGpuL2` | a hot set re-read with and without persisting |
+| `Get-FlynnelGpuMemory` | `Get-FlyGpuMemory` | the device's memory in use by every process |
+| `New-FlynnelGpuWave` | `New-FlyGpuWave` | creates a wave in a resident span |
+| `Submit-FlynnelGpuWave` | `Submit-FlyGpuWave` | runs a slice of a wave through a user op |
+| `Measure-FlynnelGpuWaveCost` | `Measure-FlyGpuWaveCost` | measures what waves cost on this device and keeps it |
+| `Get-FlynnelGpuWave` | `Get-FlyGpuWave` | what a wave's header records |
+| `Get-FlynnelGpuWaveBlock` | `Get-FlyGpuWaveBlock` | each block of a wave's team |
+| `Get-FlynnelGpuWaveRow` | `Get-FlyGpuWaveRow` | each row of a wave's reorder buffer |
+| `Add-FlynnelGpuWaveSegment` | `Add-FlyGpuWaveSegment` | links segments into a wave from the host |
+| `Set-FlynnelGpuWaveSegment` | `Set-FlyGpuWaveSegment` | reports host-run segments into its reorder buffer |
+| `Get-FlynnelGpuWaveCost` | `Get-FlyGpuWaveCost` | what waves cost on this device, where measured |
+| `Remove-FlynnelGpuWave` | `Remove-FlyGpuWave` | frees a wave's span |
+| `New-FlynnelGpuWideKernel` | `New-FlyGpuWideKernel` | compiles CUDA C with NVRTC, or loads PTX, for a launch across the whole device |
+| `Invoke-FlynnelGpuWideKernel` | `Invoke-FlyGpuWideKernel` | launches one over resident buffers and u32 scalars |
+| `Wait-FlynnelGpuWideKernel` | `Wait-FlyGpuWideKernel` | waits for every wide launch queued so far |
+| `Remove-FlynnelGpuWideKernel` | `Remove-FlyGpuWideKernel` | removes a wide kernel from the peer |
+| `New-FlynnelGpuMirror` | `New-FlyGpuMirror` | a buffer kept on whichever side last worked on it |
+| `Invoke-FlynnelGpuMirror` | `Invoke-FlyGpuMirror` | one learned step over a mirror, on host or device |
+| `Read-FlynnelGpuMirror` | `Read-FlyGpuMirror` | a mirror's current bytes |
+| `Remove-FlynnelGpuMirror` | `Remove-FlyGpuMirror` | frees a mirror |
+| `Invoke-FlynnelGpuGemm` | `Invoke-FlyGpuGemm` | a batch of matrix products: exact, Ozaki or split with the CPU |
+| `Invoke-FlynnelGpuEigen` | `Invoke-FlyGpuEigen` | a batch of symmetric eigendecompositions |
+| `Invoke-FlynnelGpuSvd` | `Invoke-FlyGpuSvd` | a batch of thin singular value decompositions |
+| `Invoke-FlynnelGpuLu` | `Invoke-FlyGpuLu` | a batch of LU factorizations, with each determinant |
+| `Invoke-FlynnelGpuSolve` | `Invoke-FlyGpuSolve` | solves or inverts from those factorizations |
+| `Invoke-FlynnelGpuEinsum` | `Invoke-FlyGpuEinsum` | a batched einsum over one or two operands |
+| `Get-FlynnelEinsumSpec` | `Get-FlyEinsumSpec` | what an einsum spec computes for given shapes, with no device |
+
+`New-FlynnelGpuResident -Shared` shares a buffer's blocks with every other `-Shared` buffer of the same bytes on the peer, matched by xxh3-128 over the bytes, so only the first copy crosses the bus (the crate's `pin_shared` and `pin_bulk_shared`). Each buffer is removed on its own and the blocks go back with the last; `Write-FlynnelGpuResident` refuses the blocks while another buffer shares them, and the row's `Shared` says which buffers were made this way. `-Shared` copies before it returns and rides the lane its first copy took, so it takes neither `-NoWait` nor `-Lane`.
+
+Objects: `Flynnel.GpuTicket`, `Flynnel.GpuOpResult`, `Flynnel.GpuLane`, `Flynnel.GpuResident`, `Flynnel.GpuRecipe`, `Flynnel.GpuSemaphore`, `Flynnel.GpuL2`, `Flynnel.GpuL2Benchmark`, `Flynnel.GpuMemory`, `Flynnel.GpuWave`, `Flynnel.GpuWaveStats`, `Flynnel.GpuWaveBlock`, `Flynnel.GpuWaveRow`, `Flynnel.GpuWaveCosts`, `Flynnel.GpuWideKernel`, `Flynnel.GpuWideLaunch`, `Flynnel.GpuMirror`, `Flynnel.GpuMirrorStep`, `Flynnel.GpuGemm`, `Flynnel.GpuEigen`, `Flynnel.GpuSvd`, `Flynnel.GpuLu`, `Flynnel.GpuEinsum`, `Flynnel.EinsumSpec`. Enumerations: `Flynnel.GpuOp`, `Flynnel.GpuResidentOp`, `Flynnel.GpuMemoryHandle`, `Flynnel.GpuSemaphoreHandle`, `Flynnel.GpuOpStatus`, `Flynnel.WaveResume`, `Flynnel.WaveSliceBudget`, `Flynnel.WaveSliceState`, `Flynnel.WaveSegmentReport`, `Flynnel.MirrorState`, `Flynnel.GpuGemmMethod`, `Flynnel.GpuSolver`.
+
+**Everything here belongs to one peer.** Tickets, buffers, semaphores, waves and mirrors carry the `Epoch` of the peer that made them, and a call naming one from a peer since removed is refused. A buffer, semaphore, wave or mirror is freed once; a second removal is refused rather than freeing it twice. Removing the peer frees everything it held.
+
+**A lane frees its slots in submission order.** `Wait-FlynnelGpuOp` waits on a lane's oldest outstanding ticket and names it when asked for another. `Get-FlynnelGpuLane` says what is outstanding on each lane.
+
+**A slot copy reaps a ticket of its own.** `-ThroughSlot` on the resident and mirror commands is refused while any ticket is outstanding or the poller is paused, moves whole 32-bit words, and holds one block at most. A bulk copy, the default, is byte-exact, any size the pool holds, and refused if it runs past the buffer.
+
+**A buffer another API exported is written where it lies.** `Import-FlynnelGpuBuffer` takes the value of a handle open in this process, which stays the caller's, with the size of the whole memory object, and the row it returns has `Imported` set. The bulk copies of `Write-FlynnelGpuResident` and `Read-FlynnelGpuResident` reach it and `-ThroughSlot` is refused; `Copy-FlynnelGpuResident` moves a pool buffer into it on the pool buffer's lane, after every op submitted there before it. `Remove-FlynnelGpuResident` releases it, and while an op on it has not finished the release is refused and the buffer kept. `Send-FlynnelGpuSignal` belongs after `Wait-FlynnelGpuOp` on the tickets that wrote what the other API reads, and its values must rise past any the other API has queued a signal of on the same semaphore: on an RTX 5070 the driver refused a lower one.
+
+**A wide kernel runs across the whole device.** `New-FlynnelGpuWideKernel -Entry addk -Cuda $source` compiles an `extern "C" __global__` function with NVRTC, and `-Ptx` loads PTX, which needs only the driver. Its parameters are a device pointer for each `-Buffer` of `Invoke-FlynnelGpuWideKernel`, then a u32 for each `-Scalar`, and a grid-stride loop keeps it correct at any grid size. `-BlockThreads` is clamped to 1 to 1024, and `-GridBlocks` 0, the default, sizes the grid from the first scalar; the `Flynnel.GpuWideLaunch` row says what ran. The text goes to the driver as it stands, and nothing checks what the kernel does with the addresses: a write past a buffer lands in its neighbors in the pool, and a fault can take the peer down. The wide path does not order itself against the lanes' tickets, so an op on a buffer is waited on first. `-NoWait` returns once the launch is queued, and launches queue in order; `Wait-FlynnelGpuWideKernel` waits for them, a bulk read or write runs after them, and a free or a slot copy waits for them first.
+
+**Of the built-in ops, only those that read their own payload are offered.** The copy ops reach any pool block by index, so they run only inside the resident commands.
+
+**User ops come from the peer's config.** `New-FlynnelGpuPeerConfig -UserOpsCuda` takes CUDA C defining `flynnel_user_op`, compiled by NVRTC when the peer starts, with `-UserOpsNvrtcOption` passing NVRTC options verbatim; `-UserOpsPtx` takes PTX built ahead of time, which needs no NVRTC; `-UserOpsNative` takes relocatable native code built ahead of time, one cubin or fatbinary to an entry (for example `[System.IO.File]::ReadAllBytes('my_ops.fatbin')`), which the driver links with nothing compiled when the peer starts. A peer has one such hook, so a config takes only one of the three, and the op's contract is the [GPU peer reference's](GPU-Peer-Reference.md#writing-a-user-op). The text goes to the driver as it stands: a kernel with a bad address faults the device, one that never returns trips the driver's watchdog, and either can take the peer down with it. `Submit-FlynnelGpuOp -UserOp` runs an op, `Submit-FlynnelGpuWave` runs a slice of a wave through one, and `Measure-FlynnelGpuWaveCost` measures what waves cost through Flynnel's own op, which comes with any user ops. On a peer that composed none, `UserOps` on `Get-FlynnelGpuPeer` is false and these are refused.
+
+**A recipe is a buffer a user op computes.** `New-FlynnelGpuRecipe -Op 100 -Bytes $n -InputBuffer $x -HostScript $twin` pins bytes the op computes on the device from resident buffers, so none of them cross the bus, and writes the buffer, with its ticket after it when the op has not finished; that ticket is waited on before the buffer is read. The script does the same IEEE arithmetic in the same order on the pipeline thread, with the op composed under `--fmad=false`, and receives the inputs' bytes as an array of byte arrays, the params, and a byte array to fill in place:
+
+```powershell
+$twin = {
+    param($inputs, $params, $output)
+    for ($i = 0; $i -lt $output.Length; $i += 8) {
+        $v = [BitConverter]::ToDouble($inputs[0], $i)
+        [Array]::Copy([BitConverter]::GetBytes($v * $v), 0, $output, $i, 8)
+    }
+}
+$y, $t = New-FlynnelGpuRecipe -Op 100 -Bytes $x.Bytes -InputBuffer $x -HostScript $twin
+if ($t) { Wait-FlynnelGpuOp -Ticket $t | Out-Null }
+```
+
+An op's first call runs the op, then the script, and compares every byte, so make it a small one. It waits for its own ticket, and it is refused while its lane has one outstanding. On any difference the op is refused until `Remove-FlynnelGpuRecipe` forgets it, and `ResidualBytes` on `Get-FlynnelGpuRecipe` says how many bytes differed; later calls are not compared. A script that throws fails the call and gives the output's blocks back. Calls then route as the [GPU peer reference](GPU-Peer-Reference.md#device-resident-blocks-the-pool-the-scheduler-owns-by-index) describes, and `Get-FlynnelGpuRecipe -Bytes` reports what a size routes by. The host route's rate includes the script's time.
+
+**Every linear-algebra command has `-OnCpu`.** It runs the crate's single-threaded reference with no device and no peer. GEMM, LU and einsum on the device match it bit for bit; eigenvalues and singular values match to rounding, and `-Sorted` orders them whatever kernel ran. Shapes are checked before anything reaches the device. Ozaki needs M and N multiples of 32 and K a multiple of 32 up to 16,384, and `-ErrorBound` reports the bound its answer is held to.
+
 ## Verification and the mode region - 4 commands
 
 | command | alias | answers |
@@ -335,7 +493,7 @@ The runtime switches, the width this process is allowed, and which stored calibr
 
 | command | alias | shape |
 |---|---|---|
-| `Get-FlynnelLever` | `Get-FlyLever` | every switch, or one by name |
+| `Get-FlynnelLever` | `Get-FlyLever` | every switch, one by name, or those a wildcard pattern matches |
 | `Set-FlynnelLever` | `Set-FlyLever` | writes one, then reads back what took effect |
 | `Get-FlynnelAllowedWidth` | `Get-FlyAllowedWidth` | the width this process may use |
 | `Get-FlynnelOccupancyFloor` | `Get-FlyOccupancyFloor` | the floor as a lever row |
@@ -343,11 +501,13 @@ The runtime switches, the width this process is allowed, and which stored calibr
 
 Objects: `Flynnel.Lever`, `Flynnel.AllowedWidth`, `Flynnel.ServePolicyState`. Enumeration: `Flynnel.ServePolicy`.
 
-**A lever resolves once, on first read, and stays resolved for the life of the process.** Each one is held in a `OnceLock`. Setting the environment variable after something has read it changes the variable and not the behavior.
+**A lever resolves once, on first read, and stays resolved for the life of the process.** Each one is held in a set-once cell. Setting the environment variable after something has read it changes the variable and not the behavior.
 
 **So `Set-FlynnelLever` writes, reads the effective value back, and warns by name when the two disagree.** That disagreement is the case where the lever had already resolved. `Get-FlynnelLever` reports the same comparison as a column, so a script can see before it sets.
 
 **Reading resolves too.** A `Get` on a lever nothing has touched fixes it at whatever the variable says at that moment. Set first, then read.
+
+**A name is exact and a pattern is not.** `Get-FlynnelLever -Name oncore_spread` answers that lever and refuses a name no lever has, listing the ones there are. `Get-FlynnelLever -Name 'spin_*'` writes every lever the pattern matches, without regard to case, and nothing when none does.
 
 **Agreement is not proof the lever is still unresolved.** Disagreement proves it resolved before the variable was last written; agreement is consistent with both. The column is named for what it measures.
 
@@ -372,7 +532,7 @@ Objects: `Flynnel.DequeVariantInfo`, `Flynnel.CrossProcessRoute`, `Flynnel.Cross
 
 **Submitting work to a peer is not bound.** Nor is the calibration that re-measures the routing table. Both need a second process.
 
-## Racing - 2 commands
+## Racing - 4 commands
 
 Several attempts at one piece of work, and what taking the first of them buys.
 
@@ -380,8 +540,12 @@ Several attempts at one piece of work, and what taking the first of them buys.
 |---|---|---|
 | `Measure-FlynnelRaceAny` | `Measure-FlyRaceAny` | keeps the first arm home, signals the rest to stop |
 | `Measure-FlynnelExploreSelect` | `Measure-FlyExploreSelect` | runs every arm to the end, picks the fastest |
+| `Measure-FlynnelPlanRace` | `Measure-FlyPlanRace` | one declared kernel under each candidate plan; the first home wins |
+| `Measure-FlynnelPlanExplore` | `Measure-FlyPlanExplore` | one declared kernel under every candidate plan to the end; the fastest wins |
 
-Objects: `Flynnel.RaceOutcome`, `Flynnel.RaceArm`.
+Objects: `Flynnel.RaceOutcome`, `Flynnel.RaceArm`, `Flynnel.PlanArm`.
+
+**The plan pair races plans rather than attempts.** Every arm maps the same input with one declared kernel, each over its own copy, made before any arm starts, and under its own plan from `-Plan`, all at once on one pool, and each candidate learns its dispatch at a site of its own. A losing race arm stops at the next block it would start, and its `Flynnel.PlanArm` row carries `BlocksDone` out of `Blocks` and no checksum. Every row carries `StartedNs`, how long after the call began that arm started mapping, which is how a row shows that the arms started together. The winner is the plan that finished first while the others contended for the same workers, which is what hedging across plans asks, and not what a sweep of each plan alone answers.
 
 **They answer opposite questions and are worth running as a pair.** The race reports `TailRatio`, the slowest arm's time over the winner's, which is what hedging trimmed on this host; 1.0 is a race that saved nothing. The exploration cancels nothing, because a slow explorer that finds the best answer is the point of that shape, so what it reports is what exploring costs.
 
@@ -402,7 +566,7 @@ For a native library in this process that runs work on this module's worker pool
 
 Object: `Flynnel.NativeEntry`: the addresses of the module's native entry points, `RunChunksPlanV1` among them, `AbiVersion`, `KernelsRevision`, which a library linking the crate compares with its own `kernels::REVISION` to know the cmdlets answer as its kernels do, `PlanHandle`, true where the plan entry is present, and `PoolStarted`, read without starting the pool.
 
-Object: `Flynnel.NativePlan`: `Handle`, a nonzero 64-bit number that names a `Flynnel.Plan` to `flynnel_run_chunks_plan_v1`, and the plan's `KOuter` and `BatchSize`. The handle is valid while the object lives; call `Dispose()` or let the object go, and a call naming it runs no body and returns -2, as a call naming 0 or a number never issued does.
+Object: `Flynnel.NativePlan`: `Handle`, a nonzero 64-bit number that names a `Flynnel.JobPlan` to `flynnel_run_chunks_plan_v1`, and the plan's `KOuter` and `BatchSize`. The handle is valid while the object lives; call `Dispose()` or let the object go, and a call naming it runs no body and returns -2, as a call naming 0 or a number never issued does.
 
 **A plan handle is for one kind of call.** `flynnel_run_chunks_v1` sizes its plan to each call's item count; `flynnel_run_chunks_plan_v1` runs the call under the plan the handle names, resolved as `-Plan` is on the kernel cmdlets, with the call's site key still naming the site.
 
@@ -421,10 +585,14 @@ Flynnel:\
     accel-ops\  one per registered accelerator operation
   calibration\  summary, thresholds, store
   trace\        enabled, events
-  peer\         summary, watchdog, while a GPU peer is running
+  peer\         summary, watchdog, lanes, waves\<id>, while a GPU peer is running
 ```
 
+`Get-ChildItem Flynnel:\ -Depth 1` walks the tree one level at a time, and a wildcard path such as `Get-Item Flynnel:\host\c*` resolves as on any drive.
+
 **Read only, and by not implementing rather than by refusing.** There is no `New-Item`, `Remove-Item` or `Set-Content`: the binding framework's own defaults answer an error for every write. A drive that could change the scheduler would be a second way to do what the `Set-` commands already do, and two ways to write one setting is how they drift apart.
+
+**`Get-ItemProperty` reads an item's object.** `Get-ItemProperty Flynnel:\host\cpu -Name LogicalThreads` answers that property of the leaf's `Flynnel.CpuInfo`, `Get-ItemPropertyValue` answers the value alone, and with no `-Name` every property comes back. A name is matched without regard to case, a wildcard name takes every property it matches, and a name the object lacks is refused with the list it has. `trace\events` and `peer\lanes` are refused, because their properties belong to each row `Get-Content` streams. `Set-ItemProperty` and the other commands that change a property are writes, and are refused.
 
 **Every leaf is the object its command writes**, built by the same function - `Flynnel:\host\cpu` answers the same `Flynnel.CpuInfo` as `Get-FlynnelCpuInfo`. The suite compares them field by field, which is what keeps them together.
 
@@ -432,7 +600,7 @@ Flynnel:\
 
 **A level that cannot be read says so.** `peer\` exists on a host with no GPU and enumerates nothing; `host\latency` is a leaf that exists and holds no rows where the ping-pong sweep could not run, and `calibration\store` holds none where no calibration directory is configured. A missing path and a missing reading look alike to a script, and only one of them is worth retrying.
 
-**`trace\events` is the one leaf with many rows.** `Get-Content` streams one `Flynnel.TraceEvent` per event, the rows `Get-FlynnelTraceEvent` writes; `Get-Item` answers them all as one object. Like the command, it reads the ring of the thread doing the reading.
+**`trace\events` and `peer\lanes` are the leaves with many rows.** `Get-Content` streams one `Flynnel.TraceEvent` per event, the rows `Get-FlynnelTraceEvent` writes, and one `Flynnel.GpuLane` per lane of the running peer, as `Get-FlynnelGpuLane` writes them; `Get-Item` answers each leaf's rows as one object. Like the command, `trace\events` reads the ring of the thread doing the reading.
 
 **`pool\workers` is built in one pass**, not one call into Rust per child. Its children are matched against the names the level lists, so `5` finds worker five and `05` finds nothing. The external slots a foreign thread pushes through are left out: they are real rows and they are not workers, and `Get-FlynnelWorker -IncludeExternalSlot` is where a caller who wants them asks.
 
@@ -443,6 +611,16 @@ Flynnel:\
 **Many items cross in one call.** Measured at this boundary: a method call costs 1907 ns on PowerShell 7.6 and 651 ns on Windows PowerShell 5.1; the same call batched a thousand at a time costs 4.5 ns and 3.0 ns. One pipeline record costs 1712 ns and 7955 ns respectively, before any cmdlet body runs. Per-record forms exist where a script wants to interleave, and each says what a record costs in its own help.
 
 **No cmdlet takes a script block to run on a worker.** A script block runs only on the thread that owns the pipeline. Work that runs on the pool is work this module declares.
+
+**The scheduler's notes arrive on the verbose stream, never on standard error.** A note is a line the scheduler writes for whoever runs the program: a calibration outcome, a device that would not start, the waits `FLYNNEL_LOCKLATCH_DIAGNOSE` reports. In a session that imported the module, every command writes the notes kept since the last command on its verbose stream as `Flynnel noted: <note>`, and again as it returns, so `-Verbose` on the command whose work raised a note shows it. A command run without `-Verbose` takes the notes and writes none of them. A note raised after `Remove-Module` waits for the first command after the next import.
+
+**Long and input-sized commands run as jobs.** Thirty-six commands take `-AsJob`: the kernels over arrays, text and files, the linear algebra and accelerator calls, the calibration draws, the racing, hybrid and cross-process measurements, `Measure-FlynnelOccupancy`, `Compare-FlynnelVerifyChain`, `Measure-FlynnelGpuL2` and `Invoke-FlynnelGpuMirror`. The job runs the body the command runs inline and writes the same rows, which `Receive-Job` returns; records piped into one call run in order in one job, and the notes go to the job's verbose stream. A measurement that reads its own thread, such as `Measure-FlynnelOccupancy`, reads the job's.
+
+**A value one parameter cannot take is refused while binding.** The refusal is a ParameterArgumentValidationError naming the parameter, so the command never runs and no job starts. A check that compares two parameters, or a value with a device's state, runs in the command.
+
+**Listings page, and commands that change state ask first.** The listing commands take `-Skip`, `-First` and `-IncludeTotalCount`. A command that changes the pool, a lever, the trace, a calibration setting or a GPU peer's state, reserves a cache allocation or opens an accelerator context takes `-WhatIf` and `-Confirm`.
+
+**Every command's help links here**, so `Get-Help <command> -Online` opens this page.
 
 ## See also
 

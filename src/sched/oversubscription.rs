@@ -21,13 +21,14 @@
 //! the kernel or yields. A quiet process then never parks a join
 //! waiter. That matters on a virtual machine, where a parked thread
 //! halts its vCPU and the wake that follows goes through the
-//! hypervisor: on a 16-vCPU guest an unconditional join park raised a
+//! hypervisor: in a 16-processor virtual machine on a Ryzen 7 5700G an
+//! unconditional join park raised a
 //! quiet dispatch's median from 1.3 to 3.1 ms, while on bare metal the
 //! same park woke in 2 to 7 us and cost nothing measurable.
 //!
 //! Nothing here runs unless that switch is on.
 
-use std::sync::OnceLock;
+use crate::sched::set_once::SetOnce;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -35,7 +36,8 @@ use std::time::{Duration, Instant};
 /// for a time slice.
 ///
 /// Set from the lengths yields take, every one timed, in the
-/// oversubscribed caller on a 16-vCPU Linux guest. Two processes with no
+/// oversubscribed caller on Ubuntu 24.04 in a 16-processor virtual
+/// machine on a Ryzen 7 5700G. Two processes with no
 /// spinners saw 13 and 37 of about 7.9 million yields reach 2 ms; two
 /// with 12 spinners beside their 16 workers saw 10,106 of 7.4 million
 /// and 27,393 of 7.2 million.
@@ -57,7 +59,7 @@ pub const LONG_YIELD: Duration = Duration::from_millis(2);
 pub const WINDOW: Duration = Duration::from_millis(10);
 
 /// The origin of the readings below, fixed on first use.
-static EPOCH: OnceLock<Instant> = OnceLock::new();
+static EPOCH: SetOnce<Instant> = SetOnce::new();
 
 /// When the last long yield ended, in nanoseconds after [`EPOCH`] plus
 /// one, or zero for none yet. The offset keeps a reading taken at the
@@ -82,7 +84,7 @@ fn bucket_of(took: Duration) -> usize {
 }
 
 fn now_ns() -> u64 {
-    let since = EPOCH.get_or_init(Instant::now).elapsed().as_nanos();
+    let since = EPOCH.get_or_build(Instant::now).elapsed().as_nanos();
     // Clamped rather than converted: u64 nanoseconds last 584 years.
     since.min(u128::from(u64::MAX - 1)) as u64 + 1
 }

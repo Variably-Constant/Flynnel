@@ -24,8 +24,8 @@
 //!
 //! A cargo feature is chosen at build time, so an A/B across one needs
 //! two binaries, and two binaries differ in more than the feature. These
-//! are read once per process and cached, so a switch costs one relaxed
-//! load at a call site and the two arms are the same bytes on disk.
+//! are read once per process and cached, so a switch costs one load at a
+//! call site and the two arms are the same bytes on disk.
 //!
 //! # What a switch must not do
 //!
@@ -33,7 +33,7 @@
 //! a threshold, or that turns two mechanisms on together, makes its own
 //! A/B unreadable and there is no way to tell from the result.
 
-use std::sync::OnceLock;
+use crate::sched::set_once::{FlagOnce, SetOnce};
 
 /// Read a switch once. Absent, empty, `0`, `off` and `false` are off;
 /// anything else is on.
@@ -160,8 +160,8 @@ fn raw(name: &str) -> Option<String> {
 ///
 /// [`stored_record_serves`]: crate::sched::par_iter
 pub fn serve_policy() -> ServePolicy {
-    static V: OnceLock<ServePolicy> = OnceLock::new();
-    *V.get_or_init(|| {
+    static V: SetOnce<ServePolicy> = SetOnce::new();
+    *V.get_or_build(|| {
         let Some(text) = raw("FLYNNEL_SERVE_POLICY") else {
             return ServePolicy::Spread;
         };
@@ -201,8 +201,8 @@ pub fn serve_policy() -> ServePolicy {
 /// starting point for a rotation rather than a derived value, and the
 /// rotation is what it exists for.
 pub fn occupancy_floor_per_mille() -> u32 {
-    static V: OnceLock<u32> = OnceLock::new();
-    *V.get_or_init(|| {
+    static V: SetOnce<u32> = SetOnce::new();
+    *V.get_or_build(|| {
         let Some(text) = raw("FLYNNEL_OCCUPANCY_FLOOR_PER_MILLE") else {
             return 900;
         };
@@ -261,8 +261,9 @@ fn read_defaulting_on(name: &str) -> bool {
 /// Measured again on three hosts, paired by trial, at 4096 reps of
 /// uniform work: 0.9978 at a 0.22 percent bound on a 24-thread Windows
 /// bare-metal box, 32 clean pairs of 40, control 0.9988 at 0.38;
-/// 0.9922 at 4.79 on a 16-core Linux guest, 0.9917 at 11.15 on a
-/// 16-core FreeBSD guest. Not slower on any, no speed-up claimed on any.
+/// 0.9922 at 4.79 on Ubuntu 24.04 in a 16-processor virtual machine on a
+/// Ryzen 7 5700G, 0.9917 at 11.15 on FreeBSD in another on the same
+/// chip. Not slower on any, no speed-up claimed on any.
 ///
 /// The bare-metal cell was read twice. An earlier rotation gave 0.9964
 /// at 1.90 percent over 7 pairs of 40, taken while an unrelated process
@@ -281,24 +282,25 @@ fn read_defaulting_on(name: &str) -> bool {
 /// throughput. On-core timing is the thread clock and excludes
 /// descheduled time, so what it changes in the classifier's input is
 /// the descheduling there is: the learned class differs between the
-/// arms in 29 trials of 40 on a Linux guest, 6 of 40 on a FreeBSD
-/// guest, and 1 of 40 on bare metal. A host that does not deschedule
-/// has nothing here to correct.
+/// arms in 29 trials of 40 on the Ubuntu virtual machine, 6 of 40 on the
+/// FreeBSD one, and 1 of 40 on bare metal. A host that does not
+/// deschedule has nothing here to correct.
 ///
-/// Its price on a guest, at an 8 second window over 40 trials: 0.9814
+/// Its price on the Ubuntu virtual machine, at an 8 second window over
+/// 40 trials: 0.9814
 /// at a 2.52 percent bound where the class moves, 0.9872 at 4.34 where
 /// it holds. About the same either way. On quiet bare metal, where no
 /// class moves at this size, 0.9978 at 0.22 over 32 pairs.
 pub fn oncore_spread() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| read_defaulting_on("FLYNNEL_LEVER_ONCORE_SPREAD"))
+    static V: FlagOnce = FlagOnce::new();
+    V.get_or_find(|| read_defaulting_on("FLYNNEL_LEVER_ONCORE_SPREAD"))
 }
 
 /// Weight a leaf batch by the share of its interval the pool spent on a
 /// core, so a contended batch counts for less.
 pub fn batch_weight() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| read("FLYNNEL_LEVER_BATCH_WEIGHT"))
+    static V: FlagOnce = FlagOnce::new();
+    V.get_or_find(|| read("FLYNNEL_LEVER_BATCH_WEIGHT"))
 }
 
 /// Give each thread its own wasmtime store per kernel, instantiated on
@@ -315,8 +317,8 @@ pub fn batch_weight() -> bool {
 /// steady state reports a win a short-lived dispatch never sees, so
 /// the instantiation has to be inside the measured span.
 pub fn wasm_local_store() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| read("FLYNNEL_LEVER_WASM_LOCAL_STORE"))
+    static V: FlagOnce = FlagOnce::new();
+    V.get_or_find(|| read("FLYNNEL_LEVER_WASM_LOCAL_STORE"))
 }
 
 /// Wait for a foreign caller's latch through a spin floor, then bounded
@@ -331,8 +333,8 @@ pub fn wasm_local_store() -> bool {
 /// spin would, issues nothing into the pipeline while it waits, and
 /// holds the logical processor no longer than the spin it replaces.
 pub fn latch_monitor() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| read("FLYNNEL_LEVER_LATCH_MONITOR"))
+    static V: FlagOnce = FlagOnce::new();
+    V.get_or_find(|| read("FLYNNEL_LEVER_LATCH_MONITOR"))
 }
 
 /// Wait for a shared-memory backend's result through a timed floor of
@@ -349,8 +351,8 @@ pub fn latch_monitor() -> bool {
 /// the yields at the same moment and differ only in what the waiting
 /// thread did before them.
 pub fn backend_spin_monitor() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| read("FLYNNEL_LEVER_BACKEND_SPIN_MONITOR"))
+    static V: FlagOnce = FlagOnce::new();
+    V.get_or_find(|| read("FLYNNEL_LEVER_BACKEND_SPIN_MONITOR"))
 }
 
 /// Learn each phase of a declared kernel run through the PowerShell
@@ -365,8 +367,8 @@ pub fn backend_spin_monitor() -> bool {
 /// them. The finer key learns each apart at the price of more sites to
 /// warm, at most a few dozen a kernel, all in the keyed table.
 pub fn kernel_phase_sites() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| read("FLYNNEL_LEVER_KERNEL_PHASE_SITES"))
+    static V: FlagOnce = FlagOnce::new();
+    V.get_or_find(|| read("FLYNNEL_LEVER_KERNEL_PHASE_SITES"))
 }
 
 /// Give the outside caller's slot-wait parker no yield rounds, so a
@@ -375,21 +377,23 @@ pub fn kernel_phase_sites() -> bool {
 ///
 /// A yield while the process holds more runnable threads than cores
 /// hands the core to a ready thread for the rest of that thread's time
-/// slice, so a latch set during the yield rounds is seen late. On pc2 at
-/// 13be54b, with 18 spinners beside 24 workers, 97 of 104 slow calls
+/// slice, so a latch set during the yield rounds is seen late. On Windows
+/// 11 Pro on an AMD Ryzen 9 7900X, with 18 spinners beside 24 workers, 97
+/// of 104 slow calls
 /// ended their wait inside those rounds, a median 12.6 ms after their
 /// job ended, and the callers that had reached the park woke in 2 to
 /// 7 us.
 ///
 /// Off: measured to change nothing. In four arms of the oversubscribed
-/// caller, on pc2 at faa0d05 and on a 16-vCPU guest at 517dba9, this arm
+/// caller, on the 7900X and on Ubuntu 24.04 in a 16-processor virtual
+/// machine on a Ryzen 7 5700G, this arm
 /// sat with the arm that had no switch on, quiet and loaded, and adding
-/// it to [`join_park`] moved nothing that arm had not. The pc2 run routed
+/// it to [`join_park`] moved nothing that arm had not. The 7900X run routed
 /// on a profile drawn on a pool worker, dispatch 100 ns and collapse
 /// 20561 ns, where the host's idle profile is about 1400 and 11500.
 pub fn slot_park_now() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| read("FLYNNEL_LEVER_SLOT_PARK_NOW"))
+    static V: FlagOnce = FlagOnce::new();
+    V.get_or_find(|| read("FLYNNEL_LEVER_SLOT_PARK_NOW"))
 }
 
 /// Park a worker whose stolen right half is still running, once its
@@ -397,18 +401,19 @@ pub fn slot_park_now() -> bool {
 /// that the thief ends by setting the half's latch, instead of yielding
 /// each round.
 ///
-/// The same cause as [`slot_park_now`], inside the join: on pc2 at
-/// 13be54b every slow call whose join ran on for a millisecond or more
+/// The same cause as [`slot_park_now`], inside the join: on the 7900X
+/// every slow call whose join ran on for a millisecond or more
 /// after its last leaf had a waiter whose last yield covered most of
 /// that time after its latch was set.
 ///
-/// Off, and measured not to be never-slower. On pc2 at 32b92da, with 18
+/// Off, and measured not to be never-slower. On the 7900X, with 18
 /// spinners beside 24 workers and the host's idle profile pinned, three
 /// rounds against the same code with every switch off: the loaded
 /// median stayed level, 1.17 ms against 1.13, and the tail fell, p99
 /// 15.2 ms against 32.2 and calls of 5 ms or more 23 against 128 in the
 /// median round; the quiet median rose 5.8 percent beside a serial
-/// control that rose 3.7. On a 16-vCPU guest at 517dba9 it raised the
+/// control that rose 3.7. On Ubuntu 24.04 in a 16-processor virtual
+/// machine on a Ryzen 7 5700G it raised the
 /// quiet median from about 1.3 to 3.1 ms in each of three rounds, with
 /// the serial control level across the arms: a parked thread halts its
 /// vCPU, and the wake through the hypervisor costs far more than the
@@ -416,8 +421,8 @@ pub fn slot_park_now() -> bool {
 /// [`join_park_oversubscribed`] parks only where a yield would lose the
 /// core.
 pub fn join_park() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| read("FLYNNEL_LEVER_JOIN_PARK"))
+    static V: FlagOnce = FlagOnce::new();
+    V.get_or_find(|| read("FLYNNEL_LEVER_JOIN_PARK"))
 }
 
 /// Park a join waiter whose spin budget is spent in the kernel, as
@@ -437,7 +442,8 @@ pub fn join_park() -> bool {
 /// yield.
 ///
 /// On, measured in the oversubscribed caller against the same code with
-/// it off, rounds paired, quiet and loaded. On a 16-vCPU Linux guest, in
+/// it off, rounds paired, quiet and loaded. On Ubuntu 24.04 in a
+/// 16-processor virtual machine on a Ryzen 7 5700G, in
 /// two runs of 15 rounds each on fresh calibrations, the quiet median was
 /// 0.994 and 0.991 of the off arm's, slower in 6 rounds of 15 in each run
 /// (0.977 to 1.017 and 0.944 to 1.034 across the middle nine), and 1.002
@@ -451,8 +457,8 @@ pub fn join_park() -> bool {
 /// median was 2.76 ms against 5.31 and the calls of 5 ms or more 120
 /// against 414. `FLYNNEL_LEVER_JOIN_PARK_OVERSUBSCRIBED=0` turns it off.
 pub fn join_park_oversubscribed() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| read_defaulting_on("FLYNNEL_LEVER_JOIN_PARK_OVERSUBSCRIBED"))
+    static V: FlagOnce = FlagOnce::new();
+    V.get_or_find(|| read_defaulting_on("FLYNNEL_LEVER_JOIN_PARK_OVERSUBSCRIBED"))
 }
 
 /// Spend an idle pool worker's spin rounds in a bounded monitor wait on
@@ -471,8 +477,8 @@ pub fn join_park_oversubscribed() -> bool {
 /// measurement and the process's processor time beside it decide this
 /// one.
 pub fn spin_monitor() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| read("FLYNNEL_LEVER_SPIN_MONITOR"))
+    static V: FlagOnce = FlagOnce::new();
+    V.get_or_find(|| read("FLYNNEL_LEVER_SPIN_MONITOR"))
 }
 
 /// Decide SMT from the window the site's classifier last read rather
@@ -480,19 +486,20 @@ pub fn spin_monitor() -> bool {
 ///
 /// Engaged and not slower on three hosts, paired by trial against the
 /// same code with it off: a 24-thread Windows bare-metal box reads
-/// 1.0012 at a 0.61 percent bound over ten pairs, a 16-core Linux
-/// guest sits inside its null at all three loads, and a 16-core FreeBSD
-/// guest reads 1.0639 at 9.37 percent over forty. The arms differ on
+/// 1.0012 at a 0.61 percent bound over ten pairs, Ubuntu 24.04 in a
+/// 16-processor virtual machine on a Ryzen 7 5700G sits inside its null
+/// at all three loads, and FreeBSD in another on the same chip reads
+/// 1.0639 at 9.37 percent over forty. The arms differ on
 /// every host - off resolves SMT true, on resolves it false - and no
 /// speed-up is claimed anywhere.
 ///
-/// The bound tracks the host rather than the method. The guest controls
-/// span 0.33 to 1.32 where bare metal spans 0.99 to 1.02, because a
+/// The bound tracks the host rather than the method. The virtual
+/// machines' controls span 0.33 to 1.32 where bare metal spans 0.99 to 1.02, because a
 /// guest cannot see its own vCPU being descheduled, so neither its
 /// clocks nor its controls subtract it.
 pub fn smt_from_window() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| read("FLYNNEL_LEVER_SMT_WINDOW"))
+    static V: FlagOnce = FlagOnce::new();
+    V.get_or_find(|| read("FLYNNEL_LEVER_SMT_WINDOW"))
 }
 
 /// Cap a plan's worker count by the CPUs the process may currently use,
@@ -512,8 +519,8 @@ pub fn smt_from_window() -> bool {
 /// 1.0000 at 0.30, on a tree whose Windows probe was still
 /// `available_parallelism`.
 pub fn allowed_width() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| read_defaulting_on("FLYNNEL_LEVER_ALLOWED_WIDTH"))
+    static V: FlagOnce = FlagOnce::new();
+    V.get_or_find(|| read_defaulting_on("FLYNNEL_LEVER_ALLOWED_WIDTH"))
 }
 
 /// Decline to displace a stored calibration whose dispatch cost is
@@ -533,8 +540,8 @@ pub fn allowed_width() -> bool {
 /// and a calibration taken while the host was busy stands until
 /// something displaces it.
 pub fn calibration_refusal() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| read_defaulting_on("FLYNNEL_LEVER_CALIBRATION_REFUSAL"))
+    static V: FlagOnce = FlagOnce::new();
+    V.get_or_find(|| read_defaulting_on("FLYNNEL_LEVER_CALIBRATION_REFUSAL"))
 }
 
 /// Every switch and its state, for a harness to print beside its result.
@@ -598,8 +605,8 @@ mod tests {
     #[test]
     fn an_unset_switch_takes_the_default_of_the_reader_it_uses() {
         // Both readers, not the accessors: each accessor caches in a
-        // OnceLock, so calling one here fixes its value for every later
-        // test in this binary.
+        // set-once cell, so calling one here fixes its value for every
+        // later test in this binary.
         //
         // Named by reader rather than by lever because the levers do not
         // share a default. oncore_spread, calibration_refusal,

@@ -64,7 +64,8 @@
 //! Windows PowerShell. Every bulk answer here is therefore wrapped in
 //! `PsArray`, which writes it as one object.
 //!
-//! Measured on pc2 before the wrap: Invoke-FlynnelMap over 200,000
+//! Measured on Windows 11 Pro on an AMD Ryzen 9 7900X before the wrap:
+//! Invoke-FlynnelMap over 200,000
 //! elements cost 114.62 ms while Measure-FlynnelReduce over the same
 //! input cost 38.87 ms. Both pay the same input crossing and the same
 //! trivial arithmetic; the 75 ms between them was the return, one
@@ -98,14 +99,13 @@
 //! a run over a thousand files reports the nine it could not open
 //! rather than stopping at the first or silently returning 991 rows.
 
-use std::sync::Mutex;
-
 use pwrs::prelude::*;
 
 use flynnel::kernels::{self, BlockError, Job, Refusal, RefusalId};
-use flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf;
+use flynnel::sched::par_iter::{for_each_chunk_indexed_min_leaf, last_background_stopped};
 
 use crate::plan::Plan;
+use crate::slot::OnceSlot;
 
 /// The error for a kernel argument the module cannot take.
 fn arg_err(message: impl Into<String>) -> PsError {
@@ -129,6 +129,20 @@ fn refusal_err(r: Refusal) -> PsError {
             PsError::new(ErrorCategory::InvalidResult, r.id.as_str(), r.message).terminating()
         }
     }
+}
+
+/// What a kernel writes in place of its answer when its plan is in the
+/// background and a phase stopped for a foreground dispatch before every
+/// block ran. A phase with blocks unrun cannot end, so the kernel has
+/// nothing true to answer, and the record says why rather than naming
+/// the first unrun block as the job's own refusal would.
+pub(crate) fn background_stopped_err() -> PsError {
+    PsError::new(
+        ErrorCategory::OperationStopped,
+        "FlynnelBackgroundStopped",
+        "the plan is in the background and a foreground dispatch began before every block had \
+         run, so the kernel stopped and answers nothing",
+    )
 }
 
 // ---------------------------------------------------------------------
@@ -169,9 +183,9 @@ fn kernel_plan(caller: Option<&Plan>, n: usize) -> PsResult<flynnel::JobPlan> {
 }
 
 /// Report the plan that ran the work on the verbose stream.
-fn say_plan(ps: &Pipeline<'_>, plan: &flynnel::JobPlan, n: usize, what: &str) -> PsResult<()> {
+fn say_plan(out: &impl Streams, plan: &flynnel::JobPlan, n: usize, what: &str) -> PsResult<()> {
     pwrs::verbose!(
-        ps,
+        out,
         "{what}: {n} items, k_outer {}, batch {}, {} worker(s), {} leaf/worker, tier {:?}",
         plan.k_outer,
         plan.batch_size,
@@ -182,9 +196,9 @@ fn say_plan(ps: &Pipeline<'_>, plan: &flynnel::JobPlan, n: usize, what: &str) ->
 }
 
 /// Write the refusal tally after a run that produced error records.
-fn say_refusals(ps: &Pipeline<'_>, refused: usize, total: usize) -> PsResult<()> {
+fn say_refusals(out: &impl Streams, refused: usize, total: usize) -> PsResult<()> {
     match kernels::refusal_tally(refused, total) {
-        Some(tally) => pwrs::warning!(ps, "{tally}"),
+        Some(tally) => pwrs::warning!(out, "{tally}"),
         None => Ok(()),
     }
 }
@@ -212,8 +226,21 @@ fn run_on_pool<J: Job>(plan: &flynnel::JobPlan, job: J, items: usize) -> PsResul
     let caller = std::panic::Location::caller();
     let kernel = flynnel::sched::levers::kernel_phase_sites().then(|| kernel_id(caller));
     let located = (*plan).with_site_if_none(flynnel::sched::call_site::caller_site());
+    crate::scope::run(|| drive_phases(plan, kernel, located, job, items))
+}
+
+/// [`run_on_pool`]'s phases, each dispatched under `located` or, with
+/// `kernel` set, at the phase's own keyed site.
+fn drive_phases<J: Job>(
+    plan: &flynnel::JobPlan,
+    kernel: Option<u64>,
+    located: flynnel::JobPlan,
+    job: J,
+    items: usize,
+) -> PsResult<J::Answer> {
     let mut phase = 0usize;
-    kernels::drive(job, |n, body| {
+    let mut stopped = false;
+    let answer = kernels::drive(job, |n, body| {
         let dispatch = match kernel {
             Some(kernel) => {
                 let key = phase_site_key(kernel, phase, items.div_ceil(n.max(1)));
@@ -222,33 +249,26 @@ fn run_on_pool<J: Job>(plan: &flynnel::JobPlan, job: J, items: usize) -> PsResul
             None => located,
         };
         phase += 1;
-        let first: Mutex<Option<BlockError>> = Mutex::new(None);
+        // The phase's first error; one a later block raises is dropped.
+        let first: OnceSlot<BlockError> = OnceSlot::new();
         let mut blocks = vec![(); n];
         for_each_chunk_indexed_min_leaf(&dispatch, &mut blocks, 1, |start, chunk| {
             for b in start..start + chunk.len() {
                 if let Err(e) = body(b) {
-                    // Nothing can panic while this lock is held, so a
-                    // poisoned one still holds a whole value.
-                    let mut held = match first.lock() {
-                        Ok(guard) => guard,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    if held.is_none() {
-                        *held = Some(e);
-                    }
+                    first.put(e);
                 }
             }
         });
-        let held = match first.into_inner() {
-            Ok(held) => held,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        match held {
+        stopped |= dispatch.background && last_background_stopped();
+        match first.take() {
             Some(e) => Err(e),
             None => Ok(()),
         }
-    })
-    .map_err(refusal_err)
+    });
+    if stopped {
+        return Err(background_stopped_err());
+    }
+    answer.map_err(refusal_err)
 }
 
 /// A kernel's identity for [`phase_site_key`]: its call site, hashed.
@@ -539,12 +559,14 @@ pub struct Histogram {
 ///
 /// `Invoke-FlynnelMap -InputObject $x -Operation Scale -Factor 2.5`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Invoke",
     noun = "FlynnelMap",
     alias = "Invoke-FlyMap",
-    output = ["System.Double[]"]
+    output = ["System.Double[]"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct InvokeFlynnelMap {
     /// The numbers to transform.
     #[param(mandatory, position = 0, value_from_pipeline)]
@@ -592,12 +614,35 @@ pub(crate) fn map_each(op: MapOp, operands: MapOperands) -> PsResult<ElementBody
     Ok(Box::new(move |x: &mut f64| *x = element.apply(*x)))
 }
 
+/// Refuses a declared operation missing an operand it needs, as
+/// `map_each` does, for a family whose arms build their own jobs.
+pub(crate) fn check_operands(op: MapOp, operands: MapOperands) -> PsResult<()> {
+    kernels::Element::new(op.to_kernel(), operands)
+        .map(|_| ())
+        .map_err(refusal_err)
+}
+
 impl Cmdlet for InvokeFlynnelMap {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for InvokeFlynnelMap {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl InvokeFlynnelMap {
+    /// Maps one record's array and writes the answer to `out`: the
+    /// pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         let mut items = std::mem::take(&mut self.input_object);
         let n = items.len();
         let plan = kernel_plan(self.plan.as_ref(), n)?;
-        say_plan(ps, &plan, n, "Invoke-FlynnelMap")?;
+        say_plan(out, &plan, n, "Invoke-FlynnelMap")?;
         let operands = MapOperands {
             min: self.min,
             max: self.max,
@@ -619,7 +664,7 @@ impl Cmdlet for InvokeFlynnelMap {
         // and attaches whichever thread runs it. Nothing here
         // registers one, so no worker is attached by a kernel's
         // answer any more than by its body.
-        ps.write(PsArray(items))
+        out.write(PsArray(items))
     }
 }
 
@@ -627,7 +672,8 @@ impl Cmdlet for InvokeFlynnelMap {
 /// Flynnel's workers, and writes nothing.
 ///
 /// This is the same work Invoke-FlynnelMap does with the return taken
-/// out. Measured at 200,000 elements on pc2: the input crossing is
+/// out. Measured at 200,000 elements on Windows 11 Pro on an AMD Ryzen 9
+/// 7900X: the input crossing is
 /// 0.17 ms and the input plus the return is 4.97 ms, so for a kernel
 /// whose arithmetic is a multiply the return is nearly all of the
 /// cost. A loop that transforms one buffer repeatedly pays it once
@@ -647,6 +693,7 @@ impl Cmdlet for InvokeFlynnelMap {
 ///
 /// `Update-FlynnelArray -InputObject $x -Operation Scale -Factor 2.5`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Update",
     noun = "FlynnelArray",
     alias = "Update-FlyArray"
@@ -678,6 +725,7 @@ pub struct UpdateFlynnelArray {
 
 impl Cmdlet for UpdateFlynnelArray {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         // Pinned rather than copied. Silently copying instead would
         // answer correctly and cost exactly what this cmdlet exists to
         // avoid.
@@ -715,12 +763,14 @@ impl Cmdlet for UpdateFlynnelArray {
 ///
 /// `Invoke-FlynnelZip -Left $a -Right $b -Operation Multiply`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Invoke",
     noun = "FlynnelZip",
     alias = "Invoke-FlyZip",
-    output = ["System.Double[]"]
+    output = ["System.Double[]"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct InvokeFlynnelZip {
     /// The left operand, and the shape of the answer.
     #[param(mandatory, position = 0)]
@@ -738,14 +788,29 @@ pub struct InvokeFlynnelZip {
 
 impl Cmdlet for InvokeFlynnelZip {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for InvokeFlynnelZip {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl InvokeFlynnelZip {
+    /// Zips the two arrays and writes the answer to `out`: the pipeline,
+    /// or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         let mut lhs = std::mem::take(&mut self.left);
         let rhs = std::mem::take(&mut self.right);
         let n = lhs.len();
         let plan = kernel_plan(self.plan.as_ref(), n)?;
         let job = kernels::zip(&mut lhs, &rhs, self.operation.to_kernel()).map_err(refusal_err)?;
-        say_plan(ps, &plan, n, "Invoke-FlynnelZip")?;
+        say_plan(out, &plan, n, "Invoke-FlynnelZip")?;
         run_on_pool(&plan, job, n)?;
-        ps.write(PsArray(lhs))
+        out.write(PsArray(lhs))
     }
 }
 
@@ -757,12 +822,14 @@ impl Cmdlet for InvokeFlynnelZip {
 ///
 /// `Measure-FlynnelReduce -InputObject $x -Operation CountMatching -Min 0 -Max 1`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Measure",
     noun = "FlynnelReduce",
     alias = "Measure-FlyReduce",
-    output = ["Flynnel.Reduction"]
+    output = ["Flynnel.Reduction"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MeasureFlynnelReduce {
     /// The numbers to reduce.
     #[param(mandatory, position = 0, value_from_pipeline)]
@@ -783,14 +850,29 @@ pub struct MeasureFlynnelReduce {
 
 impl Cmdlet for MeasureFlynnelReduce {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for MeasureFlynnelReduce {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl MeasureFlynnelReduce {
+    /// Reduces one record's array and writes the answer to `out`: the
+    /// pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         let items = std::mem::take(&mut self.input_object);
         let n = items.len();
         let plan = kernel_plan(self.plan.as_ref(), n)?;
-        say_plan(ps, &plan, n, "Measure-FlynnelReduce")?;
+        say_plan(out, &plan, n, "Measure-FlynnelReduce")?;
         let job = kernels::reduce(&items, self.operation.to_kernel(), self.min, self.max)
             .map_err(refusal_err)?;
         let answer = run_on_pool(&plan, job, n)?;
-        ps.write(Reduction {
+        out.write(Reduction {
             operation: self.operation,
             count: answer.count,
             value: answer.value,
@@ -809,6 +891,7 @@ impl Cmdlet for MeasureFlynnelReduce {
 ///
 /// `Get-FlynnelPrefixSum -InputObject $x`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelPrefixSum",
     alias = "Get-FlyPrefixSum",
@@ -826,6 +909,7 @@ pub struct GetFlynnelPrefixSum {
 
 impl Cmdlet for GetFlynnelPrefixSum {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let mut items = std::mem::take(&mut self.input_object);
         let n = items.len();
         let plan = kernel_plan(self.plan.as_ref(), n)?;
@@ -856,6 +940,7 @@ impl Cmdlet for GetFlynnelPrefixSum {
 ///
 /// `Get-FlynnelHistogram -InputObject $x -Bins 1000000 -AsArray`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelHistogram",
     alias = "Get-FlyHistogram",
@@ -891,6 +976,7 @@ pub struct GetFlynnelHistogram {
 
 impl Cmdlet for GetFlynnelHistogram {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let items = std::mem::take(&mut self.input_object);
         let n = items.len();
         let job = kernels::histogram(&items, self.bins, self.min, self.max).map_err(refusal_err)?;
@@ -921,6 +1007,7 @@ impl Cmdlet for GetFlynnelHistogram {
 ///
 /// `Get-FlynnelDotProduct -Left $a -Right $b`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelDotProduct",
     alias = "Get-FlyDotProduct",
@@ -941,6 +1028,7 @@ pub struct GetFlynnelDotProduct {
 
 impl Cmdlet for GetFlynnelDotProduct {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let lhs = std::mem::take(&mut self.left);
         let rhs = std::mem::take(&mut self.right);
         let job = kernels::dot_product(&lhs, &rhs).map_err(refusal_err)?;
@@ -967,12 +1055,14 @@ impl Cmdlet for GetFlynnelDotProduct {
 ///
 /// `Invoke-FlynnelSort -InputObject $x -Descending`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Invoke",
     noun = "FlynnelSort",
     alias = ["Invoke-FlySort", "Sort-FlynnelArray", "Sort-FlyArray"],
-    output = ["System.Double[]"]
+    output = ["System.Double[]"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct InvokeFlynnelSort {
     /// The numbers to sort.
     #[param(mandatory, position = 0, value_from_pipeline)]
@@ -987,12 +1077,27 @@ pub struct InvokeFlynnelSort {
 
 impl Cmdlet for InvokeFlynnelSort {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for InvokeFlynnelSort {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl InvokeFlynnelSort {
+    /// Sorts one record's array and writes the answer to `out`: the
+    /// pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         let items = std::mem::take(&mut self.input_object);
         let n = items.len();
         let plan = kernel_plan(self.plan.as_ref(), n)?;
-        say_plan(ps, &plan, n, "Invoke-FlynnelSort")?;
+        say_plan(out, &plan, n, "Invoke-FlynnelSort")?;
         let sorted = run_on_pool(&plan, kernels::sort(&items, self.descending), n)?;
-        ps.write(PsArray(sorted))
+        out.write(PsArray(sorted))
     }
 }
 
@@ -1205,7 +1310,7 @@ impl FileMeasure {
 /// Write each row that read and an error record for each that did not,
 /// then the tally of the refusals.
 fn write_rows<R, W: IntoPs>(
-    ps: &Pipeline<'_>,
+    out: &impl Streams,
     rows: Vec<Result<R, Refusal>>,
     mut each: impl FnMut(R) -> Vec<W>,
 ) -> PsResult<()> {
@@ -1215,16 +1320,16 @@ fn write_rows<R, W: IntoPs>(
         match row {
             Ok(r) => {
                 for w in each(r) {
-                    ps.write(w)?;
+                    out.write(w)?;
                 }
             }
             Err(refusal) => {
                 refused += 1;
-                ps.write_error(&refusal_err(refusal))?;
+                out.write_error(&refusal_err(refusal))?;
             }
         }
     }
-    say_refusals(ps, refused, total)
+    say_refusals(out, refused, total)
 }
 
 /// Hashes each file on the process-wide IO pool instead of the arena,
@@ -1304,12 +1409,14 @@ fn hash_files_on_io_pool(paths: &[String]) -> Option<Vec<Result<kernels::FileHas
 ///
 /// `Measure-FlynnelFileHash -Path (Get-ChildItem *.dll).FullName`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Measure",
     noun = "FlynnelFileHash",
     alias = "Measure-FlyFileHash",
-    output = ["Flynnel.FileHash"]
+    output = ["Flynnel.FileHash"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MeasureFlynnelFileHash {
     /// The files to hash. All of them cross in one call.
     #[param(mandatory, position = 0, value_from_pipeline)]
@@ -1330,10 +1437,25 @@ pub struct MeasureFlynnelFileHash {
 
 impl Cmdlet for MeasureFlynnelFileHash {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for MeasureFlynnelFileHash {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl MeasureFlynnelFileHash {
+    /// Hashes one record's files and writes the rows to `out`: the
+    /// pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         let paths = std::mem::take(&mut self.path);
         let n = paths.len();
         let plan = kernel_plan(self.plan.as_ref(), n)?;
-        say_plan(ps, &plan, n, "Measure-FlynnelFileHash")?;
+        say_plan(out, &plan, n, "Measure-FlynnelFileHash")?;
         // Asked for and available, asked for and absent, or not asked
         // for. The middle one warns rather than falling through
         // quietly, because a pool that does not exist and a pool that
@@ -1344,7 +1466,7 @@ impl Cmdlet for MeasureFlynnelFileHash {
                 Some(rows) => rows,
                 None => {
                     pwrs::warning!(
-                        ps,
+                        out,
                         "this process has no IO pool, so the reads ran on the scheduler's \
                          workers. Set FLYNNEL_SCHED_SMT_AS_IO before the first dispatch to \
                          create one"
@@ -1354,7 +1476,7 @@ impl Cmdlet for MeasureFlynnelFileHash {
             },
             (false, _) => run_on_pool(&plan, kernels::file_hash(&paths), n)?,
         };
-        write_rows(ps, rows, |h| vec![FileHash::from(h)])
+        write_rows(out, rows, |h| vec![FileHash::from(h)])
     }
 }
 
@@ -1370,12 +1492,14 @@ impl Cmdlet for MeasureFlynnelFileHash {
 ///
 /// `Test-FlynnelFileHash -Path $files -Manifest $hashes`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Test",
     noun = "FlynnelFileHash",
     alias = "Test-FlyFileHash",
-    output = ["Flynnel.HashCheck"]
+    output = ["Flynnel.HashCheck"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct TestFlynnelFileHash {
     /// The files to check.
     #[param(mandatory, position = 0)]
@@ -1391,21 +1515,36 @@ pub struct TestFlynnelFileHash {
 
 impl Cmdlet for TestFlynnelFileHash {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for TestFlynnelFileHash {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl TestFlynnelFileHash {
+    /// Checks the files against the manifest and writes the rows to
+    /// `out`: the pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         let paths = std::mem::take(&mut self.path);
         let manifest = std::mem::take(&mut self.manifest);
         let job = kernels::file_hash_check(&paths, &manifest).map_err(refusal_err)?;
         let n = paths.len();
         let plan = kernel_plan(self.plan.as_ref(), n)?;
-        say_plan(ps, &plan, n, "Test-FlynnelFileHash")?;
+        say_plan(out, &plan, n, "Test-FlynnelFileHash")?;
         let mut refused = 0usize;
         for checked in run_on_pool(&plan, job, n)? {
             if let Some(refusal) = checked.refusal {
                 refused += 1;
-                ps.write_error(&refusal_err(refusal))?;
+                out.write_error(&refusal_err(refusal))?;
             }
-            ps.write(HashCheck::from(checked.check))?;
+            out.write(HashCheck::from(checked.check))?;
         }
-        say_refusals(ps, refused, n)
+        say_refusals(out, refused, n)
     }
 }
 
@@ -1431,12 +1570,14 @@ impl Cmdlet for TestFlynnelFileHash {
 ///
 /// `Search-FlynnelFile -Pattern 'panic' -Path $files`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Search",
     noun = "FlynnelFile",
     alias = "Search-FlyFile",
-    output = ["Flynnel.FileMatch"]
+    output = ["Flynnel.FileMatch"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct SearchFlynnelFile {
     /// The literal string to look for.
     #[param(mandatory, position = 0)]
@@ -1454,14 +1595,29 @@ pub struct SearchFlynnelFile {
 
 impl Cmdlet for SearchFlynnelFile {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for SearchFlynnelFile {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl SearchFlynnelFile {
+    /// Searches one record's files and writes the matches to `out`: the
+    /// pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         let paths = std::mem::take(&mut self.path);
         let pattern = std::mem::take(&mut self.pattern);
         let job = kernels::search_file(&pattern, &paths, self.ignore_case).map_err(refusal_err)?;
         let n = paths.len();
         let plan = kernel_plan(self.plan.as_ref(), n)?;
-        say_plan(ps, &plan, n, "Search-FlynnelFile")?;
+        say_plan(out, &plan, n, "Search-FlynnelFile")?;
         let rows = run_on_pool(&plan, job, n)?;
-        write_rows(ps, rows, |matches| {
+        write_rows(out, rows, |matches| {
             matches.into_iter().map(FileMatch::from).collect()
         })
     }
@@ -1476,12 +1632,14 @@ impl Cmdlet for SearchFlynnelFile {
 ///
 /// `Measure-FlynnelFileLine -Path $files`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Measure",
     noun = "FlynnelFileLine",
     alias = "Measure-FlyFileLine",
-    output = ["Flynnel.FileMeasure"]
+    output = ["Flynnel.FileMeasure"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MeasureFlynnelFileLine {
     /// The files to measure.
     #[param(mandatory, position = 0, value_from_pipeline)]
@@ -1493,12 +1651,27 @@ pub struct MeasureFlynnelFileLine {
 
 impl Cmdlet for MeasureFlynnelFileLine {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for MeasureFlynnelFileLine {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl MeasureFlynnelFileLine {
+    /// Counts one record's files' lines and writes the rows to `out`: the
+    /// pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         let paths = std::mem::take(&mut self.path);
         let n = paths.len();
         let plan = kernel_plan(self.plan.as_ref(), n)?;
-        say_plan(ps, &plan, n, "Measure-FlynnelFileLine")?;
+        say_plan(out, &plan, n, "Measure-FlynnelFileLine")?;
         let rows = run_on_pool(&plan, kernels::file_line(&paths), n)?;
-        write_rows(ps, rows, |m| vec![FileMeasure::from(m)])
+        write_rows(out, rows, |m| vec![FileMeasure::from(m)])
     }
 }
 
@@ -1514,12 +1687,14 @@ impl Cmdlet for MeasureFlynnelFileLine {
 ///
 /// `Measure-FlynnelFileByte -Path $files`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Measure",
     noun = "FlynnelFileByte",
     alias = "Measure-FlyFileByte",
-    output = ["Flynnel.FileMeasure"]
+    output = ["Flynnel.FileMeasure"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MeasureFlynnelFileByte {
     /// The files to measure.
     #[param(mandatory, position = 0, value_from_pipeline)]
@@ -1531,12 +1706,27 @@ pub struct MeasureFlynnelFileByte {
 
 impl Cmdlet for MeasureFlynnelFileByte {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for MeasureFlynnelFileByte {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl MeasureFlynnelFileByte {
+    /// Reads one record's files' lengths and writes the rows to `out`:
+    /// the pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         let paths = std::mem::take(&mut self.path);
         let n = paths.len();
         let plan = kernel_plan(self.plan.as_ref(), n)?;
-        say_plan(ps, &plan, n, "Measure-FlynnelFileByte")?;
+        say_plan(out, &plan, n, "Measure-FlynnelFileByte")?;
         let rows = run_on_pool(&plan, kernels::file_byte(&paths), n)?;
-        write_rows(ps, rows, |m| vec![FileMeasure::from(m)])
+        write_rows(out, rows, |m| vec![FileMeasure::from(m)])
     }
 }
 
@@ -1621,15 +1811,17 @@ pub struct TextMeasure {
 ///
 /// `Search-FlynnelText -Text $log -Pattern 'ERROR'`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Search",
     noun = "FlynnelText",
     alias = "Search-FlyText",
-    output = ["Flynnel.TextMatch"]
+    output = ["Flynnel.TextMatch"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct SearchFlynnelText {
-    /// The text to search.
-    #[param(mandatory, position = 0, value_from_pipeline)]
+    /// The text to search. An empty text is searched and holds no match.
+    #[param(mandatory, position = 0, value_from_pipeline, allow_empty_string)]
     pub text: String,
     /// The literal string to look for.
     #[param(mandatory, position = 1)]
@@ -1641,13 +1833,28 @@ pub struct SearchFlynnelText {
 
 impl Cmdlet for SearchFlynnelText {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for SearchFlynnelText {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl SearchFlynnelText {
+    /// Searches one record's text and writes the matches to `out`: the
+    /// pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         let text = std::mem::take(&mut self.text);
         let pattern = std::mem::take(&mut self.pattern);
         let job = kernels::search_text(&text, &pattern).map_err(refusal_err)?;
         let plan = kernel_plan(self.plan.as_ref(), text.len())?;
-        say_plan(ps, &plan, text.len(), "Search-FlynnelText")?;
+        say_plan(out, &plan, text.len(), "Search-FlynnelText")?;
         for m in run_on_pool(&plan, job, text.len())? {
-            ps.write(TextMatch::from(m))?;
+            out.write(TextMatch::from(m))?;
         }
         Ok(())
     }
@@ -1662,15 +1869,18 @@ impl Cmdlet for SearchFlynnelText {
 ///
 /// `Measure-FlynnelTextCount -Text $log -Pattern 'WARN'`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Measure",
     noun = "FlynnelTextCount",
     alias = "Measure-FlyTextCount",
-    output = ["Flynnel.TextMeasure"]
+    output = ["Flynnel.TextMeasure"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MeasureFlynnelTextCount {
-    /// The text to measure.
-    #[param(mandatory, position = 0, value_from_pipeline)]
+    /// The text to measure. An empty text measures zero bytes, lines and
+    /// words.
+    #[param(mandatory, position = 0, value_from_pipeline, allow_empty_string)]
     pub text: String,
     /// A literal whose non-overlapping occurrences to count. Without
     /// one the Matches column is null rather than zero.
@@ -1683,12 +1893,27 @@ pub struct MeasureFlynnelTextCount {
 
 impl Cmdlet for MeasureFlynnelTextCount {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for MeasureFlynnelTextCount {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl MeasureFlynnelTextCount {
+    /// Measures one record's text and writes the answer to `out`: the
+    /// pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         let text = std::mem::take(&mut self.text);
         let job = kernels::text_count(&text, self.pattern.as_deref()).map_err(refusal_err)?;
         let plan = kernel_plan(self.plan.as_ref(), text.len())?;
-        say_plan(ps, &plan, text.len(), "Measure-FlynnelTextCount")?;
+        say_plan(out, &plan, text.len(), "Measure-FlynnelTextCount")?;
         let m = run_on_pool(&plan, job, text.len())?;
-        ps.write(TextMeasure {
+        out.write(TextMeasure {
             bytes: m.bytes,
             lines: m.lines,
             words: m.words,
@@ -1706,15 +1931,18 @@ impl Cmdlet for MeasureFlynnelTextCount {
 ///
 /// `Split-FlynnelText -Text $csv -Separator ','`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Split",
     noun = "FlynnelText",
     alias = "Split-FlyText",
-    output = ["System.String[]"]
+    output = ["System.String[]"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct SplitFlynnelText {
-    /// The text to split.
-    #[param(mandatory, position = 0, value_from_pipeline)]
+    /// The text to split. An empty text splits into one empty piece, or
+    /// into none with NoEmpty.
+    #[param(mandatory, position = 0, value_from_pipeline, allow_empty_string)]
     pub text: String,
     /// The literal to split on.
     #[param(mandatory, position = 1)]
@@ -1729,12 +1957,27 @@ pub struct SplitFlynnelText {
 
 impl Cmdlet for SplitFlynnelText {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for SplitFlynnelText {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl SplitFlynnelText {
+    /// Splits one record's text and writes the pieces to `out`: the
+    /// pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         let text = std::mem::take(&mut self.text);
         let separator = std::mem::take(&mut self.separator);
         let job = kernels::split_text(&text, &separator, self.no_empty).map_err(refusal_err)?;
         let plan = kernel_plan(self.plan.as_ref(), text.len())?;
-        say_plan(ps, &plan, text.len(), "Split-FlynnelText")?;
-        ps.write(PsArray(run_on_pool(&plan, job, text.len())?))
+        say_plan(out, &plan, text.len(), "Split-FlynnelText")?;
+        out.write(PsArray(run_on_pool(&plan, job, text.len())?))
     }
 }
 
@@ -1780,6 +2023,7 @@ impl TextTransform {
 ///
 /// `Update-FlynnelText -Text $s -Operation ToUpper`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Update",
     noun = "FlynnelText",
     alias = "Update-FlyText",
@@ -1787,8 +2031,8 @@ impl TextTransform {
 )]
 #[derive(Default)]
 pub struct UpdateFlynnelText {
-    /// The text to rewrite.
-    #[param(mandatory, position = 0, value_from_pipeline)]
+    /// The text to rewrite. An empty text is answered with an empty text.
+    #[param(mandatory, position = 0, value_from_pipeline, allow_empty_string)]
     pub text: String,
     /// What to do to it.
     #[param(mandatory, position = 1)]
@@ -1807,6 +2051,7 @@ pub struct UpdateFlynnelText {
 
 impl Cmdlet for UpdateFlynnelText {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let text = std::mem::take(&mut self.text);
         let job = kernels::update_text(
             &text,
@@ -1878,18 +2123,24 @@ pub struct PrimitiveRun {
 /// An operation that needs an operand (Clamp, Scale, Offset) is refused,
 /// because the cmdlet takes none.
 ///
+/// Under -AsJob the primitive runs on the job's thread, and
+/// Get-FlynnelReducePath reads the path recorded on its own calling
+/// thread, so it does not report a job's fold.
+///
 /// # Examples
 ///
 /// `Measure-FlynnelPrimitive -InputObject $x -Primitive ReduceChunks; Get-FlynnelReducePath`
 ///
 /// `Measure-FlynnelPrimitive -InputObject $x -Primitive ForEachChunk -Operation Sqrt`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Measure",
     noun = "FlynnelPrimitive",
     alias = "Measure-FlyPrimitive",
-    output = ["Flynnel.PrimitiveRun"]
+    output = ["Flynnel.PrimitiveRun"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MeasureFlynnelPrimitive {
     /// The numbers to run the operation over.
     #[param(mandatory, position = 0, value_from_pipeline)]
@@ -1907,6 +2158,21 @@ pub struct MeasureFlynnelPrimitive {
 
 impl Cmdlet for MeasureFlynnelPrimitive {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for MeasureFlynnelPrimitive {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl MeasureFlynnelPrimitive {
+    /// Runs the primitive over one record's array and writes the run to
+    /// `out`: the pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         use flynnel::sched::par_iter::{
             collect_indexed, for_each_chunk, for_each_chunk_indexed, reduce_chunks,
         };
@@ -1914,45 +2180,55 @@ impl Cmdlet for MeasureFlynnelPrimitive {
         let mut items = std::mem::take(&mut self.input_object);
         let n = items.len();
         let plan = kernel_plan(self.plan.as_ref(), n)?;
-        say_plan(ps, &plan, n, "Measure-FlynnelPrimitive")?;
+        say_plan(out, &plan, n, "Measure-FlynnelPrimitive")?;
         let element = kernels::Element::new(self.operation.to_kernel(), MapOperands::default())
             .map_err(refusal_err)?;
         let started = std::time::Instant::now();
-        let folded = match self.primitive {
-            Primitive::ReduceChunks => Some(reduce_chunks(
-                &plan,
-                &items,
-                || 0.0f64,
-                |acc, s| acc + s.iter().map(|&x| element.apply(x)).sum::<f64>(),
-                |a, b| a + b,
-            )),
-            Primitive::ForEachChunk => {
-                for_each_chunk(&plan, &mut items, |s| element.apply_slice(s));
-                None
-            }
-            Primitive::ForEachChunkIndexed => {
-                for_each_chunk_indexed(&plan, &mut items, |_start, s| element.apply_slice(s));
-                None
-            }
-            Primitive::CollectIndexed => {
-                // Four chunks a worker, so a chunk that finishes early
-                // leaves its worker something to steal.
-                let chunks = (plan.resolved_workers().max(1) * 4).min(n).max(1);
-                let len = n.div_ceil(chunks).max(1);
-                let sums: Vec<f64> = collect_indexed(&plan, chunks, 1, |c| {
-                    let lo = (c * len).min(n);
-                    let hi = (lo + len).min(n);
-                    items[lo..hi].iter().map(|&x| element.apply(x)).sum::<f64>()
-                });
-                Some(sums.iter().sum::<f64>())
-            }
-        };
+        let folded = crate::scope::run(|| {
+            Ok(match self.primitive {
+                Primitive::ReduceChunks => Some(reduce_chunks(
+                    &plan,
+                    &items,
+                    || 0.0f64,
+                    |acc, s| acc + s.iter().map(|&x| element.apply(x)).sum::<f64>(),
+                    |a, b| a + b,
+                )),
+                Primitive::ForEachChunk => {
+                    for_each_chunk(&plan, &mut items, |s| element.apply_slice(s));
+                    None
+                }
+                Primitive::ForEachChunkIndexed => {
+                    for_each_chunk_indexed(&plan, &mut items, |_start, s| element.apply_slice(s));
+                    None
+                }
+                Primitive::CollectIndexed => {
+                    // Four chunks a worker, so a chunk that finishes early
+                    // leaves its worker something to steal.
+                    let chunks = (plan.resolved_workers().max(1) * 4).min(n).max(1);
+                    let len = n.div_ceil(chunks).max(1);
+                    let sums: Vec<f64> = collect_indexed(&plan, chunks, 1, |c| {
+                        let lo = (c * len).min(n);
+                        let hi = (lo + len).min(n);
+                        items[lo..hi].iter().map(|&x| element.apply(x)).sum::<f64>()
+                    });
+                    Some(sums.iter().sum::<f64>())
+                }
+            })
+        })?;
+        // A plan in the background stops the indexed primitive between
+        // leaves, and a run that left items unmapped has no time to report.
+        if plan.background
+            && matches!(self.primitive, Primitive::ForEachChunkIndexed)
+            && last_background_stopped()
+        {
+            return Err(background_stopped_err());
+        }
         let elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let sum = match folded {
             Some(sum) => sum,
             None => items.iter().sum::<f64>(),
         };
-        ps.write(PrimitiveRun {
+        out.write(PrimitiveRun {
             primitive: self.primitive,
             operation: self.operation,
             count: n as u64,
@@ -2166,5 +2442,42 @@ mod tests {
         .expect("equal columns");
         assert_eq!(rows[0].actual.as_deref(), Some("x"));
         assert_eq!(rows[1].actual, None);
+    }
+
+    #[test]
+    fn a_background_kernel_a_foreground_dispatch_stops_answers_the_stop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let release = AtomicBool::new(false);
+        let holding = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // A foreground dispatch from outside the pool, held open
+                // until the background kernel below has run. Its plan asks
+                // for the siblings, so no entry probe runs an item before
+                // the dispatch holds its slot.
+                let mut items = vec![(); 2];
+                let plan = flynnel::JobPlan::new(0, 2).with_smt();
+                for_each_chunk_indexed_min_leaf(&plan, &mut items, 1, |_, _| {
+                    holding.store(true, Ordering::Release);
+                    while !release.load(Ordering::Acquire) {
+                        std::hint::spin_loop();
+                    }
+                });
+            });
+            while !holding.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            let mut items: Vec<f64> = (0..1u32 << 16).map(f64::from).collect();
+            let plan = flynnel::JobPlan::new(0, 1 << 16).in_background();
+            let answer = run_on_pool(&plan, kernels::prefix_sum(&mut items), 1 << 16);
+            release.store(true, Ordering::Release);
+            match answer {
+                Err(e) => {
+                    assert_eq!(e.error_id, "FlynnelBackgroundStopped", "{}", e.message);
+                    assert!(!e.terminating, "the stop is a record, not the end of the pipeline");
+                }
+                Ok(_) => panic!("a background kernel answered while a foreground dispatch ran"),
+            }
+        });
     }
 }

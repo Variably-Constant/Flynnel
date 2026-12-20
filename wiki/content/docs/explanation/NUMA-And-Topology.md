@@ -3,7 +3,7 @@ title: NUMA and Topology
 weight: 5
 ---
 
-Flynnel probes three orthogonal pieces of host hardware at startup. All three cache their results in process-level `OnceLock`s and run at most once per process per probe.
+Flynnel probes three orthogonal pieces of host hardware at startup. All three cache their results in process-level set-once cells. A probe runs once per process, or once per caller when first callers meet, and the first answer stored stands.
 
 ## `CpuInfo`
 
@@ -140,9 +140,9 @@ pub struct TopologyLatencyTable {
 
 When a [`JobPlan`](JobPlan-Reference.md) is dispatched:
 
-1. [`pick_tier(plan, numa_topology())`](Sched-Module-Reference.md#pick_tier) picks the scheduler tier. Reads `topo.is_multi_node()` to decide whether `Hierarchical` collapses to `Local`.
+1. [`pick_tier(plan, numa_topology())`](Foundation-Types-Reference.md#schedtier) picks the scheduler tier. Reads `topo.is_multi_node()` to decide whether `Hierarchical` collapses to `Local`.
 2. The arena reads `cpu_info()` to size per-NUMA-node worker counts (primaries = physical cores in that node; SMT extension = primaries * (smt - 1)).
 3. NUMA-aware allocations (`NumaAlloc`, `bg_zero::prepare`) read `numa_topology()` to pick the local node.
 4. Cooperative-vector calls ([`cooperative_join_n`](Sched-Module-Reference.md#cooperative_join_n)) consult `topology_latency_table()` when present to decide whether the per-cooperative-call sync cost is worth the parallelism.
 
-All three probes are decoupled: a binary that only uses CPU dispatch never touches `TopologyLatencyTable`; the cached `OnceLock` only runs its calibration when the cooperative path actually fires.
+All three probes are decoupled: a binary that only uses CPU dispatch never touches `TopologyLatencyTable`; the cached cell only runs its calibration when the cooperative path actually fires.

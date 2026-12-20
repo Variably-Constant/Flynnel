@@ -1,5 +1,5 @@
 //! The notify hub's hand-offs and the IO pool built on it, quiet and beside
-//! threads spinning on every logical processor.
+//! threads spinning on all but two logical processors.
 //!
 //! - `hub_round_trip_1`: one item through a one-consumer hub and back
 //!   through a second, the single-consumer wake on both legs.
@@ -124,7 +124,10 @@ fn bench_all(c: &mut Criterion) {
         .expect("logical processor count");
     eprintln!("notify_hub logical_processors={logical}");
 
-    for (label, spinners) in [("quiet", 0), ("all", logical)] {
+    // The load leaves two logical processors to the threads it measures,
+    // so a cell reads the hand-off under contention rather than how long
+    // the operating system keeps those threads off every processor.
+    for (label, spinners) in [("quiet", 0), ("all", logical.saturating_sub(2))] {
         let load = Spinners::start(spinners);
         let mut group = c.benchmark_group(format!("notify_hub_{label}"));
         group.warm_up_time(Duration::from_millis(500));

@@ -30,8 +30,8 @@ fn main() {
     };
     println!("[1] group of {} peers; per-peer calibrations:", group.len());
     for (i, c) in group.calibrations().iter().enumerate() {
-        println!("    peer {i}: doorbell {} ns | Delta {} ns | timed_lock={}",
-                 c.rtt_median_ns, c.delta_ns, c.timed_lock_ok);
+        println!("    peer {i}: doorbell {} ns | launch {} ns",
+                 c.rtt_median_ns, c.launch_ns);
     }
 
     // Unified pin - the group places by pool pressure.

@@ -19,7 +19,7 @@
 # what is under test.
 #
 # Output goes to this script's stdout, which the launcher redirects to
-# a file on the guest. Nothing here streams back through a channel: a
+# a file on the machine it runs on. Nothing here streams back through a channel: a
 # channel that tears down takes every row printed after it, while the
 # run carries on and finishes looking exactly the same.
 #

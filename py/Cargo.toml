@@ -1,0 +1,52 @@
+[package]
+name = "flynnel-py"
+# Tracks the flynnel crate, so an installed package says which scheduler
+# is inside it.
+version = "0.7.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+repository = "https://github.com/Variably-Constant/Flynnel"
+authors = ["Mark Newton"]
+description = "A K-aware, NUMA-aware work-stealing scheduler as a Python package, bound to Rust directly."
+# Builds as a wheel rather than shipping to crates.io.
+publish = false
+
+[lib]
+# The compiled extension sits inside the `flynnel` package rather than
+# being it, so the package carries an __init__.py beside it.
+name = "_flynnel"
+crate-type = ["cdylib", "rlib"]
+# The suite is pytest over the built extension, so cargo builds no test
+# binary for this crate.
+test = false
+doctest = false
+
+[dependencies]
+# The scheduler. A path dependency on the tree this crate sits in, and
+# not a workspace member, as the module's crate is not. Default features,
+# which is all of them: a wheel ships as one artifact, and every backend
+# dlopens at runtime and degrades where the host lacks the device.
+flynnel = { path = ".." }
+pyo3 = { version = "0.30.1", default-features = false, features = ["macros"] }
+
+[features]
+default = ["abi3"]
+# Linking against the interpreter is right for a wheel and wrong for an
+# rlib another binary links. maturin turns it on.
+extension-module = ["pyo3/extension-module"]
+# One wheel for every interpreter with the GIL, from 3.11 up.
+abi3 = ["pyo3/abi3-py311"]
+# One wheel for every free-threaded interpreter from 3.15 up, built with
+# abi3 off. A free-threaded interpreter before 3.15 has no stable ABI and
+# takes a wheel built with neither feature.
+abi3t = ["pyo3/abi3t-py315"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# A panic at the boundary becomes a PanicException, and the crate's
+# background scope stops a dispatch by unwinding; abort would take the
+# interpreter down with either.
+panic = "unwind"

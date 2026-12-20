@@ -24,9 +24,10 @@ use std::sync::Arc;
 use crate::sched::fcl_worker::{FclStash, FclSteal2, FclWorker, steal_via_stash as fcl_steal_via_stash};
 use crate::sched::job::JobRef;
 use crate::sched::k_gating::KGating;
-use crate::sched::khl_local::KhlStealer;
+use crate::sched::khl_local::{KhlStealer, khl_ring_bytes};
 use crate::sched::khl_worker::{KhlStash, KhlSteal2, KhlWorker, steal_via_stash as khl_steal_via_stash};
-use crate::sched::fcl_local::FclStealer;
+use crate::sched::fcl_local::{FclStealer, fcl_ring_bytes};
+use crate::sched::ring_block::RingBlock;
 
 /// Active-backing tag: 0 = KHL (PerSlot), 1 = Fcl (CounterOnly).
 const ACTIVE_KHL: u32 = 0;
@@ -35,12 +36,15 @@ const ACTIVE_FCL: u32 = 1;
 /// Linkage confirmation marker. When the binary links this
 /// module, `nm <bin> | grep __flynnel_marker` returns this
 /// symbol, confirming the adaptive worker push code path is
-/// present in the build (not dead-code-eliminated).
-#[unsafe(no_mangle)]
+/// present in the build (not dead-code-eliminated). It has that symbol
+/// name only with the `link-markers` feature, which is on by default.
+#[cfg_attr(feature = "link-markers", unsafe(no_mangle))]
+#[allow(dead_code, non_upper_case_globals)]
 pub static __flynnel_marker_adaptive_worker_push: u8 = 0;
 /// Linkage confirmation marker for the pop code path. See
 /// [`__flynnel_marker_adaptive_worker_push`] for the pattern.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "link-markers", unsafe(no_mangle))]
+#[allow(dead_code, non_upper_case_globals)]
 pub static __flynnel_marker_adaptive_worker_pop: u8 = 0;
 
 /// Owner-side adaptive worker. Always carries both KHL and Fcl
@@ -111,6 +115,15 @@ impl AdaptiveStealer {
     pub fn khl_len(&self) -> usize {
         self.khl.len()
     }
+
+    /// The backing the paired worker pushes to now.
+    #[cfg(test)]
+    pub(crate) fn active_gating(&self) -> KGating {
+        match self.active.load(Ordering::Acquire) {
+            ACTIVE_KHL => KGating::PerSlot,
+            _ => KGating::CounterOnly,
+        }
+    }
 }
 
 /// Per-worker thief-side stash that absorbs K_inner=3 batches
@@ -157,8 +170,24 @@ pub fn new_adaptive(
     slot_capacity: usize,
     initial_gating: KGating,
 ) -> (AdaptiveWorker, AdaptiveStealer) {
-    let (khl_w, khl_s) = KhlWorker::new(slot_capacity);
-    let (fcl_w, fcl_s) = FclWorker::new(slot_capacity);
+    let rings = RingBlock::new(adaptive_ring_bytes(slot_capacity));
+    new_adaptive_in(&rings, slot_capacity, initial_gating)
+}
+
+/// Bytes of a [`RingBlock`] the two rings of an adaptive worker of
+/// `slot_capacity` slots take.
+pub(crate) const fn adaptive_ring_bytes(slot_capacity: usize) -> usize {
+    khl_ring_bytes(slot_capacity) + fcl_ring_bytes(slot_capacity)
+}
+
+/// [`new_adaptive`] with both rings carved from `rings`.
+pub(crate) fn new_adaptive_in(
+    rings: &Arc<RingBlock>,
+    slot_capacity: usize,
+    initial_gating: KGating,
+) -> (AdaptiveWorker, AdaptiveStealer) {
+    let (khl_w, khl_s) = KhlWorker::new_in(rings, slot_capacity);
+    let (fcl_w, fcl_s) = FclWorker::new_in(rings, slot_capacity);
     let active = match initial_gating.resolved() {
         KGating::CounterOnly => ACTIVE_FCL,
         // PerSlot is the default for store-buffer-rich silicon

@@ -1,21 +1,23 @@
-# Join two platforms' module folders into one, pack it, and read what
-# came out - stopping short of the network.
+# Join two platforms' module folders into one, package the joined folder,
+# and read what came out - stopping short of the network.
 #
-# WHAT THIS DELIBERATELY DOES NOT DO. It does not publish, and it does
-# not call the publish cmdlet even to ask it what it would do. Sending
-# a package to the gallery is the owner's act and needs their word every
-# time, and a version number there cannot be reused, so the dry run ends
-# at a package on disk that has been opened and read.
+# It does not publish. Sending a package to the gallery is the owner's
+# act and needs their word every time, and a version number there cannot
+# be reused, so the dry run ends at a package on disk that has been
+# opened and read.
 #
-# The toolchain's own dry-run subcommand cannot verify this module, and
-# that is worth saying plainly rather than leaving someone to reach for
-# it: it calls build() fresh and ships that single-platform folder, so
-# it never sees a merge result. A module carrying two platforms is
-# packed with Compress-PSResource over the merged folder instead.
-# Verified against cargo-pwrs 5.9.0's own source; the finding came from
-# the agent who shipped the sibling SubEtha module and hit it.
+# The package is made by `cargo pwrs publish --release --folder <merged>
+# --dry-run`, which builds nothing and packages the joined folder as it
+# stands. It refuses the folder unless every platform's build record,
+# runtimes/<rid>/pwrs-build.json, is a release build whose manifest has
+# no placeholder, whose crates all carry a license text, and whose
+# native library requires no cpu feature the manifest does not declare.
+# A host whose cargo config sets target-cpu=native therefore builds
+# both folders with RUSTFLAGS="-C target-cpu=x86-64". -CargoPwrs is
+# the private cargo-pwrs of the release the module's PoWerRuSt dependency
+# names, invoked by path, and both folders must have been built by it.
 #
-# THE MERGE IS STRICT AND ITS REFUSALS ARE THE POINT.
+# The merge is strict, and its refusals are the point:
 #   - each folder must hold exactly one .psd1
 #   - the two manifests must be identical text, character for
 #     character, which is what proves both were built from one
@@ -31,8 +33,10 @@ param(
     # into. Copied first, so a failed merge does not leave the build's
     # own output half-joined.
     [Parameter(Mandatory = $true)][string]$WindowsModule,
-    # The module folder built on the Linux guest and copied here.
+    # The module folder built on Linux and copied here.
     [Parameter(Mandatory = $true)][string]$LinuxModule,
+    # The cargo-pwrs executable that built both folders, by path.
+    [Parameter(Mandatory = $true)][string]$CargoPwrs,
     # Where the merged folder and the package are written. Under the
     # crate's own target by default, so the output lands beside the
     # builds it came from and a clean removes it.
@@ -53,18 +57,12 @@ function Say($text) { Add-Content -Path $log -Value $text -Encoding utf8 }
 Set-Content -Path $log -Value ("PACK_START " + (Get-Date -Format 'o')) -Encoding utf8
 Say ("HOST " + $PSVersionTable.PSEdition + ' ' + $PSVersionTable.PSVersion)
 
-# Compress-PSResource ships with Microsoft.PowerShell.PSResourceGet,
-# which is present under pwsh on this box and absent under Windows
-# PowerShell. An ssh session here lands in Windows PowerShell, so a run
-# launched without naming the shell reaches the last step and fails
-# there, after the merge has already happened. Refusing at the top says
-# which shell to use instead.
-if ($PSVersionTable.PSEdition -ne 'Core') {
-    Say 'WRONG_HOST Compress-PSResource needs pwsh; this is Windows PowerShell'
-    Say 'WRONG_HOST_FIX run this under pwsh rather than powershell.exe'
+if (-not (Test-Path -LiteralPath $CargoPwrs -PathType Leaf)) {
+    Say "MISSING_TOOL no cargo-pwrs at $CargoPwrs"
     Say 'PACK_DONE refused'
     exit 1
 }
+Say ("TOOL " + $CargoPwrs)
 
 function Get-SingleManifest {
     param([string]$Dir, [string]$Which)
@@ -148,7 +146,7 @@ New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 Copy-Item -Recurse -Path $WindowsModule -Destination $merged
 Say "MERGE_INTO $merged"
 
-& cargo pwrs merge $merged $LinuxModule *>&1 | ForEach-Object { Say ("MERGE " + $_) }
+& $CargoPwrs pwrs merge $merged $LinuxModule *>&1 | ForEach-Object { Say ("MERGE " + $_) }
 $mergeExit = $LASTEXITCODE
 Say "MERGE_EXIT=$mergeExit"
 if ($mergeExit -ne 0) { Say 'PACK_DONE refused'; exit $mergeExit }
@@ -191,39 +189,47 @@ if ($SkipLinkCheck) {
     # defaults to the one beside its own directory - so a copy sitting
     # in a tree checks that tree. Handing it the generated psd1 would
     # be handing it a file it does not parse.
-    & $LinkCheck *>&1 | ForEach-Object { Say ("LINK " + $_) }
+    #
+    # The check prints its answer as a table, whose records are format
+    # objects that read as their type names when added to a string, so
+    # they are rendered to lines first. It leaves the exit code alone
+    # when every link resolves, so the code is cleared before the call
+    # and `LINK_EXIT` is the check's own answer rather than the merge's.
+    $global:LASTEXITCODE = 0
+    & $LinkCheck *>&1 | Out-String -Stream -Width 400 |
+        Where-Object { $_.Trim() } | ForEach-Object { Say ("LINK " + $_) }
     Say "LINK_EXIT=$LASTEXITCODE"
 } else {
     Say "LINK_CHECK not run: no script at '$LinkCheck'"
 }
 
-# The package itself.
-$out = Join-Path $WorkDir 'nupkg'
+# The package itself, which the dry run writes to publish/<Module>/
+# beside the merged folder and names in its `packaged <path>` line.
+$out = Join-Path $WorkDir 'publish'
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
-New-Item -ItemType Directory -Force -Path $out | Out-Null
-try {
-    Compress-PSResource -Path $merged -DestinationPath $out -ErrorAction Stop
-    Say "COMPRESS_EXIT=0"
-} catch {
-    Say "COMPRESS_FAILED $_"
-    Say 'PACK_DONE refused'
-    exit 8
+$published = @(& $CargoPwrs pwrs publish --release --folder $merged --dry-run 2>&1)
+$publishExit = $LASTEXITCODE
+$packaged = $null
+foreach ($line in $published) {
+    Say ("PUBLISH " + $line)
+    if ("$line" -match '^packaged (.+)$') { $packaged = $Matches[1].Trim() }
 }
-
-$pkg = @(Get-ChildItem -Path $out -Filter *.nupkg -File)
-if ($pkg.Count -ne 1) {
-    Say ("PACKAGE_COUNT {0} nupkg files; expected one" -f $pkg.Count)
+Say "PUBLISH_EXIT=$publishExit"
+if ($publishExit -ne 0) { Say 'PACK_DONE refused'; exit 8 }
+if (-not $packaged -or -not (Test-Path -LiteralPath $packaged -PathType Leaf)) {
+    Say "PACKAGE_MISSING the dry run named '$packaged' and no such file exists"
     Say 'PACK_DONE refused'
     exit 9
 }
-Say ("PACKAGE {0} {1} bytes" -f $pkg[0].Name, $pkg[0].Length)
+$pkg = Get-Item -LiteralPath $packaged
+Say ("PACKAGE {0} {1} bytes" -f $pkg.Name, $pkg.Length)
 
 # Read the package rather than trusting that it was written. A nupkg is
 # a zip, and what a listing ships is whatever is inside it - so the two
 # native libraries are confirmed by name from the archive's own entry
 # table, which is the only place that fact is true.
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$zip = [System.IO.Compression.ZipFile]::OpenRead($pkg[0].FullName)
+$zip = [System.IO.Compression.ZipFile]::OpenRead($pkg.FullName)
 try {
     $entries = @($zip.Entries | ForEach-Object { $_.FullName })
     Say ("PACKAGE_ENTRIES {0}" -f $entries.Count)

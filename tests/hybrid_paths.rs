@@ -236,3 +236,180 @@ fn hybrid_pipeline_runs_each_stage_once_per_item() {
     assert_eq!(mid.load(Ordering::Relaxed), n, "and so did the second");
     assert_eq!(post.load(Ordering::Relaxed), n, "and the third");
 }
+
+/// A call site's learned placement outlives its process: a size bucket
+/// warmed by two races in one process is chosen warm, with no race, by the
+/// next process on the host, and two processes that race once each do the
+/// same for a third. Each parent test runs this binary again, as children
+/// sharing a calibration directory of that run's own, each running one child
+/// test, which does nothing outside a child.
+#[cfg(feature = "persisted-calibration")]
+mod site_persists {
+    use std::ffi::OsString;
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use flynnel::Placement;
+    use flynnel::sched::call_site::site_for_key;
+
+    /// Names the child role a run of this binary plays.
+    const ROLE: &str = "FLYNNEL_SITE_PERSISTS_ROLE";
+
+    const KEY: u64 = 0x0211_C401_D000_0001;
+    const BATCH: u32 = 1 << 14;
+
+    /// How long the warming child waits for the site file to appear: a
+    /// write another holder defers goes through the writer thread, which
+    /// writes once a second.
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    fn role_is(role: &str) -> bool {
+        std::env::var_os(ROLE).is_some_and(|r| r == role)
+    }
+
+    #[test]
+    fn a_bucket_warmed_in_one_process_is_chosen_warm_in_the_next() {
+        if std::env::var_os(ROLE).is_some() {
+            return;
+        }
+        run_in_turn(&[
+            ("warm", "site_persists::a_child_warms_a_bucket"),
+            ("seeded", "site_persists::a_child_chooses_the_stored_bucket_warm"),
+        ]);
+    }
+
+    #[test]
+    fn two_processes_that_race_once_each_warm_a_bucket_for_a_third() {
+        if std::env::var_os(ROLE).is_some() {
+            return;
+        }
+        run_in_turn(&[
+            ("first-race", "site_persists::a_child_races_a_cold_bucket_once"),
+            ("second-race", "site_persists::a_child_finishes_a_stored_race"),
+            ("third", "site_persists::a_child_chooses_the_bucket_two_races_warmed"),
+        ]);
+    }
+
+    /// Run each `(role, test)` in turn as a child of this binary, all sharing
+    /// a calibration directory of this run's own.
+    fn run_in_turn(children: &[(&str, &str)]) {
+        let since_epoch = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(since) => since,
+            Err(before) => before.duration(),
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "flynnel-site-persists-{}-{:x}",
+            std::process::id(),
+            since_epoch.as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("this run's calibration directory can be made");
+        let exe = std::env::current_exe().expect("this test binary's path");
+        for &(role, test) in children {
+            let out = Command::new(&exe)
+                .args([test, "--exact", "--nocapture", "--test-threads=1"])
+                .env(ROLE, role)
+                .env("FLYNNEL_CALIBRATION_DIR", &dir)
+                .output()
+                .expect("the child runs");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "the {role} child failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(stdout.contains("1 passed"), "the {role} child ran no test:\n{stdout}");
+        }
+    }
+
+    #[test]
+    fn a_child_warms_a_bucket() {
+        if !role_is("warm") {
+            return;
+        }
+        let site = site_for_key(KEY).get();
+        assert_eq!(site.choose_placement(BATCH), Placement::Race, "a fresh directory stores nothing");
+        site.record_placement(BATCH, Some(400_000), Some(950_000));
+        assert_eq!(site.choose_placement(BATCH), Placement::Race, "one race a side is not yet an estimate");
+        site.record_placement(BATCH, Some(450_000), Some(900_000));
+        let dir: OsString = std::env::var_os("FLYNNEL_CALIBRATION_DIR").expect("the parent names the directory");
+        wait_for_a_site_file(Path::new(&dir));
+    }
+
+    #[test]
+    fn a_child_chooses_the_stored_bucket_warm() {
+        if !role_is("seeded") {
+            return;
+        }
+        let site = site_for_key(KEY).get();
+        assert_eq!(
+            site.choose_placement(BATCH),
+            Placement::Cpu,
+            "the stored bucket exploits from its first choice"
+        );
+        assert_eq!(
+            site.placement_ewmas(BATCH),
+            (400_000, 900_000),
+            "each side's stored estimate is the cheaper of its two races"
+        );
+        assert_eq!(site.choose_placement(BATCH << 4), Placement::Race, "a bucket nothing stored still races");
+    }
+
+    #[test]
+    fn a_child_races_a_cold_bucket_once() {
+        if !role_is("first-race") {
+            return;
+        }
+        let site = site_for_key(KEY).get();
+        assert_eq!(site.choose_placement(BATCH), Placement::Race, "a fresh directory stores nothing");
+        site.record_placement(BATCH, Some(400_000), Some(950_000));
+        let dir: OsString = std::env::var_os("FLYNNEL_CALIBRATION_DIR").expect("the parent names the directory");
+        wait_for_a_site_file(Path::new(&dir));
+    }
+
+    #[test]
+    fn a_child_finishes_a_stored_race() {
+        if !role_is("second-race") {
+            return;
+        }
+        let site = site_for_key(KEY).get();
+        assert_eq!(site.choose_placement(BATCH), Placement::Race, "one stored race is not yet an estimate");
+        assert_eq!(site.placement_ewmas(BATCH), (400_000, 950_000), "the first process's race seeded this one");
+        site.record_placement(BATCH, Some(450_000), Some(900_000));
+    }
+
+    #[test]
+    fn a_child_chooses_the_bucket_two_races_warmed() {
+        if !role_is("third") {
+            return;
+        }
+        let site = site_for_key(KEY).get();
+        assert_eq!(
+            site.choose_placement(BATCH),
+            Placement::Cpu,
+            "two stored races exploit from the first choice"
+        );
+        assert_eq!(
+            site.placement_ewmas(BATCH),
+            (400_000, 900_000),
+            "each side's stored estimate is the cheaper of the two processes' races"
+        );
+    }
+
+    /// Wait until `dir` holds a site file, which a write renames into place
+    /// whole.
+    fn wait_for_a_site_file(dir: &Path) {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let listed = std::fs::read_dir(dir).expect("the calibration directory can be listed");
+            for entry in listed {
+                let name = entry.expect("a directory entry can be read").file_name();
+                if name.to_string_lossy().ends_with(".sites") {
+                    return;
+                }
+            }
+            assert!(Instant::now() < deadline, "no site file appeared in {} within {PATIENCE:?}", dir.display());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}

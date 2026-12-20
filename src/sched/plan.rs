@@ -300,6 +300,17 @@ pub struct JobPlan {
     /// IMUL-bound work to skip the SMT siblings even when
     /// `use_smt = true`.
     pub worker_cap: Option<u32>,
+    /// Whether a caller outside the pool may run its own job. Once the
+    /// spin it makes before it parks is spent with the job still in its
+    /// slot, such a caller runs the job itself, on a stack of a worker's
+    /// size kept for its thread, rather than park until a worker takes
+    /// it. True unless [`Self::with_caller_runs`] turns it off, which
+    /// keeps every body of the dispatch off the calling thread.
+    pub caller_runs: bool,
+    /// Whether this dispatch is background work, which gives way to
+    /// foreground work; see [`Self::in_background`]. False unless that
+    /// builder sets it.
+    pub background: bool,
     /// Select an alternate `for_each_chunk` policy variant for
     /// bench A/B comparison. `None` (default) runs the production
     /// probe-and-decide baseline; `Some(v)` routes through the
@@ -618,6 +629,8 @@ impl JobPlan {
             oversubscription_log2_explicit: false,
             spin_before_yield_ns: None,
             worker_cap: None,
+            caller_runs: true,
+            background: false,
             bisect_variant: None,
             use_mailbox_routing: false,
             leaf_shape: crate::sched::adaptive_profile::LeafShape::Unknown,
@@ -671,6 +684,8 @@ impl JobPlan {
             oversubscription_log2_explicit: false,
             spin_before_yield_ns: None,
             worker_cap: None,
+            caller_runs: true,
+            background: false,
             // Resolve the bisect-variant routing from the process-global
             // adaptive tag (initial value: CPUID-resolved per vendor).
             // AMD + PortBound + batch >= 50_000 -> ProducerMaxLenWorkers
@@ -728,6 +743,8 @@ impl JobPlan {
             oversubscription_log2_explicit: false,
             spin_before_yield_ns: None,
             worker_cap: None,
+            caller_runs: true,
+            background: false,
             bisect_variant: None,
             use_mailbox_routing: false,
             leaf_shape: crate::sched::adaptive_profile::LeafShape::Unknown,
@@ -1059,6 +1076,45 @@ impl JobPlan {
         self
     }
 
+    /// Builder: whether a caller outside the pool runs its own job when
+    /// no worker has taken it by the end of its spin; see
+    /// [`Self::caller_runs`]. Off, such a caller parks until a worker
+    /// takes the job, so no body of the dispatch runs on its thread.
+    pub fn with_caller_runs(mut self, enable: bool) -> Self {
+        self.caller_runs = enable;
+        self
+    }
+
+    /// Builder: make this dispatch background work, which gives way to
+    /// foreground work. A dispatch made through
+    /// [`crate::sched::par_iter::for_each_chunk_indexed_min_leaf`] or an
+    /// entry built on it ([`crate::sched::par_iter::for_each_chunk_indexed`],
+    /// [`crate::sched::par_iter::for_each_indexed`],
+    /// [`crate::sched::par_iter::for_each_chunk_ref`]) reads
+    /// [`crate::sched::foreground_waiting`] before each leaf and each
+    /// split, and between the pieces each leaf runs in, pieces of the
+    /// dispatch's least leaf, the last taking the remainder. The first read
+    /// that answers true stops it: no further piece starts, the pieces
+    /// already running finish, and the call returns once they have, with
+    /// [`crate::sched::par_iter::last_background_stopped`] answering true
+    /// on the calling thread. Its skipped leaves, a leaf the stop cut
+    /// between pieces, and the stopped call's wall time are not recorded
+    /// at its call site, so the site learns only from whole leaves that
+    /// ran.
+    ///
+    /// The plan is otherwise the plan it was, so a background dispatch
+    /// takes the routing, widths and placement a foreground one at the
+    /// same site would. Every other entry runs every leaf of a background
+    /// plan. A background dispatch's slot is not a foreground dispatch,
+    /// so background dispatches do not stop each other.
+    ///
+    /// [`crate::sched::par_iter::in_background_scope`] makes every dispatch
+    /// a thread makes in it background work the same way, whatever its plan.
+    pub fn in_background(mut self) -> Self {
+        self.background = true;
+        self
+    }
+
     /// Builder: select an experimental `for_each_chunk` policy
     /// variant for bench A/B comparison. See [`BisectVariant`]
     /// for the variant catalog.
@@ -1125,6 +1181,20 @@ impl JobPlan {
     pub(crate) fn without_worker_cap(&self) -> Self {
         Self {
             worker_cap: None,
+            ..*self
+        }
+    }
+
+    /// A copy of this plan for a race's arms, so no arm runs before the
+    /// others start. `use_smt` keeps the indexed walker from timing its
+    /// first item alone and lifts every K band out of the inline tier;
+    /// pinning the profile keeps a class the call site has learned from
+    /// turning `use_smt` off again. A worker cap is kept.
+    #[inline]
+    pub(crate) fn for_race_arms(&self) -> Self {
+        Self {
+            use_smt: true,
+            profile_explicit: true,
             ..*self
         }
     }
@@ -1522,8 +1592,8 @@ pub fn pick_tier(plan: &JobPlan, topo: &NumaTopology) -> SchedTier {
     // serialize the bisect, and `for_each_chunk`'s adaptive
     // min_leaf would never get a chance to fire.
     //
-    // The threshold is this host's measured collapse threshold
-    // (`par_iter::inline_collapse_threshold_ns`), so the tier pick
+    // The threshold is the collapse threshold dispatches route on
+    // (`par_iter::routing_dispatch_profile`), so the tier pick
     // and the data-parallel entries agree on the least work that
     // counts as "worth the pool" on the running host. Read only
     // behind the explicit-estimate check: the calibration's own joins
@@ -1537,7 +1607,7 @@ pub fn pick_tier(plan: &JobPlan, topo: &NumaTopology) -> SchedTier {
     let heavy_override = plan.estimated_per_item_ns_explicit
         && plan.estimated_per_item_ns.is_some_and(|ns| {
             (ns as u64).saturating_mul(plan.batch_size as u64)
-                >= crate::sched::par_iter::inline_collapse_threshold_ns()
+                >= crate::sched::par_iter::routing_dispatch_profile().collapse_threshold_ns
         });
 
     // A declared matrix-extension target is the caller saying the item

@@ -37,7 +37,8 @@
 use core::cell::UnsafeCell;
 
 use crate::sched::job::{CompactJobRef, JobRef};
-use crate::sched::khl_local::{KHL_LINE_ITEMS, KhlBody, KhlSteal, KhlStealer, SchedKhlDeque, new_khl};
+use crate::sched::khl_local::{KHL_LINE_ITEMS, KhlBody, KhlSteal, KhlStealer, SchedKhlDeque, new_khl, new_khl_in};
+use crate::sched::ring_block::RingBlock;
 
 /// Per-worker batch stash. Holds up to `KHL_LINE_ITEMS - 1` (= 2)
 /// leftover items from a recent successful pop / steal. The next
@@ -139,7 +140,18 @@ impl KhlWorker {
     /// Construct a new KHL-backed owner adapter + paired stealer.
     /// Capacity is counted in slots; each slot carries up to 3 jobs.
     pub fn new(slot_capacity: usize) -> (Self, KhlStealer) {
-        let (inner, stealer) = new_khl(slot_capacity);
+        Self::over(new_khl(slot_capacity))
+    }
+
+    /// [`Self::new`] with the ring carved from `rings`.
+    pub(crate) fn new_in(
+        rings: &std::sync::Arc<RingBlock>,
+        slot_capacity: usize,
+    ) -> (Self, KhlStealer) {
+        Self::over(new_khl_in(rings, slot_capacity))
+    }
+
+    fn over((inner, stealer): (SchedKhlDeque, KhlStealer)) -> (Self, KhlStealer) {
         (
             Self {
                 inner,

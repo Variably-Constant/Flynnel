@@ -236,10 +236,12 @@ impl<T> Drop for MpscHeader<T> {
 }
 
 /// Marker symbol for linkage confirmation.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "link-markers", unsafe(no_mangle))]
+#[allow(dead_code, non_upper_case_globals)]
 pub static __flynnel_marker_ring_mpsc_push: u8 = 0;
 /// Companion marker for the MPSC pop path.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "link-markers", unsafe(no_mangle))]
+#[allow(dead_code, non_upper_case_globals)]
 pub static __flynnel_marker_ring_mpsc_pop: u8 = 0;
 
 #[cfg(test)]

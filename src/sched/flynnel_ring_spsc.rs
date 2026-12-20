@@ -203,10 +203,12 @@ impl<T> Drop for SpscHeader<T> {
 }
 
 /// Marker symbol for linkage confirmation.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "link-markers", unsafe(no_mangle))]
+#[allow(dead_code, non_upper_case_globals)]
 pub static __flynnel_marker_ring_spsc_push: u8 = 0;
 /// Companion marker for the SPSC pop hot path.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "link-markers", unsafe(no_mangle))]
+#[allow(dead_code, non_upper_case_globals)]
 pub static __flynnel_marker_ring_spsc_pop: u8 = 0;
 
 #[cfg(test)]

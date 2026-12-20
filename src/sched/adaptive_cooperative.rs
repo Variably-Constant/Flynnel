@@ -75,8 +75,10 @@ const ACTIVE_COOPERATIVE_TAG_DEFAULT: u8 = TAG_AUTO;
 /// Linkage confirmation marker. When the binary links this
 /// module, `nm <bin> | grep __flynnel_marker` returns this
 /// symbol, confirming the adaptive cooperative routing dispatch
-/// path is present in the build.
-#[unsafe(no_mangle)]
+/// path is present in the build. It has that symbol name only with the
+/// `link-markers` feature, which is on by default.
+#[cfg_attr(feature = "link-markers", unsafe(no_mangle))]
+#[allow(dead_code, non_upper_case_globals)]
 pub static __flynnel_marker_adaptive_cooperative: u8 = 0;
 
 /// Read the active [`CooperativeRouting`] via one AtomicU8

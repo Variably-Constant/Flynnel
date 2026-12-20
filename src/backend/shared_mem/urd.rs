@@ -70,7 +70,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use memmap2::{MmapMut, MmapOptions};
 
 use super::khpd::LineItem;
-use crate::cpu_info::{has_monitorx, has_waitpkg};
+use crate::cpu_info::{has_monitorx, waitpkg_runs};
+use crate::sched::sleep::{LineStep, LineWait, Monitor};
 
 /// Magic byte sequence marking a valid URD file. ASCII "FURD".
 pub const URD_MAGIC: u64 = 0x4655_5244_0000_0001;
@@ -87,11 +88,12 @@ pub enum WaitStrategy {
     /// `std::hint::spin_loop` (PAUSE on x86). Universally available
     /// fallback.
     PauseSpin,
-    /// `UMONITOR` + `UMWAIT`. Available on Intel Tremont/Tiger Lake+
-    /// and AMD Zen 5+; detected via CPUID leaf 7 ECX bit 5.
+    /// `UMONITOR` + `UMWAIT`, with `TPAUSE` where the monitor does not
+    /// hold. Available where [`crate::cpu_info::waitpkg_runs`]: CPUID
+    /// leaf 7 ECX bit 5, and a guarded trial of the instructions.
     Waitpkg,
-    /// `MONITORX` + `MWAITX`. Available on AMD from Excavator
-    /// onward, so on every Zen; detected via CPUID Fn8000_0001
+    /// `MONITORX` + `MWAITX`. Available on AMD from Excavator onward
+    /// unless a hypervisor masks it; detected via CPUID Fn8000_0001
     /// ECX bit 29.
     Monitorx,
 }
@@ -157,7 +159,7 @@ impl WaitStrategy {
     /// arrangement in which the difference has somewhere to show.
     /// It has not run on any host.
     pub fn pick() -> Self {
-        if has_waitpkg() {
+        if waitpkg_runs() {
             Self::Waitpkg
         } else if has_monitorx() {
             Self::Monitorx
@@ -386,8 +388,8 @@ impl UrdDeque {
     pub fn set_wait_strategy(&mut self, strategy: WaitStrategy) {
         match strategy {
             WaitStrategy::Waitpkg => assert!(
-                has_waitpkg(),
-                "this host has no WAITPKG, so UMONITOR would be an illegal instruction"
+                waitpkg_runs(),
+                "WAITPKG does not run on this host, so UMONITOR would fault"
             ),
             WaitStrategy::Monitorx => assert!(
                 has_monitorx(),
@@ -547,19 +549,22 @@ impl UrdDeque {
     /// floor keeps the former and the monitor wait supplies the
     /// latter.
     ///
-    /// `deadline_tsc` bounds a single monitor wait, not the call:
-    /// `u64::MAX` means no bound, and the loop re-checks the state
-    /// byte after every wait however it ended.
+    /// `deadline_tsc` bounds the monitor waits, not the call: past it
+    /// the thief spins, and `u64::MAX` means no bound. The loop
+    /// re-checks the state byte after every wait however it ended. On a
+    /// WAITPKG host whose monitor does not arm, the rest of the call
+    /// sleeps in `TPAUSE` slices.
     pub fn wait_and_drain(&self, mailbox_idx: usize, deadline_tsc: u64) -> Drain {
         if mailbox_idx >= self.n_mailboxes {
             return Drain::Empty;
         }
         let mb = self.mailbox(mailbox_idx);
         let state_addr = (&raw const mb.state).cast::<u8>();
+        let ready = || mb.state.load(Ordering::Acquire) & 0xFFFF == CLAIM_READY;
         let mut spins = 0u32;
+        let mut wait: Option<LineWait> = None;
         loop {
-            let s = mb.state.load(Ordering::Acquire);
-            if s & 0xFFFF == CLAIM_READY {
+            if ready() {
                 break;
             }
             // The floor: a publish already on its way lands here and
@@ -570,27 +575,20 @@ impl UrdDeque {
                 continue;
             }
 
-            match self.wait_strategy {
-                WaitStrategy::PauseSpin => std::hint::spin_loop(),
-                WaitStrategy::Waitpkg => {
-                    // SAFETY: WAITPKG was confirmed available by
-                    // CPUID at construction time. `state_addr` is a
-                    // valid pointer into the mmap; UMONITOR arms the
-                    // hardware monitor on its cache line. UMWAIT
-                    // suspends until the monitor fires, an interrupt
-                    // arrives, or the TSC deadline is reached. The
-                    // double-check on the next loop iteration
-                    // re-validates the state byte.
-                    unsafe { wait_with_waitpkg(state_addr, deadline_tsc) };
+            let pair = match self.wait_strategy {
+                WaitStrategy::PauseSpin => {
+                    std::hint::spin_loop();
+                    continue;
                 }
-                WaitStrategy::Monitorx => {
-                    // SAFETY: MONITORX was confirmed available by
-                    // CPUID at construction time. Same pointer and
-                    // same double-check as the WAITPKG arm; MWAITX
-                    // suspends on the same terms, and returning early
-                    // costs one more turn of this loop.
-                    unsafe { wait_with_monitorx(state_addr, deadline_tsc) };
-                }
+                WaitStrategy::Waitpkg => Monitor::Waitpkg,
+                WaitStrategy::Monitorx => Monitor::Monitorx,
+            };
+            let monitor = wait.get_or_insert_with(|| LineWait::on(pair));
+            // SAFETY: `state_addr` points into the mapping, which lives
+            // as long as `self`, and the strategy was checked against
+            // this host when it was picked or set.
+            if unsafe { monitor.step(state_addr, deadline_tsc, ready) } == LineStep::Over {
+                std::hint::spin_loop();
             }
         }
         self.drain_mailbox(mailbox_idx)
@@ -600,148 +598,6 @@ impl UrdDeque {
     pub fn flush_to_disk(&self) -> io::Result<()> {
         self.mmap.flush()
     }
-}
-
-/// `UMONITOR` + `UMWAIT` wait primitive. Halts the calling logical
-/// CPU until the monitored cache line transitions OR the TSC
-/// reaches `deadline_tsc` (whichever comes first). Pass
-/// `deadline_tsc = u64::MAX` for "no deadline".
-///
-/// # Safety
-///
-/// The caller must have confirmed WAITPKG is available via
-/// [`crate::cpu_info::has_waitpkg`] - executing `UMONITOR` /
-/// `UMWAIT` on hardware without WAITPKG raises an illegal-
-/// instruction trap (`#UD`).
-///
-/// `state_addr` must be a valid pointer into accessible memory;
-/// `UMONITOR` reads no payload, only the address.
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn wait_with_waitpkg(state_addr: *const u8, deadline_tsc: u64) {
-    use std::arch::asm;
-    let lo = deadline_tsc as u32;
-    let hi = (deadline_tsc >> 32) as u32;
-    // Two separate asm blocks: UMONITOR needs the address in RAX,
-    // UMWAIT needs EAX (low half of RAX) for the deadline low
-    // dword. We cannot bind RAX and EAX to different values in
-    // one asm! call, so we split. The monitor stays armed across
-    // the second asm block; UMWAIT in C0.1 (hint = 1) is the light
-    // wait state with low wake latency.
-    //
-    // SAFETY: caller-asserted WAITPKG availability + valid pointer.
-    unsafe {
-        asm!(
-            "umonitor rax",
-            in("rax") state_addr,
-            options(nostack, preserves_flags),
-        );
-        asm!(
-            "umwait {hint:e}",
-            hint = in(reg) 1u32,
-            in("eax") lo,
-            in("edx") hi,
-            options(nostack),
-        );
-    }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-#[inline(always)]
-unsafe fn wait_with_waitpkg(_state_addr: *const u8, _deadline_tsc: u64) {
-    // Non-x86_64: WAITPKG cannot be available; this function is
-    // never called on those targets (the WaitStrategy::Waitpkg
-    // branch is gated on has_waitpkg() which returns false).
-    std::hint::spin_loop();
-}
-
-/// `MONITORX` + `MWAITX` wait primitive, AMD's user-mode pair.
-/// Halts the calling logical core until the monitored line
-/// transitions, an interrupt arrives, or the timer runs out.
-///
-/// Takes the same absolute `deadline_tsc` the WAITPKG primitive
-/// takes and converts it, because MWAITX counts a relative number
-/// of EBX units rather than reaching a TSC value. The conversion
-/// passes the remaining cycle count through unscaled, which is
-/// deliberate: an EBX unit is never longer than a TSC cycle (on a
-/// Ryzen 9 7900X it is half of one), so the wait can only end at or
-/// before the deadline, never after it. Undershooting costs another
-/// turn of the caller's loop; overshooting would hold a thief past
-/// a deadline it was given. That asymmetry is why this does not try
-/// to measure the ratio and correct for it.
-///
-/// # Safety
-///
-/// Caller must have confirmed MONITORX via
-/// [`crate::cpu_info::has_monitorx`] - executing `MONITORX` /
-/// `MWAITX` without it raises an illegal-instruction trap (`#UD`).
-///
-/// `state_addr` must be a valid pointer into accessible memory;
-/// `MONITORX` reads no payload, only the address.
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn wait_with_monitorx(state_addr: *const u8, deadline_tsc: u64) {
-    use std::arch::asm;
-
-    // SAFETY: `_rdtsc` is a no-side-effect read of the TSC counter.
-    let now = unsafe { std::arch::x86_64::_rdtsc() };
-    // A deadline already past asks for the shortest wait the timer
-    // can express rather than the longest, which is what a zero
-    // would otherwise be read as.
-    let remaining = deadline_tsc.saturating_sub(now).max(1);
-    let ask = u32::try_from(remaining).unwrap_or(u32::MAX);
-
-    // Split for the same reason the WAITPKG pair is split: MONITORX
-    // needs the address in RAX and MWAITX needs EAX for its hints,
-    // and one asm! call cannot bind both. The monitor stays armed
-    // across the two blocks.
-    //
-    // Encoded as bytes because the mnemonics need a target feature
-    // this crate does not set; the encodings are fixed.
-    //
-    // SAFETY: caller-asserted MONITORX availability + valid pointer.
-    unsafe {
-        // The zeros arrive as operands rather than through `xor`,
-        // because `xor` writes flags and this block promises not to.
-        // MONITORX itself leaves them alone, so the promise holds
-        // only while no instruction here breaks it.
-        asm!(
-            ".byte 0x0f, 0x01, 0xfa",
-            in("rax") state_addr,
-            in("ecx") 0u32,
-            in("edx") 0u32,
-            options(nostack, preserves_flags),
-        );
-        // EAX[7:4] is the requested C-state minus one, so 0xF0 asks
-        // for C0, matching the WAITPKG arm's C0.1 hint; ECX bit 1
-        // enables the EBX timer and EBX carries the count, which
-        // `remaining` floors at one because a zero count with that bit
-        // set is an unbounded wait on Zen 1 and Zen+.
-        //
-        // rbx is reserved by LLVM and cannot be an operand, so it is
-        // saved and restored inside the block. That is why this one
-        // does not claim `nostack`: it pushes, and a red zone below
-        // rsp would be live under that promise. MWAITX reports
-        // timer-versus-wake exit in CF, so flags are not preserved
-        // either.
-        asm!(
-            "push rbx",
-            "mov ebx, {ask:e}",
-            ".byte 0x0f, 0x01, 0xfb",
-            "pop rbx",
-            ask = in(reg) ask,
-            inout("eax") 0xF0u32 => _,
-            inout("ecx") 2u32 => _,
-        );
-    }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-#[inline(always)]
-unsafe fn wait_with_monitorx(_state_addr: *const u8, _deadline_tsc: u64) {
-    // Non-x86_64: MONITORX cannot be available, for the same reason
-    // the WAITPKG stub above is never called.
-    std::hint::spin_loop();
 }
 
 #[cfg(test)]
@@ -794,7 +650,7 @@ mod tests {
         // the spin, which is what remains on a host with neither.
         // This names the stage after the spin floor, so the spin
         // appearing here means the host has no monitor wait at all.
-        if has_waitpkg() {
+        if waitpkg_runs() {
             assert_eq!(s, WaitStrategy::Waitpkg);
         } else if has_monitorx() {
             assert_eq!(s, WaitStrategy::Monitorx);
@@ -811,7 +667,7 @@ mod tests {
         // The floor is why this is not the regression the
         // latency-only comparison suggested: wakes the spin would
         // have caught never reach here.
-        let want = if has_waitpkg() {
+        let want = if waitpkg_runs() {
             WaitStrategy::Waitpkg
         } else if has_monitorx() {
             WaitStrategy::Monitorx
@@ -848,7 +704,7 @@ mod tests {
         let path = temp_path("strategy_executable");
         let u = UrdDeque::create(&path, 2).expect("create");
         match u.wait_strategy() {
-            WaitStrategy::Waitpkg => assert!(has_waitpkg()),
+            WaitStrategy::Waitpkg => assert!(waitpkg_runs()),
             WaitStrategy::Monitorx => assert!(has_monitorx()),
             WaitStrategy::PauseSpin => {}
         }

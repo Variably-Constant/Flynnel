@@ -1,17 +1,16 @@
-//! A process whose first query of the host dispatch profile comes from a
-//! pool worker whose peers have parked. The dispatch cost it ends up with
-//! must be a dispatch: a job handed to another thread and a latch waited
-//! on, not the worker's own inline pass, which pops the half it just
-//! pushed.
+//! A draw of the host dispatch profile made on a pool worker whose peers
+//! have parked. The dispatch cost it ends up with must be a dispatch: a
+//! job handed to another thread and a latch waited on, not the worker's
+//! own inline pass, which pops the half it just pushed.
 //!
-//! The module's chunk runner puts a query there: it starts its dispatch
-//! from an outside caller's join, so the dispatch runs on a worker, and
-//! whichever of its paths first needs the profile asks on that worker.
-//! The join here asks in the same position directly.
+//! The pool's start draws the profile on a thread of its own, so a
+//! worker reaches the draw by calling `calibrate_host_dispatch`, as a
+//! job on the pool may; the join here makes that call on a worker, once
+//! the start's draw has been installed.
 //!
-//! A test binary of its own, because the profile is measured once per
-//! process by its first query, and any other test that queried first
-//! would take the measurement from the calling thread instead.
+//! A test binary of its own, because the profile and the calibration
+//! directory are per process, and another test's queries would race the
+//! draws this one makes.
 //!
 //! Its assertion compares two timings, so it holds only in an optimized
 //! build: in a debug build a worker's inline pass costs about what a
@@ -40,16 +39,21 @@ fn a_profile_first_asked_for_on_a_worker_whose_peers_parked_is_a_dispatch() {
     }
 
     let workers = flynnel::sched::arena::global_local_arena().local_worker_count();
+    // The start's draw, waited for: an outside caller asking while it is
+    // in flight waits for it to be installed.
+    host_dispatch_profile();
+    let before = measured_collapse_threshold_ns();
     // Long past any spin window, so every worker has parked, as they have
     // in a process whose pool sat idle before its first dispatch.
     std::thread::sleep(Duration::from_millis(500));
-    let before = measured_collapse_threshold_ns();
 
     // The chunk runner's outer plan: an explicit leaf shape with a batch
     // of eight, which the pool always takes. An outside caller runs none
-    // of its join's work, so the query runs on a worker.
+    // of its join's work, so the draw runs on a worker. The start's draw
+    // is the only record in this test's directory and one draw alone is
+    // stored provisional and not served, so this one measures.
     let onto_a_worker = JobPlan::new(0, 8).with_leaf_shape(LeafShape::PortCompute);
-    let (on_worker, ()) = flynnel::join(&onto_a_worker, host_dispatch_profile, || ());
+    let (on_worker, ()) = flynnel::join(&onto_a_worker, calibrate_host_dispatch, || ());
     // Drawn again from outside the pool, which is what the figure
     // describes. This measures rather than reading back: the first draw
     // is the only record in this test's directory, and one draw alone is
@@ -73,15 +77,16 @@ fn a_profile_first_asked_for_on_a_worker_whose_peers_parked_is_a_dispatch() {
         from_outside.jec_wake_threshold_ns
     );
 
-    assert_eq!(before, None, "something queried the profile before the join");
+    assert!(before.is_some(), "the pool's start drew the profile on a thread of its own");
     if workers < 2 {
         println!("FIRST_ON_PARKED_WORKER_UNREACHED the pool has {workers} worker, so no join is handed to another");
         return;
     }
     // A worker that timed its own inline pass would draw the control's
     // figure, rounded to its clock's tick: about 100 ns on a 24-thread
-    // Windows host, whose clock ticks every 100 ns, and 170 to 181 ns on a
-    // 16-vCPU Linux guest. A dispatch drawn on a worker read 800 to 1,600
+    // Windows host, whose clock ticks every 100 ns, and 170 to 181 ns on
+    // Ubuntu 24.04 in a 16-processor virtual machine on a Ryzen 7 5700G. A
+    // dispatch drawn on a worker read 800 to 1,600
     // ns over eight gates on the Windows host. More than twice the control
     // tells the two apart with room either side, whichever way the tick
     // rounds the inline figure, and both come from this process, so a

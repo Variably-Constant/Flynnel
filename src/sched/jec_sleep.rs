@@ -40,9 +40,10 @@
 //!   - If queue was empty, wake `max(num_jobs - awake_but_idle, 0)`
 //!     capped at num_sleepers.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
+
+use crate::sched::set_once::SetOnce;
 
 // ===========================================================================
 // AtomicCounters - packed (sleeping | inactive | JEC) in one AtomicUsize
@@ -390,18 +391,27 @@ fn round_cycles(dispatch_cost_ns: u64, per_ns_16: u64) -> u64 {
     dispatch_cost_ns.saturating_mul(per_ns_16) / 16
 }
 
+/// [`SPIN_WINDOW`] before the environment or a caller has set it; above
+/// every window, which is a `u32`.
+const SPIN_UNSET: u64 = u64::MAX;
+
 /// Effective spin-window rounds (on top of [`ROUNDS_UNTIL_SLEEPY`]),
-/// adjusted at runtime by the adaptive controller. Starts at the
-/// tuned default.
-static SPIN_WINDOW: AtomicU32 = AtomicU32::new(DEFAULT_SPIN_WINDOW_ROUNDS);
+/// adjusted at runtime by the adaptive controller. [`SPIN_UNSET`] until
+/// the first read takes `FLYNNEL_SPIN_WINDOW_ROUNDS`, the tuned default
+/// without it, or a caller sets it, whichever comes first.
+static SPIN_WINDOW: AtomicU64 = AtomicU64::new(SPIN_UNSET);
 /// Adaptation is OFF by default: the default window (500) is tuned to
 /// win on throughput across three host classes, so the default
 /// behavior stays exactly that, with zero regression risk. A
 /// bursty-idle workload opts in via [`set_spin_window`] (explicit
 /// short window) or [`set_spin_adaptive`] / `FLYNNEL_ADAPTIVE_SPIN=1`
 /// (let the controller shrink it), the same opt-in model the GPU
-/// poller's pause lever uses.
-static ADAPTIVE: AtomicBool = AtomicBool::new(false);
+/// poller's pause lever uses. 1 on, 0 off, or [`ADAPTIVE_UNSET`] until
+/// the first read takes `FLYNNEL_ADAPTIVE_SPIN` or a caller sets it.
+static ADAPTIVE: AtomicU8 = AtomicU8::new(ADAPTIVE_UNSET);
+
+/// [`ADAPTIVE`] before the environment or a caller has set it.
+const ADAPTIVE_UNSET: u8 = 2;
 /// Controller evidence since the last adjust: workers that parked
 /// (the spin was wasted - work did not arrive in the window) versus
 /// workers RESCUED mid-spin (the spin paid off - it avoided a
@@ -425,23 +435,49 @@ static TOTAL_MONITOR_ROUNDS: AtomicU64 = AtomicU64::new(0);
 /// reader can treat a rise as evidence without holding the reset.
 static ADAPT_DECISIONS: AtomicU64 = AtomicU64::new(0);
 
-/// Read the env once: a fixed `FLYNNEL_SPIN_WINDOW_ROUNDS` pins the
-/// window (adaptation off); `FLYNNEL_ADAPTIVE_SPIN=0` pins the
-/// default. Otherwise the controller adapts from the default.
-fn spin_init() {
-    static INIT: OnceLock<()> = OnceLock::new();
-    INIT.get_or_init(|| {
-        if let Some(v) = std::env::var("FLYNNEL_SPIN_WINDOW_ROUNDS")
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-        {
-            SPIN_WINDOW.store(v, Ordering::Relaxed);
-            ADAPTIVE.store(false, Ordering::Relaxed);
+/// The window `FLYNNEL_SPIN_WINDOW_ROUNDS` pins, or the tuned default.
+fn window_from_env() -> u64 {
+    std::env::var("FLYNNEL_SPIN_WINDOW_ROUNDS")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .map_or(u64::from(DEFAULT_SPIN_WINDOW_ROUNDS), u64::from)
+}
+
+/// The spin window, seeded from the environment by the first read.
+#[inline]
+fn window() -> u32 {
+    match SPIN_WINDOW.load(Ordering::Relaxed) {
+        SPIN_UNSET => seed_window(),
+        held => held as u32,
+    }
+}
+
+/// Seeds the unset window and answers it; a set or another seed that
+/// lands first stands.
+#[cold]
+fn seed_window() -> u32 {
+    let from_env = window_from_env();
+    match SPIN_WINDOW.compare_exchange(SPIN_UNSET, from_env, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => from_env as u32,
+        Err(first) => first as u32,
+    }
+}
+
+/// Whether the controller adapts, seeded by the first read from
+/// `FLYNNEL_ADAPTIVE_SPIN`: on for `1`, off otherwise, a pinned
+/// `FLYNNEL_SPIN_WINDOW_ROUNDS` included. A set or another seed that
+/// lands first stands.
+fn adaptive() -> bool {
+    match ADAPTIVE.load(Ordering::Relaxed) {
+        ADAPTIVE_UNSET => {
+            let from_env = u8::from(std::env::var("FLYNNEL_ADAPTIVE_SPIN").as_deref() == Ok("1"));
+            match ADAPTIVE.compare_exchange(ADAPTIVE_UNSET, from_env, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => from_env == 1,
+                Err(first) => first == 1,
+            }
         }
-        if std::env::var("FLYNNEL_ADAPTIVE_SPIN").as_deref() == Ok("1") {
-            ADAPTIVE.store(true, Ordering::Relaxed);
-        }
-    });
+        held => held == 1,
+    }
 }
 
 /// Yield rounds before a sleepy worker parks. Reads the
@@ -449,8 +485,7 @@ fn spin_init() {
 /// [`set_spin_window`]) can shorten it for a bursty-idle workload.
 #[inline]
 fn rounds_until_sleeping() -> u32 {
-    spin_init();
-    ROUNDS_UNTIL_SLEEPY + SPIN_WINDOW.load(Ordering::Relaxed)
+    ROUNDS_UNTIL_SLEEPY + window()
 }
 
 /// The controller: after enough evidence, nudge the spin window. When
@@ -498,12 +533,12 @@ fn adapted_window(cur: u32, park: u32, rescue: u32) -> u32 {
 fn maybe_adapt() {
     let park = PARK_EVENTS.load(Ordering::Relaxed);
     let rescue = RESCUE_EVENTS.load(Ordering::Relaxed);
-    if !should_adapt(ADAPTIVE.load(Ordering::Relaxed), park, rescue) {
+    if !should_adapt(adaptive(), park, rescue) {
         return;
     }
     ADAPT_DECISIONS.fetch_add(1, Ordering::Relaxed);
-    let cur = SPIN_WINDOW.load(Ordering::Relaxed);
-    SPIN_WINDOW.store(adapted_window(cur, park, rescue), Ordering::Relaxed);
+    let cur = window();
+    SPIN_WINDOW.store(u64::from(adapted_window(cur, park, rescue)), Ordering::Relaxed);
     PARK_EVENTS.store(0, Ordering::Relaxed);
     RESCUE_EVENTS.store(0, Ordering::Relaxed);
 }
@@ -511,7 +546,7 @@ fn maybe_adapt() {
 /// Current effective spin window (rounds on top of the sleepy
 /// threshold). Shrinks toward the floor under a bursty-idle workload.
 pub fn spin_window() -> u32 {
-    SPIN_WINDOW.load(Ordering::Relaxed)
+    window()
 }
 
 /// Total idle-yield rounds across all workers since process start (or
@@ -544,15 +579,14 @@ pub fn reset_spin_stats() {
 /// window so idle workers park promptly instead of spinning. Re-enable
 /// auto-tuning with [`set_spin_adaptive`].
 pub fn set_spin_window(rounds: u32) {
-    spin_init();
-    SPIN_WINDOW.store(rounds, Ordering::Relaxed);
-    ADAPTIVE.store(false, Ordering::Relaxed);
+    SPIN_WINDOW.store(u64::from(rounds), Ordering::Relaxed);
+    ADAPTIVE.store(0, Ordering::Relaxed);
 }
 
 /// Turn the adaptive controller on or off. When turned back on it
 /// resumes from the current window.
 pub fn set_spin_adaptive(on: bool) {
-    ADAPTIVE.store(on, Ordering::Relaxed);
+    ADAPTIVE.store(u8::from(on), Ordering::Relaxed);
 }
 
 /// Whether the adaptive controller is running, after the environment
@@ -562,8 +596,7 @@ pub fn set_spin_adaptive(on: bool) {
 /// or that it is on and the evidence keeps it there, and a harness
 /// reporting only the window cannot tell those apart.
 pub fn spin_adaptive() -> bool {
-    spin_init();
-    ADAPTIVE.load(Ordering::Relaxed)
+    adaptive()
 }
 
 /// Per-worker sleep state held inside the global `Sleep` struct.
@@ -586,7 +619,7 @@ struct WorkerSleepState {
     /// lands before the park is remembered and the next park returns
     /// at once, so a wake that arrives between the publish below and
     /// the park is kept rather than dropped.
-    handle: OnceLock<thread::Thread>,
+    handle: SetOnce<thread::Thread>,
 }
 
 /// [`WorkerSleepState::state`] for a worker that is running.
@@ -659,17 +692,45 @@ pub(crate) struct SleepDebug {
     pub(crate) blocked: Vec<bool>,
 }
 
+/// Where the background half of [`Sleep`]'s slot word starts: a slot's
+/// kind bit sits this far above its claim bit.
+pub(crate) const BACKGROUND_SLOTS_SHIFT: usize = 32;
+
+/// The claim half of [`Sleep`]'s slot word.
+const HELD_SLOTS_MASK: u64 = (1u64 << BACKGROUND_SLOTS_SHIFT) - 1;
+
+/// Counts one dispatch in [`Sleep`]'s unslotted foreground count until
+/// it drops, which it does on every path out of the dispatch, a panic
+/// included.
+pub(crate) struct UnslottedForeground<'a> {
+    sleep: &'a Sleep,
+}
+
+impl Drop for UnslottedForeground<'_> {
+    fn drop(&mut self) {
+        self.sleep.unslotted_foreground.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Process-global sleep coordinator. One instance per arena;
 /// referenced by every worker and every producer.
 pub(crate) struct Sleep {
     counters: AtomicCounters,
     worker_states: Vec<WorkerSleepState>,
-    /// One bit per external slot, set while a caller holds the
-    /// slot. A thief probes exactly the claimed slots' deques each
-    /// round and draws its random victims from the workers alone,
-    /// so an external job is found within a round instead of at
-    /// the rate the slot count dilutes a random pick to.
+    /// One bit per external slot in the low half, set while a caller
+    /// holds the slot, and the same slot's bit in the high half while
+    /// the dispatch holding it is in the background
+    /// ([`crate::sched::plan::JobPlan::in_background`]). A thief probes
+    /// exactly the claimed slots' deques each round and draws its
+    /// random victims from the workers alone, so an external job is
+    /// found within a round instead of at the rate the slot count
+    /// dilutes a random pick to. Both halves live in one word, so one
+    /// load reads a slot's claim and its kind together.
     claimed_slots: AtomicU64,
+    /// Dispatches from outside the pool whose plan is not in the
+    /// background and that found every slot held, so went through the
+    /// injector instead, counted while they run.
+    unslotted_foreground: AtomicU32,
     /// Set once by [`Sleep::wake_all_for_shutdown`], before it wakes
     /// anybody, and re-read by [`Sleep::sleep`] after that worker has
     /// published `SLEEPING`.
@@ -695,13 +756,14 @@ impl Sleep {
         for _ in 0..num_workers {
             states.push(WorkerSleepState {
                 state: AtomicU32::new(AWAKE),
-                handle: OnceLock::new(),
+                handle: SetOnce::new(),
             });
         }
         Self {
             counters: AtomicCounters::new(),
             worker_states: states,
             claimed_slots: AtomicU64::new(0),
+            unslotted_foreground: AtomicU32::new(0),
             shutdown: AtomicBool::new(false),
         }
     }
@@ -714,22 +776,47 @@ impl Sleep {
     }
 
     /// Mark external slot `slot_id` (0-based within the slot pool)
-    /// as held by a caller.
+    /// as held by a caller, whose dispatch is in the background when
+    /// `background` is set. The claim and its kind land in one write.
     #[inline]
-    pub(crate) fn note_slot_claimed(&self, slot_id: usize) {
-        self.claimed_slots.fetch_or(1u64 << slot_id, Ordering::Release);
+    pub(crate) fn note_slot_claimed(&self, slot_id: usize, background: bool) {
+        let held = 1u64 << slot_id;
+        let kind = u64::from(background) << (slot_id + BACKGROUND_SLOTS_SHIFT);
+        self.claimed_slots.fetch_or(held | kind, Ordering::Release);
     }
 
-    /// Mark external slot `slot_id` as free again.
+    /// Mark external slot `slot_id` as free again, clearing its kind
+    /// with its claim.
     #[inline]
     pub(crate) fn note_slot_released(&self, slot_id: usize) {
-        self.claimed_slots.fetch_and(!(1u64 << slot_id), Ordering::Release);
+        let held = 1u64 << slot_id;
+        self.claimed_slots
+            .fetch_and(!(held | (held << BACKGROUND_SLOTS_SHIFT)), Ordering::Release);
     }
 
-    /// The set of held external slots, one bit per slot id.
+    /// The set of held external slots, one bit per slot id, whatever
+    /// the kind of the dispatch holding each.
     #[inline]
     pub(crate) fn claimed_slots(&self) -> u64 {
-        self.claimed_slots.load(Ordering::Acquire)
+        self.claimed_slots.load(Ordering::Acquire) & HELD_SLOTS_MASK
+    }
+
+    /// Whether a dispatch from outside the pool whose plan is not in
+    /// the background is running on this arena: holding a slot, or
+    /// through the injector because every slot was held.
+    #[inline]
+    pub(crate) fn foreground_held(&self) -> bool {
+        let word = self.claimed_slots.load(Ordering::Acquire);
+        let foreground = word & HELD_SLOTS_MASK & !(word >> BACKGROUND_SLOTS_SHIFT);
+        foreground != 0 || self.unslotted_foreground.load(Ordering::Acquire) != 0
+    }
+
+    /// Count a dispatch that is not in the background and found every
+    /// slot held, for as long as the returned guard lives.
+    #[inline]
+    pub(crate) fn note_unslotted_foreground(&self) -> UnslottedForeground<'_> {
+        self.unslotted_foreground.fetch_add(1, Ordering::AcqRel);
+        UnslottedForeground { sleep: self }
     }
 
     #[allow(dead_code)]
@@ -783,7 +870,7 @@ impl Sleep {
 
     /// One idle round: a bounded monitor wait on the counters word where
     /// [`crate::sched::levers::spin_monitor`] is on and the host has a
-    /// monitor that holds, a `yield_now` otherwise. Under
+    /// monitor wait, a `yield_now` otherwise. Under
     /// [`crate::sched::levers::join_park_oversubscribed`] the yield is
     /// timed, because an idle worker has no latch pending and so can take
     /// the reading of whether the process is oversubscribed for nothing.
@@ -804,19 +891,29 @@ impl Sleep {
             let budget = spin_round_cycles();
             if budget > 0 {
                 let seen = self.counters.raw(Ordering::Relaxed);
+                // The episode's rounds are one wait, so on a WAITPKG
+                // host whose monitor does not arm the rest of the
+                // episode sleeps in TPAUSE slices.
+                //
                 // SAFETY: the counters word lives as long as this
                 // coordinator, which outlives every worker's idle loop.
-                let waited = unsafe {
-                    crate::sched::sleep::monitor_wait_once(self.counters.line(), budget, || {
-                        self.counters.raw(Ordering::Relaxed) != seen
-                    })
+                let step = unsafe {
+                    crate::sched::sleep::idle_round_wait(
+                        idle.rounds == 0,
+                        self.counters.line(),
+                        budget,
+                        || self.counters.raw(Ordering::Relaxed) != seen,
+                    )
                 };
-                if waited {
+                if matches!(
+                    step,
+                    Some(crate::sched::sleep::LineStep::Armed | crate::sched::sleep::LineStep::Paused)
+                ) {
                     TOTAL_MONITOR_ROUNDS.fetch_add(1, Ordering::Relaxed);
                     if idle.rounds == 0 && crate::sched::trace::is_enabled() {
                         crate::sched::trace::emit(
                             crate::sched::trace::TraceEvent::SpinMonitor,
-                            if crate::cpu_info::has_waitpkg() { 1 } else { 2 },
+                            crate::sched::sleep::monitor_trace_code(),
                         );
                     }
                     return;
@@ -957,7 +1054,7 @@ impl Sleep {
             // and the job waits for a wake that has already been
             // issued and landed nowhere. So the worker rescues itself
             // here rather than relying on a waker reaching it.
-            state.handle.get_or_init(thread::current);
+            state.handle.get_or_build(thread::current);
             state.state.store(SLEEPING, Ordering::SeqCst);
             // The store above and the producer's claim must not both
             // fail to see each other, which needs the read below to be

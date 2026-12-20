@@ -40,7 +40,7 @@
 //! - [`NumaTopology::detect()`] forces a fresh probe (test use).
 //! - [`NumaTopology::fallback()`] returns the single-node default.
 
-use std::sync::OnceLock;
+use crate::sched::set_once::SetOnce;
 
 /// Per SLIT convention, 10 = same NUMA node.
 const DEFAULT_LOCAL_DISTANCE: u8 = 10;
@@ -186,8 +186,8 @@ impl NumaTopology {
 
 /// Returns the cached NUMA topology snapshot. Probed once per process.
 pub fn numa_topology() -> &'static NumaTopology {
-    static CACHE: OnceLock<NumaTopology> = OnceLock::new();
-    CACHE.get_or_init(NumaTopology::detect)
+    static CACHE: SetOnce<NumaTopology> = SetOnce::new();
+    CACHE.get_or_build(NumaTopology::detect)
 }
 
 /// Build a uniform distance matrix (10 diagonal, 20 off-diagonal). Used

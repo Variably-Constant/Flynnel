@@ -75,7 +75,7 @@ Flynnel is a layered work-stealing scheduler. This page walks the layers top-dow
 
 1. **Top-level alias** resolves to `sched::arena::join` (one `pub use` indirection).
 2. `join` is a thin wrapper over `join_context` that drops the `injected` / `stolen` callback parameters.
-3. `join_context` calls [`pick_tier(plan, numa_topology())`](Sched-Module-Reference.md#pick_tier) to pick a [`SchedTier`](Foundation-Types-Reference.md#schedtier) from `plan.k_outer` + `plan.batch_size` + the cached NUMA topology.
+3. `join_context` calls [`pick_tier(plan, numa_topology())`](Foundation-Types-Reference.md#schedtier) to pick a [`SchedTier`](Foundation-Types-Reference.md#schedtier) from `plan.k_outer` + `plan.batch_size` + the cached NUMA topology.
 4. For `SchedTier::Inline` the call resolves to `inline_join_context(a, b)`: closure `a` runs first on the calling thread, then closure `b`. Returns immediately.
 5. For `SchedTier::Local` (or `Hierarchical` / `Federated`, which collapse to local on single-NUMA hosts) the call dispatches into `local_join_context`. Two paths:
    - **In-worker fast path** (calling thread is a Flynnel worker, observable via `current_worker_ctx()`): push the right-half `StackJob` onto the worker's own Chase-Lev deque (LIFO, single-owner-writer, ~5 ns), run `a` inline, then pop the right-half back. If it's still there, run it inline with `stolen = false`. If a peer thief took it, drain the local deque and steal until the latch flips.
@@ -95,7 +95,7 @@ Flynnel is a layered work-stealing scheduler. This page walks the layers top-dow
 
 ## Backend dispatch (orthogonal to the arena)
 
-The [`flynnel::backend`](Backend-System.md) module is an orthogonal layer for routing work off-CPU. The arena above is what `CpuBackend` wraps; CUDA / ROCm / Metal / TPU / ANE / WASM / SharedMemoryWorker / Custom backends are pluggable via the registry. The shared-memory worker backend is the off-process equivalent of `CpuBackend`: same trait, same routing surface, peer-process execution over a lock-free MMF ring. See [Shared-Memory Worker Backend](Shared-Memory-Worker-Backend.md).
+The [`flynnel::backend`](Backend-System.md) module is an orthogonal layer for routing work off-CPU. The arena above is what `CpuBackend` wraps; CUDA / ROCm / Metal / TPU / ANE / WASM / SharedMemoryWorker / wgpu / Custom backends are pluggable via the registry. The shared-memory worker backend is the off-process equivalent of `CpuBackend`: same trait, same routing surface, peer-process execution over a lock-free MMF ring. See [Shared-Memory Worker Backend](Shared-Memory-Worker-Backend.md).
 
 `JobPlan::pick_backend()` is the single resolution point:
 
@@ -106,13 +106,13 @@ The [`flynnel::backend`](Backend-System.md) module is an orthogonal layer for ro
 
 ## Topology probes
 
-Four small modules probe the host. The first three read hardware at startup and cache the result in a `OnceLock`; the fourth re-reads on a cadence, because what it measures can change while the process runs:
+Four small modules probe the host. The first three read hardware at startup and cache the result in a set-once cell; the fourth re-reads on a cadence, because what it measures can change while the process runs:
 
 | Module | What it probes | Surface |
 |--------|---------------|---------|
 | [`numa_topology`](NUMA-And-Topology.md#numatopology) | `/sys/devices/system/node/*` (Linux) or `GetLogicalProcessorInformationEx` (Windows) for per-CPU node membership and SLIT distances | `NumaTopology`, `numa_topology()` |
 | [`cpu_info`](NUMA-And-Topology.md#cpuinfo) | `std::thread::available_parallelism` + CPUID HTT bit for SMT factor | `CpuInfo`, `cpu_info()` |
-| [`numa_latency`](NUMA-And-Topology.md#numalatencytable) | Ping-pong cache-line round-trip between pinned cores (calibrated) | `TopologyLatencyTable`, `topology_latency_table()` |
+| [`numa_latency`](NUMA-And-Topology.md#topologylatencytable) | Ping-pong cache-line round-trip between pinned cores (calibrated) | `TopologyLatencyTable`, `topology_latency_table()` |
 | `sched::host_width` | the CPUs the process may use right now: `std::thread::available_parallelism` on Linux and FreeBSD, honoring the affinity mask and the cgroup quota, and `GetProcessAffinityMask` on Windows, where that function may overcount under a process-wide mask | `allowed_parallelism()` |
 
 `host_width` is the one that is not a startup fact. A container's CPU quota can be lowered while it runs and an operator can re-pin a running process, so a width read once describes the machine at that moment rather than the one the next dispatch will get, and the pool's threads outlive the change. It is re-read at most every 250 ms because the answer costs a syscall and, on Linux, a cgroup read; `JobPlan::resolved_workers` caps by it.

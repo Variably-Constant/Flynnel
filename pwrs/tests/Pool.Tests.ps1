@@ -32,6 +32,10 @@ Describe 'Start-FlynnelPool and Get-FlynnelPool' {
         (Get-FlynnelPool).TotalWorkers | Should -Be $script:pool.TotalWorkers
     }
 
+    It 'answers nothing under WhatIf' {
+        @(Start-FlynnelPool -WhatIf).Count | Should -Be 0
+    }
+
     It 'says whether the burst ratio has anything behind it' {
         # The ratio starts at 0.5 with nothing pushed, which is not a
         # measurement of a half-burst workload. HasPushed is what
@@ -40,6 +44,13 @@ Describe 'Start-FlynnelPool and Get-FlynnelPool' {
         $script:pool.BurstRatio | Should -BeGreaterOrEqual 0.0
         $script:pool.BurstRatio | Should -BeLessOrEqual 1.0
         $script:pool.HasPushed | Should -BeOfType [bool]
+    }
+
+    It 'says whether a foreground dispatch is running on the pool' {
+        # The pool's own start-up calibration dispatches from a thread of
+        # its own, so the column may read true at a pool's start.
+        $script:pool.ForegroundWaiting | Should -BeOfType [bool]
+        (Get-FlynnelPool).ForegroundWaiting | Should -BeOfType [bool]
     }
 
     It 'answers to its Fly alias' {
@@ -81,6 +92,16 @@ Describe 'Get-FlynnelWorker' {
         $indices | Should -Be @(0..($script:pool.TotalWorkers - 1))
     }
 
+    It 'pages its rows with -First, -Skip and -IncludeTotalCount' {
+        $all = @(Get-FlynnelWorker)
+        @(Get-FlynnelWorker -First 1).Index | Should -Be $all[0].Index
+        @(Get-FlynnelWorker -Skip $all.Count).Count | Should -Be 0
+        $counted = @(Get-FlynnelWorker -IncludeTotalCount -First 0)
+        $counted.Count | Should -Be 1
+        $counted[0] | Should -Be $all.Count
+        $counted[0].Accuracy | Should -Be 1
+    }
+
     It 'never reports a negative or missing counter' {
         foreach ($w in Get-FlynnelWorker) {
             $w.LocalPops | Should -BeGreaterOrEqual 0
@@ -108,6 +129,20 @@ Describe 'the spin dials' {
         (Get-FlynnelSpinWindow).WindowRounds | Should -Be 64
     }
 
+    It 'keeps the window and answers nothing under WhatIf' {
+        # The adaptive controller moves the window, so it is held off.
+        Set-FlynnelSpinAdaptive -Off | Out-Null
+        $null = Set-FlynnelSpinWindow -Rounds 64
+        @(Set-FlynnelSpinWindow -Rounds 32 -WhatIf).Count | Should -Be 0
+        (Get-FlynnelSpinWindow).WindowRounds | Should -Be 64
+    }
+
+    It 'keeps the controller as it was and answers nothing under WhatIf' {
+        Set-FlynnelSpinAdaptive -Off | Out-Null
+        @(Set-FlynnelSpinAdaptive -On -WhatIf).Count | Should -Be 0
+        (Get-FlynnelSpinWindow).Adaptive | Should -BeFalse
+    }
+
     It 'holds a pinned window while the controller is off' {
         Set-FlynnelSpinAdaptive -Off | Out-Null
         $null = Set-FlynnelSpinWindow -Rounds 8
@@ -123,6 +158,10 @@ Describe 'the spin dials' {
 
     It 'zeroes the counter on reset' {
         (Reset-FlynnelSpinStats).TotalIdleYields | Should -Be 0
+    }
+
+    It 'resets nothing and answers nothing under WhatIf' {
+        @(Reset-FlynnelSpinStats -WhatIf).Count | Should -Be 0
     }
 
     It 'reads back the controller state it was just set to' {
@@ -162,12 +201,39 @@ Describe 'the spin dials' {
             (@($s.YieldHistogram) | Measure-Object -Sum).Sum | Should -Be 0
         }
     }
+
+    It 'reports how waiting workers end their waits, the park and rescue counts from the last reset' {
+        # ParkEvents and RescueEvents count from the last reset, as
+        # TotalIdleYields does, and an adaptive decision restarts them, so
+        # the controller is off here. SelfRescues, SleeplessBackoffs and
+        # MonitorRounds count from process start and only grow, and a
+        # monitor-wait round is counted only under the spin_monitor lever.
+        $null = Set-FlynnelSpinAdaptive -Off
+        $reset = Reset-FlynnelSpinStats
+        $reset.ParkEvents | Should -Be 0
+        $reset.RescueEvents | Should -Be 0
+        $before = Get-FlynnelSpinWindow
+        $null = Invoke-FlynnelMap -InputObject (1..4096) -Operation Square
+        $after = Get-FlynnelSpinWindow
+        foreach ($column in 'ParkEvents', 'RescueEvents', 'SelfRescues', 'SleeplessBackoffs', 'MonitorRounds') {
+            $after.$column | Should -BeGreaterOrEqual $before.$column
+        }
+        if ((Get-FlynnelLever -Name spin_monitor).Value -ne 'true') {
+            $after.MonitorRounds | Should -Be 0
+        }
+    }
 }
 
 Describe 'the split dials' {
     It 'reads back the multiplier it was set to, within the clamp' {
         $set = Set-FlynnelSplitMultiplier -Value 4
         $set.Multiplier | Should -Be 4
+        (Get-FlynnelSplitMultiplier).Multiplier | Should -Be 4
+    }
+
+    It 'keeps the multiplier and answers nothing under WhatIf' {
+        $null = Set-FlynnelSplitMultiplier -Value 4
+        @(Set-FlynnelSplitMultiplier -Value 2 -WhatIf).Count | Should -Be 0
         (Get-FlynnelSplitMultiplier).Multiplier | Should -Be 4
     }
 
@@ -190,9 +256,19 @@ Describe 'the split dials' {
         $s.LeafCv2PerMille | Should -BeNullOrEmpty
     }
 
+    It 'resets nothing and answers nothing under WhatIf' {
+        @(Reset-FlynnelSplitStats -WhatIf).Count | Should -Be 0
+    }
+
     It 'starts the observer once and is safe to call again' {
         $null = Start-FlynnelSplitObserver
         { Start-FlynnelSplitObserver } | Should -Not -Throw
+    }
+
+    It 'starts nothing, warns of nothing and answers nothing under WhatIf' {
+        $warnings = @()
+        @(Start-FlynnelSplitObserver -WhatIf -WarningVariable warnings).Count | Should -Be 0
+        $warnings.Count | Should -Be 0
     }
 
     It 'says when there is no IO pool for the observer to run on' {
@@ -221,6 +297,18 @@ Describe 'the IO pool' {
     It 'refuses a pool with no workers' {
         { New-FlynnelIoPool -WorkerCount 0 -ErrorAction Stop } |
             Should -Throw -ExpectedMessage '*at least one*'
+    }
+
+    It 'makes no pool and answers nothing under WhatIf' {
+        @(New-FlynnelIoPool -WorkerCount 2 -WhatIf).Count | Should -Be 0
+    }
+
+    It 'refuses a pool with no workers while binding, before WhatIf is asked' {
+        $err = $null
+        try { New-FlynnelIoPool -WorkerCount 0 -WhatIf -ErrorAction Stop } catch { $err = $_ }
+        $err | Should -Not -BeNullOrEmpty
+        $err.FullyQualifiedErrorId | Should -BeLike 'ParameterArgumentValidationError*'
+        $err.Exception.Message | Should -BeLike '*at least one*'
     }
 
     It 'makes through its constructor the pool New-FlynnelIoPool makes' {

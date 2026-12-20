@@ -33,6 +33,15 @@ pub mod cat;
 pub mod latch;
 pub mod job;
 pub(crate) mod deque;
+pub(crate) mod caller_stack;
+
+/// The lowest usable address of the stack this thread is running a
+/// caller's job on, or None when it runs on its own; None on Windows,
+/// whose thread information block describes a fiber's stack itself.
+pub fn caller_stack_low() -> Option<usize> {
+    caller_stack::running_stack_low()
+}
+
 pub mod chase_lev_local;
 pub mod fcl_local;
 pub mod fcl_worker;
@@ -70,10 +79,14 @@ pub mod occupancy;
 pub mod oversubscription;
 #[cfg(feature = "persisted-calibration")]
 pub mod calibration_store;
+#[cfg(feature = "persisted-calibration")]
+pub(crate) mod site_store;
 #[cfg(feature = "verify-chain")]
 pub mod verify_chain;
 pub mod split_observer;
 pub mod hazard;
+pub(crate) mod set_once;
+pub(crate) mod ring_block;
 pub mod prefetch;
 /// The mutex-backed alternative to the Chase-Lev deque, kept for the
 /// measurement that rejected it and compiled only under test so that
@@ -115,8 +128,8 @@ pub use jec_sleep::{
 };
 pub use job::NUMA_HINT_ANY;
 pub use arena::{
-    dispatch_trace_snapshot, dispatch_trace_wait_snapshot, join, join_context, join_default,
-    total_join_parks,
+    dispatch_trace_snapshot, dispatch_trace_wait_snapshot, foreground_waiting, join, join_context,
+    join_default, total_join_parks,
 };
 pub use oversubscription::{total_long_yields, yield_histogram};
 pub use io_pool::{IoPool, IoTask, global_io_pool, submit_io_or_inline};

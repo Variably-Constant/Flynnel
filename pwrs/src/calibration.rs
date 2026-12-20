@@ -26,9 +26,9 @@
 //! A getter that takes 10 to 40 milliseconds of every core is not what
 //! a reader expects of `Get-`, so the ones that can are named
 //! `Measure-` and say so. The one exception is forced by the crate:
-//! `host_dispatch_profile()` measures on its first call in a process,
-//! whoever makes it. `Get-FlynnelHostDispatch` reports whether the call
-//! it just made was the one that paid.
+//! `host_dispatch_profile()` waits for the process's one draw, which the
+//! pool's start begins, whoever asks first. `Get-FlynnelHostDispatch`
+//! reports whether the call it just made was the one that paid.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -40,14 +40,7 @@ use flynnel::sched::adaptive_profile::{
 use flynnel::sched::k_gating::{self, KGating as CrateKGating};
 use flynnel::sched::par_iter;
 
-/// The error for a calibration argument the module cannot take.
-fn arg_err(message: impl Into<String>) -> PsError {
-    PsError::new(
-        ErrorCategory::InvalidArgument,
-        "FlynnelArgument",
-        message.into(),
-    )
-}
+use crate::validate::above_zero_u64;
 
 /// The error for a persisted store that could not be reached.
 fn store_err(detail: impl std::fmt::Display) -> PsError {
@@ -213,6 +206,7 @@ fn read_thresholds(live: &CrateThresholds) -> ClassThresholds {
 ///
 /// `Get-FlynnelClassThreshold`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelClassThreshold",
     alias = "Get-FlyClassThreshold",
@@ -223,6 +217,7 @@ pub struct GetFlynnelClassThreshold {}
 
 impl Cmdlet for GetFlynnelClassThreshold {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         ps.write(read_thresholds(adaptive_profile::class_thresholds()))
     }
 }
@@ -272,12 +267,14 @@ impl ThresholdCalibration {
 ///
 /// `Measure-FlynnelClassThreshold`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Measure",
     noun = "FlynnelClassThreshold",
     alias = "Measure-FlyClassThreshold",
-    output = ["Flynnel.ThresholdCalibration"]
+    output = ["Flynnel.ThresholdCalibration"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MeasureFlynnelClassThreshold {
     /// Run it on the background pool and return at once, rather than
     /// waiting. Nothing is written in that case: the crate's spawned
@@ -288,6 +285,22 @@ pub struct MeasureFlynnelClassThreshold {
 
 impl Cmdlet for MeasureFlynnelClassThreshold {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for MeasureFlynnelClassThreshold {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl MeasureFlynnelClassThreshold {
+    /// Measures and installs the thresholds, or starts that on the IO
+    /// pool, writing to `out`: the pipeline, or the command's job under
+    /// -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         if self.background {
             // Asked before, because the crate's spawned form is a
             // silent no-op without an IO pool and a caller told it
@@ -297,14 +310,14 @@ impl Cmdlet for MeasureFlynnelClassThreshold {
             adaptive_profile::spawn_class_threshold_calibration();
             if has_io_pool {
                 pwrs::warning!(
-                    ps,
+                    out,
                     "started on the IO pool. The crate's spawned form answers no handle and no \
                      result, so there is nothing to wait on and nothing to write; read \
                      Get-FlynnelClassThreshold later to see whether the values moved."
                 )?;
             } else {
                 pwrs::warning!(
-                    ps,
+                    out,
                     "there is no IO pool in this process, so nothing was started and the class \
                      thresholds will not move; set FLYNNEL_SCHED_SMT_AS_IO=1 before the pool \
                      starts, or drop Background to measure on this thread instead"
@@ -318,7 +331,7 @@ impl Cmdlet for MeasureFlynnelClassThreshold {
         let at = now_unix_s()?;
         let result = adaptive_profile::calibrate_class_thresholds();
         CLASS_MEASURED_AT.store(at, Ordering::Relaxed);
-        ps.write(ThresholdCalibration::of(result, at))
+        out.write(ThresholdCalibration::of(result, at))
     }
 }
 
@@ -356,8 +369,9 @@ pub struct HostDispatch {
 
 /// Reads what a dispatch costs on this host.
 ///
-/// The crate measures on the first call in a process, whoever makes it,
-/// so this getter can cost 10 to 40 milliseconds of every core once.
+/// The crate measures once per process, on a thread the pool's start
+/// begins, and this getter waits for that draw, so it can take 10 to 40
+/// milliseconds once.
 /// ThisCallMeasured says whether the call that produced the row is the
 /// one that paid.
 ///
@@ -365,6 +379,7 @@ pub struct HostDispatch {
 ///
 /// `Get-FlynnelHostDispatch`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelHostDispatch",
     alias = "Get-FlyHostDispatch",
@@ -375,6 +390,7 @@ pub struct GetFlynnelHostDispatch {}
 
 impl Cmdlet for GetFlynnelHostDispatch {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         // Asked before the profile, because reading the profile is what
         // triggers the measurement. Asked after as well, and the two
         // together say whether this call is the one that paid.
@@ -405,20 +421,37 @@ impl Cmdlet for GetFlynnelHostDispatch {
 ///
 /// `Measure-FlynnelHostDispatch`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Measure",
     noun = "FlynnelHostDispatch",
     alias = "Measure-FlyHostDispatch",
-    output = ["Flynnel.HostDispatch"]
+    output = ["Flynnel.HostDispatch"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MeasureFlynnelHostDispatch {}
 
 impl Cmdlet for MeasureFlynnelHostDispatch {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for MeasureFlynnelHostDispatch {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl MeasureFlynnelHostDispatch {
+    /// Measures and installs the dispatch profile, writing it to `out`:
+    /// the pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         let at = now_unix_s()?;
         let profile = par_iter::calibrate_host_dispatch();
         HOST_MEASURED_AT.store(at, Ordering::Relaxed);
-        ps.write(HostDispatch {
+        out.write(HostDispatch {
             dispatch_cost_ns: profile.dispatch_cost_ns,
             collapse_threshold_ns: profile.collapse_threshold_ns,
             jec_wake_threshold_ns: profile.jec_wake_threshold_ns,
@@ -482,6 +515,7 @@ pub struct KGatingResult {
 ///
 /// `Get-FlynnelKGating`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelKGating",
     alias = "Get-FlyKGating",
@@ -492,6 +526,7 @@ pub struct GetFlynnelKGating {}
 
 impl Cmdlet for GetFlynnelKGating {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let resolved: KGating = CrateKGating::Auto.resolved().into();
         ps.write(resolved)
     }
@@ -506,20 +541,37 @@ impl Cmdlet for GetFlynnelKGating {
 ///
 /// `Measure-FlynnelKGating`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Measure",
     noun = "FlynnelKGating",
     alias = "Measure-FlyKGating",
-    output = ["Flynnel.KGatingResult"]
+    output = ["Flynnel.KGatingResult"],
+    as_job = "runtime"
 )]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MeasureFlynnelKGating {}
 
 impl Cmdlet for MeasureFlynnelKGating {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        self.work(ps)
+    }
+}
+
+impl CmdletJob for MeasureFlynnelKGating {
+    fn process_job(&mut self, job: &JobContext) -> PsResult<()> {
+        self.work(job)
+    }
+}
+
+impl MeasureFlynnelKGating {
+    /// Measures both counting schemes, writing what each cost to `out`:
+    /// the pipeline, or the command's job under -AsJob.
+    fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        let _said = crate::notes::say(out)?;
         let at = now_unix_s()?;
         let result = k_gating::calibrate_k_gating_verbose();
         KGATING_MEASURED_AT.store(at, Ordering::Relaxed);
-        ps.write(KGatingResult {
+        out.write(KGatingResult {
             per_slot_ns: result.per_slot_ns,
             counter_only_ns: result.counter_only_ns,
             winner: result.winner.into(),
@@ -543,6 +595,7 @@ impl Cmdlet for MeasureFlynnelKGating {
 ///
 /// `Get-FlynnelSeedHysteresis`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelSeedHysteresis",
     alias = "Get-FlySeedHysteresis",
@@ -553,6 +606,7 @@ pub struct GetFlynnelSeedHysteresis {}
 
 impl Cmdlet for GetFlynnelSeedHysteresis {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         ps.write(par_iter::seed_hysteresis())
     }
 }
@@ -569,9 +623,12 @@ impl Cmdlet for GetFlynnelSeedHysteresis {
 ///
 /// `Set-FlynnelSeedHysteresis -On:$false`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Set",
     noun = "FlynnelSeedHysteresis",
     alias = "Set-FlySeedHysteresis",
+    supports_should_process,
+    confirm_impact = "Low",
     output = ["System.Boolean"]
 )]
 #[derive(Default)]
@@ -583,6 +640,11 @@ pub struct SetFlynnelSeedHysteresis {
 
 impl Cmdlet for SetFlynnelSeedHysteresis {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
+        let action = if self.on { "turn it on" } else { "turn it off" };
+        if !ps.should_process("the bisect's seed-depth hysteresis", action)? {
+            return Ok(());
+        }
         let was = par_iter::set_seed_hysteresis(self.on);
         // Read back rather than trust the write, as every other setter
         // in this module does.
@@ -723,6 +785,7 @@ mod store {
     ///
     /// `Get-FlynnelHostStamp`
     #[cmdlet(
+        help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
         verb = "Get",
         noun = "FlynnelHostStamp",
         alias = "Get-FlyHostStamp",
@@ -733,6 +796,7 @@ mod store {
 
     impl Cmdlet for GetFlynnelHostStamp {
         fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+            let _said = crate::notes::say(ps)?;
             let stamp = HostStamp::detect();
             ps.write(Stamp {
                 vendor: stamp.vendor.clone(),
@@ -758,6 +822,7 @@ mod store {
     ///
     /// `Get-FlynnelCalibrationStore`
     #[cmdlet(
+        help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
         verb = "Get",
         noun = "FlynnelCalibrationStore",
         alias = "Get-FlyCalibrationStore",
@@ -866,6 +931,7 @@ mod store {
 
     impl Cmdlet for GetFlynnelCalibrationStore {
         fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+            let _said = crate::notes::say(ps)?;
             let Some(row) = store_row()? else {
                 return Err(store_err(
                     "no calibration directory is configured on this host; set \
@@ -898,6 +964,7 @@ mod store {
     ///
     /// `Clear-FlynnelCalibrationStore -Confirm:$false`
     #[cmdlet(
+        help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
         verb = "Clear",
         noun = "FlynnelCalibrationStore",
         alias = "Clear-FlyCalibrationStore",
@@ -910,6 +977,7 @@ mod store {
 
     impl Cmdlet for ClearFlynnelCalibrationStore {
         fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+            let _said = crate::notes::say(ps)?;
             let stamp = HostStamp::detect();
             let Some(dir) = calibration_dir() else {
                 return Err(store_err(
@@ -1000,6 +1068,7 @@ mod store {
     ///
     /// `Get-FlynnelCpuCalibration`
     #[cmdlet(
+        help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
         verb = "Get",
         noun = "FlynnelCpuCalibration",
         alias = "Get-FlyCpuCalibration",
@@ -1010,6 +1079,7 @@ mod store {
 
     impl Cmdlet for GetFlynnelCpuCalibration {
         fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+            let _said = crate::notes::say(ps)?;
             let stamp = HostStamp::detect();
             let Some(dir) = calibration_dir() else {
                 return Err(store_err(
@@ -1085,9 +1155,11 @@ mod store {
         pub rtt_p99_ns: u64,
         /// What a launch cost, in nanoseconds.
         pub launch_ns: u64,
-        /// The spread of the draw, in parts per thousand.
+        /// The spread of the draw's round trip, in parts per thousand.
         pub spread_per_mille: u32,
-        /// Whether it passes the crate's own trust check.
+        /// Later inits on the device that agreed with it.
+        pub confirmations: u32,
+        /// Whether a later init has agreed with it.
         pub is_trustworthy: bool,
         /// The team size the wave costs were measured at. Null where no
         /// wave costs were taken, which the crate marks with a zero
@@ -1120,9 +1192,11 @@ mod store {
     ///
     /// `Get-FlynnelAccelCalibration`
     #[cmdlet(
+        help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
         verb = "Get",
         noun = "FlynnelAccelCalibration",
         alias = "Get-FlyAccelCalibration",
+        supports_paging,
         output = ["Flynnel.AccelCalibration"]
     )]
     #[derive(Default)]
@@ -1130,6 +1204,7 @@ mod store {
 
     impl Cmdlet for GetFlynnelAccelCalibration {
         fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+            let _said = crate::notes::say(ps)?;
             let stamp = HostStamp::detect();
             let Some(dir) = calibration_dir() else {
                 return Err(store_err(
@@ -1155,9 +1230,10 @@ mod store {
                 )
                 .terminating());
             };
+            let mut rows = Vec::new();
             for a in accels {
                 let wave = a.wave();
-                ps.write(AccelRecord {
+                rows.push(AccelRecord {
                     kind: kind_of(a.kind),
                     kind_raw: a.kind,
                     ordinal: a.ordinal,
@@ -1170,6 +1246,7 @@ mod store {
                     rtt_p99_ns: a.rtt_p99_ns,
                     launch_ns: a.launch_ns,
                     spread_per_mille: a.spread_per_mille,
+                    confirmations: a.confirmations,
                     is_trustworthy: a.is_trustworthy(),
                     wave_width: wave.map(|w| w.width),
                     wave_barrier_ns: wave.map(|w| w.barrier_ns),
@@ -1180,9 +1257,9 @@ mod store {
                     wave_skew_ns: wave.map(|w| w.skew_ns),
                     wave_generation_ns: wave.map(|w| w.generation_ns),
                     source: Source::Stored,
-                })?;
+                });
             }
-            Ok(())
+            crate::paging::write_paged(ps, rows)
         }
     }
 }
@@ -1261,6 +1338,7 @@ pub struct Calibration {
 ///
 /// `Get-FlynnelCalibration`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelCalibration",
     alias = "Get-FlyCalibration",
@@ -1307,6 +1385,7 @@ pub(crate) fn threshold_row() -> ClassThresholds {
 
 impl Cmdlet for GetFlynnelCalibration {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         ps.write(calibration_row())
     }
 }
@@ -1322,6 +1401,7 @@ impl Cmdlet for GetFlynnelCalibration {
 ///
 /// `Get-FlynnelWorkloadClass -MeanNs 300 -Cv2PerMille 40`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelWorkloadClass",
     alias = "Get-FlyWorkloadClass",
@@ -1330,7 +1410,7 @@ impl Cmdlet for GetFlynnelCalibration {
 #[derive(Default)]
 pub struct GetFlynnelWorkloadClass {
     /// The mean leaf time in nanoseconds.
-    #[param(mandatory, position = 0)]
+    #[param(mandatory, position = 0, validate_with = above_zero_u64)]
     pub mean_ns: u64,
     /// The squared coefficient of variation in parts per thousand.
     #[param(mandatory, position = 1)]
@@ -1339,9 +1419,7 @@ pub struct GetFlynnelWorkloadClass {
 
 impl Cmdlet for GetFlynnelWorkloadClass {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
-        if self.mean_ns == 0 {
-            return Err(arg_err("MeanNs must be above zero").terminating());
-        }
+        let _said = crate::notes::say(ps)?;
         let class: crate::types::WorkloadClass =
             adaptive_profile::classify_observed(self.mean_ns, self.cv2_per_mille).into();
         ps.write(class)

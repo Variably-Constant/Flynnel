@@ -27,7 +27,9 @@
 
 use core::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+
+use crate::sched::set_once::SetOnce;
 
 use crate::sched::io_pool::global_io_pool;
 
@@ -151,7 +153,7 @@ struct ChainShared {
     ///
     /// One waiter: `root` consumes the chain. A second caller would
     /// find the slot taken and never be woken.
-    waiter: OnceLock<std::thread::Thread>,
+    waiter: SetOnce<std::thread::Thread>,
     /// Chunks that have arrived and not yet been taken into the fold,
     /// newest first. A task pushes its own and then tries for the
     /// fold token; pushing is a compare-exchange and never waits.
@@ -232,7 +234,7 @@ fn with_fold<R>(inner: &ChainShared, act: impl FnOnce(&mut FoldState) -> R) -> O
 /// prefix is now ready.
 ///
 /// Separate from the task that calls it so a test can drive arrivals
-/// in any order it likes. The global IO pool is behind a `OnceLock`
+/// in any order it likes. The global IO pool is behind a set-once cell
 /// seeded from an environment variable, so a test cannot install one
 /// without fixing it for every other test in the binary; the property
 /// that matters is that the fold order does not depend on arrival
@@ -330,7 +332,7 @@ impl VerifyChain {
             inner: Arc::new(ChainShared {
                 pending: AtomicUsize::new(0),
                 submitted: AtomicUsize::new(0),
-                waiter: OnceLock::new(),
+                waiter: SetOnce::new(),
                 arrived: AtomicPtr::new(core::ptr::null_mut()),
                 folding: AtomicBool::new(false),
                 fold: UnsafeCell::new(FoldState {
@@ -387,7 +389,7 @@ impl VerifyChain {
             // that finished before it left pending at zero, which the
             // loop condition reads next. park keeps a permit either
             // way, so a wake between the two is not lost.
-            self.inner.waiter.get_or_init(std::thread::current);
+            self.inner.waiter.get_or_build(std::thread::current);
             if self.inner.pending.load(Ordering::Acquire) == 0 {
                 break;
             }
@@ -514,7 +516,7 @@ mod tests {
         // mismatch between identical traces.
         //
         // Driven through deposit_and_fold rather than through the IO
-        // pool because the pool is behind a OnceLock seeded from an
+        // pool because the pool is behind a set-once cell seeded from an
         // environment variable: installing one in a test fixes it for
         // every other test in the binary. What matters is that the
         // fold order is submission order whatever order the arrivals

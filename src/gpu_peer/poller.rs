@@ -26,11 +26,58 @@
 use std::sync::Arc;
 
 use cudarc::driver::sys as cu;
-use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 
 use super::GpuPeerError;
-use super::layout::{HDR_STOP_OFF, lane_exits_off, lane_gen_off};
+use super::layout::{HDR_STOP_OFF, lane_exits_off, lane_gen_off, team_stride};
 use super::region::PeerRegion;
+
+/// Device memory a lane's block team coordinates through: one record of
+/// `stride` bytes per lane (`TEAM_*` in `gpu_peer.cu`), zeroed before the
+/// first launch. Rank 0 hands each slot to the rest of its team here and
+/// the team reports its arrivals here, so only rank 0 reads host memory.
+pub struct TeamRecords {
+    base: u64,
+    stride: u64,
+    ctx: Arc<CudaContext>,
+}
+
+impl TeamRecords {
+    /// Records for every lane, sized for the widest team, or `None` when
+    /// every lane runs one block.
+    pub fn new(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        lane_teams: &[u32],
+    ) -> Result<Option<Self>, GpuPeerError> {
+        let widest = lane_teams.iter().copied().max().unwrap_or(1);
+        if widest <= 1 {
+            return Ok(None);
+        }
+        let stride = team_stride(widest);
+        let slice = stream
+            .alloc_zeros::<u8>(stride as usize * lane_teams.len())
+            .map_err(|e| GpuPeerError::Driver(format!("team records alloc: {e:?}")))?;
+        // The poller runs on the lane streams, so the zeroing queued on
+        // this one finishes before any launch reads a record.
+        stream
+            .synchronize()
+            .map_err(|e| GpuPeerError::Driver(format!("team records zeroing: {e:?}")))?;
+        Ok(Some(Self { base: slice.leak(), stride, ctx: Arc::clone(ctx) }))
+    }
+}
+
+impl Drop for TeamRecords {
+    fn drop(&mut self) {
+        if self.ctx.bind_to_thread().is_ok() {
+            // SAFETY: `base` came from a leaked device allocation owned
+            // solely by these records; freeing once at drop with the
+            // context bound is the paired release. Teardown failure is
+            // unactionable.
+            let _rc: cu::CUresult = unsafe { cu::cuMemFree_v2(self.base) };
+        }
+    }
+}
 
 pub struct Poller {
     /// One stream per lane, indexed by lane. Work on a single stream
@@ -63,6 +110,12 @@ pub struct Poller {
     /// in microseconds, so tying this to the quantum made a caller wait
     /// a quarter second to learn a team was lost.
     barrier_deadline_ns: u64,
+    /// The gap in rank 0's team wait at and past which the deadline
+    /// leaves the gap out as a pause of the whole context; 0 counts every
+    /// gap.
+    pause_cutoff_ns: u64,
+    /// The lanes' team records, when any lane runs a team.
+    teams: Option<TeamRecords>,
     /// While paused, the poller holds no resident quantum and
     /// `ensure_running` will not launch one - the device is left free
     /// for a heavy wide op. Cleared by `resume`.
@@ -84,6 +137,8 @@ impl Poller {
         vram_blocks: u32,
         lane_teams: Vec<u32>,
         barrier_deadline_ns: u64,
+        pause_cutoff_ns: u64,
+        teams: Option<TeamRecords>,
     ) -> Self {
         Self {
             streams,
@@ -96,6 +151,8 @@ impl Poller {
             vram_blocks,
             lane_teams: lane_teams.into_iter().map(|team| team.max(1)).collect(),
             barrier_deadline_ns: barrier_deadline_ns.max(1),
+            pause_cutoff_ns,
+            teams,
             paused: false,
         }
     }
@@ -180,12 +237,19 @@ impl Poller {
         b.arg(&barrier_deadline);
         b.arg(&team);
         b.arg(&lane);
+        let (team_base, team_stride) = self.teams.as_ref().map_or((0u64, 0u64), |t| (t.base, t.stride));
+        b.arg(&team_base);
+        b.arg(&team_stride);
+        let pause_cutoff = self.pause_cutoff_ns;
+        b.arg(&pause_cutoff);
         // SAFETY: argument types match flynnel_peer_poller(u8*, u32,
-        // u32, u32, u64, u64, u32, u8*, u32, u32, u64, u32, u32); the grid
-        // is this one lane's team of consecutive blocks at this lane's
-        // width, which is what the kernel's lane = lane_base +
+        // u32, u32, u64, u64, u32, u8*, u32, u32, u64, u32, u32, u8*,
+        // u64, u64); the grid is this one lane's team of consecutive blocks at
+        // this lane's width, which is what the kernel's lane = lane_base +
         // blockIdx.x / blocks_per_lane assumes; dev_base is the live
-        // registered mapping and vram_base the live (or absent = 0) pool.
+        // registered mapping, vram_base the live (or absent = 0) pool, and
+        // team_base the live team records, absent (0) only when every
+        // lane runs one block, which is when the kernel never reads them.
         unsafe {
             b.launch(LaunchConfig {
                 grid_dim: (team, 1, 1),

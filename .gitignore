@@ -36,11 +36,21 @@ kaggle/flynnel-src.tar.gz
 /kaggle/
 /tpu/
 
+# Measurement tools copied in per host for timing runs
+/_tools/
+
 # Beads / Dolt files (added by bd init)
 .dolt/
 *.db
 .beads-credential-key
 
-# Bytecode from the python helpers under examples/
+# Bytecode from the python helpers under examples/ and the Python
+# package's suite
 __pycache__/
 *.pyc
+
+# The extension `maturin develop` builds into the Python package's source
+# folder for an editable install, with its debug symbols
+/py/python/flynnel/*.pyd
+/py/python/flynnel/*.pdb
+/py/python/flynnel/*.so

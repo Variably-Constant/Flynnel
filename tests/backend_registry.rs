@@ -191,3 +191,97 @@ fn kernel_args_carry_their_payload_to_the_implementation() {
     let got = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
     assert_eq!(got, vec!["u32:9", "f64:2.5", "bytes:4"], "arguments arrive in order and intact");
 }
+
+/// When an unregistered op and its CPU implementation go. An op goes when
+/// its last holder lets go, freed by whichever sweep takes it, so a claim
+/// that it has gone by the time a call returns holds only where no other
+/// thread reads the registry or sweeps it. The first test runs this binary
+/// again as a child that runs the second alone, which does nothing outside
+/// that child.
+mod reclaim {
+    use std::process::Command;
+    use std::sync::Arc;
+
+    use flynnel::{
+        JobPlan, Placement, dispatch_accel, register_accel_op, registered_accel_ops,
+        unregister_accel_op,
+    };
+
+    /// Names the child role a run of this binary plays.
+    const ROLE: &str = "FLYNNEL_BACKEND_REGISTRY_ROLE";
+
+    fn role_is(role: &str) -> bool {
+        std::env::var_os(ROLE).is_some_and(|r| r == role)
+    }
+
+    #[test]
+    fn an_unregistered_op_goes_at_once_when_nothing_else_reads_the_registry() {
+        if std::env::var_os(ROLE).is_some() {
+            return;
+        }
+        let exe = std::env::current_exe().expect("this test binary's path");
+        let out = Command::new(&exe)
+            .args([
+                "reclaim::an_unregistered_op_goes_at_once_in_a_child_alone",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ROLE, "reclaim")
+            .output()
+            .expect("the child runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "the reclaim child failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(stdout.contains("1 passed"), "the reclaim child ran no test:\n{stdout}");
+    }
+
+    #[test]
+    fn an_unregistered_op_goes_at_once_in_a_child_alone() {
+        if !role_is("reclaim") {
+            return;
+        }
+        unregistering_drops_the_cpu_implementation();
+        an_op_removed_during_its_dispatch_goes_when_the_dispatch_returns();
+    }
+
+    fn unregistering_drops_the_cpu_implementation() {
+        let captured = Arc::new(());
+        let held = Arc::clone(&captured);
+        let op = register_accel_op("dropped_impl", 0, move |_n, _a| {
+            let _keep = &held;
+        });
+        assert_eq!(Arc::strong_count(&captured), 2, "the closure holds one");
+        assert!(unregister_accel_op(op));
+        assert_eq!(
+            Arc::strong_count(&captured),
+            1,
+            "with no dispatch in flight the op and its closure go at once"
+        );
+    }
+
+    fn an_op_removed_during_its_dispatch_goes_when_the_dispatch_returns() {
+        let captured = Arc::new(());
+        let held = Arc::clone(&captured);
+        let op = register_accel_op("removed_mid_dispatch", 0, move |_n, _a| {
+            let _keep = &held;
+            let me = registered_accel_ops()
+                .into_iter()
+                .find(|r| r.name == "removed_mid_dispatch")
+                .expect("the op is registered while its dispatch runs")
+                .op;
+            assert!(unregister_accel_op(me), "the op removes itself mid-dispatch");
+        });
+        assert_eq!(Arc::strong_count(&captured), 2, "the closure holds one");
+        let report = dispatch_accel(&JobPlan::bare(0, 1), op, 1, &[], &[]);
+        assert_eq!(report.placement, Placement::Cpu);
+        assert_eq!(
+            Arc::strong_count(&captured),
+            1,
+            "the dispatch was the op's last holder, so the op and its closure go as it returns"
+        );
+    }
+}

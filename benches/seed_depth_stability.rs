@@ -64,6 +64,14 @@
 //! present across both orders moves them equally and they agree. So a
 //! pair of orders can agree while both were measured under the same
 //! contention, and the occupancy figure is what would say so.
+//!
+//! ## The split model's update
+//!
+//! `split_update` times one update of a hybrid split's per-item model on
+//! a warm cell, the same with a stalled sample in every other update, and
+//! a whole split call around it, so how the model takes its samples is
+//! read both alone and inside the call that pays for it. Its cells are
+//! compared between builds, not between arms of one binary.
 
 #![allow(clippy::missing_docs_in_private_items)]
 
@@ -74,6 +82,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 
 use flynnel::JobPlan;
 use flynnel::sched::call_site::{CallSiteState, SiteRef};
+use flynnel::sched::hybrid::hybrid_auto_split_ranges;
 use flynnel::sched::par_iter::{for_each_chunk, set_seed_hysteresis};
 
 /// One site per arm per ordering, so nothing a site learns crosses
@@ -192,5 +201,55 @@ fn bench_pinned(c: &mut Criterion) {
     register(c, "pinned_rev", 4_096, (100, 100), &[ON, OFF], 14);
 }
 
-criterion_group!(benches, bench_straddle, bench_stable, bench_pinned);
+/// One site per split cell.
+static SPLIT_SITES: [CallSiteState; 3] = [const { CallSiteState::new() }; 3];
+
+/// What the split model's per-call update costs, on a cell past its warm
+/// samples: a sample at the estimate (`steady`), a stalled sample and a
+/// normal one in turn, the backend figures of one recorded module split
+/// call at 717 and 88 ns an item (`stalled`), and one whole split call of
+/// 1024 items whose halves do nothing, on the default backend
+/// (`whole_call`), for the cost the update sits inside.
+fn bench_split_update(c: &mut Criterion) {
+    const N: usize = 16_384;
+    let mut group = c.benchmark_group("split_update");
+    group.warm_up_time(Duration::from_secs(2));
+    group.measurement_time(Duration::from_secs(8));
+    group.sample_size(20);
+
+    let steady = &SPLIT_SITES[0];
+    let stalled = &SPLIT_SITES[1];
+    for site in [steady, stalled] {
+        for _ in 0..16 {
+            site.record_split_for(N as u32, N, 87 * N as u64, N, 88 * N as u64);
+        }
+    }
+    group.bench_function("steady", |b| {
+        b.iter(|| steady.record_split_for(black_box(N as u32), N, 87 * N as u64, N, 88 * N as u64));
+    });
+    group.bench_function("stalled", |b| {
+        b.iter(|| {
+            stalled.record_split_for(black_box(N as u32), N, 87 * N as u64, N, 717 * N as u64);
+            stalled.record_split_for(black_box(N as u32), N, 87 * N as u64, N, 88 * N as u64);
+        });
+    });
+    let plan = JobPlan::new(0, 1024).with_site(SiteRef::new(&SPLIT_SITES[2]));
+    group.bench_function("whole_call", |b| {
+        b.iter(|| {
+            black_box(hybrid_auto_split_ranges(
+                &plan,
+                1024,
+                |r| {
+                    black_box(r);
+                },
+                |r| {
+                    black_box(r);
+                },
+            ))
+        });
+    });
+    group.finish();
+}
+
+criterion_group!(benches, bench_straddle, bench_stable, bench_pinned, bench_split_update);
 criterion_main!(benches);

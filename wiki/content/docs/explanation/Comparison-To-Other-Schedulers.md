@@ -108,7 +108,7 @@ Flynnel ships its own equivalents of every crossbeam primitive its production co
 | `notify_ring::{NotifyHub, NotifySender, NotifyReceiver}` | Blocking send / recv on top of FlynnelRing + Parker | `crossbeam::channel::{bounded, unbounded, Sender, Receiver}` | [`src/sched/notify_ring.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/notify_ring.rs) |
 | `adaptive_worker::AdaptiveWorker` | AtomicU32-tag dispatch between KHL and Fcl backings (zero per-op overhead) | none (Flynnel-specific) | [`src/sched/adaptive_worker.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/adaptive_worker.rs) |
 
-The in-house primitives are tuned for flynnel's K-axis dispatch: Chase-Lev exposes `slot_ptr` for prefetch wiring on the steal path; FlynnelRing carries the K_inner=3 batching contract; ComposedMpsc / ComposedMpmc give per-producer FIFO with zero-CAS hot paths; NotifyHub gives crossbeam-channel's blocking semantics without a Mutex on the wake hot path (pre-allocated `Box<[OnceLock<Arc<Parker>>]>`).
+The in-house primitives are tuned for flynnel's K-axis dispatch: Chase-Lev exposes `slot_ptr` for prefetch wiring on the steal path; FlynnelRing carries the K_inner=3 batching contract; ComposedMpsc / ComposedMpmc give per-producer FIFO with zero-CAS hot paths; NotifyHub gives crossbeam-channel's blocking semantics without a Mutex on the wake hot path (a pre-allocated boxed slice of set-once `Arc<Parker>` cells).
 
 If you want lower-level lock-free primitives without the full scheduler, use crossbeam directly. If you need fork-join + tier picking + NUMA + backend dispatch + the in-house primitives in one crate, use flynnel.
 

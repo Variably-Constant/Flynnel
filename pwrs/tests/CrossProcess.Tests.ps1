@@ -240,6 +240,15 @@ Describe 'Measure-FlynnelCrossProcessRouting' {
         { Measure-FlynnelCrossProcessRouting -ArgsInlineBytes 8 -Iterations 0 } |
             Should -Throw -ExpectedMessage '*at least one*'
     }
+
+    It 'runs as a job, writing a row for every variant from the job' {
+        $job = Measure-FlynnelCrossProcessRouting -ArgsInlineBytes 8 -Iterations 16 -AsJob
+        $null = Wait-Job $job
+        $job.State | Should -Be 'Completed'
+        $rows = @(Receive-Job $job -Wait -AutoRemoveJob)
+        $rows.Count | Should -Be 4
+        @($rows | Where-Object Fastest).Count | Should -Be 1
+    }
 }
 
 Describe 'a peer in another process' {

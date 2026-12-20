@@ -108,11 +108,18 @@ extern "C" __device__ unsigned flynnel_user_op(
     if (op != PROBE_OPu) return 1u;
 
     volatile unsigned* args = (volatile unsigned*)payload;
-    unsigned gens = args[0];
-    unsigned work_us = args[1];
-    unsigned spread = args[2];
-    unsigned place = args[3];
-    unsigned deadline_us = args[4];
+    // The payload is host memory: thread 0 reads the five argument words
+    // once for the block, and the block reads them from shared memory.
+    __shared__ unsigned probe_args[5];
+    if (threadIdx.x == 0) {
+        for (unsigned i = 0u; i < 5u; i++) probe_args[i] = args[i];
+    }
+    __syncthreads();
+    unsigned gens = probe_args[0];
+    unsigned work_us = probe_args[1];
+    unsigned spread = probe_args[2];
+    unsigned place = probe_args[3];
+    unsigned deadline_us = probe_args[4];
 
     unsigned* cells;
     if (place == 0u) {

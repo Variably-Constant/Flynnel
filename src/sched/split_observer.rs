@@ -50,8 +50,9 @@
 //!
 
 use core::sync::atomic::{AtomicU32, Ordering};
-use std::sync::OnceLock;
 use std::time::Duration;
+
+use crate::sched::set_once::ClaimOnce;
 
 use crate::sched::arena::global_local_arena;
 use crate::sched::io_pool::global_io_pool;
@@ -348,9 +349,10 @@ pub fn set_split_multiplier(value: u32) {
     SPLIT_MULTIPLIER.store(clamped, Ordering::Relaxed);
 }
 
-/// Spawn the background observer. The first call schedules an
-/// ever-self-respawning task on the IoPool; subsequent calls are
-/// no-ops (the `OnceLock` ensures single-instance semantics).
+/// Spawn the background observer. The call that claims the start
+/// schedules an ever-self-respawning task on the IoPool; every other
+/// call returns at once, one made while the start is under way
+/// included, so a single loop ever runs.
 ///
 /// No-op when the IoPool is disabled - the heuristic baseline
 /// multiplier remains.
@@ -369,8 +371,10 @@ pub fn set_split_multiplier(value: u32) {
 /// 1 atomic store) so even if it lands on a different IoPool
 /// thread each time, cache locality is minimal.
 pub fn spawn_observer() {
-    static STARTED: OnceLock<()> = OnceLock::new();
-    STARTED.get_or_init(|| {
+    static STARTED: ClaimOnce<()> = ClaimOnce::new();
+    // None while another call holds the start, and that call schedules
+    // the loop, so there is nothing here to wait for or act on.
+    STARTED.get_or_claim(|| {
         if global_io_pool().is_none() {
             // SMT_AS_IO disabled; keep heuristic baseline.
             return;

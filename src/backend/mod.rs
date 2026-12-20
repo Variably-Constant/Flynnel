@@ -6,9 +6,9 @@
 //! Flynnel core owns the fabric: the [`Backend`] taxonomy enum,
 //! the [`DispatchBackend`] trait, [`BackendCapabilities`],
 //! [`registry`], [`detect`], the always-available [`CpuBackend`],
-//! and four feature-gated reference backends (`CudaBackend` /
+//! and five feature-gated reference backends (`CudaBackend` /
 //! `TpuJaxBackend` / `WasmBackend` /
-//! `SharedMemoryChaseLevBackend`). Consumer crates ship concrete
+//! `SharedMemoryChaseLevBackend` / `WgpuBackend`). Consumer crates ship concrete
 //! kernel runtimes: pre-compiled PTX plus a [`DispatchBackend`]
 //! impl attached via [`registry::register_backend`];
 //! [`crate::sched::JobPlan::pick_backend`] routes work via
@@ -38,6 +38,9 @@ pub mod tpu_jax;
 #[cfg(feature = "wasm-reference")]
 pub mod wasm;
 
+#[cfg(feature = "wgpu-reference")]
+pub mod wgpu;
+
 #[cfg(feature = "shared-memory-worker-reference")]
 pub mod shared_mem;
 
@@ -46,6 +49,7 @@ use std::sync::Arc;
 pub use cpu::CpuBackend;
 pub use registry::{
     backend_by_id, backends, cpu_backend, ensure_default_registered, register_backend,
+    unregister_backend, with_backend_by_id,
 };
 
 /// Taxonomy of dispatch targets. Each variant identifies a class of
@@ -105,6 +109,13 @@ pub enum Backend {
         /// Identifies which deque/arena pair to attach to (0 = primary).
         backend_id: u32,
     },
+    /// A GPU wgpu opens, through Vulkan, Metal, Direct3D 12 or OpenGL ES:
+    /// the `wgpu-reference` backend. SIMT.
+    Wgpu {
+        /// The adapter's position in the process's wgpu adapter list
+        /// (0 = the first listed).
+        device_id: u32,
+    },
     /// Consumer-defined custom backend.
     Custom(u32),
 }
@@ -122,13 +133,14 @@ impl Backend {
             Backend::Ane => "ane",
             Backend::Wasm { .. } => "wasm",
             Backend::SharedMemoryWorker { .. } => "shared-mem",
+            Backend::Wgpu { .. } => "wgpu",
             Backend::Custom(_) => "custom",
         }
     }
 
     /// True if this variant identifies a SIMT (Single Instruction,
     /// Multiple Threads) execution model. CPU, ANE, and WASM are
-    /// not SIMT; CUDA / ROCm / Metal / TPU are.
+    /// not SIMT; CUDA / ROCm / Metal / TPU / wgpu are.
     pub fn is_simt(&self) -> bool {
         matches!(
             self,
@@ -136,6 +148,7 @@ impl Backend {
                 | Backend::Rocm { .. }
                 | Backend::Metal { .. }
                 | Backend::Tpu { .. }
+                | Backend::Wgpu { .. }
         )
     }
 }
@@ -372,6 +385,7 @@ mod tests {
             Backend::SharedMemoryWorker { backend_id: 0 }.name(),
             "shared-mem"
         );
+        assert_eq!(Backend::Wgpu { device_id: 0 }.name(), "wgpu");
         assert_eq!(Backend::Custom(42).name(), "custom");
     }
 
@@ -385,6 +399,7 @@ mod tests {
         assert!(Backend::Tpu { device_id: 0 }.is_simt());
         assert!(!Backend::Wasm { device_id: 0 }.is_simt());
         assert!(!Backend::SharedMemoryWorker { backend_id: 0 }.is_simt());
+        assert!(Backend::Wgpu { device_id: 0 }.is_simt());
         assert!(!Backend::Custom(0).is_simt());
     }
 

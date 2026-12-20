@@ -29,7 +29,7 @@ Every primitive in the `flynnel::sched` module, organized by Flynn axis. The wor
 | Prefetch | `prefetch_into_l2`, `prefetch_into_l3`, inline variants | [prefetch](#prefetch) |
 | NUMA alloc | `NumaAlloc`, `NUMA_NODE_LOCAL` | [numa_alloc](#numa_alloc) |
 | Memory prep | `bg_zero::prepare`, `bg_zero::Handle` | [bg_zero](#bg_zero) |
-| Verification | `VerifyChain`, `VerifyHasher`, `default_hasher` (feature `verify-chain`) | [verify_chain](#verify_chain) |
+| Verification | `VerifyChain`, `VerifyHasher`, `default_hasher` (feature `verify-chain`) | [verify_chain](#verify_chain-feature-verify-chain) |
 | Observability | `split_multiplier`, `set_split_multiplier`, `spawn_observer`, `LeafStats` | [split_observer](#split_observer) |
 | Tier policy | `JobPlan`, `SchedTier`, `HwClass`, `kband_for`, `pick_tier` | [plan](JobPlan-Reference.md) |
 | Idempotent jobs | `IdempotentJob`, `run_idempotent` | [idempotent](#idempotent) |
@@ -105,7 +105,19 @@ pub fn global_local_arena() -> &'static Arc<NumaArena>
 
 Lazily-initialized process-global NUMA-aware arena. On single-NUMA hosts this is a single sub-arena; on multi-NUMA hosts (Genoa, dual-socket Xeon / Threadripper) it has one sub-arena per NUMA node, each pinned to its node's CPUs.
 
+No caller waits on the start. First callers that meet each build a pool, the first published stands and the others are dropped having started no thread, and the published pool's release spawns one worker per node, which starts the rest off the caller's thread. A dispatch that arrives before they are up queues in the pool and runs as they come, or, from a caller holding a slot, on that caller once its spin is spent.
+
 `NumaArena::debug_snapshot() -> String` renders every node's pool state for hang reports: the sleep-coordinator counters, and per worker the unclaimed body count of each deque tier, the JEC block state, and the stat counters (pops, steals, stolen-from, push refusals), plus every external slot that is claimed or holds work. A watchdog that prints it twice a second apart tells a spinning worker (counters moving) from a blocked one.
+
+### `foreground_waiting`
+
+```rust
+pub fn foreground_waiting() -> bool
+```
+
+Whether a foreground dispatch is running on the pool: one made from a thread outside the pool, with a plan not in the background ([`JobPlan::in_background`](JobPlan-Reference.md#background-bool)), that holds an external slot or went through the injector because every slot was held. A dispatch that runs on its calling thread alone takes no worker and is not counted, and neither is one made from inside a pool job, which is part of that job's own dispatch. The pool's start-up calibration of its dispatch cost dispatches from a thread of its own and counts while it runs.
+
+A foreground dispatch's slot claim is the mark, so its own path reads nothing it did not read before: the slot word carries each held slot's bit in its low half and, for a background dispatch's slot, the same bit in its high half, and this reads one word per node. The background dispatch entries read it between leaves and start no further leaf once it answers true; a leaf body with long work can read it too and return early. It does not start the pool, and answers false until the pool has started. Reachable as `flynnel::sched::foreground_waiting`.
 
 ## `par_iter`
 
@@ -159,6 +171,8 @@ Indexed-collect pattern: closure receives `(start_idx, &mut [T])` so the body ca
 **Tiny-Tasks sizing (0.5.1).** When the plan carries both `estimated_per_item_ns` and `task_overhead_ns`, the leaf width comes from [`JobPlan::optimal_chunk_count_for`](JobPlan-Reference.md#optimal_chunk_count_for) and `min_leaf` is the floor under it rather than the whole answer. A per-item cost the entry probe measured counts as carried, so supplying `task_overhead_ns` alone reaches the model on the host's own measurement. A plan carrying neither, or only the per-item cost, splits exactly as it did before. The model divides by [`resolved_workers`](JobPlan-Reference.md#resolved_workers), the workers that actually run, not the pool width that counts parked SMT siblings.
 
 `for_each_chunk_min_leaf` bounds from the opposite side: there the value caps what `adaptive_min_leaf` may pick, so the recursion stops at or below `min_leaf` and the same quotient is a lower bound on the leaf count. `for_each_chunk_ref` takes a chunk width rather than a bisect bound.
+
+**Background plans.** With a plan [`in_background`](JobPlan-Reference.md#background-bool), `for_each_chunk_indexed_min_leaf` and the entries built on it (`for_each_chunk_indexed`, `for_each_indexed`, `for_each_chunk_ref`) read [`foreground_waiting`](#foreground_waiting) before each leaf, entry-probe unit and split. The first read that answers true stops the dispatch: no further leaf starts, the leaves already running finish, and the call returns once they have. `par_iter::last_background_stopped() -> bool` then answers true on the calling thread; it is false until the thread makes a background dispatch, and a dispatch not in the background leaves it as it was. The stopped call's skipped leaves and wall time are not recorded at its call site. `examples/background_lane.rs` times a foreground dispatch arriving while a background one holds every worker, against the same dispatch alone and with plain and flag-checked dispatches in the background's place.
 
 ### `for_each_indexed` and `for_each_chunk_ref`
 
@@ -427,7 +441,7 @@ let accepted: Vec<f32> = hybrid_pipeline(&plan, 0..16u64, pre_cpu, gpu, post_cpu
 assert_eq!(accepted.len(), 16);
 ```
 
-See [`benches/mimt_coupled.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/benches/mimt_coupled.rs) for three full coupled-algorithm bench files (MCMC, batched CG, AlphaZero-shape MCTS) and the [Benchmarks page](Benchmarks.md#mimt-pipelined---coupled-algorithm-benchmarks) for measured speedups (Metropolis MCMC 1.96x, Batched CG 2.35x, MCTS 1.84x on Zen+/16T + RTX 3070).
+See [`benches/mimt_coupled.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/benches/mimt_coupled.rs) for three full coupled-algorithm bench files (MCMC, batched CG, AlphaZero-shape MCTS). On Zen+/16T + RTX 3070 they measured 1.96x for Metropolis MCMC, 2.35x for batched CG and 1.84x for MCTS. The [Benchmarks page](Benchmarks.md#flynn-axes-bench-flynn_axes--simc_--mimt_coupled) says how to run them.
 
 ### `hybrid_auto`
 
@@ -1051,7 +1065,7 @@ pub struct ComposedMpmc<T: Send> {
 
 The MPSC variant fits the per-worker mailbox shape (N producers -> 1 consumer); the MPMC grid fits the cross-process dispatch surface (N producers -> M consumers, each producer picks a target consumer round-robin).
 
-Headline measured win on 44T Genoa Heavy/100k MPMC: composed grid 21.08 M/s vs Vyukov 9.81 M/s = **2.15x faster**; buffer-normalized 19.44 M/s vs 9.81 M/s = **1.98x faster** (proves the architectural win, not buffer-disparity). See [Benchmarks](Benchmarks.md#scheduler-primitive-isolation-injector-hot-path) for the full table.
+Headline measured win on 44T Genoa Heavy/100k MPMC: composed grid 21.08 M/s vs Vyukov 9.81 M/s = **2.15x faster**; buffer-normalized 19.44 M/s vs 9.81 M/s = **1.98x faster** (proves the architectural win, not buffer-disparity).
 
 ## `injector`
 
@@ -1088,7 +1102,7 @@ pub enum NotifySendResult<T>    { Ok, Closed(T) }
 pub enum NotifyTrySendResult<T> { Ok, Full(T), Closed(T) }
 ```
 
-- `NotifyHub::new(capacity, n_consumers) -> Self` - allocates the ring + a fixed-size `Box<[OnceLock<Arc<Parker>>]>` of length `n_consumers`. The fixed-size pre-allocation means the wake path is Mutex-free.
+- `NotifyHub::new(capacity, n_consumers) -> Self` - allocates the ring + a fixed-size boxed slice of `n_consumers` set-once `Arc<Parker>` cells. The fixed-size pre-allocation means the wake path is Mutex-free.
 - `NotifyHub::sender() -> NotifySender` - clone a producer handle.
 - `NotifyHub::register_consumer() -> NotifyReceiver` - call from the consumer thread; allocates a `Parker` capturing `thread::current()`, claims the next parker slot, returns the receiver.
 - `NotifyHub::shutdown_on_drop() -> NotifyShutdownOnDrop` - RAII guard that calls `shutdown` on drop. Hold one inside each stage thread so panic-unwind triggers shutdown automatically (replaces the panic-safety crossbeam channels gave via `Sender::Drop`).
@@ -1119,7 +1133,7 @@ What each site learns, all atomically and lock-free:
 - **Leaf statistics**: cumulative and delta-window count / sum / sum-of-squares of leaf nanoseconds, exposing `cv2_per_mille()` (squared coefficient of variation) and `leaf_count()`. Leaf batches ALSO flow into the process-global stats, which stay the cold-start prior for site-less plans.
 - **Policy arms**: EWMA per arm (`Slaw` vs `Heartbeat`) with a trial cadence, so irregular workloads converge on the scheduling policy that measures faster at THAT site.
 - **Hybrid placement**: per-log2-size-bucket CPU vs backend EWMAs feeding [`hybrid_auto`](#hybrid_auto), plus learned per-item split throughputs, site-wide and per log2-size bucket, feeding [`hybrid_auto_split`](#hybrid_auto_split) and [`hybrid_auto_split_ranges`](#hybrid_auto_split_ranges).
-- **Averaging rule**: each of the arm, placement and split averages weights its first eight samples equally, then updates exponentially at 1/8. A site's first sample is a cold one, and seeded straight into an exponential average it would hold half the weight into the sixth sample.
+- **Averaging rule**: each of the arm, placement and split averages weights its first eight samples equally, then updates exponentially at 1/8. A site's first sample is a cold one, and seeded straight into an exponential average it would hold half the weight into the sixth sample. A placement or split side's first estimate is the cheaper of its first two samples, and a split side then holds a sample more than twice its estimate until the next sample is that dear too, so one stalled call does not move the share and a side that has become dearer moves it one call late.
 
 `SiteRef::new(&STATIC_SITE)` wraps a caller-owned static for explicit attachment via [`JobPlan::with_site`](JobPlan-Reference.md#builder-methods); an outer attachment always wins over the entry's own location-resolved site. E2E walkthrough: [`examples/site_classifier_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/site_classifier_demo.rs).
 
@@ -1269,10 +1283,9 @@ Per-worker K_inner=3 deque-backing selector + per-host calibration. Defined in [
 pub enum KGating { Auto, CounterOnly, PerSlot }
 
 pub fn calibrate_k_gating() -> KGating;
-pub static CALIBRATED_GATING: OnceLock<KGating>;
 ```
 
-`calibrate_k_gating()` runs a short probe at startup (push/pop bursts against both backings) and picks the winner for this host. The result is cached in `CALIBRATED_GATING` so subsequent `KGating::Auto` reads land on the winner without re-calibrating.
+`calibrate_k_gating()` runs a short probe (push/pop bursts against both backings) and picks the winner for this host. The first `KGating::Auto` a process resolves reads the winner stored in the host's calibration table, or runs the probe where none is stored, and keeps it, so later ones land on the winner without calibrating again. A dispatch profile the process stores carries the winner with it.
 
 See [`KGating`](Foundation-Types-Reference.md#kgating) for the user-facing enum and per-variant trade-offs.
 

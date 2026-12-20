@@ -180,6 +180,24 @@ Describe 'Compare-FlynnelVerifyChain' {
         $r.DifferenceCount | Should -Be 8
     }
 
+    It 'runs as a job, reading both chains from the job''s thread' {
+        $trace = @(New-Trace)
+        $altered = @($trace | ForEach-Object { , $_.Clone() })
+        $altered[5][10] = [byte](($altered[5][10] + 7) % 256)
+        $a = New-FlynnelVerifyChain
+        $b = New-FlynnelVerifyChain
+        $a.AddMany($trace) | Out-Null
+        $b.AddMany($altered) | Out-Null
+
+        $job = Compare-FlynnelVerifyChain -Reference $a -Difference $b -AsJob
+        $null = Wait-Job $job
+        $job.State | Should -Be 'Completed'
+        $r = Receive-Job $job -Wait -AutoRemoveJob
+        $r.RootsAgree | Should -BeFalse
+        $r.HasDivergingIndex | Should -BeTrue
+        $r.FirstDivergingIndex | Should -Be 5
+    }
+
     It 'names the first diverging index, and it is the right one' {
         # Built independently: the index is chosen here and the
         # comparison has to find that one rather than any index.
@@ -244,9 +262,10 @@ Describe 'Compare-FlynnelVerifyChain' {
             Should -Throw -ExpectedMessage '*same chain*'
     }
 
-    It 'refuses an object that is not a chain' {
+    It 'refuses an object that is not a chain while binding' {
         $a = New-FlynnelVerifyChain
-        { Compare-FlynnelVerifyChain -Reference $a -Difference (Get-Date) } | Should -Throw
+        { Compare-FlynnelVerifyChain -Reference $a -Difference (Get-Date) } |
+            Should -Throw -ErrorId 'ParameterArgumentValidationError*' -ExpectedMessage '*New-FlynnelVerifyChain*'
     }
 }
 

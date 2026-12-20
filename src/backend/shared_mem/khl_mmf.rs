@@ -432,9 +432,9 @@ impl MmfKhlDeque {
 pub fn movdir64b_available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        use std::sync::OnceLock;
-        static CACHE: OnceLock<bool> = OnceLock::new();
-        *CACHE.get_or_init(|| {
+        use crate::sched::set_once::FlagOnce;
+        static CACHE: FlagOnce = FlagOnce::new();
+        CACHE.get_or_find(|| {
             let res = std::arch::x86_64::__cpuid_count(7, 0);
             (res.ecx & (1 << 28)) != 0
         })

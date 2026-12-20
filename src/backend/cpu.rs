@@ -62,6 +62,9 @@ impl DispatchBackend for CpuBackend {
         // through the caller's `work` closure.
         let mut idx: Vec<u32> = (0..count).collect();
         let plan = JobPlan::new(0, count);
+        // Every item runs, so a background scope the caller has open does
+        // not reach this dispatch.
+        let _every_item = crate::sched::par_iter::ScopesHeldShut::if_open();
         for_each_chunk_indexed_min_leaf(&plan, &mut idx, 1, |start, slice| {
             for (offset, &i) in slice.iter().enumerate() {
                 // `i` already equals `start + offset` by

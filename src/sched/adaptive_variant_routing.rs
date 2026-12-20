@@ -90,8 +90,10 @@ const ACTIVE_VARIANT_TAG_DEFAULT: u8 = TAG_AUTO;
 /// Linkage confirmation marker. When the binary links this
 /// module, `nm <bin> | grep __flynnel_marker` returns this
 /// symbol, confirming the adaptive variant routing path is
-/// present in the build.
-#[unsafe(no_mangle)]
+/// present in the build. It has that symbol name only with the
+/// `link-markers` feature, which is on by default.
+#[cfg_attr(feature = "link-markers", unsafe(no_mangle))]
+#[allow(dead_code, non_upper_case_globals)]
 pub static __flynnel_marker_adaptive_variant_routing: u8 = 0;
 
 /// Resolve the per-vendor default routing from CPUID. Called by

@@ -300,11 +300,11 @@ let outputs: Vec<f32> = hybrid_pipeline(
 |---|---|
 | `.migrate_workload_class(WorkloadClass)` | Set the global active class. Next `JobPlan::new` calls read the new class. |
 | `.migrate_dispatch_profile(DispatchProfile)` | Set the active profile directly (bypasses the class-to-profile map). |
-| `.migrate_k_gating(KGating)` | Flip every worker's per-tier deque backing (KHL PerSlot vs Fcl CounterOnly). |
+| `.migrate_k_gating(KGating)` | Ask every worker to move its per-tier deque backing (KHL PerSlot vs Fcl CounterOnly); each moves at its next idle. |
 | `.migrate_backend(Backend)` | Retarget the SIMT / MIMT accelerator dispatches. |
 | `.active_dispatch_profile()` / `.active_backend_id()` / `.resolve_active_backend()` | Observation methods for the currently-active state. |
 
-Each migration is a single atomic Release-store; the per-op deque hot path is untouched. A full walk-through of all three (K_gating + WorkloadClass + Backend) lives at [`examples/adaptive_dispatcher_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/adaptive_dispatcher_demo.rs). A per-axis walk-through of every `execute_*` method above (SISD / MIMD / SIMC / SIMC-mailbox / MIMC / SIMT / migration surface) lives at [`examples/dispatcher_per_axis.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/dispatcher_per_axis.rs); run with `cargo run --example dispatcher_per_axis --release`.
+Each migration is a single atomic store, which for K_gating each worker acts on at its next idle; the per-op deque hot path is untouched. A full walk-through of all three (K_gating + WorkloadClass + Backend) lives at [`examples/adaptive_dispatcher_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/adaptive_dispatcher_demo.rs). A per-axis walk-through of every `execute_*` method above (SISD / MIMD / SIMC / SIMC-mailbox / MIMC / SIMT / migration surface) lives at [`examples/dispatcher_per_axis.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/dispatcher_per_axis.rs); run with `cargo run --example dispatcher_per_axis --release`.
 
 ## Reading the source
 

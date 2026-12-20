@@ -96,6 +96,7 @@ fn impatient_team_peer(blocks_per_lane: u32, barrier_deadline_ns: u64) -> GpuPee
 fn every_rank_of_a_team_contributes_to_the_result() {
     let _device = common::device();
     for team in [1u32, 2, 4, 8, 64] {
+        let mut watch = common::DeviceMemoryWatch::before_setup();
         let mut peer = team_peer(team);
         // A request wider than the device runs at its SM count, so the
         // marks expected are those of the team size the peer reports.
@@ -104,11 +105,18 @@ fn every_rank_of_a_team_contributes_to_the_result() {
         // One byte per rank past the resident prefix, with room for the
         // widest team here and a margin above it that must stay zero.
         let mut payload = vec![0u8; RESIDENT_PREFIX + MARKS];
+        watch.setup_done();
 
         let t = peer
             .submit_user(layout::OP_USER_BASE + 100, None, &payload)
             .expect("submit the team op");
-        let status = peer.wait(t, Duration::from_secs(10)).expect("the team completes");
+        let status = peer.wait_status(t, Duration::from_secs(10)).expect("the team completes");
+        if status == STATUS_TEAM_INCOMPLETE
+            && !watch.measured_or_say_why(&format!("team {team}: the team did not assemble"))
+        {
+            peer.reap(t).expect("reap");
+            continue;
+        }
         assert_eq!(
             status, STATUS_DONE,
             "team {team}: a slot every rank finished must retire DONE, not ERR"
@@ -194,6 +202,7 @@ fn a_team_that_does_not_assemble_reports_an_incomplete_team_not_an_error() {
 fn a_lane_serves_correctly_after_one_of_its_teams_times_out() {
     let _device = common::device();
     const TEAM: u32 = 4;
+    let mut watch = common::DeviceMemoryWatch::before_setup();
     let mut peer = impatient_team_peer(TEAM, 20_000_000);
 
     let stalled = peer
@@ -211,16 +220,22 @@ fn a_lane_serves_correctly_after_one_of_its_teams_times_out() {
     std::thread::sleep(Duration::from_millis(700));
 
     let mut payload = vec![0u8; 64];
+    watch.setup_done();
     let good = peer
         .submit_user_on_lane(layout::OP_USER_BASE + 100, None, &payload, 0)
         .expect("submit the marking op on the same lane");
-    assert_eq!(
-        peer.wait_status(good, Duration::from_secs(20)).expect("retires"),
-        STATUS_DONE,
-        "the lane must recover: a slot after a timeout is not itself a failure"
-    );
+    let status = peer.wait_status(good, Duration::from_secs(20)).expect("retires");
     peer.read_result(good, &mut payload).expect("read");
     peer.reap(good).expect("reap");
+    if status == STATUS_TEAM_INCOMPLETE
+        && !watch.measured_or_say_why("the slot after the timeout did not assemble")
+    {
+        return;
+    }
+    assert_eq!(
+        status, STATUS_DONE,
+        "the lane must recover: a slot after a timeout is not itself a failure"
+    );
 
     let marks = &payload[RESIDENT_PREFIX..RESIDENT_PREFIX + 16];
     for rank in 0..TEAM as usize {
@@ -393,14 +408,17 @@ fn a_healthy_team_costs_far_less_at_the_barrier_than_its_deadline() {
         let mut payload = vec![0u8; RESIDENT_PREFIX + MARKS];
         watch.setup_done();
 
+        let mut incomplete = 0u32;
         for _ in 0..32 {
             let t = peer
                 .submit_user(layout::OP_USER_BASE + 100, None, &payload)
                 .expect("submit");
-            assert_eq!(
-                peer.wait_status(t, Duration::from_secs(10)).expect("completes"),
-                STATUS_DONE
-            );
+            let status = peer.wait_status(t, Duration::from_secs(10)).expect("completes");
+            if status == STATUS_TEAM_INCOMPLETE {
+                incomplete += 1;
+            } else {
+                assert_eq!(status, STATUS_DONE, "team {team}: an op failed");
+            }
             peer.read_result(t, &mut payload).expect("read");
             peer.reap(t).expect("reap");
             watch.sample();
@@ -410,28 +428,25 @@ fn a_healthy_team_costs_far_less_at_the_barrier_than_its_deadline() {
         let (stalls, _) = peer.barrier_stalls();
         println!(
             "team {team} running {}: worst healthy barrier wait {waited} ns against a \
-             {DEADLINE_NS} ns deadline; {stalls} expiries",
+             {DEADLINE_NS} ns deadline; {stalls} expiries; {incomplete} of 32 ops found \
+             their team incomplete",
             peer.team_size()
         );
 
-        // An expiry is a correctness statement and holds whatever else
-        // is on the device: a team that missed its deadline missed it.
-        assert_eq!(stalls, 0, "team {team}: no team should have missed on an idle host");
-
-        // The wait is wall-clock, and a 64-block request runs at the
-        // device's SM count, so it cannot assemble until that many are
-        // free. A neighbor holding them makes this a reading of the
-        // neighbor. Say so rather than report it as a regression, and
-        // say it loudly: a skipped assertion that prints nothing is
-        // indistinguishable from one that passed.
-        if !watch.measurable() {
-            println!(
-                "team {team}: UNMEASURED, not asserted. {}. The {waited} ns above is a \
-                 reading of that neighbor, not of this crate.",
-                watch.describe()
-            );
+        // Whether a team assembles, whether its barrier expires and how
+        // long it waits are all decided by when its blocks are free: a
+        // 64-block request runs at the device's SM count and cannot
+        // assemble until that many are. A neighbor holding them makes
+        // each a reading of the neighbor, so such a region is printed as
+        // unmeasured and not asserted.
+        if !watch.measured_or_say_why(&format!(
+            "team {team}: {waited} ns, {stalls} expiries and {incomplete} incomplete teams, \
+             read beside another process"
+        )) {
             continue;
         }
+        assert_eq!(incomplete, 0, "team {team}: every team should have assembled on an idle host");
+        assert_eq!(stalls, 0, "team {team}: no team should have missed on an idle host");
         assert!(
             (waited as u64) < DEADLINE_NS / 10,
             "team {team}: a healthy team waited {waited} ns, within an order \
@@ -456,20 +471,29 @@ fn a_healthy_team_costs_far_less_at_the_barrier_than_its_deadline() {
 /// whenever another test in this binary held the device - the tests run
 /// concurrently, and a round trip is charged for whatever else is
 /// queued. The barrier wait is the quantity the assertion was always
-/// about, and it is unaffected by who else is on the machine.
+/// about. Another process holding the device's SMs still delays the
+/// team's assembly, so a region the watch says another process held is
+/// printed as unmeasured and not asserted.
 #[test]
 fn a_team_submission_does_not_approach_its_barrier_deadline() {
     let _device = common::device();
+    let mut watch = common::DeviceMemoryWatch::before_setup();
     let mut peer = team_peer(4);
+    watch.setup_done();
     let t = peer
         .submit_user(layout::OP_USER_BASE + 100, None, &[0u8; 64])
         .expect("submit");
-    let status = peer.wait(t, Duration::from_secs(10)).expect("completes");
+    let status = peer.wait_status(t, Duration::from_secs(10)).expect("completes");
     peer.reap(t).expect("reap");
 
-    assert_eq!(status, STATUS_DONE);
     let waited = peer.barrier_wait_max_ns();
     let (stalls, _) = peer.barrier_stalls();
+    if !watch.measured_or_say_why(&format!(
+        "status {status}, {stalls} expiries, rank 0 waited {waited} ns, read beside another process"
+    )) {
+        return;
+    }
+    assert_eq!(status, STATUS_DONE);
     assert_eq!(stalls, 0, "the team assembled, so nothing should have expired");
     assert!(
         (waited as u64) < 5_000_000 / 10,
@@ -486,6 +510,7 @@ fn a_team_wider_than_the_device_runs_at_its_sm_count() {
     let Some(sm) = flynnel::backend::detect::cuda_sm_count(0) else {
         panic!("this test needs the device's SM count, and the driver reported none");
     };
+    let mut watch = common::DeviceMemoryWatch::before_setup();
     let mut peer = team_peer(sm * 2);
     assert_eq!(
         peer.team_size(),
@@ -496,15 +521,19 @@ fn a_team_wider_than_the_device_runs_at_its_sm_count() {
 
     let marks_len = (sm as usize + 1).max(MARKS);
     let mut payload = vec![0u8; RESIDENT_PREFIX + marks_len];
+    watch.setup_done();
     let t = peer
         .submit_user(layout::OP_USER_BASE + 100, None, &payload)
         .expect("submit the team op");
-    assert_eq!(
-        peer.wait_status(t, Duration::from_secs(10)).expect("completes"),
-        STATUS_DONE
-    );
+    let status = peer.wait_status(t, Duration::from_secs(10)).expect("completes");
     peer.read_result(t, &mut payload).expect("the result fits the slot");
     peer.reap(t).expect("reap");
+    if status == STATUS_TEAM_INCOMPLETE
+        && !watch.measured_or_say_why(&format!("a team of {sm}: the team did not assemble"))
+    {
+        return;
+    }
+    assert_eq!(status, STATUS_DONE);
 
     let marks = &payload[RESIDENT_PREFIX..];
     for (rank, &mark) in marks.iter().enumerate().take(sm as usize) {

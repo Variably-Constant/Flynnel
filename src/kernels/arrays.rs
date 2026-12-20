@@ -345,7 +345,7 @@ pub fn map(data: &mut [f64], op: MapOp, operands: MapOperands) -> Result<MapJob<
 impl Block for MapJob<'_> {
     #[inline(always)]
     fn run_block(&self, _phase: usize, block: usize) {
-        let mut part = self.parts.lock(block);
+        let mut part = self.parts.take(block);
         self.element.apply_slice(&mut part);
     }
 }
@@ -407,7 +407,7 @@ fn pairwise(left: &mut [f64], right: &[f64], f: impl Fn(f64, f64) -> f64) {
 impl Block for ZipJob<'_> {
     #[inline(always)]
     fn run_block(&self, _phase: usize, block: usize) {
-        let mut part = self.parts.lock(block);
+        let mut part = self.parts.take(block);
         let right = &self.right[self.blocks.range(block)];
         match self.op {
             ZipOp::Add => pairwise(&mut part, right, |a, b| a + b),
@@ -706,7 +706,7 @@ pub fn prefix_sum(data: &mut [f64]) -> PrefixSumJob<'_> {
 impl Block for PrefixSumJob<'_> {
     #[inline(always)]
     fn run_block(&self, phase: usize, block: usize) {
-        let mut part = self.parts.lock(block);
+        let mut part = self.parts.take(block);
         if phase == 0 {
             self.sums.put(block, part.iter().sum::<f64>());
         } else {
@@ -1291,33 +1291,43 @@ mod tests {
         })
     }
 
-    /// Run every phase's blocks on four threads at once.
+    /// Run every phase's blocks on four threads at once. Each worker
+    /// keeps running blocks after one fails and answers its own first
+    /// error; the first worker that has one decides the phase's.
     fn drive_threaded<J: Job>(job: J) -> Result<J::Answer, Refusal> {
         drive(job, |n, body| {
             let next = std::sync::atomic::AtomicUsize::new(0);
-            let first_error = std::sync::Mutex::new(None);
             std::thread::scope(|scope| {
-                for _worker in 0..4 {
-                    scope.spawn(|| {
-                        loop {
-                            let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if b >= n {
-                                break;
-                            }
-                            if let Err(e) = body(b) {
-                                let mut held = first_error.lock().expect("the error lock");
-                                if held.is_none() {
-                                    *held = Some(e);
+                let workers: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut first = None;
+                            loop {
+                                let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if b >= n {
+                                    break first;
+                                }
+                                if let Err(e) = body(b)
+                                    && first.is_none()
+                                {
+                                    first = Some(e);
                                 }
                             }
-                        }
-                    });
+                        })
+                    })
+                    .collect();
+                let mut first = None;
+                for worker in workers {
+                    let error = worker.join().expect("a test worker panicked");
+                    if first.is_none() {
+                        first = error;
+                    }
                 }
-            });
-            match first_error.into_inner().expect("the error lock") {
-                Some(e) => Err(e),
-                None => Ok(()),
-            }
+                match first {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            })
         })
     }
 

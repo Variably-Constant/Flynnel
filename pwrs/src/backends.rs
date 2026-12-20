@@ -24,15 +24,13 @@
 //! passed. Reporting one of the three as though it were the others is
 //! how a script ends up dispatching at a device that is not there.
 //!
-//! # What a script cannot do here
+//! # Registering
 //!
-//! It cannot register a backend. `register_backend` takes an
-//! `Arc<dyn DispatchBackend>` and a script has no Rust type to build
-//! one from, so there is no `Register-FlynnelBackend` and its absence
-//! is deliberate rather than pending. The same holds for
-//! `register_accel_op`, which takes the CPU implementation as a
-//! closure. What a script can do is read what the process already
-//! holds, which is what this family is.
+//! This family reads what the process holds. A script registers a wgpu
+//! device with `Register-FlynnelWgpuDevice`, and an accelerator operation
+//! whose CPU side is a script block with `Register-FlynnelAccelOp`. No cmdlet
+//! registers another backend implementation: `register_backend` takes an
+//! `Arc<dyn DispatchBackend>`, which takes Rust.
 
 use pwrs::prelude::*;
 
@@ -73,6 +71,8 @@ pub enum BackendKind {
     /// A backend a consumer registered under an id the taxonomy does
     /// not name.
     Custom,
+    /// A GPU wgpu opens, through Vulkan, Metal, Direct3D 12 or OpenGL ES.
+    Wgpu,
 }
 
 impl BackendKind {
@@ -81,7 +81,7 @@ impl BackendKind {
     /// Custom is absent on purpose: its variant carries a caller's own
     /// u32 and there is no set of them to walk, so a Custom backend
     /// appears in a listing only when it has been registered.
-    pub(crate) const ENUMERABLE: [BackendKind; 8] = [
+    pub(crate) const ENUMERABLE: [BackendKind; 9] = [
         BackendKind::Cpu,
         BackendKind::Cuda,
         BackendKind::Rocm,
@@ -90,6 +90,7 @@ impl BackendKind {
         BackendKind::Ane,
         BackendKind::Wasm,
         BackendKind::SharedMemoryWorker,
+        BackendKind::Wgpu,
     ];
 
     /// The crate's backend for this kind at a device id.
@@ -106,6 +107,7 @@ impl BackendKind {
                 backend_id: device_id,
             },
             BackendKind::Custom => CrateBackend::Custom(device_id),
+            BackendKind::Wgpu => CrateBackend::Wgpu { device_id },
         }
     }
 
@@ -125,6 +127,7 @@ impl BackendKind {
             BackendKind::Ane => detect::ane_available(),
             BackendKind::Wasm => detect::wasm_available(),
             BackendKind::SharedMemoryWorker => detect::shared_memory_worker_available(),
+            BackendKind::Wgpu => detect::wgpu_available(),
             // A consumer's own backend has no probe the crate could
             // run, so the only honest answer is whether it is there.
             BackendKind::Custom => false,
@@ -143,6 +146,7 @@ impl BackendKind {
             BackendKind::Ane => "compiled for an Apple target with a Neural Engine",
             BackendKind::Wasm => "the wasm runtime is compiled into this build",
             BackendKind::SharedMemoryWorker => "the shared-memory worker support is compiled in",
+            BackendKind::Wgpu => "loads Vulkan's loader or Direct3D 12 on Windows, Vulkan's loader or EGL elsewhere, and finds Metal on macOS",
             BackendKind::Custom => "no probe: a consumer's backend is known only by registration",
         }
     }
@@ -160,20 +164,22 @@ impl From<CrateBackend> for BackendKind {
             CrateBackend::Wasm { .. } => BackendKind::Wasm,
             CrateBackend::SharedMemoryWorker { .. } => BackendKind::SharedMemoryWorker,
             CrateBackend::Custom(_) => BackendKind::Custom,
+            CrateBackend::Wgpu { .. } => BackendKind::Wgpu,
         }
     }
 }
 
 /// The device id carried by a backend, or zero for the variants that
 /// carry none.
-fn device_id_of(b: CrateBackend) -> u32 {
+pub(crate) fn device_id_of(b: CrateBackend) -> u32 {
     match b {
         CrateBackend::Cpu | CrateBackend::Ane => 0,
         CrateBackend::Cuda { device_id }
         | CrateBackend::Rocm { device_id }
         | CrateBackend::Metal { device_id }
         | CrateBackend::Tpu { device_id }
-        | CrateBackend::Wasm { device_id } => device_id,
+        | CrateBackend::Wasm { device_id }
+        | CrateBackend::Wgpu { device_id } => device_id,
         CrateBackend::SharedMemoryWorker { backend_id } => backend_id,
         CrateBackend::Custom(id) => id,
     }
@@ -294,10 +300,8 @@ pub(crate) fn row_for(backend: CrateBackend, detected: &[CrateBackend]) -> Backe
 /// Registered, Available and Detected are three different questions
 /// and they come apart in both directions. Read the one you mean.
 ///
-/// There is no matching Register cmdlet. Registering takes a Rust
-/// implementation of the backend trait and a script has no way to make
-/// one; that is a property of the boundary rather than something
-/// waiting to be built.
+/// Register-FlynnelWgpuDevice registers a wgpu device. No cmdlet registers
+/// another implementation of the backend trait, which takes Rust.
 ///
 /// # Examples
 ///
@@ -305,9 +309,11 @@ pub(crate) fn row_for(backend: CrateBackend, detected: &[CrateBackend]) -> Backe
 ///
 /// `Get-FlynnelBackend | Where-Object Available | Format-Table Kind, Name, SimtWidth`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelBackend",
     alias = "Get-FlyBackend",
+    supports_paging,
     output = ["Flynnel.Backend"]
 )]
 #[derive(Default)]
@@ -323,6 +329,7 @@ pub struct GetFlynnelBackend {
 
 impl Cmdlet for GetFlynnelBackend {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         // Touching the registry is what registers the CPU backend: it
         // arrives on first access, and a listing that ran before
         // anything had touched it would report the one backend that
@@ -341,14 +348,18 @@ impl Cmdlet for GetFlynnelBackend {
         let device_id = self.device_id.unwrap_or(0);
 
         if let Some(kind) = self.kind {
-            return ps.write(row_for(kind.to_crate(device_id), &detected));
+            return crate::paging::write_paged(
+                ps,
+                vec![row_for(kind.to_crate(device_id), &detected)],
+            );
         }
 
         let mut written: Vec<CrateBackend> = Vec::new();
+        let mut rows = Vec::new();
         for kind in BackendKind::ENUMERABLE {
             let backend = kind.to_crate(device_id);
             written.push(backend);
-            ps.write(row_for(backend, &detected))?;
+            rows.push(row_for(backend, &detected));
         }
         // Anything registered that the walk above does not cover: a
         // Custom backend, or a second device of a kind already listed.
@@ -358,10 +369,10 @@ impl Cmdlet for GetFlynnelBackend {
         for implementation in registered_backends() {
             let backend = implementation.id();
             if !written.contains(&backend) {
-                ps.write(row_for(backend, &detected))?;
+                rows.push(row_for(backend, &detected));
             }
         }
-        Ok(())
+        crate::paging::write_paged(ps, rows)
     }
 }
 
@@ -399,6 +410,7 @@ pub struct BackendProbe {
 ///
 /// `if ((Test-FlynnelBackend -Kind Cuda).Available) { ... }`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Test",
     noun = "FlynnelBackend",
     alias = "Test-FlyBackend",
@@ -413,6 +425,7 @@ pub struct TestFlynnelBackend {
 
 impl Cmdlet for TestFlynnelBackend {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let one = |kind: BackendKind| -> BackendProbe {
             let backend = kind.to_crate(0);
             BackendProbe {
@@ -491,11 +504,20 @@ pub struct CudaDevice {
     pub shared_memory_per_block: u32,
     /// Asynchronous engines, each able to run a copy beside a kernel.
     pub async_engines: u32,
+    /// The device's UUID: the sixteen bytes Vulkan reports as a physical
+    /// device's deviceUUID. Null where the driver gives none.
+    pub uuid: Option<Vec<u8>>,
+    /// The device's LUID: the eight bytes of the Windows LUID structure,
+    /// LowPart first, as D3D12 and DXGI report an adapter's. Null outside
+    /// Windows, where devices have none.
+    pub luid: Option<Vec<u8>>,
 }
 
 impl CudaDevice {
     fn new(device_id: u32, info: DeviceInfo) -> Self {
         Self {
+            uuid: flynnel::gpu_peer::device_uuid(device_id as usize).map(|b| b.to_vec()),
+            luid: flynnel::gpu_peer::device_luid(device_id as usize).map(|b| b.to_vec()),
             device_id,
             name: info.name,
             capability: info.capability,
@@ -529,7 +551,9 @@ impl CudaDevice {
 /// the double-precision ratio are what a kernel is chosen by;
 /// MapsHostMemory, Integrated and HostNativeAtomics say whether mapped
 /// host memory suits a job; Watchdog says whether a long kernel will be
-/// stopped by the operating system.
+/// stopped by the operating system. Uuid and Luid name the device as
+/// Vulkan and D3D12 name it, which is how the device a buffer or
+/// semaphore of theirs was made on is found for Import-FlynnelGpuBuffer.
 ///
 /// A host whose CUDA driver does not load writes no rows and warns that
 /// the driver is not there, which is a different answer from a driver
@@ -543,9 +567,11 @@ impl CudaDevice {
 ///
 /// `Get-FlynnelCudaDevice -DeviceId 0 | Format-List Name, Capability, Fp64Ratio`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelCudaDevice",
     alias = "Get-FlyCudaDevice",
+    supports_paging,
     output = ["Flynnel.CudaDevice"]
 )]
 #[derive(Default)]
@@ -557,6 +583,7 @@ pub struct GetFlynnelCudaDevice {
 
 impl Cmdlet for GetFlynnelCudaDevice {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let count = match CudaBackend::device_count() {
             Ok(count) => count,
             Err(e) => {
@@ -579,7 +606,17 @@ impl Cmdlet for GetFlynnelCudaDevice {
             Some(id) => id..id + 1,
             None => 0..count,
         };
-        for ordinal in ordinals {
+        // The window runs over ordinals, so a device that cannot be read
+        // keeps its place as the error written for it.
+        let paging = ps.paging()?;
+        let total = u64::from(ordinals.end - ordinals.start);
+        if paging.include_total_count {
+            ps.write_total_count(total, 1.0)?;
+        }
+        let window = paging.window(total);
+        let first = ordinals.start + window.start as u32;
+        let last = ordinals.start + window.end as u32;
+        for ordinal in first..last {
             match DeviceInfo::of_ordinal(ordinal) {
                 Ok(info) => ps.write(CudaDevice::new(ordinal, info))?,
                 Err(e) => ps.write_error(&PsError::new(
@@ -591,6 +628,110 @@ impl Cmdlet for GetFlynnelCudaDevice {
                     ),
                 ))?,
             }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------
+// wgpu adapters
+// ---------------------------------------------------------------------
+
+/// One adapter wgpu lists on this host: a GPU, or a software device, as
+/// one graphics API reaches it, so a GPU two APIs reach is two rows.
+#[psclass(name = "Flynnel.WgpuAdapter")]
+#[derive(Clone, Default)]
+pub struct WgpuAdapter {
+    /// Its position in the process's adapter list, which is the device id
+    /// the Wgpu backend names it by.
+    pub device_id: u32,
+    /// The adapter's name.
+    pub name: String,
+    /// The graphics API wgpu reaches it through: Vulkan, Metal, Dx12 or Gl.
+    pub api: String,
+    /// What kind of device it is: DiscreteGpu, IntegratedGpu, VirtualGpu,
+    /// Cpu or Other.
+    pub device_type: String,
+    /// The driver's name, empty where the API gives none.
+    pub driver: String,
+    /// More about the driver, empty where the API gives none.
+    pub driver_info: String,
+    /// The vendor's PCI id, 0 where the API gives none.
+    pub vendor: u32,
+    /// The device's PCI id, 0 where the API gives none.
+    pub device: u32,
+}
+
+/// Reads the adapters wgpu lists on this host, or one of them.
+///
+/// The process lists them once, on the first thread that asks, and no device
+/// is opened. A host with no GPU driver wgpu can load writes no rows, which
+/// is a different answer from a list another thread is still making, which
+/// is an error.
+///
+/// # Examples
+///
+/// `Get-FlynnelWgpuAdapter`
+///
+/// `Get-FlynnelWgpuAdapter -DeviceId 0 | Format-List Name, Api, DeviceType`
+#[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
+    verb = "Get",
+    noun = "FlynnelWgpuAdapter",
+    alias = "Get-FlyWgpuAdapter",
+    supports_paging,
+    output = ["Flynnel.WgpuAdapter"]
+)]
+#[derive(Default)]
+pub struct GetFlynnelWgpuAdapter {
+    /// Only this adapter. Every adapter wgpu lists when unset.
+    #[param(position = 0)]
+    pub device_id: Option<u32>,
+}
+
+impl Cmdlet for GetFlynnelWgpuAdapter {
+    fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
+        let list = flynnel::backend::wgpu::adapters().map_err(|e| {
+            PsError::new(
+                ErrorCategory::ResourceBusy,
+                "FlynnelWgpuAdaptersBusy",
+                format!("the adapter list cannot be read yet: {e}"),
+            )
+        })?;
+        let count = list.len() as u32;
+        let positions = match self.device_id {
+            Some(id) if id >= count => {
+                return Err(PsError::new(
+                    ErrorCategory::ObjectNotFound,
+                    "FlynnelNoWgpuAdapter",
+                    format!("there is no wgpu adapter {id}; this host lists {count}"),
+                )
+                .terminating());
+            }
+            Some(id) => id..id + 1,
+            None => 0..count,
+        };
+        let paging = ps.paging()?;
+        let total = u64::from(positions.end - positions.start);
+        if paging.include_total_count {
+            ps.write_total_count(total, 1.0)?;
+        }
+        let window = paging.window(total);
+        let first = positions.start + window.start as u32;
+        let last = positions.start + window.end as u32;
+        for position in first..last {
+            let info = list[position as usize].get_info();
+            ps.write(WgpuAdapter {
+                device_id: position,
+                name: info.name,
+                api: format!("{:?}", info.backend),
+                device_type: format!("{:?}", info.device_type),
+                driver: info.driver,
+                driver_info: info.driver_info,
+                vendor: info.vendor,
+                device: info.device,
+            })?;
         }
         Ok(())
     }
@@ -629,9 +770,8 @@ pub struct AccelOp {
 /// operations only when a caller asks it to, so an empty list means
 /// nothing has asked rather than that the build lacks them.
 ///
-/// There is no matching Register cmdlet. Registering an operation
-/// takes its CPU implementation as a Rust closure, which a script
-/// cannot supply.
+/// Register-FlynnelAccelOp registers one with a script block as its CPU
+/// side, and Set-FlynnelAccelKernel binds a kernel to one.
 ///
 /// # Examples
 ///
@@ -639,15 +779,22 @@ pub struct AccelOp {
 ///
 /// `Get-FlynnelAccelOp | Where-Object { -not $_.HasBinding }`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelAccelOp",
     alias = "Get-FlyAccelOp",
+    supports_paging,
     output = ["Flynnel.AccelOp"]
 )]
 #[derive(Default)]
 pub struct GetFlynnelAccelOp {
-    /// Only operations whose name contains this text.
-    #[param(position = 0)]
+    /// Only operations whose name contains this text, or, when it holds a
+    /// wildcard character, whose whole name matches it as -like does.
+    #[param(
+        position = 0,
+        supports_wildcards,
+        validate_with = crate::wildcard::a_wildcard_pattern
+    )]
     pub name: Option<String>,
 }
 
@@ -669,15 +816,25 @@ pub(crate) fn accel_op_rows() -> Vec<AccelOp> {
 
 impl Cmdlet for GetFlynnelAccelOp {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
-        for row in accel_op_rows() {
-            if let Some(filter) = &self.name
-                && !row.name.contains(filter.as_str())
-            {
-                continue;
+        let _said = crate::notes::say(ps)?;
+        let pattern = match &self.name {
+            Some(text) if crate::wildcard::has_wildcards(text)? => {
+                Some(crate::wildcard::Pattern::new(text)?)
             }
-            ps.write(row)?;
+            _ => None,
+        };
+        let mut matched = Vec::new();
+        for row in accel_op_rows() {
+            let keep = match (&pattern, &self.name) {
+                (Some(pattern), _) => pattern.matches(&row.name)?,
+                (None, Some(text)) => row.name.contains(text.as_str()),
+                (None, None) => true,
+            };
+            if keep {
+                matched.push(row);
+            }
         }
-        Ok(())
+        crate::paging::write_paged(ps, matched)
     }
 }
 
@@ -717,6 +874,7 @@ pub struct AccelTarget {
 ///
 /// `Get-FlynnelAccelTarget -Name gemm -Plan $plan`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelAccelTarget",
     alias = "Get-FlyAccelTarget",
@@ -735,6 +893,7 @@ pub struct GetFlynnelAccelTarget {
 
 impl Cmdlet for GetFlynnelAccelTarget {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let registered = flynnel::registered_accel_ops();
         let Some(found) = registered.iter().find(|r| r.name == self.name) else {
             // Naming what is there rather than only what is missing: an

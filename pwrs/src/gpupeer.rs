@@ -20,7 +20,7 @@
 //! a fact about the machine, not about a peer, so it is readable
 //! without one.
 
-use std::sync::Mutex;
+use crate::delegated::Delegated;
 
 use pwrs::prelude::*;
 
@@ -33,6 +33,7 @@ use flynnel::gpu_peer::watchdog::{self, DriverModel as CrateDriverModel};
 use flynnel::gpu_peer::{GpuPeer, GpuPeerConfig, GpuPeerError};
 
 use crate::host::arg_err;
+use crate::validate::{a_finite_cost, above_zero_u32, at_least_one_generation};
 
 /// How a device's driver presents it, which decides whether the
 /// watchdog covers it.
@@ -124,6 +125,7 @@ pub struct PeerWatchdog {
 ///
 /// `Get-FlynnelPeerWatchdog -Ordinal 1 | Select-Object Applies, DelaySeconds, Basis`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelPeerWatchdog",
     alias = "Get-FlyPeerWatchdog",
@@ -159,6 +161,7 @@ pub(crate) fn watchdog_row(ordinal: u32) -> PeerWatchdog {
 
 impl Cmdlet for GetFlynnelPeerWatchdog {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         ps.write(watchdog_row(self.ordinal.unwrap_or(0)))
     }
 }
@@ -238,6 +241,7 @@ pub struct WavePlan {
 /// `Get-FlynnelWavePlan -Width 32 -BarrierNs 4000 -GenerationNs 90000
 ///     -ImbalancePerMille 1800 -ImbalanceOverGenerations 8`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelWavePlan",
     alias = "Get-FlyWavePlan",
@@ -246,13 +250,13 @@ pub struct WavePlan {
 #[derive(Default)]
 pub struct GetFlynnelWavePlan {
     /// Blocks in the team.
-    #[param(mandatory, position = 0)]
+    #[param(mandatory, position = 0, validate_with = above_zero_u32)]
     pub width: u32,
     /// What one cross-block barrier costs at this width.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_with = a_finite_cost)]
     pub barrier_ns: f64,
     /// What one generation of the program takes.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_with = a_finite_cost)]
     pub generation_ns: f64,
     /// A rebalance's fixed cost, apart from the ids it moves.
     #[param]
@@ -271,39 +275,19 @@ pub struct GetFlynnelWavePlan {
     pub imbalance_per_mille: Option<u32>,
     /// Generations of independent growth that imbalance accumulated
     /// over. One for a global frontier's per-generation share.
-    #[param]
+    #[param(validate_with = at_least_one_generation)]
     pub imbalance_over_generations: Option<u32>,
 }
 
 impl Cmdlet for GetFlynnelWavePlan {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
-        if self.width == 0 {
-            return Err(arg_err("Width must be above zero").terminating());
-        }
-        for (name, v) in [
-            ("BarrierNs", self.barrier_ns),
-            ("GenerationNs", self.generation_ns),
-        ] {
-            if !v.is_finite() || v < 0.0 {
-                return Err(
-                    arg_err(format!("{name} must be a finite cost at or above zero"))
-                        .terminating(),
-                );
-            }
-        }
+        let _said = crate::notes::say(ps)?;
         // An imbalance is a pair and half of one is not a reading. A
         // per-mille with no generation count would silently become one
         // generation, which prices a divergence as growing far faster
         // than it was observed to.
         let imbalance = match (self.imbalance_per_mille, self.imbalance_over_generations) {
             (Some(per_mille), Some(over_generations)) => {
-                if over_generations == 0 {
-                    return Err(arg_err(
-                        "ImbalanceOverGenerations must be at least one; an imbalance over no \
-                         generations is not a reading",
-                    )
-                    .terminating());
-                }
                 Some(Imbalance {
                     per_mille,
                     over_generations,
@@ -358,55 +342,479 @@ impl Cmdlet for GetFlynnelWavePlan {
 /// One rather than a table, because a peer owns a device context, a
 /// mapped region and a resident kernel, and two of them on one device
 /// contend for all three. `Get-FlynnelGpuPeer` means the live one, and
-/// there is only ever a live one.
-static PEER: Mutex<Option<GpuPeer>> = Mutex::new(None);
+/// there is only ever a live one. A call that finds another runspace's
+/// call holding it hands its own to the peer's thread, which runs it
+/// after the one before it, and waits for its own answer.
+static PEER: Delegated<Option<Running>> = Delegated::new(None, "flynnel-module-gpu-peer");
 
-/// What the running peer was asked for, kept beside it so a clamped
-/// team width can be reported as a clamp rather than as the only
-/// number there is.
-static REQUESTED_BLOCKS: Mutex<u32> = Mutex::new(0);
+/// Peers started in this process, so each one's handles carry a number
+/// no later peer reuses.
+static EPOCHS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The peer slot.
-fn peer_slot() -> std::sync::MutexGuard<'static, Option<GpuPeer>> {
-    match PEER.lock() {
-        Ok(guard) => guard,
-        // Taken over rather than propagated, and that is a decision
-        // about this lock rather than an error going unread. The panic
-        // that poisoned it happened beside the peer, not inside it, so
-        // the peer is intact; refusing every later call would strand a
-        // device context with nothing able to release it.
-        Err(poisoned) => poisoned.into_inner(),
+/// The running peer and what this module holds against it.
+///
+/// The crate's tickets and resident handles are plain values with no
+/// peer of their own, and nothing returns a resident block to the pool
+/// when its handle is dropped. So the module keeps every buffer, wave and
+/// mirror it hands out here, frees each exactly once, and drops them all
+/// with the peer; every object it writes carries the epoch, and a call
+/// naming one from an earlier peer is refused.
+pub(crate) struct Running {
+    pub(crate) peer: GpuPeer,
+    pub(crate) epoch: u64,
+    /// The team width the peer was asked for, so a clamped width is
+    /// reported as a clamp rather than as the only number there is.
+    requested_blocks: u32,
+    /// The device it was started on. The peer does not report it, and
+    /// the watchdog that bounds its work is read per device.
+    ordinal: u32,
+    block_bytes: usize,
+    next_id: u64,
+    residents: Vec<(u64, flynnel::gpu_peer::ResidentHandle)>,
+    semaphores: Vec<(u64, flynnel::gpu_peer::ExternalSemaphore)>,
+    waves: Vec<(u64, flynnel::gpu_peer::wave::Wave)>,
+    mirrors: Vec<(u64, flynnel::gpu_peer::hybrid::MirrorBuf)>,
+    wide_kernels: Vec<(u64, flynnel::gpu_peer::WideKernel)>,
+    /// Whether a wide launch was queued without a wait since the wide stream
+    /// was last waited on.
+    wide_queued: bool,
+    /// Per lane, the sequence numbers submitted through this module and
+    /// not yet reaped, oldest first.
+    outstanding: Vec<std::collections::VecDeque<u32>>,
+    /// The linear-algebra kernels, loaded on first use.
+    linalg: Option<flynnel::gpu_peer::linalg::LinalgKernels>,
+    /// The Ozaki GEMM kernels, loaded on first use.
+    ozaki: Option<flynnel::gpu_peer::ozaki::OzakiKernels>,
+}
+
+impl Running {
+    fn new(peer: GpuPeer, block_bytes: u32, requested_blocks: u32, ordinal: u32) -> Self {
+        let lanes = peer.geometry().lanes as usize;
+        Self {
+            peer,
+            epoch: EPOCHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            requested_blocks,
+            ordinal,
+            block_bytes: block_bytes as usize,
+            next_id: 1,
+            residents: Vec::new(),
+            semaphores: Vec::new(),
+            waves: Vec::new(),
+            mirrors: Vec::new(),
+            wide_kernels: Vec::new(),
+            wide_queued: false,
+            outstanding: (0..lanes).map(|_| std::collections::VecDeque::new()).collect(),
+            linalg: None,
+            ozaki: None,
+        }
+    }
+
+    fn take_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    /// Bytes in one resident block.
+    pub(crate) fn block_bytes(&self) -> usize {
+        self.block_bytes
+    }
+
+    /// The most a slot-path copy moves: one block, and a slot's payload
+    /// less the eight-byte block and count header.
+    pub(crate) fn slot_copy_max(&self) -> usize {
+        let payload = self.peer.geometry().payload_max();
+        self.block_bytes.min(payload.saturating_sub(8))
+    }
+
+    pub(crate) fn outstanding_push(&mut self, t: flynnel::gpu_peer::Ticket) {
+        if let Some(q) = self.outstanding.get_mut(t.lane as usize) {
+            q.push_back(t.seq);
+        }
+    }
+
+    /// Refuses a ticket that is not its lane's oldest outstanding one,
+    /// naming the one that is.
+    pub(crate) fn check_oldest(&self, t: flynnel::gpu_peer::Ticket) -> PsResult<()> {
+        let Some(q) = self.outstanding.get(t.lane as usize) else {
+            return Err(arg_err(format!(
+                "lane {} does not exist; the peer has {}",
+                t.lane,
+                self.outstanding.len()
+            ))
+            .terminating());
+        };
+        match q.front() {
+            Some(&oldest) if oldest == t.seq => Ok(()),
+            Some(&oldest) => Err(arg_err(format!(
+                "lane {} reaps in submission order and its oldest outstanding ticket is seq \
+                 {oldest}; wait on that one before seq {}",
+                t.lane, t.seq
+            ))
+            .terminating()),
+            None => Err(arg_err(format!(
+                "lane {} has no outstanding ticket at seq {}; it was waited on already or was \
+                 not submitted through this module",
+                t.lane, t.seq
+            ))
+            .terminating()),
+        }
+    }
+
+    pub(crate) fn outstanding_pop(&mut self, t: flynnel::gpu_peer::Ticket) {
+        if let Some(q) = self.outstanding.get_mut(t.lane as usize)
+            && q.front() == Some(&t.seq)
+        {
+            q.pop_front();
+        }
+    }
+
+    pub(crate) fn outstanding_total(&self) -> usize {
+        self.outstanding.iter().map(std::collections::VecDeque::len).sum()
+    }
+
+    pub(crate) fn lane_rows(&self) -> Vec<crate::gpuops::GpuLane> {
+        (0..self.outstanding.len() as u32)
+            .map(|lane| {
+                let q = &self.outstanding[lane as usize];
+                crate::gpuops::GpuLane {
+                    lane,
+                    team_size: self.peer.lane_team_size(lane).unwrap_or(0),
+                    outstanding: q.len() as u32,
+                    oldest_seq: q.front().copied(),
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn register_resident(
+        &mut self,
+        handle: flynnel::gpu_peer::ResidentHandle,
+        through_slot: bool,
+        shared: bool,
+    ) -> crate::gpuops::GpuResident {
+        let id = self.take_id();
+        self.residents.push((id, handle));
+        crate::gpuops::GpuResident {
+            epoch: self.epoch,
+            id,
+            lane: handle.lane(),
+            bytes: handle.len() as u64,
+            through_slot,
+            imported: handle.is_imported(),
+            shared,
+            recipe_op: None,
+        }
+    }
+
+    pub(crate) fn register_semaphore(
+        &mut self,
+        semaphore: flynnel::gpu_peer::ExternalSemaphore,
+        kind: crate::gpuops::GpuSemaphoreHandleKind,
+    ) -> crate::gpuops::GpuSemaphore {
+        let id = self.take_id();
+        self.semaphores.push((id, semaphore));
+        crate::gpuops::GpuSemaphore { epoch: self.epoch, id, kind }
+    }
+
+    /// The peer and a held semaphore, both lent at once.
+    pub(crate) fn peer_and_semaphore(
+        &self,
+        id: u64,
+    ) -> PsResult<(&GpuPeer, &flynnel::gpu_peer::ExternalSemaphore)> {
+        let semaphore = self
+            .semaphores
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, s)| s)
+            .ok_or_else(|| gone("semaphore", id))?;
+        Ok((&self.peer, semaphore))
+    }
+
+    pub(crate) fn take_semaphore(&mut self, id: u64) -> PsResult<flynnel::gpu_peer::ExternalSemaphore> {
+        let at = self
+            .semaphores
+            .iter()
+            .position(|(i, _)| *i == id)
+            .ok_or_else(|| gone("semaphore", id))?;
+        Ok(self.semaphores.swap_remove(at).1)
+    }
+
+    pub(crate) fn resident(&self, id: u64) -> PsResult<flynnel::gpu_peer::ResidentHandle> {
+        self.residents
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, h)| *h)
+            .ok_or_else(|| gone("resident buffer", id))
+    }
+
+    pub(crate) fn take_resident(&mut self, id: u64) -> PsResult<flynnel::gpu_peer::ResidentHandle> {
+        let at = self
+            .residents
+            .iter()
+            .position(|(i, _)| *i == id)
+            .ok_or_else(|| gone("resident buffer", id))?;
+        Ok(self.residents.swap_remove(at).1)
+    }
+
+    pub(crate) fn register_wave(
+        &mut self,
+        wave: flynnel::gpu_peer::wave::Wave,
+    ) -> crate::gpuops::GpuWave {
+        let id = self.take_id();
+        let row = self.wave_row(id, &wave);
+        self.waves.push((id, wave));
+        row
+    }
+
+    fn wave_row(&self, id: u64, wave: &flynnel::gpu_peer::wave::Wave) -> crate::gpuops::GpuWave {
+        let layout = wave.layout();
+        crate::gpuops::GpuWave {
+            epoch: self.epoch,
+            id,
+            lane: wave.handle().lane(),
+            width: layout.width,
+            id_capacity: layout.id_capacity,
+            rob_capacity: layout.rob_capacity,
+            arena_bytes: layout.arena_bytes,
+            total_bytes: layout.total_bytes,
+            budget_ns: wave.budget_ns(),
+            watchdog_basis: wave.watchdog_basis().map(str::to_string),
+        }
+    }
+
+    /// Every wave held, as New-FlynnelGpuWave wrote it.
+    pub(crate) fn wave_rows(&self) -> Vec<crate::gpuops::GpuWave> {
+        self.waves.iter().map(|(id, w)| self.wave_row(*id, w)).collect()
+    }
+
+    pub(crate) fn wave(&self, id: u64) -> PsResult<flynnel::gpu_peer::wave::Wave> {
+        self.waves
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, w)| w.clone())
+            .ok_or_else(|| gone("wave", id))
+    }
+
+    /// Runs a slice of a held wave through a user op. The held wave keeps
+    /// the ticket, so its host pushes and reports wait until it retires.
+    pub(crate) fn submit_wave(&mut self, id: u64, op: u32, args: &[u8]) -> PsResult<flynnel::gpu_peer::Ticket> {
+        let wave = self
+            .waves
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, w)| w)
+            .ok_or_else(|| gone("wave", id))?;
+        self.peer.submit_wave(wave, op, args).map_err(peer_err)
+    }
+
+    pub(crate) fn take_wave(&mut self, id: u64) -> PsResult<flynnel::gpu_peer::wave::Wave> {
+        let at = self
+            .waves
+            .iter()
+            .position(|(i, _)| *i == id)
+            .ok_or_else(|| gone("wave", id))?;
+        Ok(self.waves.swap_remove(at).1)
+    }
+
+    pub(crate) fn register_mirror(
+        &mut self,
+        mirror: flynnel::gpu_peer::hybrid::MirrorBuf,
+        bytes: usize,
+    ) -> crate::gpuops::GpuMirror {
+        let id = self.take_id();
+        let row = crate::gpuops::GpuMirror {
+            epoch: self.epoch,
+            id,
+            bytes: bytes as u64,
+            state: crate::gpuops::MirrorStateKind::Host,
+        };
+        self.mirrors.push((id, mirror));
+        row
+    }
+
+    pub(crate) fn peer_and_mirror(
+        &mut self,
+        id: u64,
+    ) -> PsResult<(&mut GpuPeer, &mut flynnel::gpu_peer::hybrid::MirrorBuf)> {
+        let at = self
+            .mirrors
+            .iter()
+            .position(|(i, _)| *i == id)
+            .ok_or_else(|| gone("mirror", id))?;
+        Ok((&mut self.peer, &mut self.mirrors[at].1))
+    }
+
+    /// The peer and its linear-algebra kernels, loading the kernels on
+    /// first use. Two fields, so the peer can be lent mutably beside them.
+    pub(crate) fn peer_and_linalg(
+        &mut self,
+    ) -> PsResult<(&mut GpuPeer, &flynnel::gpu_peer::linalg::LinalgKernels)> {
+        if self.linalg.is_none() {
+            self.linalg =
+                Some(flynnel::gpu_peer::linalg::LinalgKernels::load(&self.peer).map_err(peer_err)?);
+        }
+        let kernels = self.linalg.as_ref().expect("loaded above");
+        Ok((&mut self.peer, kernels))
+    }
+
+    /// The peer and its Ozaki kernels, loading the kernels on first use.
+    pub(crate) fn peer_and_ozaki(
+        &mut self,
+    ) -> PsResult<(&mut GpuPeer, &flynnel::gpu_peer::ozaki::OzakiKernels)> {
+        if self.ozaki.is_none() {
+            self.ozaki =
+                Some(flynnel::gpu_peer::ozaki::OzakiKernels::load(&self.peer).map_err(peer_err)?);
+        }
+        let kernels = self.ozaki.as_ref().expect("loaded above");
+        Ok((&mut self.peer, kernels))
+    }
+
+    pub(crate) fn take_mirror(&mut self, id: u64) -> PsResult<flynnel::gpu_peer::hybrid::MirrorBuf> {
+        let at = self
+            .mirrors
+            .iter()
+            .position(|(i, _)| *i == id)
+            .ok_or_else(|| gone("mirror", id))?;
+        Ok(self.mirrors.swap_remove(at).1)
+    }
+
+    pub(crate) fn register_wide_kernel(
+        &mut self,
+        kernel: flynnel::gpu_peer::WideKernel,
+        entry: String,
+    ) -> crate::gpuwide::GpuWideKernel {
+        let id = self.take_id();
+        self.wide_kernels.push((id, kernel));
+        crate::gpuwide::GpuWideKernel { epoch: self.epoch, id, entry }
+    }
+
+    /// Refuses a wide kernel the registry does not hold.
+    pub(crate) fn wide_kernel_held(&self, id: u64) -> PsResult<()> {
+        if self.wide_kernels.iter().any(|(i, _)| *i == id) {
+            Ok(())
+        } else {
+            Err(gone("wide kernel", id))
+        }
+    }
+
+    pub(crate) fn take_wide_kernel(&mut self, id: u64) -> PsResult<flynnel::gpu_peer::WideKernel> {
+        let at = self
+            .wide_kernels
+            .iter()
+            .position(|(i, _)| *i == id)
+            .ok_or_else(|| gone("wide kernel", id))?;
+        Ok(self.wide_kernels.swap_remove(at).1)
+    }
+
+    /// Launches a held wide kernel over device addresses and u32 scalars,
+    /// queued only when `queue_only`, waited for otherwise.
+    pub(crate) fn launch_wide(
+        &mut self,
+        id: u64,
+        grid_blocks: u32,
+        block_threads: u32,
+        addresses: &[u64],
+        scalars: &[u32],
+        queue_only: bool,
+    ) -> PsResult<()> {
+        let kernel = self
+            .wide_kernels
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, k)| k)
+            .ok_or_else(|| gone("wide kernel", id))?;
+        if queue_only {
+            self.peer
+                .launch_wide_async(kernel, grid_blocks, block_threads, addresses, scalars)
+                .map_err(peer_err)?;
+            self.wide_queued = true;
+        } else {
+            self.peer
+                .launch_wide(kernel, grid_blocks, block_threads, addresses, scalars)
+                .map_err(peer_err)?;
+            self.wide_queued = false;
+        }
+        Ok(())
+    }
+
+    /// Waits for every wide launch queued so far.
+    pub(crate) fn wait_wide(&mut self) -> PsResult<()> {
+        self.peer.sync_wide().map_err(peer_err)?;
+        self.wide_queued = false;
+        Ok(())
+    }
+
+    /// Waits for the wide launches queued without a wait, when there are any,
+    /// before a call that frees or copies what they may still be using.
+    pub(crate) fn settle_wide(&mut self) -> PsResult<()> {
+        if self.wide_queued {
+            self.wait_wide()?;
+        }
+        Ok(())
     }
 }
 
-/// The requested team width, on the same terms as [`peer_slot`].
-fn requested_blocks() -> std::sync::MutexGuard<'static, u32> {
-    match REQUESTED_BLOCKS.lock() {
-        Ok(guard) => guard,
-        // A poisoned lock still holds the number some earlier call
-        // wrote, and that number is what this reports.
-        Err(poisoned) => poisoned.into_inner(),
-    }
+/// The refusal for a handle the registry no longer holds.
+fn gone(what: &str, id: u64) -> PsError {
+    arg_err(format!(
+        "{what} {id} is not held by the running peer: it was removed already, or belongs to a \
+         peer since removed"
+    ))
+    .terminating()
 }
 
-/// The device the running peer was started on, kept beside it because
-/// the peer does not report it and the watchdog that bounds its work is
-/// read per device.
-static PEER_ORDINAL: Mutex<u32> = Mutex::new(0);
+/// Runs `f` against the running peer with its context bound to the
+/// thread `f` runs on, or refuses when no peer runs.
+///
+/// `f` runs on the calling thread when no other call holds the peer, and
+/// on the peer's thread, after the call holding it, when one does. A
+/// long wait or a linear algebra call therefore runs ahead of
+/// Get-FlynnelGpuPeer and the drive's peer leaves called meanwhile.
+pub(crate) fn with_running<R, F>(f: F) -> PsResult<R>
+where
+    F: FnOnce(&mut Running) -> PsResult<R> + Send,
+    R: Send,
+{
+    with_slot(move |slot| {
+        let Some(run) = slot.as_mut() else {
+            return Err(PsError::new(
+                ErrorCategory::ResourceUnavailable,
+                "FlynnelGpuPeer",
+                "no GPU peer is running in this process; New-FlynnelGpuPeer starts one",
+            )
+            .terminating());
+        };
+        run.peer.context().bind_to_thread().map_err(|e| {
+            PsError::new(
+                ErrorCategory::DeviceError,
+                "FlynnelGpuPeer",
+                format!("binding the peer's device context to this thread: {e:?}"),
+            )
+            .terminating()
+        })?;
+        f(run)
+    })
+}
 
-/// The running peer's device, on the same terms as [`peer_slot`].
-fn peer_ordinal() -> std::sync::MutexGuard<'static, u32> {
-    match PEER_ORDINAL.lock() {
-        Ok(guard) => guard,
-        // A poisoned lock still holds the ordinal some earlier call
-        // wrote, and that ordinal is what this reports.
-        Err(poisoned) => poisoned.into_inner(),
-    }
+/// Runs `f` against the peer slot, running peer or not, on the calling
+/// thread or the peer's thread as [`with_running`] does.
+///
+/// A panic in `f` reaches the caller and leaves the slot as the panic
+/// left it: the panic happened beside the peer, not inside it, and
+/// refusing every later call would strand a device context with nothing
+/// able to release it.
+pub(crate) fn with_slot<R, F>(f: F) -> R
+where
+    F: FnOnce(&mut Option<Running>) -> R + Send,
+    R: Send,
+{
+    PEER.with(f)
 }
 
 /// A peer error as an error record, with the category that matches what
 /// went wrong rather than one category for the family.
-fn peer_err(err: GpuPeerError) -> PsError {
+pub(crate) fn peer_err(err: GpuPeerError) -> PsError {
     let category = match &err {
         GpuPeerError::NoDevice(_) | GpuPeerError::Unavailable(_) => ErrorCategory::DeviceError,
         GpuPeerError::Driver(_) => ErrorCategory::NotSpecified,
@@ -440,6 +848,11 @@ pub struct PeerConfig {
     /// How long rank zero waits for the rest of its block team before
     /// retiring the slot. Read only when BlocksPerLane is above one.
     pub barrier_deadline_ns: u64,
+    /// The gap between two of a waiting block's clock reads at and past
+    /// which the wait leaves the gap out of its deadline as a pause of
+    /// the whole context: rank zero's team wait and a wave's waits. Zero
+    /// counts every gap.
+    pub pause_cutoff_ns: u64,
     /// Idle time after which a resident quantum parks.
     pub idle_exit_ns: u64,
     /// Which CUDA device.
@@ -448,6 +861,9 @@ pub struct PeerConfig {
     pub vram_block_bytes: u32,
     /// Resident blocks. Zero disables the pool.
     pub vram_blocks: u32,
+    /// Allocate a pool over 256 MiB as compressible memory too, where the
+    /// device supports it.
+    pub compress_large_pool: bool,
     /// Blocks serving each lane. One keeps a lane on a single
     /// multiprocessor; above one a lane is worked by a team and a
     /// single doorbell spreads across the device. The peer clamps this
@@ -458,6 +874,19 @@ pub struct PeerConfig {
     /// a peer whose lanes run teams of different widths. Empty runs
     /// every lane at BlocksPerLane.
     pub lane_teams: Vec<u32>,
+    /// User ops as CUDA C source, composed with the poller when the peer
+    /// starts. Empty composes none from source.
+    pub user_ops_cuda: String,
+    /// NVRTC options for that source, passed verbatim.
+    pub user_ops_nvrtc_options: Vec<String>,
+    /// User ops as PTX built ahead of time, one module to an entry, which
+    /// the driver links with the poller.
+    pub user_ops_ptx: Vec<String>,
+    /// User ops as relocatable native code built ahead of time, one object
+    /// to an entry (a cubin, or a fatbinary of cubins), which the driver
+    /// links with the poller and which nothing compiles when the peer
+    /// starts.
+    pub user_ops_native: Vec<Vec<u8>>,
 }
 
 impl Default for PeerConfig {
@@ -472,12 +901,18 @@ impl Default for PeerConfig {
             slots_per_lane: d.slots_per_lane,
             quantum_ns: d.quantum_ns,
             barrier_deadline_ns: d.barrier_deadline_ns,
+            pause_cutoff_ns: d.pause_cutoff_ns,
             idle_exit_ns: d.idle_exit_ns,
             device_ordinal: d.device_ordinal as u32,
             vram_block_bytes: d.vram_block_bytes,
             vram_blocks: d.vram_blocks,
+            compress_large_pool: d.compress_large_pool,
             blocks_per_lane: d.blocks_per_lane,
             lane_teams: d.lane_teams.clone(),
+            user_ops_cuda: String::new(),
+            user_ops_nvrtc_options: Vec::new(),
+            user_ops_ptx: Vec::new(),
+            user_ops_native: Vec::new(),
         }
     }
 }
@@ -492,8 +927,9 @@ impl PeerConfig {
     ///
     /// Every argument is optional and in the cmdlet's parameter order,
     /// and an omitted one keeps its default, so one `new` answers every
-    /// arity. It refuses what the cmdlet refuses: no lanes, and a
-    /// LaneTeams list whose length is not the lane count.
+    /// arity. It refuses what the cmdlet refuses: no lanes, a LaneTeams
+    /// list whose length is not the lane count, and user ops given in more
+    /// than one of source, PTX and native code.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         region_path: Option<String>,
@@ -508,8 +944,29 @@ impl PeerConfig {
         vram_blocks: Option<u32>,
         blocks_per_lane: Option<u32>,
         lane_teams: Option<Vec<u32>>,
+        compress_large_pool: Option<bool>,
+        pause_cutoff_ns: Option<u64>,
+        user_ops_cuda: Option<String>,
+        user_ops_nvrtc_options: Option<Vec<String>>,
+        user_ops_ptx: Option<Vec<String>>,
+        user_ops_native: Option<Vec<Vec<u8>>>,
     ) -> PsResult<PeerConfig> {
         let mut c = PeerConfig::default();
+        if let Some(v) = user_ops_native {
+            c.user_ops_native = v;
+        }
+        if let Some(v) = pause_cutoff_ns {
+            c.pause_cutoff_ns = v;
+        }
+        if let Some(v) = user_ops_cuda {
+            c.user_ops_cuda = v;
+        }
+        if let Some(v) = user_ops_nvrtc_options {
+            c.user_ops_nvrtc_options = v;
+        }
+        if let Some(v) = user_ops_ptx {
+            c.user_ops_ptx = v;
+        }
         if let Some(v) = region_path {
             c.region_path = v;
         }
@@ -546,6 +1003,9 @@ impl PeerConfig {
         if let Some(v) = lane_teams {
             c.lane_teams = v;
         }
+        if let Some(v) = compress_large_pool {
+            c.compress_large_pool = v;
+        }
         if c.lanes == 0 {
             return Err(arg_err("Lanes must be above zero").terminating());
         }
@@ -558,6 +1018,16 @@ impl PeerConfig {
                 c.lane_teams.len(),
                 c.lanes
             ))
+            .terminating());
+        }
+        let user_op_forms = usize::from(!c.user_ops_cuda.is_empty())
+            + usize::from(!c.user_ops_ptx.is_empty())
+            + usize::from(!c.user_ops_native.is_empty());
+        if user_op_forms > 1 {
+            return Err(arg_err(
+                "UserOpsCuda, UserOpsPtx and UserOpsNative each define the peer's one flynnel_user_op \
+                 hook, so a config takes only one of them",
+            )
             .terminating());
         }
         Ok(c)
@@ -577,20 +1047,22 @@ impl PeerConfig {
             slots_per_lane: self.slots_per_lane,
             quantum_ns: self.quantum_ns,
             barrier_deadline_ns: self.barrier_deadline_ns,
+            pause_cutoff_ns: self.pause_cutoff_ns,
             idle_exit_ns: self.idle_exit_ns,
             device_ordinal: self.device_ordinal as usize,
             vram_block_bytes: self.vram_block_bytes,
             vram_blocks: self.vram_blocks,
+            compress_large_pool: self.compress_large_pool,
             blocks_per_lane: self.blocks_per_lane,
             lane_teams: self.lane_teams.clone(),
-            // Deliberately not exposed. A user op is CUDA C source
-            // compiled by NVRTC at init, and handing a driver a source
-            // that came from a script is the boundary this module
-            // declines for bind_accel_kernel too. There is also
-            // exactly one flynnel_user_op hook per module, so a second
-            // source string would not be a second op.
-            user_ops_cuda: None,
-            user_ops_nvrtc_options: Vec::new(),
+            user_ops_cuda: if self.user_ops_cuda.is_empty() {
+                None
+            } else {
+                Some(self.user_ops_cuda.clone())
+            },
+            user_ops_nvrtc_options: self.user_ops_nvrtc_options.clone(),
+            user_ops_ptx: self.user_ops_ptx.clone(),
+            user_ops_native: self.user_ops_native.clone(),
         }
     }
 }
@@ -599,19 +1071,25 @@ impl PeerConfig {
 /// own defaults.
 ///
 /// Every parameter is optional and an omitted one keeps the default, so
-/// a config differing in one field is one parameter rather than twelve.
+/// a config differing in one field is one parameter rather than thirteen.
 ///
-/// There is no parameter for user-op source. A user op is CUDA C
-/// compiled by NVRTC when the peer starts, and this module does not
-/// hand a driver a source that came from a script; the same reasoning
-/// keeps Register cmdlets off the accelerator-op family.
+/// UserOpsCuda, UserOpsPtx or UserOpsNative gives the peer its one
+/// flynnel_user_op hook,
+/// which Submit-FlynnelGpuOp -UserOp, Submit-FlynnelGpuWave and
+/// New-FlynnelGpuRecipe reach. The text goes to the driver as it stands: a
+/// kernel with a bad address faults the device, one that never returns trips
+/// the driver's watchdog, and either can take the peer down with it. Source
+/// needs the NVRTC library on the host when the peer starts.
 ///
 /// # Examples
 ///
 /// `New-FlynnelGpuPeerConfig`
 ///
 /// `New-FlynnelGpuPeerConfig -Lanes 8 -VramBlocks 64 -VramBlockBytes 1048576`
+///
+/// `New-FlynnelGpuPeerConfig -UserOpsCuda $source -UserOpsNvrtcOption '--fmad=false'`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "New",
     noun = "FlynnelGpuPeerConfig",
     alias = "New-FlyGpuPeerConfig",
@@ -623,7 +1101,7 @@ pub struct NewFlynnelGpuPeerConfig {
     #[param]
     pub region_path: Option<String>,
     /// Lanes in the region, each served by its own consumer.
-    #[param]
+    #[param(validate_with = above_zero_u32)]
     pub lanes: Option<u32>,
     /// Slot size in bytes.
     #[param]
@@ -659,10 +1137,41 @@ pub struct NewFlynnelGpuPeerConfig {
     /// Blocks per lane individually, one entry per lane.
     #[param]
     pub lane_teams: Option<Vec<u32>>,
+    /// Allocate a pool over 256 MiB as compressible memory too, where the
+    /// device supports it.
+    #[param]
+    pub compress_large_pool: bool,
+    /// The gap between two of a waiting block's clock reads at and past
+    /// which the wait leaves the gap out of its deadline as a pause of the
+    /// whole context. Zero counts every gap.
+    #[param]
+    pub pause_cutoff_ns: Option<u64>,
+    /// User ops as CUDA C source defining flynnel_user_op, composed with
+    /// the poller when the peer starts.
+    #[param]
+    pub user_ops_cuda: Option<String>,
+    /// NVRTC options for that source, passed verbatim, such as --fmad=false
+    /// for arithmetic bit-exact with a host that does not fuse multiply-adds.
+    #[param]
+    pub user_ops_nvrtc_option: Option<Vec<String>>,
+    /// User ops as PTX built ahead of time, one module to an entry, which
+    /// the driver links with the poller and which needs no NVRTC. Goes in
+    /// place of UserOpsCuda.
+    #[param]
+    pub user_ops_ptx: Option<Vec<String>>,
+    /// User ops as relocatable native code built ahead of time, one object
+    /// to an entry: a cubin, or a fatbinary of cubins, built with -rdc=true
+    /// and -maxrregcount=80, such as [System.IO.File]::ReadAllBytes of
+    /// nvcc's output. The driver links them with the poller, and nothing
+    /// compiles them when the peer starts. Goes in place of UserOpsCuda and
+    /// UserOpsPtx.
+    #[param]
+    pub user_ops_native: Option<Vec<Vec<u8>>>,
 }
 
 impl Cmdlet for NewFlynnelGpuPeerConfig {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let c = PeerConfig::new(
             self.region_path.take(),
             self.lanes,
@@ -676,6 +1185,12 @@ impl Cmdlet for NewFlynnelGpuPeerConfig {
             self.vram_blocks,
             self.blocks_per_lane,
             self.lane_teams.take(),
+            self.compress_large_pool.then_some(true),
+            self.pause_cutoff_ns,
+            self.user_ops_cuda.take(),
+            self.user_ops_nvrtc_option.take(),
+            self.user_ops_ptx.take(),
+            self.user_ops_native.take(),
         )?;
         ps.write(c)
     }
@@ -714,6 +1229,8 @@ pub struct PeerRow {
     /// Blocks in the resident pool. Zero means the pool is disabled,
     /// which is a setting rather than an exhausted pool.
     pub pool_total_blocks: u32,
+    /// Whether the resident pool is generic compressible memory.
+    pub pool_compressed: bool,
     /// Doorbell round trip, minimum observed at init.
     pub rtt_min_ns: u64,
     /// Doorbell round trip, median at init.
@@ -724,32 +1241,57 @@ pub struct PeerRow {
     pub one_way_ns: u64,
     /// Cross-device clock alignment error.
     pub clock_err_ns: u64,
-    /// The timed-lock margin the self-test actually validated.
-    pub delta_ns: u64,
     /// Kernel launch and synchronize baseline, median at init.
     pub launch_ns: u64,
     /// Whether the doorbell handshake completed and was measured.
     pub doorbell_ok: bool,
-    /// Whether the timed-lock self-test passed with no violations.
-    pub timed_lock_ok: bool,
-    /// Whether cross-device compare-and-swap conserved claims, which
-    /// only a coherent link gives.
-    pub sys_atomics_ok: bool,
-    /// Contended rounds the CPU side saw in the granting self-test, of
-    /// 150. The evidence behind TimedLockOk: a pass with no contention
-    /// tested nothing.
-    pub lock_cpu_contended: u32,
-    /// Contended rounds the GPU side saw, of 150.
-    pub lock_gpu_contended: u32,
+    /// Whether init served the host's stored record rather than measured.
+    pub calibration_served: bool,
+    /// The stored record's launch median, nanoseconds; null when the host
+    /// held no record for this device.
+    pub stored_launch_ns: Option<u64>,
+    /// The stored record's round-trip median, nanoseconds.
+    pub stored_rtt_median_ns: Option<u64>,
+    /// The probe's launch median, nanoseconds; null when no probe ran.
+    pub probe_launch_ns: Option<u64>,
+    /// The probe's round-trip median, nanoseconds; null when none was
+    /// taken.
+    pub probe_rtt_median_ns: Option<u64>,
+    /// Which peer this is, counting from one in this process. Every
+    /// ticket, buffer, wave and mirror the peer hands out carries it.
+    pub epoch: u64,
+    /// Whether Suspend-FlynnelGpuPoller has paused the poller.
+    pub poller_paused: bool,
+    /// Team barriers whose deadline expired since the peer started. Zero
+    /// at a team size of one.
+    pub barrier_expiries: u32,
+    /// The deepest a lane's ring stood at one of those expiries.
+    pub barrier_depth_max: u32,
+    /// The longest rank zero waited at a team barrier that assembled,
+    /// nanoseconds. Zero at a team size of one.
+    pub barrier_wait_max_ns: u32,
+    /// Gaps in rank zero's team waits that the deadline left out as
+    /// pauses of the whole context since the peer started. Zero at a team
+    /// size of one.
+    pub barrier_pauses: u32,
+    /// Composed user-op modules this process has compiled.
+    pub user_op_compiles: u64,
+    /// Whether this peer composed user ops, from UserOpsCuda, UserOpsPtx or
+    /// UserOpsNative.
+    pub user_ops: bool,
 }
 
 /// The row for a live peer, or the empty row when there is none.
-fn peer_row(slot: &Option<GpuPeer>, requested: u32) -> PeerRow {
-    let Some(peer) = slot else {
+fn peer_row(slot: &Option<Running>) -> PeerRow {
+    let Some(run) = slot else {
         return PeerRow::default();
     };
+    let requested = run.requested_blocks;
+    let peer = &run.peer;
+    let (barrier_expiries, barrier_depth_max) = peer.barrier_stalls();
     let g = peer.geometry();
     let c = peer.calibration();
+    let origin = peer.calibration_origin();
     let (free, total) = peer.pool_stats();
     let team = peer.team_size();
     PeerRow {
@@ -763,18 +1305,27 @@ fn peer_row(slot: &Option<GpuPeer>, requested: u32) -> PeerRow {
         displaced_foreign_context: peer.displaced_foreign_context(),
         pool_free_blocks: free as u32,
         pool_total_blocks: total,
+        pool_compressed: peer.pool_compressed(),
         rtt_min_ns: c.rtt_min_ns,
         rtt_median_ns: c.rtt_median_ns,
         rtt_p99_ns: c.rtt_p99_ns,
         one_way_ns: c.one_way_ns,
         clock_err_ns: c.clock_err_ns,
-        delta_ns: c.delta_ns,
         launch_ns: c.launch_ns,
         doorbell_ok: c.doorbell_ok,
-        timed_lock_ok: c.timed_lock_ok,
-        sys_atomics_ok: c.sys_atomics_ok,
-        lock_cpu_contended: c.lock_cpu_contended,
-        lock_gpu_contended: c.lock_gpu_contended,
+        calibration_served: origin.served,
+        stored_launch_ns: origin.stored_launch_ns,
+        stored_rtt_median_ns: origin.stored_rtt_median_ns,
+        probe_launch_ns: origin.probe_launch_ns,
+        probe_rtt_median_ns: origin.probe_rtt_median_ns,
+        epoch: run.epoch,
+        poller_paused: peer.poller_paused(),
+        barrier_expiries,
+        barrier_depth_max,
+        barrier_wait_max_ns: peer.barrier_wait_max_ns(),
+        barrier_pauses: peer.barrier_pauses(),
+        user_op_compiles: GpuPeer::user_ops_compiles(),
+        user_ops: peer.user_ops_composed(),
     }
 }
 
@@ -785,8 +1336,9 @@ fn peer_row(slot: &Option<GpuPeer>, requested: u32) -> PeerRow {
 ///
 /// Every timing column was measured when the peer started and is not
 /// re-measured by this call. They describe the host as it was at init:
-/// the doorbell round trip, the cross-device clock error, the
-/// timed-lock margin the self-test validated, and the launch baseline.
+/// the doorbell round trip, the cross-device clock error, the visibility
+/// bound derived from them, and the launch baseline. When
+/// CalibrationServed is true they are the host's stored record.
 ///
 /// # Examples
 ///
@@ -794,6 +1346,7 @@ fn peer_row(slot: &Option<GpuPeer>, requested: u32) -> PeerRow {
 ///
 /// `if ((Get-FlynnelGpuPeer).Running) { Submit-FlynnelGpuOp ... }`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelGpuPeer",
     alias = "Get-FlyGpuPeer",
@@ -804,10 +1357,22 @@ pub struct GetFlynnelGpuPeer {}
 
 impl Cmdlet for GetFlynnelGpuPeer {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
-        let requested = *requested_blocks();
-        let slot = peer_slot();
-        ps.write(peer_row(&slot, requested))
+        let _said = crate::notes::say(ps)?;
+        let row = with_slot(|slot| peer_row(slot));
+        ps.write(row)
     }
+}
+
+/// The running peer's lane rows, for the drive's `peer\lanes` leaf, or
+/// None when no peer runs.
+pub(crate) fn running_lane_rows() -> Option<Vec<crate::gpuops::GpuLane>> {
+    with_slot(|slot| slot.as_ref().map(Running::lane_rows))
+}
+
+/// The waves the running peer holds, for the drive's `peer\waves`
+/// level, or None when no peer runs.
+pub(crate) fn running_wave_rows() -> Option<Vec<crate::gpuops::GpuWave>> {
+    with_slot(|slot| slot.as_ref().map(Running::wave_rows))
 }
 
 /// Whether a peer is running, for the Flynnel drive's peer level.
@@ -818,37 +1383,25 @@ impl Cmdlet for GetFlynnelGpuPeer {
 /// answer a boolean would read the calibration and the pool each
 /// time.
 pub(crate) fn peer_is_running() -> bool {
-    peer_slot().is_some()
+    with_slot(|slot| slot.is_some())
 }
 
 /// The running peer's row, or None when none is, so the drive's
 /// `peer\summary` leaf answers the same object Get-FlynnelGpuPeer
 /// writes rather than a second rendering of it.
 pub(crate) fn running_peer_row() -> Option<PeerRow> {
-    let requested = *requested_blocks();
-    let slot = peer_slot();
-    if slot.is_none() {
-        return None;
-    }
-    Some(peer_row(&slot, requested))
+    with_slot(|slot| if slot.is_none() { None } else { Some(peer_row(slot)) })
 }
 
 /// The watchdog row for the running peer's device, or None when no
 /// peer runs, so the drive's `peer\watchdog` leaf answers the object
 /// Get-FlynnelPeerWatchdog writes for that device.
 pub(crate) fn running_peer_watchdog_row() -> Option<PeerWatchdog> {
-    // The ordinal is read under the peer's own lock, which
-    // New-FlynnelGpuPeer holds while it records it, so a peer torn down
-    // and restarted on another device cannot pair one peer's presence
-    // with the other's device. The reading itself runs after the lock
-    // is released, because its first call per device loads NVML.
-    let ordinal = {
-        let slot = peer_slot();
-        if slot.is_none() {
-            return None;
-        }
-        *peer_ordinal()
-    };
+    // The ordinal is the running peer's own, so a peer torn down and
+    // restarted on another device cannot pair one peer's presence with
+    // the other's device. The reading itself runs after the slot is let
+    // go, because its first call per device loads NVML.
+    let ordinal = with_slot(|slot| slot.as_ref().map(|run| run.ordinal))?;
     Some(watchdog_row(ordinal))
 }
 
@@ -884,9 +1437,12 @@ pub(crate) fn running_peer_watchdog_row() -> Option<PeerWatchdog> {
 ///
 /// `New-FlynnelGpuPeer -Config (New-FlynnelGpuPeerConfig -Lanes 8)`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "New",
     noun = "FlynnelGpuPeer",
     alias = "New-FlyGpuPeer",
+    supports_should_process,
+    confirm_impact = "Low",
     output = ["Flynnel.GpuPeer"]
 )]
 #[derive(Default)]
@@ -898,26 +1454,7 @@ pub struct NewFlynnelGpuPeer {
 
 impl Cmdlet for NewFlynnelGpuPeer {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
-        let mut slot = peer_slot();
-        if slot.is_some() {
-            return Err(PsError::new(
-                ErrorCategory::ResourceExists,
-                "FlynnelGpuPeer",
-                "a GPU peer is already running in this process; Remove-FlynnelGpuPeer tears \
-                 it down first. One peer owns the device context, the mapped region and the \
-                 resident kernel, and a second would contend for all three",
-            )
-            .terminating());
-        }
-        if !flynnel::backend::detect::cuda_available() {
-            return Err(PsError::new(
-                ErrorCategory::DeviceError,
-                "FlynnelGpuPeer",
-                "no loadable CUDA driver on this host, so there is no device for a peer to \
-                 join. Get-FlynnelBackend reports what this host has",
-            )
-            .terminating());
-        }
+        let _said = crate::notes::say(ps)?;
         #[expect(
             clippy::manual_unwrap_or_default,
             reason = "an absent Config is the crate's defaults by the parameter's contract, and the \
@@ -927,14 +1464,50 @@ impl Cmdlet for NewFlynnelGpuPeer {
             Some(c) => c,
             None => PeerConfig::default(),
         };
-        let requested = config.blocks_per_lane;
-        let ordinal = config.device_ordinal;
-        let peer = GpuPeer::init(config.to_crate()).map_err(peer_err)?;
-        *requested_blocks() = requested;
-        *peer_ordinal() = ordinal;
-        *slot = Some(peer);
-        ps.write(peer_row(&slot, requested))
+        with_slot(|slot| can_start(slot))?;
+        let action = format!("start one on device {}", config.device_ordinal);
+        if !ps.should_process("this process's GPU peer", &action)? {
+            return Ok(());
+        }
+        // The row is built inside and written after: the next command in
+        // the pipeline runs on this thread, and one that reaches the peer
+        // while this call still held it would wait for an answer this call
+        // gives only once it returns.
+        let row = with_slot(move |slot| -> PsResult<PeerRow> {
+            can_start(slot)?;
+            let requested = config.blocks_per_lane;
+            let ordinal = config.device_ordinal;
+            let peer = GpuPeer::init(config.to_crate()).map_err(peer_err)?;
+            *slot = Some(Running::new(peer, config.vram_block_bytes, requested, ordinal));
+            Ok(peer_row(slot))
+        })?;
+        ps.write(row)
     }
+}
+
+/// Refuses a start while a peer runs, or on a host with no loadable CUDA
+/// driver.
+fn can_start(slot: &Option<Running>) -> PsResult<()> {
+    if slot.is_some() {
+        return Err(PsError::new(
+            ErrorCategory::ResourceExists,
+            "FlynnelGpuPeer",
+            "a GPU peer is already running in this process; Remove-FlynnelGpuPeer tears it down \
+             first. One peer owns the device context, the mapped region and the resident kernel, \
+             and a second would contend for all three",
+        )
+        .terminating());
+    }
+    if !flynnel::backend::detect::cuda_available() {
+        return Err(PsError::new(
+            ErrorCategory::DeviceError,
+            "FlynnelGpuPeer",
+            "no loadable CUDA driver on this host, so there is no device for a peer to join. \
+             Get-FlynnelBackend reports what this host has",
+        )
+        .terminating());
+    }
+    Ok(())
 }
 
 /// Tears the running peer down: stops the poller, unregisters the
@@ -953,9 +1526,12 @@ impl Cmdlet for NewFlynnelGpuPeer {
 ///
 /// `Remove-FlynnelGpuPeer`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Remove",
     noun = "FlynnelGpuPeer",
     alias = "Remove-FlyGpuPeer",
+    supports_should_process,
+    confirm_impact = "Medium",
     output = ["System.Boolean"]
 )]
 #[derive(Default)]
@@ -963,13 +1539,19 @@ pub struct RemoveFlynnelGpuPeer {}
 
 impl Cmdlet for RemoveFlynnelGpuPeer {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
-        let mut slot = peer_slot();
-        let had = slot.is_some();
-        // Dropped inside the lock, so a second Remove cannot find the
+        let _said = crate::notes::say(ps)?;
+        let running = with_slot(|slot| slot.is_some());
+        let action = "tear it down, releasing its device memory now";
+        if running && !ps.should_process("this process's GPU peer", action)? {
+            return Ok(());
+        }
+        // Dropped inside the call, so a second Remove cannot find the
         // slot empty while this teardown is still running.
-        *slot = None;
-        *requested_blocks() = 0;
-        *peer_ordinal() = 0;
+        let had = with_slot(|slot| {
+            let had = slot.is_some();
+            *slot = None;
+            had
+        });
         if !had {
             pwrs::warning!(ps, "no GPU peer was running, so nothing was torn down")?;
         }
@@ -1021,6 +1603,15 @@ impl From<CrateJacobiShape> for JacobiShapeKind {
         match s {
             CrateJacobiShape::BlockPerMatrix => JacobiShapeKind::BlockPerMatrix,
             CrateJacobiShape::ThreadPerMatrix => JacobiShapeKind::ThreadPerMatrix,
+        }
+    }
+}
+
+impl From<JacobiShapeKind> for CrateJacobiShape {
+    fn from(s: JacobiShapeKind) -> Self {
+        match s {
+            JacobiShapeKind::BlockPerMatrix => CrateJacobiShape::BlockPerMatrix,
+            JacobiShapeKind::ThreadPerMatrix => CrateJacobiShape::ThreadPerMatrix,
         }
     }
 }
@@ -1105,6 +1696,7 @@ pub struct LinalgChoice {
 /// `8, 16, 32, 64 | ForEach-Object { Get-FlynnelLinalgMethod -N $_ -Batch 4096 } |
 ///     Select-Object N, Method, JacobiShape`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelLinalgMethod",
     alias = "Get-FlyLinalgMethod",
@@ -1113,7 +1705,7 @@ pub struct LinalgChoice {
 #[derive(Default)]
 pub struct GetFlynnelLinalgMethod {
     /// The matrix dimension.
-    #[param(mandatory, position = 0)]
+    #[param(mandatory, position = 0, validate_with = above_zero_u32)]
     pub n: u32,
     /// How many matrices the call carries. One when unset, which puts
     /// every size on the block layout.
@@ -1127,9 +1719,7 @@ pub struct GetFlynnelLinalgMethod {
 
 impl Cmdlet for GetFlynnelLinalgMethod {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
-        if self.n == 0 {
-            return Err(arg_err("N must be above zero").terminating());
-        }
+        let _said = crate::notes::say(ps)?;
         let n = self.n as usize;
         let batch = self.batch.unwrap_or(1) as usize;
         let (method, bisect_min_n) = match self.operation {

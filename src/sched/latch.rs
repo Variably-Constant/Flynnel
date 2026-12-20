@@ -528,7 +528,7 @@ pub struct LockLatch {
     /// before the publishing store on `flag` so the parker
     /// remains valid even if the awakened waiter deallocates
     /// `*this`.
-    waiter: std::sync::OnceLock<std::thread::Thread>,
+    waiter: crate::sched::set_once::SetOnce<std::thread::Thread>,
 }
 
 impl Default for LockLatch {
@@ -543,7 +543,7 @@ impl LockLatch {
     pub fn new() -> Self {
         Self {
             flag: std::sync::atomic::AtomicBool::new(false),
-            waiter: std::sync::OnceLock::new(),
+            waiter: crate::sched::set_once::SetOnce::new(),
         }
     }
 
@@ -555,7 +555,7 @@ impl LockLatch {
             notice!("[locklatch] wait enter tid={:?}", std::thread::current().id());
         }
         // Fast path: if the latch is already set, return without
-        // touching the OnceLock or any park syscalls.
+        // touching the waiter cell or any park syscalls.
         if self.flag.load(std::sync::atomic::Ordering::Acquire) {
             if locklatch_diagnose_enabled() {
                 notice!("[locklatch] wait exit (fast)  tid={:?}", std::thread::current().id());
@@ -563,7 +563,7 @@ impl LockLatch {
             return;
         }
         // Slow path: publish our Thread handle so the setter
-        // can unpark us. The OnceLock can only be set once per
+        // can unpark us. The cell can only be set once per
         // LockLatch lifetime, which matches the latch's one-
         // waiter contract. The error path on a duplicate set
         // means a second wait() call concurrent with the first -
@@ -627,20 +627,24 @@ impl LockLatch {
     ///
     /// Returns without waiting once the flag reads set, on any rung.
     pub fn wait_spin_then_monitor(&self, spin_cycles: usize) {
-        // Decided once, before either ladder starts. A host with no
-        // monitor, or one whose monitor has been found not to hold,
-        // takes the spin the caller asked for and the park after it,
-        // which is what it would take with the lever off; deciding
-        // this per round instead would cut that spin to the floor and
-        // make the lever two changes rather than one.
-        let budget_cycles = crate::sched::par_iter::installed_dispatch_cost_ns()
-            .saturating_mul(crate::sched::par_iter::tsc_per_ns_16())
-            / 16;
-        let use_monitor = crate::sched::levers::latch_monitor()
-            && budget_cycles > 0
-            && crate::sched::sleep::monitor_wait_available();
+        // Decided once, before either ladder starts, and the lever is
+        // read first. A host with no monitor wait, or no published
+        // dispatch cost, takes the spin the caller asked for and the
+        // park after it, which is what it would take with the lever off;
+        // deciding this per round instead would cut that spin to the
+        // floor and make the lever two changes rather than one.
+        let monitor = if crate::sched::levers::latch_monitor()
+            && crate::sched::par_iter::installed_dispatch_cost_ns()
+                .saturating_mul(crate::sched::par_iter::tsc_per_ns_16())
+                / 16
+                > 0
+        {
+            crate::sched::sleep::LineWait::begin()
+        } else {
+            None
+        };
 
-        if !use_monitor {
+        let Some(mut monitor) = monitor else {
             for _ in 0..spin_cycles {
                 if self.is_set() {
                     return;
@@ -649,7 +653,7 @@ impl LockLatch {
             }
             self.wait();
             return;
-        }
+        };
 
         // The floor, sized as the mailbox thief's is: long enough that
         // a set already in flight lands here, short enough that the
@@ -703,7 +707,7 @@ impl LockLatch {
             (spin_cycles.saturating_sub(MONITOR_SPIN_FLOOR) as u64).saturating_mul(per_poll);
         let line = (&raw const self.flag).cast::<u8>();
         crate::sched::sleep::note_latch_monitor_wait(false);
-        let ladder_start = crate::sched::sleep::cycles_now();
+        let ladder_end = crate::sched::sleep::cycles_now().saturating_add(ladder_cycles);
         loop {
             // The flag first, because it is a load and the clock is
             // not, and this is the exit every wait that ends well
@@ -711,19 +715,15 @@ impl LockLatch {
             if self.is_set() {
                 return;
             }
-            let spent = crate::sched::sleep::cycles_now().saturating_sub(ladder_start);
-            let left = ladder_cycles.saturating_sub(spent);
-            if left == 0 {
-                break;
-            }
-            crate::sched::sleep::note_latch_monitor_arm();
             // SAFETY: `line` points at this latch's own flag, which
-            // lives as long as `self`, and the wait is issued only
-            // where CPUID reported the pair.
-            let waited =
-                unsafe { crate::sched::sleep::monitor_wait_once(line, left, || self.is_set()) };
-            if !waited {
-                break;
+            // lives as long as `self`.
+            let step = unsafe { monitor.step(line, ladder_end, || self.is_set()) };
+            match step {
+                crate::sched::sleep::LineStep::Armed => {
+                    crate::sched::sleep::note_latch_monitor_arm();
+                }
+                crate::sched::sleep::LineStep::Paused => {}
+                crate::sched::sleep::LineStep::Over => break,
             }
         }
         self.wait();
@@ -743,12 +743,12 @@ pub(crate) const MONITOR_SPIN_FLOOR: usize = 512;
 pub(crate) const MAX_MEASURED_POLL_CYCLES: u64 = 512;
 
 /// Diagnostic gate for LockLatch.wait() entry/exit logging. Reads
-/// the env var once via OnceLock so the hot wait path pays just a
-/// cached Relaxed load per call. Set FLYNNEL_LOCKLATCH_DIAGNOSE=1
-/// to enable; default off.
+/// the env var once into a set-once flag so the hot wait path pays
+/// one load per call. Set FLYNNEL_LOCKLATCH_DIAGNOSE=1 to enable;
+/// default off.
 fn locklatch_diagnose_enabled() -> bool {
-    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHE.get_or_init(|| {
+    static CACHE: crate::sched::set_once::FlagOnce = crate::sched::set_once::FlagOnce::new();
+    CACHE.get_or_find(|| {
         std::env::var("FLYNNEL_LOCKLATCH_DIAGNOSE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
@@ -776,7 +776,7 @@ impl Latch for LockLatch {
         }
         // If waiter_opt is None, the waiter hasn't yet published
         // its handle (race: waiter passed its fast-path check but
-        // hasn't set the OnceLock yet). The waiter's post-publish
+        // hasn't set the cell yet). The waiter's post-publish
         // re-check of the flag will observe true and return
         // immediately without parking.
     }

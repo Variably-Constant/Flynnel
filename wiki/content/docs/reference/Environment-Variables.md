@@ -33,7 +33,7 @@ Default: SMT **on**. Older code that set `FLYNNEL_SCHED_SMT=on` is now a no-op (
 
 Enable per-worker CPU affinity pinning. Each primary worker pins to `core_ids[i % core_ids.len()]` from `core_affinity::get_core_ids()`.
 
-Default: **off** (since 2026-05-16). The previous default was pinning-on; empirical measurement showed pinning hurts wall-clock perf under any concurrent system load because pinned workers cannot migrate to an idle CPU. Set to `on` only on dedicated bench rigs or strict-NUMA experiments.
+Default: **off**. Measured: pinning hurts wall-clock perf under any concurrent system load because pinned workers cannot migrate to an idle CPU. Set to `on` only on dedicated bench rigs or strict-NUMA experiments.
 
 `FLYNNEL_SCHED_PIN=off` is also recognized explicitly (idempotent with the default).
 
@@ -56,7 +56,7 @@ Do NOT submit compute work to this pool: the IO workers sit on SMT siblings of t
 
 Override the JEC sleep protocol's spin-window (the number of extra yield rounds a sleepy worker spins before locking the condvar). Read by [`src/sched/jec_sleep.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/jec_sleep.rs).
 
-Default: 500 rounds (~500 us on a 16T Zen+ pool), confirmed as the host-best window by a `[100, 150, 200, 300, 500, 800]` sweep on a Colab Xeon Cascade Lake (12T, 2026-06-08): flynnel-default Heavy/100k medians ran 6.81ms at spin=100, 6.40ms at spin=200, 6.34ms at spin=500 (best), 6.35ms at spin=800.
+Default: 500 rounds (~500 us on a 16T Zen+ pool), confirmed as the host-best window by a `[100, 150, 200, 300, 500, 800]` sweep on a Colab Xeon Cascade Lake (12T): flynnel-default Heavy/100k medians ran 6.81ms at spin=100, 6.40ms at spin=200, 6.34ms at spin=500 (best), 6.35ms at spin=800.
 
 Setting this variable pins the window and turns the adaptive controller off.
 
@@ -74,7 +74,7 @@ Default: off. Tracing adds a measurable overhead (atomic increments per event); 
 
 ### `FLYNNEL_TRACE_DISPATCH=<any value>`
 
-Enable per-`join_in_worker` dispatch tracing to stderr. Accumulates three process-wide counters: `JOIN_CALL_COUNT` (number of `join_in_worker` invocations), `JOIN_A_BODY_NS` (cycles spent in the `a` closure), `JOIN_WAIT_NS` (cycles spent in the wait loop after `a` returned). Compute "wait fraction" as `JOIN_WAIT_NS / (JOIN_A_BODY_NS + JOIN_WAIT_NS)`; high fraction means dispatch overhead is the bottleneck. Read by [`src/sched/arena.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/arena.rs) via `dispatch_trace_enabled()`; the check is cached in a `OnceLock<bool>` so the hot path pays one Relaxed load per call.
+Enable per-`join_in_worker` dispatch tracing to stderr. Accumulates three process-wide counters: `JOIN_CALL_COUNT` (number of `join_in_worker` invocations), `JOIN_A_BODY_NS` (cycles spent in the `a` closure), `JOIN_WAIT_NS` (cycles spent in the wait loop after `a` returned). Compute "wait fraction" as `JOIN_WAIT_NS / (JOIN_A_BODY_NS + JOIN_WAIT_NS)`; high fraction means dispatch overhead is the bottleneck. Read by [`src/sched/arena.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/arena.rs) via `dispatch_trace_enabled()`; the check is cached in a set-once flag so the hot path pays one load per call.
 
 Default: off.
 
@@ -84,7 +84,7 @@ Report to stderr when a chunked walk carried a `task_overhead_ns` and still coul
 
 A per-item cost without an overhead is deliberately **not** reported. That cost steers the tier pick, the inline-collapse decision, the adaptive leaf floor and the seed depth by itself, so such a plan is not silently doing nothing.
 
-One line per distinct `(items, task_overhead_ns)` shape, so a size sweep prints once per size rather than once per dispatch. Read by [`src/sched/par_iter.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/par_iter.rs) via `model_reporting()`; the check is cached in a `OnceLock<bool>`.
+One line per distinct `(items, task_overhead_ns)` shape, so a size sweep prints once per size rather than once per dispatch. Read by [`src/sched/par_iter.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/par_iter.rs) via `model_reporting()`; the check is cached in a set-once flag.
 
 Default: off.
 
@@ -112,7 +112,7 @@ Default: off.
 
 ### `FLYNNEL_LOCKLATCH_DIAGNOSE=1|true`
 
-Enable per-`LockLatch::wait()` entry/exit diagnostic logging to stderr. Read by [`src/sched/latch.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/latch.rs) via `locklatch_diagnose_enabled()`; the check is cached in a `OnceLock<bool>` so the hot wait path pays one Relaxed load per call.
+Enable per-`LockLatch::wait()` entry/exit diagnostic logging, written as the crate's notes: to stderr, or in a session that imported the PowerShell module, to the verbose stream of the module's commands. Read by [`src/sched/latch.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/latch.rs) via `locklatch_diagnose_enabled()`; the check is cached in a set-once flag so the hot wait path pays one load per call.
 
 Default: off. Enable only when diagnosing external-dispatch fallback wait behavior.
 
@@ -136,7 +136,7 @@ External env var set by Google Cloud TPU VM images. Read by `detect::tpu_availab
 
 ## Detection probes
 
-The detection helpers in `flynnel::backend::detect` do not read env vars directly (they probe shared libraries and device files). The probes are cached in process-level `OnceLock`s and run at most once per process per probe.
+The detection helpers in `flynnel::backend::detect` do not read env vars directly (they probe shared libraries and device files). The probes are cached in process-level set-once flags. A probe runs once per process, or once per caller when first callers meet, and the first answer stored stands.
 
 ## Quick reference
 
@@ -154,7 +154,7 @@ The detection helpers in `flynnel::backend::detect` do not read env vars directl
 | `FLYNNEL_MODEL_REPORT=<any>` | off | Report a `task_overhead_ns` that could not reach the Tiny-Tasks model |
 | `FLYNNEL_HOST_PROFILE_NS=d,c,w` | unset (measured) | Pin the host dispatch profile and skip calibration |
 | `FLYNNEL_PROFILE_SAMPLES=<any>` | off | Every sample behind each host-dispatch calibration point to stderr |
-| `FLYNNEL_LOCKLATCH_DIAGNOSE=1` | off | Per-`LockLatch::wait()` diagnostic to stderr |
+| `FLYNNEL_LOCKLATCH_DIAGNOSE=1` | off | Per-`LockLatch::wait()` diagnostic as notes: stderr, or the module's verbose stream |
 | `FLYNNEL_ENABLE_FLAT_FANOUT=1` | off | Flat-fanout path in reduce_chunks (bench-only) |
 | `FLYNNEL_REDUCE_CHUNKS_CHUNKS=N` | unset | Bench-driven audit hook: override reduce_chunks target |
 | `TPU_NAME=...` | (read-only probe) | Signals TPU presence to detection probe |

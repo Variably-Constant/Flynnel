@@ -100,6 +100,17 @@ fn publish_count(slot: &AtomicU64) {
     );
 }
 
+/// Adds one to a count of windows out of `window_ticks` with a plain load
+/// and store, ordered after the tick's own store to `window_ticks`: when
+/// no two ticks overlap, a reader that loads this count with `Acquire`
+/// and `window_ticks` after it reads this count at or below the total.
+fn publish_sub_count(slot: &AtomicU64) {
+    slot.store(
+        slot.load(Ordering::Relaxed).wrapping_add(1),
+        Ordering::Release,
+    );
+}
+
 /// The weight of a batch that spent its whole interval on a core.
 const FULL_WEIGHT: u64 = 1000;
 
@@ -113,10 +124,10 @@ const FULL_WEIGHT: u64 = 1000;
 /// between a batch that got 99 percent of its cores and one that got
 /// 100.
 ///
-/// Capped at [`FULL_WEIGHT`]. The two counts come from different clocks
-/// on Windows - executed cycles against a fixed-rate timestamp counter -
-/// so a boosted core reads over one, and a batch cannot count for more
-/// than one batch because its host was generous.
+/// Capped at [`FULL_WEIGHT`]. The two counts are read one after the
+/// other rather than at one instant, so a batch whose worker held its
+/// core throughout can read slightly over one, and a batch cannot count
+/// for more than one batch.
 ///
 /// `None` where the pair describes no interval: a batch whose ends did
 /// not both carry an on-core count, or one whose elapsed count is zero.
@@ -140,10 +151,28 @@ const ARM_TRIAL_CADENCE: u32 = 16;
 /// Minimum samples per arm before the EWMA comparison is trusted.
 const ARM_MIN_SAMPLES: u32 = 3;
 
-/// Placement re-probe cadence: every Nth call in a warm size bucket
-/// runs both sides again so the model tracks drift (thermal
-/// throttling, contention) instead of freezing on stale data.
+/// Placement re-probe cadence. A warm size bucket runs both sides again
+/// on every Nth call times [`reprobe_rounds`] of its two estimates, the
+/// slower side's over the faster side's rounded up, so a race, which waits
+/// for the slower side, costs about 1/N of the bucket's own time whatever
+/// the ratio, and two equal sides race every Nth call. The re-probes let
+/// the model track drift (thermal throttling, contention) instead of
+/// freezing on stale data.
 const PLACEMENT_REPROBE_CADENCE: u32 = 32;
+
+/// How many re-probe ticks of a warm placement bucket pass for each race:
+/// the slower side's estimate over the faster side's, rounded up. A race
+/// waits for the slower side, so racing on one tick in this many keeps a
+/// race's share of the bucket's time near 1/[`PLACEMENT_REPROBE_CADENCE`]
+/// at any ratio. Two equal sides, or a faster estimate of zero, give one.
+fn reprobe_rounds(cpu_ns: u64, backend_ns: u64) -> u32 {
+    let (faster, slower) = if cpu_ns <= backend_ns { (cpu_ns, backend_ns) } else { (backend_ns, cpu_ns) };
+    if faster == 0 {
+        return 1;
+    }
+    let rounds = slower / faster + u64::from(slower % faster != 0);
+    rounds.min(u64::from(u32::MAX)) as u32
+}
 
 /// Number of log2-size buckets for the placement EWMAs. Bucket i
 /// covers batch sizes in `[2^i, 2^(i+1))`; 40 buckets cover every
@@ -184,8 +213,14 @@ const EWMA_WARM_SAMPLES: u64 = EWMA_ALPHA_RECIP;
 /// smoothed statistic and keeps the hot path at two relaxed atomics.
 #[inline]
 fn ewma_update(cell: &AtomicU64, sample_ns: u64) {
-    let packed = cell.load(Ordering::Relaxed);
-    let count = packed >> EWMA_COUNT_SHIFT;
+    cell.store(ewma_next(cell.load(Ordering::Relaxed), sample_ns), Ordering::Relaxed);
+}
+
+/// The word an averaged cell holds once `sample_ns` is taken into
+/// `packed` by [`ewma_update`]'s rule. A flag above the count is dropped.
+#[inline]
+fn ewma_next(packed: u64, sample_ns: u64) -> u64 {
+    let count = (packed >> EWMA_COUNT_SHIFT) & EWMA_COUNT_MASK;
     let old = packed & EWMA_VALUE_MASK;
     let sample = sample_ns.max(1) & EWMA_VALUE_MASK;
     let (new, count) = if count == 0 {
@@ -198,13 +233,133 @@ fn ewma_update(cell: &AtomicU64, sample_ns: u64) {
             count,
         )
     };
-    cell.store((count << EWMA_COUNT_SHIFT) | (new.max(1) & EWMA_VALUE_MASK), Ordering::Relaxed);
+    (count << EWMA_COUNT_SHIFT) | (new.max(1) & EWMA_VALUE_MASK)
 }
 
 /// The average held by an averaged cell, zero while empty.
 #[inline]
 fn ewma_value(cell: &AtomicU64) -> u64 {
     cell.load(Ordering::Relaxed) & EWMA_VALUE_MASK
+}
+
+/// Samples an averaged cell holds, saturating at [`EWMA_WARM_SAMPLES`].
+#[inline]
+fn ewma_count(cell: &AtomicU64) -> u64 {
+    (cell.load(Ordering::Relaxed) >> EWMA_COUNT_SHIFT) & EWMA_COUNT_MASK
+}
+
+/// Samples a placement side's first estimate in a bucket is taken over:
+/// the cheaper of them.
+const PLACEMENT_SEED_SAMPLES: u64 = 2;
+
+/// [`ewma_update`] for a placement cell, whose estimate after its first
+/// two samples is the cheaper of them. A calibration draw, the pool's
+/// start, page faults and a device's first launch only add time, so of
+/// two readings a cold one is the dearer, and an average over it would
+/// carry it as the work's own cost.
+#[inline]
+fn placement_update(cell: &AtomicU64, sample_ns: u64) {
+    let packed = cell.load(Ordering::Relaxed);
+    if packed >> EWMA_COUNT_SHIFT == PLACEMENT_SEED_SAMPLES - 1 {
+        let cheaper = (packed & EWMA_VALUE_MASK).min(sample_ns.max(1) & EWMA_VALUE_MASK);
+        cell.store((PLACEMENT_SEED_SAMPLES << EWMA_COUNT_SHIFT) | cheaper, Ordering::Relaxed);
+        return;
+    }
+    ewma_update(cell, sample_ns);
+}
+
+/// A split sample above this multiple of its side's estimate is held
+/// until the next sample confirms it. On a Ryzen 9 7900X no CPU-side
+/// sample of 2240 reached twice its run's median; 3 backend samples did,
+/// two of them 10 ms stalls inside 1-2 ms halves.
+const SPLIT_HOLD_RATIO: u64 = 2;
+
+/// Set in a split cell's word while its held sample waits to be
+/// confirmed. The count beside it never exceeds [`EWMA_WARM_SAMPLES`],
+/// so the word's top bit is free.
+const SPLIT_HELD_FLAG: u64 = 1 << 63;
+
+/// The bits of an averaged cell's top byte that hold its count.
+const EWMA_COUNT_MASK: u64 = 0x7F;
+
+/// [`placement_update`] for a split cell, which then holds back a sample
+/// dearer than [`SPLIT_HOLD_RATIO`] times the estimate in `held`: it
+/// enters, with the sample after it, only when that one is also that much
+/// dearer, and a next sample that is not drops it. A stall inside one
+/// call is time the side spent not running, which averaged in would be
+/// carried as the work's own cost for the calls after it; a side that has
+/// really become dearer is followed one call late. [`SPLIT_HELD_FLAG`] in
+/// the cell's word says `held` holds a sample, so a call with nothing held
+/// reads the one word and writes it back.
+#[inline]
+fn split_update(cell: &AtomicU64, held: &AtomicU64, sample_ns: u64) {
+    let sample = sample_ns.max(1);
+    let packed = cell.load(Ordering::Relaxed);
+    if (packed >> EWMA_COUNT_SHIFT) & EWMA_COUNT_MASK < PLACEMENT_SEED_SAMPLES {
+        placement_update(cell, sample);
+        return;
+    }
+    let dearer = sample > (packed & EWMA_VALUE_MASK).saturating_mul(SPLIT_HOLD_RATIO);
+    let next = if !dearer {
+        ewma_next(packed, sample)
+    } else if packed & SPLIT_HELD_FLAG == 0 {
+        held.store(sample, Ordering::Relaxed);
+        packed | SPLIT_HELD_FLAG
+    } else {
+        ewma_next(ewma_next(packed, held.load(Ordering::Relaxed)), sample)
+    };
+    cell.store(next, Ordering::Relaxed);
+}
+
+/// Cold events in flight: calibration draws and the pool's start.
+static COLD_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+
+/// Raised as each cold event begins and again as it ends.
+static COLD_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// A cold event, in flight until dropped: a calibration draw or the
+/// pool's start, whose cost a placement sample timed across it would
+/// learn as the work's.
+pub(crate) struct ColdEvent(());
+
+impl ColdEvent {
+    pub(crate) fn begin() -> Self {
+        COLD_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        COLD_EVENTS.fetch_add(1, Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for ColdEvent {
+    fn drop(&mut self) {
+        COLD_EVENTS.fetch_add(1, Ordering::SeqCst);
+        COLD_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Taken before a placement sample's timed region. The sample is learned
+/// only when no cold event was in flight then and none began or ended
+/// before it was recorded.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct WarmMark {
+    events: u64,
+    quiet: bool,
+}
+
+/// A [`WarmMark`] for a timed region starting now.
+pub(crate) fn warm_mark() -> WarmMark {
+    // The event count first: an event raises its in-flight count before
+    // its event count, so one beginning between these two loads is
+    // either in flight at the second or moves the first.
+    let events = COLD_EVENTS.load(Ordering::SeqCst);
+    let quiet = COLD_IN_FLIGHT.load(Ordering::SeqCst) == 0;
+    WarmMark { events, quiet }
+}
+
+impl WarmMark {
+    fn still_warm(&self) -> bool {
+        self.quiet && COLD_EVENTS.load(Ordering::SeqCst) == self.events
+    }
 }
 
 /// Which execution policy a site's A/B state currently prefers.
@@ -239,6 +394,43 @@ pub enum Placement {
     /// exploration/calibration mode (cold bucket or scheduled
     /// re-probe).
     Race,
+}
+
+/// The table a site's key comes from. A source location's hash and a
+/// caller's key are separate spaces, as the two site tables are, so the
+/// same number in each names two different sites.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SiteKind {
+    /// A source location's key.
+    Location = 1,
+    /// A key a caller chose.
+    Caller = 2,
+}
+
+/// The device a placement's backend side runs on, as a stored site entry
+/// names it: the backend's kind in the high half, its device or backend
+/// id in the low half.
+pub(crate) fn device_key(backend: crate::backend::Backend) -> u64 {
+    use crate::backend::Backend;
+    let (kind, id): (u64, u32) = match backend {
+        Backend::Cpu => (0, 0),
+        Backend::Cuda { device_id } => (1, device_id),
+        Backend::Rocm { device_id } => (2, device_id),
+        Backend::Metal { device_id } => (3, device_id),
+        Backend::Tpu { device_id } => (4, device_id),
+        Backend::Ane => (5, 0),
+        Backend::Wasm { device_id } => (6, device_id),
+        Backend::SharedMemoryWorker { backend_id } => (7, backend_id),
+        Backend::Custom(id) => (8, id),
+        Backend::Wgpu { device_id } => (9, device_id),
+    };
+    (kind << 32) | u64::from(id)
+}
+
+/// The device a placement with no plan of its own resolves to: the
+/// process's active backend.
+fn active_device() -> u64 {
+    device_key(crate::sched::adaptive_backend::active_backend_id())
 }
 
 /// Per-call-site adaptive state. Resolved automatically per caller
@@ -306,7 +498,8 @@ pub struct CallSiteState {
     // stores, as it keeps the snapshot above, and takes no locked
     // read-modify-write. Two ticks that overlap can each store over the
     // other, so under overlap a count can miss a window and an extreme
-    // can miss the window that set it.
+    // can miss the window that set it, and each count misses its own, so
+    // a count out of `window_ticks` can end above it.
     window_mean_ns: AtomicU64,
     window_cv2: AtomicU64,
     window_ticks: AtomicU64,
@@ -361,6 +554,12 @@ pub struct CallSiteState {
     split_backend_ns_per_item: AtomicU64,
     split_cpu_ns_per_item_by_size: [AtomicU64; PLACEMENT_BUCKETS],
     split_backend_ns_per_item_by_size: [AtomicU64; PLACEMENT_BUCKETS],
+    // The sample each split cell holds back for confirmation, read only
+    // while the cell's word carries SPLIT_HELD_FLAG (see `split_update`).
+    split_cpu_held: AtomicU64,
+    split_backend_held: AtomicU64,
+    split_cpu_held_by_size: [AtomicU64; PLACEMENT_BUCKETS],
+    split_backend_held_by_size: [AtomicU64; PLACEMENT_BUCKETS],
     /// Reduce-merge cost observer for
     /// [`crate::sched::par_iter::reduce_chunks`]: TSC-cycle sum and
     /// sample count of timed `reduce(a, b)` calls at THIS call
@@ -405,6 +604,10 @@ pub struct CallSiteState {
     /// between two adjacent depths costs little either way.
     last_seed_depth: AtomicU32,
     seed_depth_flips: AtomicU32,
+    /// This site's part in the host's site file: its name there and which
+    /// buckets have read it or wait for the writer thread.
+    #[cfg(feature = "persisted-calibration")]
+    stored: crate::sched::site_store::SiteSlots,
 }
 
 /// No seed depth is in force for a site yet.
@@ -482,6 +685,10 @@ impl CallSiteState {
             split_backend_ns_per_item: AtomicU64::new(0),
             split_cpu_ns_per_item_by_size: [const { AtomicU64::new(0) }; PLACEMENT_BUCKETS],
             split_backend_ns_per_item_by_size: [const { AtomicU64::new(0) }; PLACEMENT_BUCKETS],
+            split_cpu_held: AtomicU64::new(0),
+            split_backend_held: AtomicU64::new(0),
+            split_cpu_held_by_size: [const { AtomicU64::new(0) }; PLACEMENT_BUCKETS],
+            split_backend_held_by_size: [const { AtomicU64::new(0) }; PLACEMENT_BUCKETS],
             reduce_cost_sum_cycles: AtomicU64::new(0),
             reduce_cost_samples: AtomicU32::new(0),
             collapse_overran: AtomicBool::new(false),
@@ -493,12 +700,30 @@ impl CallSiteState {
             pool_wall_ticks: AtomicU64::new(0),
             last_seed_depth: AtomicU32::new(DEPTH_UNSET),
             seed_depth_flips: AtomicU32::new(0),
+            #[cfg(feature = "persisted-calibration")]
+            stored: crate::sched::site_store::SiteSlots::unnamed(),
         }
+    }
+
+    /// A fresh site that the host's site file names as `key` in `kind`'s
+    /// table, so its buckets seed from the file and its races are stored.
+    #[cfg(feature = "persisted-calibration")]
+    fn named(kind: SiteKind, key: u64) -> Self {
+        Self { stored: crate::sched::site_store::SiteSlots::named(kind, key), ..Self::new() }
+    }
+
+    /// A fresh site; without the persisted-calibration feature nothing is
+    /// stored, so a name has nothing to name.
+    #[cfg(not(feature = "persisted-calibration"))]
+    fn named(_kind: SiteKind, _key: u64) -> Self {
+        Self::new()
     }
 
     /// Returns the site to the state [`CallSiteState::new`] gives, so a
     /// second arm in the same process does not inherit what the first
-    /// one taught the classifier.
+    /// one taught the classifier. The one exception is the site file: a
+    /// reset site never seeds from it again, since a second arm would
+    /// otherwise seed from what the first arm stored.
     ///
     /// Site state is leaked for the life of the process, which is what
     /// makes a `SiteRef` `'static`. Without this, two arms measured in
@@ -566,6 +791,10 @@ impl CallSiteState {
             split_backend_ns_per_item,
             split_cpu_ns_per_item_by_size,
             split_backend_ns_per_item_by_size,
+            split_cpu_held,
+            split_backend_held,
+            split_cpu_held_by_size,
+            split_backend_held_by_size,
             reduce_cost_sum_cycles,
             reduce_cost_samples,
             collapse_overran,
@@ -577,6 +806,8 @@ impl CallSiteState {
             pool_wall_ticks,
             last_seed_depth,
             seed_depth_flips,
+            #[cfg(feature = "persisted-calibration")]
+            stored,
         } = self;
 
         for tag in [active_tag, pending_tag] {
@@ -614,6 +845,8 @@ impl CallSiteState {
             window_oncore_ticks,
             split_cpu_ns_per_item,
             split_backend_ns_per_item,
+            split_cpu_held,
+            split_backend_held,
             reduce_cost_sum_cycles,
             pool_thread_ticks,
             pool_wall_ticks,
@@ -640,6 +873,8 @@ impl CallSiteState {
             &place_backend_ns[..],
             &split_cpu_ns_per_item_by_size[..],
             &split_backend_ns_per_item_by_size[..],
+            &split_cpu_held_by_size[..],
+            &split_backend_held_by_size[..],
         ] {
             for cell in bank {
                 cell.store(0, Ordering::Relaxed);
@@ -658,6 +893,8 @@ impl CallSiteState {
         }
         recent_occupancy_pct.store(OCCUPANCY_UNREPORTED, Ordering::Relaxed);
         collapse_overran.store(false, Ordering::Relaxed);
+        #[cfg(feature = "persisted-calibration")]
+        stored.reset();
     }
 
     /// Note the seed depth a dispatch at this site is about to use, and
@@ -1108,16 +1345,21 @@ impl CallSiteState {
         }
     }
 
-    /// Delta windows the site's classifier has classified.
+    /// Delta windows the site's classifier has classified. Read after
+    /// [`Self::window_spread_ticks`], [`Self::window_wall_ticks`] and
+    /// [`Self::window_oncore_ticks`], it is at or above each of them
+    /// unless two ticks overlapped, when each count can miss a window of
+    /// its own; a reader wanting the counts consistent clamps each to it.
     pub fn window_ticks(&self) -> u64 {
         self.window_ticks.load(Ordering::Relaxed)
     }
 
     /// Delta windows whose spread could be read, out of
     /// [`Self::window_ticks`]: the ones [`Self::window_cv2_per_mille`] and
-    /// its range are taken over.
+    /// its range are taken over. At or below a [`Self::window_ticks`] read
+    /// after it unless two ticks overlapped.
     pub fn window_spread_ticks(&self) -> u64 {
-        self.window_spread_ticks.load(Ordering::Relaxed)
+        self.window_spread_ticks.load(Ordering::Acquire)
     }
 
     /// Smallest and largest per-window cv^2 the classifier has seen,
@@ -1171,9 +1413,10 @@ impl CallSiteState {
     }
 
     /// Delta windows whose wall spread could be read, out of
-    /// [`Self::window_ticks`].
+    /// [`Self::window_ticks`]. At or below a [`Self::window_ticks`] read
+    /// after it unless two ticks overlapped.
     pub fn window_wall_ticks(&self) -> u64 {
-        self.window_wall_ticks.load(Ordering::Relaxed)
+        self.window_wall_ticks.load(Ordering::Acquire)
     }
 
     /// cv^2 per mille of per-item cost on the thread's own clock over the
@@ -1205,9 +1448,10 @@ impl CallSiteState {
     }
 
     /// Delta windows whose spread the classifier took from the on-core
-    /// clock, out of [`Self::window_ticks`].
+    /// clock, out of [`Self::window_ticks`]. At or below a
+    /// [`Self::window_ticks`] read after it unless two ticks overlapped.
     pub fn window_oncore_ticks(&self) -> u64 {
-        self.window_oncore_ticks.load(Ordering::Relaxed)
+        self.window_oncore_ticks.load(Ordering::Acquire)
     }
 
     /// One classifier tick over the delta window since the previous
@@ -1311,19 +1555,19 @@ impl CallSiteState {
             self.window_cv2.store(cv2, Ordering::Relaxed);
             publish_min(&self.window_cv2_min, cv2);
             publish_max(&self.window_cv2_max, cv2);
-            publish_count(&self.window_spread_ticks);
+            publish_sub_count(&self.window_spread_ticks);
         }
         if let Some(wall) = wall_cv2 {
             self.window_wall_cv2.store(wall, Ordering::Relaxed);
             publish_min(&self.window_wall_cv2_min, wall);
             publish_max(&self.window_wall_cv2_max, wall);
-            publish_count(&self.window_wall_ticks);
+            publish_sub_count(&self.window_wall_ticks);
         }
         if let Some(oncore) = oncore_used {
             self.window_oncore_cv2.store(oncore, Ordering::Relaxed);
             publish_min(&self.window_oncore_cv2_min, oncore);
             publish_max(&self.window_oncore_cv2_max, oncore);
-            publish_count(&self.window_oncore_ticks);
+            publish_sub_count(&self.window_oncore_ticks);
         }
         // A window whose class turns on a spread it could not show makes
         // no decision, and the active class and any pending run stand.
@@ -1507,39 +1751,219 @@ impl CallSiteState {
         (63 - (batch.max(1) as u64).leading_zeros() as usize).min(PLACEMENT_BUCKETS - 1)
     }
 
+    /// Whether both sides of bucket `b` hold their two seed samples.
+    #[inline]
+    fn bucket_warm(&self, b: usize) -> bool {
+        ewma_count(&self.place_cpu_ns[b]) >= PLACEMENT_SEED_SAMPLES
+            && ewma_count(&self.place_backend_ns[b]) >= PLACEMENT_SEED_SAMPLES
+    }
+
     /// Placement decision for a dispatch of `batch` items: `Race`
-    /// while the bucket is cold (either side unmeasured) and on every
-    /// [`PLACEMENT_REPROBE_CADENCE`]th call, otherwise whichever side
-    /// has the lower end-to-end EWMA.
+    /// while the bucket is cold (either side has fewer than its two
+    /// seed samples) and on a warm bucket's re-probe calls, every
+    /// [`PLACEMENT_REPROBE_CADENCE`]th call times [`reprobe_rounds`] of
+    /// its two estimates, otherwise whichever side has the lower
+    /// end-to-end EWMA.
+    ///
+    /// A bucket's first choice in a process seeds it from the host's site
+    /// file when that holds this site's times for the bucket on the
+    /// process's active backend. A reading of two races exploits from that
+    /// first choice; a reading of one races once more, which finishes the
+    /// bucket's estimate for this process and the next.
     pub fn choose_placement(&self, batch: u32) -> Placement {
+        self.choose_placement_on(batch, active_device)
+    }
+
+    /// [`Self::choose_placement`] for a dispatch whose backend side runs
+    /// on `device`, a [`device_key`], asked only at a bucket's first
+    /// choice.
+    pub(crate) fn choose_placement_on(&self, batch: u32, device: impl FnOnce() -> u64) -> Placement {
         let b = Self::bucket(batch);
         let calls = self.place_calls[b].fetch_add(1, Ordering::Relaxed);
+        if !self.bucket_warm(b) {
+            self.seed_from_store(b, device);
+            if !self.bucket_warm(b) {
+                return Placement::Race;
+            }
+        }
         let cpu = ewma_value(&self.place_cpu_ns[b]);
         let dev = ewma_value(&self.place_backend_ns[b]);
-        if cpu == 0 || dev == 0 {
-            return Placement::Race;
-        }
+        // Every Nth call is a re-probe tick, and one tick in reprobe_rounds
+        // races; every other call costs one compare here.
         if calls % PLACEMENT_REPROBE_CADENCE == PLACEMENT_REPROBE_CADENCE - 1 {
-            return Placement::Race;
+            let rounds = reprobe_rounds(cpu, dev);
+            if (calls / PLACEMENT_REPROBE_CADENCE) % rounds == rounds - 1 {
+                return Placement::Race;
+            }
         }
         if cpu <= dev { Placement::Cpu } else { Placement::Backend }
     }
 
     /// Record measured wall times for a dispatch of `batch` items.
-    /// Either side may be `None` when only one side ran.
+    /// Either side may be `None` when only one side ran. Each side's
+    /// first estimate in a bucket is the cheaper of its first two
+    /// samples.
+    ///
+    /// A race, both sides measured, is stored for the next process on the
+    /// host under the process's active backend: a seed race on the calling
+    /// thread, so a process that races once and ends leaves its race behind,
+    /// and a later one by the writer thread.
     pub fn record_placement(
         &self,
         batch: u32,
         cpu_ns: Option<u64>,
         backend_ns: Option<u64>,
     ) {
+        self.record_placement_on(batch, cpu_ns, backend_ns, active_device);
+    }
+
+    /// [`Self::record_placement`] for a dispatch whose backend side ran on
+    /// `device`, a [`device_key`], asked only when a race is stored.
+    pub(crate) fn record_placement_on(
+        &self,
+        batch: u32,
+        cpu_ns: Option<u64>,
+        backend_ns: Option<u64>,
+        device: impl FnOnce() -> u64,
+    ) {
         let b = Self::bucket(batch);
+        let race = cpu_ns.is_some() && backend_ns.is_some();
+        let was_warm = race && self.bucket_warm(b);
         if let Some(ns) = cpu_ns {
-            ewma_update(&self.place_cpu_ns[b], ns);
+            placement_update(&self.place_cpu_ns[b], ns);
         }
         if let Some(ns) = backend_ns {
-            ewma_update(&self.place_backend_ns[b], ns);
+            placement_update(&self.place_backend_ns[b], ns);
         }
+        if race {
+            self.race_learned(b, was_warm, device);
+        }
+    }
+
+    /// [`Self::record_placement`] for a sample timed from `mark`, learned
+    /// only when no calibration draw or pool start overlapped it, since a
+    /// sample that carried one would teach the event's cost as the work's.
+    /// A race not learned is not stored either.
+    pub(crate) fn record_placement_warm(
+        &self,
+        mark: WarmMark,
+        batch: u32,
+        cpu_ns: Option<u64>,
+        backend_ns: Option<u64>,
+    ) {
+        self.record_placement_warm_on(mark, batch, cpu_ns, backend_ns, active_device);
+    }
+
+    /// [`Self::record_placement_warm`] for a dispatch whose backend side
+    /// ran on `device`, a [`device_key`], asked only when a race is stored.
+    pub(crate) fn record_placement_warm_on(
+        &self,
+        mark: WarmMark,
+        batch: u32,
+        cpu_ns: Option<u64>,
+        backend_ns: Option<u64>,
+        device: impl FnOnce() -> u64,
+    ) {
+        if mark.still_warm() {
+            self.record_placement_on(batch, cpu_ns, backend_ns, device);
+        }
+    }
+
+    /// Seed bucket `b` from this site's stored times on `device`, at the
+    /// bucket's first choice in this process. A reset site never seeds.
+    #[cfg(feature = "persisted-calibration")]
+    fn seed_from_store(&self, b: usize, device: impl FnOnce() -> u64) {
+        let Some((kind, key)) = self.stored.name() else {
+            return;
+        };
+        if !self.stored.first_ask(b) {
+            return;
+        }
+        if let Some((cpu_ns, backend_ns, races)) =
+            crate::sched::site_store::stored_times(kind, key, device(), b as u32)
+        {
+            self.seed_bucket(b, cpu_ns, backend_ns, races);
+        }
+    }
+
+    /// Without the persisted-calibration feature nothing is stored, so
+    /// nothing seeds.
+    #[cfg(not(feature = "persisted-calibration"))]
+    fn seed_from_store(&self, _b: usize, _device: impl FnOnce() -> u64) {}
+
+    /// Store bucket `b`'s times after a learned race on `device`: written on
+    /// this thread while the race is one of the bucket's seed races, so a
+    /// process that races once and ends leaves its race for the next process,
+    /// and left for the writer thread when the bucket was warm before it or
+    /// another writer holds the file.
+    #[cfg(feature = "persisted-calibration")]
+    fn race_learned(&self, b: usize, was_warm: bool, device: impl FnOnce() -> u64) {
+        use crate::sched::site_store::{Stored, store_entries};
+        let Some((kind, key)) = self.stored.name() else {
+            return;
+        };
+        let device = device();
+        if was_warm {
+            self.stored.leave_for_writer(b, device);
+            return;
+        }
+        match store_entries(&[self.stored_entry(kind, key, b, device)]) {
+            Stored::Held => self.stored.leave_for_writer(b, device),
+            Stored::Written | Stored::Failed => {}
+        }
+    }
+
+    /// Without the persisted-calibration feature nothing is stored.
+    #[cfg(not(feature = "persisted-calibration"))]
+    fn race_learned(&self, _b: usize, _was_warm: bool, _device: impl FnOnce() -> u64) {}
+
+    /// Bucket `b`'s current averages as the site file's entry for this site
+    /// on `device`.
+    #[cfg(feature = "persisted-calibration")]
+    fn stored_entry(
+        &self,
+        kind: SiteKind,
+        key: u64,
+        b: usize,
+        device: u64,
+    ) -> crate::sched::site_store::SiteEntry {
+        crate::sched::site_store::SiteEntry {
+            kind,
+            key,
+            device,
+            bucket: b as u32,
+            cpu_ns: ewma_value(&self.place_cpu_ns[b]),
+            backend_ns: ewma_value(&self.place_backend_ns[b]),
+            races: ewma_count(&self.place_cpu_ns[b])
+                .min(ewma_count(&self.place_backend_ns[b]))
+                .min(PLACEMENT_SEED_SAMPLES),
+        }
+    }
+
+    /// Seed bucket `b` from a stored reading, which counts as the seed
+    /// samples of the `races` it holds. A reading of two lets the bucket
+    /// exploit from its first choice and keep its reprobe cadence; a reading
+    /// of one leaves it cold, and this process's race takes the cheaper of
+    /// the two. A side that already holds a sample keeps it, since a reading
+    /// this process learned outranks one an earlier process stored, and a
+    /// stored figure of zero seeds nothing. Answers whether the CPU side,
+    /// then the backend side, took its seed.
+    #[cfg(any(feature = "persisted-calibration", test))]
+    fn seed_bucket(&self, b: usize, cpu_ns: u64, backend_ns: u64, races: u64) -> (bool, bool) {
+        let races = races.min(PLACEMENT_SEED_SAMPLES);
+        let seed = |cell: &AtomicU64, ns: u64| {
+            ns != 0
+                && races != 0
+                && cell
+                    .compare_exchange(
+                        0,
+                        (races << EWMA_COUNT_SHIFT) | (ns & EWMA_VALUE_MASK),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+        };
+        (seed(&self.place_cpu_ns[b], cpu_ns), seed(&self.place_backend_ns[b], backend_ns))
     }
 
     /// Current placement EWMAs `(cpu_ns, backend_ns)` for the bucket
@@ -1568,6 +1992,9 @@ impl CallSiteState {
     }
 
     /// Record per-item throughput observations from a split dispatch.
+    /// Each side's first estimate is the cheaper of its first two
+    /// samples, and a sample more than twice the estimate enters only
+    /// when the next one is that dear too ([`split_update`]).
     pub fn record_split(
         &self,
         cpu_items: usize,
@@ -1576,14 +2003,16 @@ impl CallSiteState {
         backend_ns: u64,
     ) {
         if cpu_items > 0 {
-            ewma_update(
+            split_update(
                 &self.split_cpu_ns_per_item,
+                &self.split_cpu_held,
                 (cpu_ns / cpu_items as u64).max(1),
             );
         }
         if backend_items > 0 {
-            ewma_update(
+            split_update(
                 &self.split_backend_ns_per_item,
+                &self.split_backend_held,
                 (backend_ns / backend_items as u64).max(1),
             );
         }
@@ -1615,14 +2044,16 @@ impl CallSiteState {
     ) {
         let b = Self::bucket(n);
         if cpu_items > 0 {
-            ewma_update(
+            split_update(
                 &self.split_cpu_ns_per_item_by_size[b],
+                &self.split_cpu_held_by_size[b],
                 (cpu_ns / cpu_items as u64).max(1),
             );
         }
         if backend_items > 0 {
-            ewma_update(
+            split_update(
                 &self.split_backend_ns_per_item_by_size[b],
+                &self.split_backend_held_by_size[b],
                 (backend_ns / backend_items as u64).max(1),
             );
         }
@@ -1857,7 +2288,7 @@ fn site_insert(key: u64, loc: &'static std::panic::Location<'static>) -> &'stati
     let inserted = table_insert(&SITE_TABLE, key as usize, key, || SiteNode {
         key,
         location: loc,
-        state: Box::leak(Box::new(CallSiteState::new())),
+        state: Box::leak(Box::new(CallSiteState::named(SiteKind::Location, key))),
     });
     match inserted {
         Some(state) => state,
@@ -1932,7 +2363,7 @@ pub fn site_for_key(key: u64) -> SiteRef {
     }
     let inserted = table_insert(&KEY_TABLE, slot, key, || KeyNode {
         key,
-        state: Box::leak(Box::new(CallSiteState::new())),
+        state: Box::leak(Box::new(CallSiteState::named(SiteKind::Caller, key))),
     });
     match inserted {
         Some(state) => SiteRef::new(state),
@@ -2086,6 +2517,37 @@ pub fn registered_keyed_sites() -> Vec<RegisteredKeyedSite> {
             site: SiteRef::new(node.state),
         })
         .collect()
+}
+
+/// Store every bucket a reprobe race left for the writer thread, across
+/// both site tables, in one write. Buckets the write could not take are
+/// left again for the next pass.
+#[cfg(feature = "persisted-calibration")]
+pub(crate) fn store_waiting_sites() -> crate::sched::site_store::Stored {
+    use crate::sched::site_store::{Stored, store_entries};
+    let mut waiting = Vec::new();
+    let states = site_nodes()
+        .map(|node| node.state)
+        .chain(table_nodes(&KEY_TABLE).map(|node| node.state));
+    for state in states {
+        let Some((kind, key)) = state.stored.name() else {
+            continue;
+        };
+        for (b, device) in state.stored.take_waiting() {
+            waiting.push((state, b, state.stored_entry(kind, key, b, device)));
+        }
+    }
+    if waiting.is_empty() {
+        return Stored::Written;
+    }
+    let entries: Vec<_> = waiting.iter().map(|&(_, _, entry)| entry).collect();
+    let stored = store_entries(&entries);
+    if stored == Stored::Held {
+        for &(state, b, _) in &waiting {
+            state.stored.leave_again(b);
+        }
+    }
+    stored
 }
 
 /// Resets every site in the registry, the located and the keyed, and
@@ -2757,6 +3219,12 @@ mod tests {
         let batch = 4096u32;
         assert_eq!(S.choose_placement(batch), Placement::Race);
         S.record_placement(batch, Some(50_000), Some(5_000_000));
+        assert_eq!(
+            S.choose_placement(batch),
+            Placement::Race,
+            "one sample a side is not yet an estimate"
+        );
+        S.record_placement(batch, Some(50_000), Some(5_000_000));
         // Warm bucket, CPU faster: exploit CPU (allowing the
         // scheduled re-probe tick).
         let mut cpu = 0;
@@ -2768,6 +3236,274 @@ mod tests {
         assert!(cpu >= 7, "CPU side must dominate; got {cpu}/8");
         // A different bucket stays cold independently.
         assert_eq!(S.choose_placement(2), Placement::Race);
+    }
+
+    #[test]
+    fn a_reprobe_tick_races_once_in_the_sides_ratio_rounded_up() {
+        assert_eq!(reprobe_rounds(400_000, 400_000), 1, "equal sides race every tick");
+        assert_eq!(reprobe_rounds(100, 150), 2);
+        assert_eq!(reprobe_rounds(50_000, 5_000_000), 100);
+        assert_eq!(reprobe_rounds(5_000_000, 50_000), 100, "either side may be the slower");
+        assert_eq!(reprobe_rounds(0, 5), 1, "a faster estimate of zero races every tick");
+        assert_eq!(reprobe_rounds(1, u64::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn a_side_a_hundred_times_slower_is_raced_a_hundred_times_less_often() {
+        static SLOW: CallSiteState = CallSiteState::new();
+        static EVEN: CallSiteState = CallSiteState::new();
+        let batch = 4096u32;
+        let races = |site: &CallSiteState, cpu_ns: u64, backend_ns: u64, calls: usize| {
+            for _ in 0..2 {
+                assert_eq!(site.choose_placement(batch), Placement::Race, "a cold bucket races");
+                site.record_placement(batch, Some(cpu_ns), Some(backend_ns));
+            }
+            (0..calls).filter(|_| site.choose_placement(batch) == Placement::Race).count()
+        };
+        assert_eq!(
+            races(&SLOW, 50_000, 5_000_000, 6_400),
+            2,
+            "one re-probe tick in 100 races, so 2 of the 200 ticks in 6,400 warm calls"
+        );
+        assert_eq!(races(&EVEN, 400_000, 400_000, 64), 2, "equal sides race on both ticks of 64 warm calls");
+    }
+
+    #[test]
+    fn a_sides_first_estimate_is_the_cheaper_of_its_first_two_samples() {
+        // A cold first run (a calibration draw, the pool's start) only
+        // adds time, so it must not set the crossover, whichever of the
+        // two samples it was.
+        static S: CallSiteState = CallSiteState::new();
+        let batch = 1 << 20;
+        S.record_placement(batch, Some(15_000_000), Some(1_000_000));
+        S.record_placement(batch, Some(500_000), Some(1_200_000));
+        assert_eq!(S.placement_ewmas(batch), (500_000, 1_000_000));
+        let mut cpu = 0;
+        for _ in 0..8 {
+            if S.choose_placement(batch) == Placement::Cpu {
+                cpu += 1;
+            }
+        }
+        assert!(cpu >= 7, "the warm CPU reading wins the crossover; got {cpu}/8");
+        // Later samples average from there.
+        S.record_placement(batch, Some(800_000), None);
+        assert_eq!(S.placement_ewmas(batch).0, 600_000, "(500000 * 2 + 800000) / 3");
+    }
+
+    #[test]
+    fn a_seeded_bucket_exploits_from_its_first_choice() {
+        static S: CallSiteState = CallSiteState::new();
+        let batch = 1 << 16;
+        S.record_placement(batch, Some(700_000), None);
+        assert_eq!(S.seed_bucket(CallSiteState::bucket(batch), 400_000, 900_000, 2), (false, true));
+        assert_eq!(
+            S.placement_ewmas(batch),
+            (700_000, 900_000),
+            "a side this process already sampled keeps its own reading"
+        );
+        let other = 1 << 18;
+        assert_eq!(S.seed_bucket(CallSiteState::bucket(other), 400_000, 900_000, 2), (true, true));
+        assert_eq!(S.placement_ewmas(other), (400_000, 900_000));
+        assert_eq!(S.choose_placement(other), Placement::Cpu, "two seed samples a side");
+    }
+
+    #[test]
+    fn a_reading_of_one_race_leaves_the_bucket_cold_until_a_race_finishes_it() {
+        static S: CallSiteState = CallSiteState::new();
+        let batch = 1 << 16;
+        assert_eq!(S.seed_bucket(CallSiteState::bucket(batch), 400_000, 900_000, 1), (true, true));
+        assert_eq!(S.placement_ewmas(batch), (400_000, 900_000));
+        assert_eq!(S.choose_placement(batch), Placement::Race, "one race a side is not yet an estimate");
+        S.record_placement(batch, Some(450_000), Some(700_000));
+        assert_eq!(
+            S.placement_ewmas(batch),
+            (400_000, 700_000),
+            "each side's estimate is the cheaper of its two races"
+        );
+        assert_eq!(S.choose_placement(batch), Placement::Cpu, "two races finish the estimate");
+    }
+
+    #[test]
+    fn a_reading_of_no_race_seeds_nothing() {
+        static S: CallSiteState = CallSiteState::new();
+        let batch = 1 << 14;
+        assert_eq!(S.seed_bucket(CallSiteState::bucket(batch), 400_000, 900_000, 0), (false, false));
+        assert_eq!(S.placement_ewmas(batch), (0, 0));
+    }
+
+    #[test]
+    fn a_sample_timed_across_a_cold_event_is_not_learned() {
+        static S: CallSiteState = CallSiteState::new();
+        let batch = 1 << 12;
+        let mark = warm_mark();
+        drop(ColdEvent::begin());
+        S.record_placement_warm(mark, batch, Some(15_000_000), Some(1_000_000));
+        assert_eq!(S.placement_ewmas(batch), (0, 0), "the event moved after the mark");
+        let during = ColdEvent::begin();
+        let mark = warm_mark();
+        S.record_placement_warm(mark, batch, Some(15_000_000), Some(1_000_000));
+        drop(during);
+        assert_eq!(S.placement_ewmas(batch), (0, 0), "an event was in flight at the mark");
+        assert_eq!(S.choose_placement(batch), Placement::Race, "so the bucket races again");
+    }
+
+    #[test]
+    fn a_device_key_keeps_the_backend_kind_and_its_whole_id() {
+        use crate::backend::Backend;
+        let keys = [
+            device_key(Backend::Cpu),
+            device_key(Backend::Cuda { device_id: 1 }),
+            device_key(Backend::Rocm { device_id: 1 }),
+            device_key(Backend::Custom(1)),
+            device_key(Backend::Custom((1 << 24) | 1)),
+        ];
+        for (i, a) in keys.iter().enumerate() {
+            for b in &keys[i + 1..] {
+                assert_ne!(a, b, "two devices share the key {a:#x}");
+            }
+        }
+    }
+
+    /// The persisted-calibration tests below read and write the host's site
+    /// file, which in this crate's unit tests is in a temporary directory
+    /// of this test process's own.
+    #[cfg(feature = "persisted-calibration")]
+    mod stored {
+        use super::super::*;
+        use crate::sched::site_store::{SiteEntry, Stored, store_entries, stored_times};
+        use std::time::{Duration, Instant};
+
+        const DEVICE: u64 = 0x0000_0008_0000_0211;
+
+        /// How long a test waits for the file to show what it expects. A
+        /// write another holder defers goes through the writer thread,
+        /// which writes once a second.
+        const PATIENCE: Duration = Duration::from_secs(20);
+
+        fn store_now(entry: SiteEntry) {
+            let deadline = Instant::now() + PATIENCE;
+            loop {
+                match store_entries(&[entry]) {
+                    Stored::Written => return,
+                    Stored::Held => {
+                        assert!(Instant::now() < deadline, "the site file stayed held for {PATIENCE:?}");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Stored::Failed => panic!("the site file could not be stored; the notice says why"),
+                }
+            }
+        }
+
+        fn wait_for(kind: SiteKind, key: u64, bucket: u32, expected: (u64, u64, u64)) {
+            let deadline = Instant::now() + PATIENCE;
+            loop {
+                let found = stored_times(kind, key, DEVICE, bucket);
+                if found == Some(expected) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the site file held {found:?} for bucket {bucket} after {PATIENCE:?}, not {expected:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        #[test]
+        fn a_named_bucket_seeds_from_the_site_file_at_its_first_choice() {
+            let key = 0x0211_5EED_0000_0001;
+            let batch = 1 << 14;
+            let b = CallSiteState::bucket(batch) as u32;
+            store_now(SiteEntry {
+                kind: SiteKind::Caller,
+                key,
+                device: DEVICE,
+                bucket: b,
+                cpu_ns: 400_000,
+                backend_ns: 900_000,
+                races: 2,
+            });
+            let site = site_for_key(key).get();
+            assert_eq!(site.choose_placement_on(batch, || DEVICE), Placement::Cpu, "no cold race");
+            assert_eq!(site.placement_ewmas(batch), (400_000, 900_000));
+            assert_eq!(
+                site.choose_placement_on(batch << 2, || DEVICE),
+                Placement::Race,
+                "a bucket with no stored entry races"
+            );
+            let elsewhere = site_for_key(key + 1).get();
+            assert_eq!(
+                elsewhere.choose_placement_on(batch, || DEVICE + 1),
+                Placement::Race,
+                "an entry belongs to its site and device"
+            );
+        }
+
+        #[test]
+        fn each_seed_race_of_a_named_bucket_is_stored() {
+            let key = 0x0211_5EED_0000_0002;
+            let batch = 1 << 13;
+            let b = CallSiteState::bucket(batch) as u32;
+            let site = site_for_key(key).get();
+            site.record_placement_on(batch, Some(300_000), Some(800_000), || DEVICE);
+            wait_for(SiteKind::Caller, key, b, (300_000, 800_000, 1));
+            site.record_placement_on(batch, Some(350_000), Some(700_000), || DEVICE);
+            wait_for(SiteKind::Caller, key, b, (300_000, 700_000, 2));
+        }
+
+        #[test]
+        fn a_stored_race_is_finished_by_the_next_race_and_stored_again() {
+            let key = 0x0211_5EED_0000_0005;
+            let batch = 1 << 16;
+            let b = CallSiteState::bucket(batch) as u32;
+            store_now(SiteEntry {
+                kind: SiteKind::Caller,
+                key,
+                device: DEVICE,
+                bucket: b,
+                cpu_ns: 400_000,
+                backend_ns: 900_000,
+                races: 1,
+            });
+            let site = site_for_key(key).get();
+            assert_eq!(site.choose_placement_on(batch, || DEVICE), Placement::Race, "one stored race is cold");
+            assert_eq!(site.placement_ewmas(batch), (400_000, 900_000), "and it seeded both sides");
+            site.record_placement_on(batch, Some(450_000), Some(700_000), || DEVICE);
+            wait_for(SiteKind::Caller, key, b, (400_000, 700_000, 2));
+            assert_eq!(site.choose_placement_on(batch, || DEVICE), Placement::Cpu);
+        }
+
+        #[test]
+        fn a_reprobe_race_reaches_the_file_through_the_writer_thread() {
+            let key = 0x0211_5EED_0000_0003;
+            let batch = 1 << 12;
+            let b = CallSiteState::bucket(batch) as u32;
+            let site = site_for_key(key).get();
+            site.record_placement_on(batch, Some(300_000), Some(800_000), || DEVICE);
+            site.record_placement_on(batch, Some(300_000), Some(800_000), || DEVICE);
+            wait_for(SiteKind::Caller, key, b, (300_000, 800_000, 2));
+            site.record_placement_on(batch, Some(600_000), Some(500_000), || DEVICE);
+            wait_for(SiteKind::Caller, key, b, (400_000, 700_000, 2));
+        }
+
+        #[test]
+        fn a_reset_site_never_seeds_from_the_site_file() {
+            let key = 0x0211_5EED_0000_0004;
+            let batch = 1 << 15;
+            store_now(SiteEntry {
+                kind: SiteKind::Caller,
+                key,
+                device: DEVICE,
+                bucket: CallSiteState::bucket(batch) as u32,
+                cpu_ns: 400_000,
+                backend_ns: 900_000,
+                races: 2,
+            });
+            let site = site_for_key(key).get();
+            site.reset();
+            assert_eq!(site.choose_placement_on(batch, || DEVICE), Placement::Race);
+            assert_eq!(site.placement_ewmas(batch), (0, 0));
+        }
     }
 
     #[test]
@@ -2790,9 +3526,10 @@ mod tests {
         for _ in 0..7 {
             S.record_split(500, 500 * 10_000, 500, 500 * 25_000);
         }
-        // The eighth average weights every sample equally: CPU 12.75,
-        // backend 24.1, a share of 654; an exponential average from
-        // the first sample would still read about 500 here.
+        // Each side's average starts from the cheaper of its first two
+        // samples, CPU 10 and backend 18, and the eighth reads backend
+        // 23.2, a share of 699; an exponential average from the first
+        // sample would still read about 500 here.
         let share = S.split_cpu_share_per_mille();
         assert!((620..=700).contains(&share), "share {share}");
         // Later samples move exponentially toward the warm ratio.
@@ -2800,6 +3537,60 @@ mod tests {
             S.record_split(500, 500 * 10_000, 500, 500 * 25_000);
         }
         assert!(S.split_cpu_share_per_mille() > share, "share {}", S.split_cpu_share_per_mille());
+    }
+
+    #[test]
+    fn split_share_follows_the_warm_side_after_a_cold_first_round() {
+        static S: CallSiteState = CallSiteState::new();
+        // A tandem gemm's six rounds on a loaded Ryzen 9 7900X, per item
+        // in nanoseconds: the CPU half's first round ran cold at 39218,
+        // and its warm rounds read 2459-4823 against the device's
+        // 7957-10945.
+        let rounds = [
+            (39_218, 10_546),
+            (3_055, 7_957),
+            (4_823, 8_765),
+            (2_459, 8_846),
+            (2_575, 9_005),
+            (2_468, 10_945),
+        ];
+        let mut shares = Vec::new();
+        for (cpu, dev) in rounds {
+            shares.push(S.split_cpu_share_per_mille());
+            S.record_split(512, 512 * cpu, 512, 512 * dev);
+        }
+        // From the third round on the CPU side, four times faster per
+        // item, holds the larger share.
+        assert!(shares[2..].iter().all(|&s| s > 500), "shares {shares:?}");
+    }
+
+    #[test]
+    fn split_share_holds_one_stalled_sample_and_follows_two_dearer_ones() {
+        static S: CallSiteState = CallSiteState::new();
+        // Backend per item in nanoseconds from one run of the module's
+        // split case on a Ryzen 9 7900X: 88, then 717 where the backend
+        // half stalled for 10 ms, then 86, and 243 and 291 once it ran
+        // four times the work. The CPU side is held at 87 so only the
+        // backend estimate moves.
+        let n = 16_384;
+        S.record_split(n, 87 * n as u64, n, 88 * n as u64);
+        S.record_split(n, 87 * n as u64, n, 86 * n as u64);
+        let even = S.split_cpu_share_per_mille();
+        S.record_split(n, 87 * n as u64, n, 717 * n as u64);
+        assert_eq!(S.split_cpu_share_per_mille(), even, "a stalled sample entered");
+        S.record_split(n, 87 * n as u64, n, 86 * n as u64);
+        let after = S.split_cpu_share_per_mille();
+        S.record_split(n, 87 * n as u64, n, 243 * n as u64);
+        assert_eq!(
+            S.split_cpu_share_per_mille(),
+            after,
+            "a first dearer sample entered alone"
+        );
+        S.record_split(n, 87 * n as u64, n, 291 * n as u64);
+        assert!(
+            S.split_cpu_share_per_mille() > after,
+            "two dearer samples did not move the share"
+        );
     }
 
     #[test]

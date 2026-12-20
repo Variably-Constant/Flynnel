@@ -7,7 +7,10 @@
 //! the Set- cmdlets already do, and two ways to write one setting is
 //! how they drift apart. The binding framework's own defaults refuse
 //! every write with a clear error, so the refusal is what this
-//! provider gets by not implementing them.
+//! provider gets by not implementing them. `Get-ItemProperty` reads the
+//! properties of an item's object; `Set-ItemProperty` and the other
+//! cmdlets that change a property are writes and are refused the same
+//! way.
 //!
 //! # Every leaf is the object a cmdlet writes
 //!
@@ -130,6 +133,18 @@ impl FlynnelDrive {
             }
             return Ok(None);
         }
+        // A wave is named by the id its row carries, matched against the
+        // rows of this reading rather than parsed, so "05" finds nothing.
+        if let Some(id) = path.strip_prefix("peer/waves/") {
+            // With no peer running there is no wave of any id.
+            let Some(rows) = crate::gpupeer::running_wave_rows() else {
+                return Ok(None);
+            };
+            return match rows.into_iter().find(|w| w.id.to_string() == id) {
+                Some(row) => Ok(Some(row.into_ps()?)),
+                None => Ok(None),
+            };
+        }
         // Before the backend kinds, because every path under
         // `backends\accel-ops` also begins with `backends/`.
         if let Some(name) = path.strip_prefix("backends/accel-ops/") {
@@ -192,6 +207,11 @@ impl FlynnelDrive {
                 Some(row) => Some(row.into_ps()?),
                 None => None,
             },
+            // Every row Get-FlynnelGpuLane writes, as one object.
+            "peer/lanes" => match crate::gpupeer::running_lane_rows() {
+                Some(rows) => Some(rows.into_ps()?),
+                None => None,
+            },
             _ => None,
         })
     }
@@ -215,24 +235,91 @@ impl FlynnelDrive {
             .find(|w| w.index.to_string() == name)
     }
 
-    /// The object shown for a container, which names it and says what
-    /// it holds rather than being empty.
-    fn container_value(path: &str) -> PsResult<PsObject> {
-        let obj = pwrs::object::new_psobject("Flynnel.DriveContainer");
+    /// The properties of a container's object, which names it and says
+    /// what it holds rather than being empty.
+    fn container_properties(path: &str) -> PsResult<Vec<(String, PsObject)>> {
         let name = if path.is_empty() {
             "Flynnel".to_string()
         } else {
             path.rsplit('/').next().unwrap_or(path).to_string()
         };
-        pwrs::object::add_note(&obj, "Name", name.into_ps()?)?;
-        pwrs::object::add_note(&obj, "Path", path.replace('/', "\\").into_ps()?)?;
-        pwrs::object::add_note(&obj, "IsContainer", true.into_ps()?)?;
-        pwrs::object::add_note(
-            &obj,
-            "ChildCount",
-            (Self::children_of(path).len() as i32).into_ps()?,
-        )?;
+        Ok(vec![
+            ("Name".to_string(), name.into_ps()?),
+            ("Path".to_string(), path.replace('/', "\\").into_ps()?),
+            ("IsContainer".to_string(), true.into_ps()?),
+            (
+                "ChildCount".to_string(),
+                (Self::children_of(path).len() as i32).into_ps()?,
+            ),
+        ])
+    }
+
+    /// The object shown for a container.
+    fn container_value(path: &str) -> PsResult<PsObject> {
+        Self::object_of("Flynnel.DriveContainer", Self::container_properties(path)?)
+    }
+
+    /// The properties of the object a leaf shows when this host took no
+    /// such reading.
+    fn unavailable_properties(path: &str) -> PsResult<Vec<(String, PsObject)>> {
+        Ok(vec![
+            (
+                "Name".to_string(),
+                path.rsplit('/').next().unwrap_or(path).to_string().into_ps()?,
+            ),
+            (
+                "Unavailable".to_string(),
+                "this host took no such reading".to_string().into_ps()?,
+            ),
+        ])
+    }
+
+    /// A `PSObject` of `type_name` holding `properties` as notes, in order.
+    fn object_of(type_name: &str, properties: Vec<(String, PsObject)>) -> PsResult<PsObject> {
+        let obj = pwrs::object::new_psobject(type_name);
+        for (name, value) in properties {
+            pwrs::object::add_note(&obj, &name, value)?;
+        }
         Ok(obj)
+    }
+
+    /// Every property of one item's object, in the order it shows them.
+    /// A leaf's object is a class this module exports, whose properties
+    /// are its type's public ones.
+    fn item_properties(path: &str) -> PsResult<Vec<(String, PsObject)>> {
+        if Self::is_container(path) {
+            return Self::container_properties(path);
+        }
+        if !Self::is_leaf(path) {
+            return Err(PsError::new(
+                ErrorCategory::ObjectNotFound,
+                "FlynnelDriveNoItem",
+                format!("{} is not an item on the Flynnel drive", path.replace('/', "\\")),
+            ));
+        }
+        if path == "trace/events" || path == "peer/lanes" {
+            return Err(PsError::new(
+                ErrorCategory::InvalidOperation,
+                "FlynnelDriveRowsHaveNoProperty",
+                format!(
+                    "{} holds one row for each item rather than one object; read the rows with \
+                     Get-Content and their properties from each",
+                    path.replace('/', "\\")
+                ),
+            ));
+        }
+        let Some(value) = Self::leaf_value(path)? else {
+            return Self::unavailable_properties(path);
+        };
+        let properties = value.call("GetType", &[])?.call("GetProperties", &[])?;
+        Vec::<PsObject>::from_ps(&properties)?
+            .into_iter()
+            .map(|property| {
+                let name = String::from_ps(&property.get("Name")?)?;
+                let read = value.get(&name)?;
+                Ok((name, read))
+            })
+            .collect()
     }
 
     /// Every child of one container, containers and leaves together,
@@ -282,6 +369,16 @@ impl FlynnelDrive {
         if path == "peer" && crate::gpupeer::peer_is_running() {
             out.push(("peer/summary".to_string(), false));
             out.push(("peer/watchdog".to_string(), false));
+            out.push(("peer/lanes".to_string(), false));
+            out.push(("peer/waves".to_string(), true));
+        }
+        // With no peer running the level lists no waves.
+        if path == "peer/waves"
+            && let Some(rows) = crate::gpupeer::running_wave_rows()
+        {
+            for w in rows {
+                out.push((format!("peer/waves/{}", w.id), false));
+            }
         }
         out
     }
@@ -352,15 +449,21 @@ impl FlynnelDrive {
     }
 
     fn is_container(path: &str) -> bool {
-        path.is_empty() || CONTAINERS.contains(&path)
+        path.is_empty()
+            || CONTAINERS.contains(&path)
+            || (path == "peer/waves" && crate::gpupeer::peer_is_running())
     }
 
     fn is_leaf(path: &str) -> bool {
         if LEAVES.contains(&path) {
             return true;
         }
-        if path == "peer/summary" || path == "peer/watchdog" {
+        if path == "peer/summary" || path == "peer/watchdog" || path == "peer/lanes" {
             return crate::gpupeer::peer_is_running();
+        }
+        if let Some(id) = path.strip_prefix("peer/waves/") {
+            return crate::gpupeer::running_wave_rows()
+                .is_some_and(|rows| rows.iter().any(|w| w.id.to_string() == id));
         }
         if let Some(name) = path.strip_prefix("pool/workers/") {
             return Self::worker_by_name(name).is_some();
@@ -430,20 +533,7 @@ impl Provider for FlynnelDrive {
         // path that does not exist.
         let value = match Self::leaf_value(&p)? {
             Some(v) => v,
-            None => {
-                let obj = pwrs::object::new_psobject("Flynnel.DriveUnavailable");
-                pwrs::object::add_note(
-                    &obj,
-                    "Name",
-                    p.rsplit('/').next().unwrap_or(&p).to_string().into_ps()?,
-                )?;
-                pwrs::object::add_note(
-                    &obj,
-                    "Unavailable",
-                    "this host took no such reading".to_string().into_ps()?,
-                )?;
-                obj
-            }
+            None => Self::object_of("Flynnel.DriveUnavailable", Self::unavailable_properties(&p)?)?,
         };
         Ok(Some(Item::leaf(p.replace('/', "\\"), value)))
     }
@@ -475,8 +565,9 @@ impl Provider for FlynnelDrive {
     }
 
     /// A leaf's rows. One object for a leaf that answers a single row,
-    /// and one per event for `trace\events`, whose rows are what
-    /// Get-FlynnelTraceEvent writes; a leaf whose reading the host
+    /// one per event for `trace\events`, whose rows are what
+    /// Get-FlynnelTraceEvent writes, and one per lane for `peer\lanes`,
+    /// as Get-FlynnelGpuLane writes them; a leaf whose reading the host
     /// cannot take streams nothing rather than a placeholder, because
     /// Get-Content is asked for rows and there are none.
     fn get_content(&mut self, path: &str) -> PsResult<Vec<PsObject>> {
@@ -494,9 +585,60 @@ impl Provider for FlynnelDrive {
                 .map(|row| row.into_ps())
                 .collect();
         }
+        if p == "peer/lanes" {
+            return crate::gpupeer::running_lane_rows()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|row| row.into_ps())
+                .collect();
+        }
         Ok(match Self::leaf_value(&p)? {
             Some(v) => vec![v],
             None => Vec::new(),
         })
+    }
+
+    /// The properties of an item's object that `names` names, in the
+    /// order asked, or all of them when `names` is empty. A name is
+    /// matched without regard to case, as PowerShell matches a property.
+    /// A name with a wildcard character takes every property it matches
+    /// as -like does, and one matching none adds nothing; a plain name
+    /// the object lacks is an error that lists the ones it has.
+    fn get_property(&mut self, path: &str, names: &[String]) -> PsResult<Vec<(String, PsObject)>> {
+        let p = norm(path);
+        let all = Self::item_properties(&p)?;
+        if names.is_empty() {
+            return Ok(all);
+        }
+        let mut taken = vec![false; all.len()];
+        let mut chosen = Vec::new();
+        for wanted in names {
+            if crate::wildcard::has_wildcards(wanted)? {
+                let pattern = crate::wildcard::Pattern::new(wanted)?;
+                for (i, (name, _)) in all.iter().enumerate() {
+                    if !taken[i] && pattern.matches(name)? {
+                        taken[i] = true;
+                        chosen.push(i);
+                    }
+                }
+                continue;
+            }
+            let Some(i) = all.iter().position(|(name, _)| name.eq_ignore_ascii_case(wanted)) else {
+                let known = all.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+                return Err(PsError::new(
+                    ErrorCategory::ObjectNotFound,
+                    "FlynnelDriveNoProperty",
+                    format!(
+                        "{} has no property named '{wanted}'; its properties are: {known}",
+                        p.replace('/', "\\")
+                    ),
+                ));
+            };
+            if !taken[i] {
+                taken[i] = true;
+                chosen.push(i);
+            }
+        }
+        Ok(chosen.into_iter().map(|i| all[i].clone()).collect())
     }
 }

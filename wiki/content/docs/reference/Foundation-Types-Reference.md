@@ -276,7 +276,7 @@ Per-worker K_inner=3 deque-backing selector. Every `AdaptiveWorker` holds an `At
 
 API:
 
-- `migrate_all_workers_k_gating(KGating)` (on `LocalArena`) - flip every worker's tag globally at runtime. This is the granularity K-gating has, and `AdaptiveDispatcher::migrate_k_gating` is the surface to reach it through.
+- `migrate_all_workers_k_gating(KGating)` (on `LocalArena`) - ask every worker to flip its tag at runtime. Each worker flips its own at its next idle and an external slot when a caller next claims it, so nothing is pushed to a backing that has gone dormant; a busy worker keeps its backing until then. This is the granularity K-gating has, and `AdaptiveDispatcher::migrate_k_gating` is the surface to reach it through.
 - `JobPlan::with_k_gating` and the `JobPlan::k_gating` field were **removed in 0.6.0**. A dispatch could not pin the choice: the tag is per worker, and a job pushed to the backing the tag does not name is reachable only while that worker's orphan-drain flag is set, which any pop or steal clears on finding the dormant backing empty.
 - [`calibrate_k_gating()`](Sched-Module-Reference.md#k_gating) - run the per-host calibration probe; cached in `CALIBRATED_GATING`.
 
@@ -297,5 +297,5 @@ The two variants are auto-routed by [`adaptive_variant_routing`](https://github.
 
 | Variant | What it changes | Empirical win cell |
 |---|---|---|
-| `ProducerMaxLenWorkers` | clamp upfront leaf count to `workers * 1` (matches rayon's initial `LengthSplitter` count) | Zen3 5700G Compute/100k: +19.6% over default |
-| `RayonStyleReplenish` | start with `leaves_per_worker = 1`; on observed steal, replenish to `max(workers, splits / 2)` (mirrors rayon-1.12's `Splitter::try_split`) | Zen3 5700G Compute/10k: +37.6% over default |
+| `ProducerMaxLenWorkers` | clamp upfront leaf count to `workers * 1` (matches rayon's initial `LengthSplitter` count) | Zen 3 5700G Compute/100k: +19.6% over default |
+| `RayonStyleReplenish` | start with `leaves_per_worker = 1`; on observed steal, replenish to `max(workers, splits / 2)` (mirrors rayon-1.12's `Splitter::try_split`) | Zen 3 5700G Compute/10k: +37.6% over default |

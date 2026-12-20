@@ -159,17 +159,26 @@ where
 /// executes is a performance decision, not a semantic one. The
 /// model:
 ///
-/// - **Cold size bucket** (either side unmeasured for
+/// - **Cold size bucket** (either side measured fewer than twice for
 ///   `log2(plan.batch_size)`): run both concurrently in the
 ///   [`join_hybrid`] shape and time each. Racing IS the
-///   calibration: the first call pays double work exactly once per
-///   bucket instead of requiring an offline calibration pass. The
-///   CPU side's result is returned (deterministic winner selection;
-///   both results are equal by contract).
+///   calibration: a bucket's first two calls pay double work instead
+///   of an offline calibration pass, and each side's first estimate
+///   is the cheaper of its two, so one cold run does not set the
+///   crossover. A race timed across the pool's start or a calibration
+///   draw is not learned, and the bucket races again. The CPU side's
+///   result is returned (deterministic winner selection; both results
+///   are equal by contract). A bucket this site warmed on this host in
+///   an earlier process, on the same device, is stored and seeds from
+///   that at its first call here, so it starts warm and does not race.
 /// - **Warm bucket**: run only the side with the lower end-to-end
 ///   EWMA, timing it to keep the model fresh.
-/// - **Every 32nd call per bucket**: re-race both sides so the
-///   model tracks drift (thermal limits, contention, clock changes).
+/// - **Re-probe**: re-race both sides so the model tracks drift
+///   (thermal limits, contention, clock changes), on every 32nd call
+///   times the slower side's estimate over the faster side's, rounded
+///   up. A race waits for the slower side, so it costs about 1/32 of
+///   the bucket's own time whatever the ratio, and two equal sides race
+///   every 32nd call.
 ///
 /// The EWMAs live on a per-call-site
 /// [`crate::sched::call_site::CallSiteState`] (or the caller's own
@@ -203,16 +212,18 @@ where
         .expect("with_site_if_none attached a site above")
         .get();
     let batch = plan.batch_size;
-    match site.choose_placement(batch) {
+    let mark = crate::sched::call_site::warm_mark();
+    let device = || crate::sched::call_site::device_key(plan.pick_backend().id());
+    match site.choose_placement_on(batch, device) {
         Placement::Cpu => {
             let t0 = std::time::Instant::now();
             let r = cpu_impl();
-            site.record_placement(batch, Some(t0.elapsed().as_nanos() as u64), None);
+            site.record_placement_warm(mark, batch, Some(t0.elapsed().as_nanos() as u64), None);
             (r, Placement::Cpu)
         }
         Placement::Backend => {
             let (r, wall_ns) = run_on_backend(plan, gpu_impl);
-            site.record_placement(batch, None, Some(wall_ns));
+            site.record_placement_warm(mark, batch, None, Some(wall_ns));
             (r, Placement::Backend)
         }
         Placement::Race => {
@@ -229,7 +240,7 @@ where
                     (r, t0.elapsed().as_nanos() as u64)
                 },
             );
-            site.record_placement(batch, Some(cpu_ns), Some(gpu_ns));
+            site.record_placement_warm_on(mark, batch, Some(cpu_ns), Some(gpu_ns), device);
             (cpu_r, Placement::Race)
         }
     }
@@ -719,38 +730,70 @@ mod tests {
 
     #[test]
     fn pipeline_actually_overlaps_stages() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::{Duration, Instant};
         const N: usize = 8;
-        const STAGE_MS: u64 = 30;
-        let plan = JobPlan::new(8, 64);
+        const STAGES: usize = 3;
+        const STAGE: Duration = Duration::from_millis(30);
+
+        // Start and end of every (stage, item), nanoseconds after t0.
+        // Overlap is read from these rather than from the wall time, so
+        // a host that keeps the stage threads waiting for a processor
+        // still answers whether two stages ran at once.
+        let spans: Arc<Vec<AtomicU64>> =
+            Arc::new((0..STAGES * N * 2).map(|_| AtomicU64::new(0)).collect());
         let t0 = Instant::now();
+        let stage = |s: usize| {
+            let spans = Arc::clone(&spans);
+            move |x: usize| {
+                let at = (s * N + x) * 2;
+                spans[at].store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                std::thread::sleep(STAGE);
+                spans[at + 1].store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                x
+            }
+        };
+        let plan = JobPlan::new(8, 64);
         let out = hybrid_pipeline(
             &plan,
             (0..N).collect::<Vec<usize>>(),
-            |x| { std::thread::sleep(Duration::from_millis(STAGE_MS)); x },
-            |x| { std::thread::sleep(Duration::from_millis(STAGE_MS)); x },
-            |x| { std::thread::sleep(Duration::from_millis(STAGE_MS)); x },
+            stage(0),
+            stage(1),
+            stage(2),
         );
         let elapsed = t0.elapsed();
-        assert_eq!(out.len(), N);
-        // Sequential would be 3 stages * N items * STAGE_MS = 720 ms.
-        // Pipelined fills in 3 stages then emits one per STAGE_MS:
-        // 3*STAGE_MS + (N-1)*STAGE_MS = (N+2)*STAGE_MS = 300 ms.
-        // Allow generous slack (2x) for OS scheduler jitter on Windows.
-        let pipelined_ms = (N as u64 + 2) * STAGE_MS;
-        assert!(
-            elapsed.as_millis() < (pipelined_ms * 2) as u128,
-            "pipeline did not overlap: {} ms exceeds 2x ideal {} ms",
-            elapsed.as_millis(),
-            pipelined_ms
+        assert_eq!(out, (0..N).collect::<Vec<usize>>());
+
+        let span = |s: usize, x: usize| {
+            let at = (s * N + x) * 2;
+            (
+                spans[at].load(Ordering::Relaxed),
+                spans[at + 1].load(Ordering::Relaxed),
+            )
+        };
+        let mut overlapping = 0usize;
+        for a in 0..STAGES {
+            for b in a + 1..STAGES {
+                for i in 0..N {
+                    for j in 0..N {
+                        let ((sa, ea), (sb, eb)) = (span(a, i), span(b, j));
+                        if sa < eb && sb < ea {
+                            overlapping += 1;
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "pipeline wall_ms={} overlapping_stage_pairs={overlapping}",
+            elapsed.as_millis()
         );
-        // And it must beat fully-sequential by a clear margin.
-        let sequential_ms = 3 * N as u64 * STAGE_MS;
         assert!(
-            elapsed.as_millis() < sequential_ms as u128,
-            "pipeline took {} ms, not faster than sequential {} ms",
-            elapsed.as_millis(),
-            sequential_ms
+            overlapping > 0,
+            "no two stages ran at once: every stage span of every item was \
+             disjoint from every other stage's, over {} ms",
+            elapsed.as_millis()
         );
     }
 

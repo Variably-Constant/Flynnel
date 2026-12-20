@@ -1,6 +1,7 @@
 //! The composed user-op module compiles with the caller's NVRTC options, and
 //! a module already compiled in this process is loaded again rather than
-//! recompiled.
+//! recompiled. An op given as PTX runs as its caller compiled it, linked
+//! with the poller by the driver, with nothing compiled by the library.
 //!
 //! `0.1 * 10.0 - 1.0` is 0 when the product is rounded before the
 //! subtraction, as the host computes it, and 2^-54 when a fused multiply-add
@@ -98,4 +99,34 @@ fn a_second_init_with_the_same_source_and_options_reuses_the_compiled_module() {
 
     let _other = peer(&source, &["--fmad=true"]);
     assert_eq!(GpuPeer::user_ops_compiles(), before + 2, "different options compile afresh");
+}
+
+#[test]
+fn an_op_given_as_ptx_runs_as_its_caller_compiled_it() {
+    let _device = common::device();
+    let (a, b, c) = (0.1f64, 10.0f64, -1.0f64);
+    let host = a * b + c;
+    let opts = cudarc::nvrtc::CompileOptions {
+        fmad: Some(false),
+        options: vec!["-rdc=true".to_string()],
+        arch: Some("compute_75"),
+        ..Default::default()
+    };
+    let ptx = cudarc::nvrtc::compile_ptx_with_opts(MUL_ADD, opts)
+        .expect("NVRTC builds the op as relocatable PTX")
+        .to_src();
+
+    let before = GpuPeer::user_ops_compiles();
+    let mut linked = GpuPeer::init(GpuPeerConfig {
+        user_ops_ptx: vec![ptx],
+        ..GpuPeerConfig::default()
+    })
+    .expect("a CUDA device is required for this test");
+    assert_eq!(GpuPeer::user_ops_compiles(), before, "the library compiles nothing for an op given as PTX");
+    let device = mul_add_on_device(&mut linked, a, b, c);
+    assert_eq!(
+        device.to_bits(),
+        host.to_bits(),
+        "PTX built with --fmad=false gave {device:e}; the host gives {host:e}"
+    );
 }

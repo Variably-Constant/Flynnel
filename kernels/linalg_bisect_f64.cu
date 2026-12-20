@@ -10,8 +10,14 @@
 // issues at 1/64 rate. Companion module to linalg_f64.cu with the
 // same launch contract: pointers first, then u32 scalars.
 
-#include <float.h>
-#include <math.h>
+// No header is included: NVRTC compiles this source with no include
+// path, and the device math functions need none. The binary64 limits
+// it uses:
+namespace {
+constexpr double F64_EPSILON = 2.220446049250313080847263336181640625e-16;  // 2^-52
+constexpr double F64_MAX = 1.7976931348623157e308;
+constexpr double F64_MIN_NORMAL = 2.2250738585072014e-308;                     // 2^-1022
+}  // namespace
 
 typedef unsigned int u32;
 
@@ -63,7 +69,7 @@ __device__ __forceinline__ double bisect_kth(
         const double mid = 0.5 * (lo + hi);
         if (mid <= lo || mid >= hi) break;
         if (sturm_count(diag, off, n, mid, pivmin) > k) hi = mid; else lo = mid;
-        if (hi - lo <= 2.0 * DBL_EPSILON * fmax(fabs(lo), fabs(hi)) + pivmin) break;
+        if (hi - lo <= 2.0 * F64_EPSILON * fmax(fabs(lo), fabs(hi)) + pivmin) break;
     }
     return 0.5 * (lo + hi);
 }
@@ -72,13 +78,13 @@ __device__ __forceinline__ double bisect_kth(
 __device__ __forceinline__ void gershgorin(
     const double* diag, const double* off, int n, double* lo, double* hi)
 {
-    double l = DBL_MAX, h = -DBL_MAX;
+    double l = F64_MAX, h = -F64_MAX;
     for (int i = 0; i < n; ++i) {
         const double r = (i > 0 ? fabs(off[i]) : 0.0) + (i + 1 < n ? fabs(off[i + 1]) : 0.0);
         l = fmin(l, diag[i] - r);
         h = fmax(h, diag[i] + r);
     }
-    const double pad = DBL_EPSILON * fmax(fabs(l), fabs(h)) * (double)n + DBL_MIN;
+    const double pad = F64_EPSILON * fmax(fabs(l), fabs(h)) * (double)n + F64_MIN_NORMAL;
     *lo = l - pad;
     *hi = h + pad;
 }
@@ -335,7 +341,7 @@ extern "C" __global__ void flynnel_syev_bisect_f64_blk(
         for (int i = 0; i < N; ++i) tn = fmax(tn, fabs(d[i]) + (i > 0 ? fabs(e[i]) : 0.0) + (i + 1 < N ? fabs(e[i + 1]) : 0.0));
         sc[0] = lo;
         sc[1] = hi;
-        sc[2] = fmax(DBL_EPSILON * tn * (double)N, DBL_MIN);   // pivot floor
+        sc[2] = fmax(F64_EPSILON * tn * (double)N, F64_MIN_NORMAL);   // pivot floor
         sc[3] = tn;
     }
     __syncthreads();
@@ -350,10 +356,10 @@ extern "C" __global__ void flynnel_syev_bisect_f64_blk(
     // eigenvalues shifted apart, then Q * x through V.
     if ((int)tid < N) {
         const int j = (int)tid;
-        const double ctol = 1e3 * DBL_EPSILON * tnorm;
+        const double ctol = 1e3 * F64_EPSILON * tnorm;
         int c0 = j;
         while (c0 > 0 && lam[c0] - lam[c0 - 1] <= ctol) --c0;
-        const double shift = lam[j] + (double)(j - c0) * 4.0 * DBL_EPSILON * tnorm;
+        const double shift = lam[j] + (double)(j - c0) * 4.0 * F64_EPSILON * tnorm;
         double x[LINALG_MAX_N];
         double wk[6 * LINALG_MAX_N];
         tridiag_inverse_iteration(d, e, N, shift, pivmin, (u32)j + 1u, x, wk);
@@ -363,7 +369,7 @@ extern "C" __global__ void flynnel_syev_bisect_f64_blk(
     // Cluster leaders orthonormalize their clusters in place.
     if ((int)tid < N) {
         const int j = (int)tid;
-        const double ctol = 1e3 * DBL_EPSILON * tnorm;
+        const double ctol = 1e3 * F64_EPSILON * tnorm;
         const bool leader = (j == 0) || (lam[j] - lam[j - 1] > ctol);
         if (leader) {
             int c1 = j;
@@ -563,7 +569,7 @@ extern "C" __global__ void flynnel_gesvd_bisect_f64_blk(
         for (int i = 0; i < G; ++i) tn = fmax(tn, (i > 0 ? fabs(gk_off[i]) : 0.0) + (i + 1 < G ? fabs(gk_off[i + 1]) : 0.0));
         sc[0] = lo;
         sc[1] = hi;
-        sc[2] = fmax(DBL_EPSILON * tn * (double)G, DBL_MIN);
+        sc[2] = fmax(F64_EPSILON * tn * (double)G, F64_MIN_NORMAL);
         sc[3] = tn;
     }
     __syncthreads();
@@ -580,10 +586,10 @@ extern "C" __global__ void flynnel_gesvd_bisect_f64_blk(
     // ---- vectors: inverse iteration on the Golub-Kahan tridiagonal.
     if ((int)tid < N) {
         const int j = (int)tid;
-        const double ctol = 1e3 * DBL_EPSILON * tnorm;
+        const double ctol = 1e3 * F64_EPSILON * tnorm;
         int c0 = j;
         while (c0 > 0 && sig[c0 - 1] - sig[c0] <= ctol) --c0;
-        const double shift = sig[j] - (double)(j - c0) * 4.0 * DBL_EPSILON * tnorm;
+        const double shift = sig[j] - (double)(j - c0) * 4.0 * F64_EPSILON * tnorm;
         double z[GK_MAX];
         double wk[6 * GK_MAX];
         tridiag_inverse_iteration(gk_diag, gk_off, G, shift, pivmin, (u32)j + 1u, z, wk);
@@ -592,7 +598,7 @@ extern "C" __global__ void flynnel_gesvd_bisect_f64_blk(
     __syncthreads();
     if ((int)tid < N) {
         const int j = (int)tid;
-        const double ctol = 1e3 * DBL_EPSILON * tnorm;
+        const double ctol = 1e3 * F64_EPSILON * tnorm;
         const bool leader = (j == 0) || (sig[j - 1] - sig[j] > ctol);
         if (leader) {
             int c1 = j;
@@ -639,7 +645,7 @@ extern "C" __global__ void flynnel_gesvd_bisect_f64_blk(
     // U and V to orthonormal column sets (thread 0, rare).
     if (tid == 0) {
         for (int j = 0; j < N; ++j) {
-            if (sig[j] <= 64.0 * DBL_EPSILON * tnorm) {
+            if (sig[j] <= 64.0 * F64_EPSILON * tnorm) {
                 orthonormalize_column(UO, M, N, 0, j);
                 if (want_v) orthonormalize_column(vout, N, N, 0, j);
             }

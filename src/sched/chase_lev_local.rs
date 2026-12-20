@@ -29,8 +29,11 @@
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicI64, Ordering, fence};
 use std::sync::Arc;
+
+use crate::sched::ring_block::{RingBlock, ring_bytes, ring_slots};
 
 /// Outcome of [`Worker::pop`] / [`Stealer::steal`]. Mirrors
 /// `crossbeam::deque::Steal` exactly so call sites can be swapped
@@ -69,9 +72,23 @@ struct Header<T> {
     capacity: usize,
     /// `capacity - 1` precomputed for `idx & mask` slot indexing.
     capacity_mask: i64,
-    /// Backing storage. Indexed via `(top|bottom) & capacity_mask`.
-    /// Slots are initialized on push and consumed on pop / steal.
-    buffer: Box<[UnsafeCell<MaybeUninit<T>>]>,
+    /// Backing storage, `capacity` slots carved from the block `_rings`
+    /// keeps alive. Indexed via `(top|bottom) & capacity_mask`. Slots
+    /// are initialized on push and consumed on pop / steal.
+    buffer: NonNull<UnsafeCell<MaybeUninit<T>>>,
+    _rings: Arc<RingBlock>,
+}
+
+impl<T> Header<T> {
+    /// The slot index `i` lands on.
+    #[inline(always)]
+    fn slot(&self, i: i64) -> *mut MaybeUninit<T> {
+        let masked = (i & self.capacity_mask) as usize;
+        // SAFETY: the masked index is in [0, capacity), and the buffer
+        // holds `capacity` slots that `_rings` keeps alive as long as
+        // self.
+        unsafe { self.buffer.add(masked).as_ref().get() }
+    }
 }
 
 // SAFETY: the Chase-Lev protocol's per-atomic ordering pairs gate
@@ -101,14 +118,13 @@ impl<T> Drop for Header<T> {
         let b = self.bottom.load(Ordering::Relaxed);
         let mut i = t;
         while i < b {
-            let idx = (i & self.capacity_mask) as usize;
             // SAFETY: slots in [top, bottom) are initialized by the
             // protocol; we drop the held T to honor the
             // execute-exactly-once contract from the caller side.
             // For T = JobRef this is a no-op (no Drop), but for any
             // T with Drop this drains the unclaimed work.
             unsafe {
-                (*self.buffer[idx].get()).assume_init_drop();
+                (*self.slot(i)).assume_init_drop();
             }
             i += 1;
         }
@@ -142,11 +158,20 @@ impl<T> Clone for Stealer<T> {
 /// one thief handle; call `Worker::stealer()` to clone additional
 /// thief handles.
 pub fn new_chase_lev<T>(capacity: usize) -> (Worker<T>, Stealer<T>) {
-    let capacity = capacity.max(2).next_power_of_two();
-    let mut buf = Vec::with_capacity(capacity);
-    for _ in 0..capacity {
-        buf.push(UnsafeCell::new(MaybeUninit::uninit()));
-    }
+    new_chase_lev_in(&RingBlock::new(chase_lev_ring_bytes::<T>(capacity)), capacity)
+}
+
+/// Bytes of a [`RingBlock`] a deque of `capacity` items takes.
+pub(crate) const fn chase_lev_ring_bytes<T>(capacity: usize) -> usize {
+    ring_bytes::<UnsafeCell<MaybeUninit<T>>>(ring_slots(capacity))
+}
+
+/// [`new_chase_lev`] with the ring carved from `rings`.
+pub(crate) fn new_chase_lev_in<T>(
+    rings: &Arc<RingBlock>,
+    capacity: usize,
+) -> (Worker<T>, Stealer<T>) {
+    let capacity = ring_slots(capacity);
     let inner = Arc::new(Header {
         top: AtomicI64::new(0),
         _pad_top: [0u8; 56],
@@ -154,7 +179,8 @@ pub fn new_chase_lev<T>(capacity: usize) -> (Worker<T>, Stealer<T>) {
         _pad_bottom: [0u8; 56],
         capacity,
         capacity_mask: (capacity as i64) - 1,
-        buffer: buf.into_boxed_slice(),
+        buffer: rings.carve::<UnsafeCell<MaybeUninit<T>>>(capacity),
+        _rings: Arc::clone(rings),
     });
     let w = Worker {
         inner: Arc::clone(&inner),
@@ -175,14 +201,11 @@ impl<T> Worker<T> {
         if size >= h.capacity as i64 {
             return push_full_cold(item);
         }
-        let idx = (b & h.capacity_mask) as usize;
         // SAFETY: the slot at `b` is not in [top, bottom) yet (we
         // haven't bumped bottom), so no thief observes it. The
         // owner is single-writer; no other thread races us here.
-        // `get_unchecked` skips the bounds check; idx is masked
-        // by capacity_mask so it is always in [0, capacity).
         unsafe {
-            (*h.buffer.get_unchecked(idx).get()).write(item);
+            (*h.slot(b)).write(item);
         }
         // Release-store of bottom synchronizes-with the thief's
         // Acquire-load of bottom; the slot bytes the owner just
@@ -209,12 +232,10 @@ impl<T> Worker<T> {
             h.bottom.store(b + 1, Ordering::Relaxed);
             return Steal::Empty;
         }
-        let idx = (b & h.capacity_mask) as usize;
-        // SAFETY: tentative byte-copy via get_unchecked - idx is
-        // masked. In the t < b branch we own the slot outright; in
-        // the t == b branch we race the thief and forget the alias
-        // on CAS loss.
-        let item = unsafe { (*h.buffer.get_unchecked(idx).get()).assume_init_read() };
+        // SAFETY: tentative byte-copy. In the t < b branch we own the
+        // slot outright; in the t == b branch we race the thief and
+        // forget the alias on CAS loss.
+        let item = unsafe { (*h.slot(b)).assume_init_read() };
         if t < b {
             return Steal::Success(item);
         }
@@ -287,12 +308,7 @@ impl<T> Worker<T> {
     /// this constraint; semantic readers must not.
     #[inline(always)]
     pub unsafe fn slot_ptr(&self, idx: i64) -> *const T {
-        let h = &*self.inner;
-        let slot_idx = (idx & h.capacity_mask) as usize;
-        // SAFETY: slot_idx is masked by capacity_mask so it is
-        // always in [0, capacity); get_unchecked skips the bounds
-        // check the compiler may not always elide.
-        unsafe { h.buffer.get_unchecked(slot_idx).get() as *const T }
+        self.inner.slot(idx) as *const T
     }
 }
 
@@ -317,12 +333,10 @@ impl<T> Stealer<T> {
         if t >= b {
             return Steal::Empty;
         }
-        let idx = (t & h.capacity_mask) as usize;
-        // SAFETY: t is in [top, bottom); get_unchecked skips the
-        // bounds check (idx masked by capacity_mask). The Acquire
-        // load of bottom synchronizes-with the owner's Release
-        // store; CAS-loss path forgets the alias.
-        let item = unsafe { (*h.buffer.get_unchecked(idx).get()).assume_init_read() };
+        // SAFETY: t is in [top, bottom). The Acquire load of bottom
+        // synchronizes-with the owner's Release store; CAS-loss path
+        // forgets the alias.
+        let item = unsafe { (*h.slot(t)).assume_init_read() };
         let won = h
             .top
             .compare_exchange(t, t + 1, Ordering::SeqCst, Ordering::Relaxed)
@@ -353,15 +367,14 @@ impl<T> Stealer<T> {
     pub fn prefetch_for_steal(&self) {
         let h = &*self.inner;
         let t = h.top.load(Ordering::Relaxed);
-        let idx = (t & h.capacity_mask) as usize;
-        let slot = h.buffer[idx].get() as *const u8;
+        let slot = h.slot(t) as *const u8;
         #[cfg(target_arch = "x86_64")]
         {
             // SAFETY: _mm_prefetch is a no-side-effect hint that
             // accepts any pointer value without architectural fault.
             // The slot pointer is valid mapped memory inside the
-            // Box buffer regardless of whether the slot is
-            // currently initialized.
+            // ring regardless of whether the slot is currently
+            // initialized.
             unsafe {
                 std::arch::x86_64::_mm_prefetch(
                     slot as *const i8,

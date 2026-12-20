@@ -252,18 +252,17 @@ impl AdaptiveDispatcher {
     }
 
     /// Migrate the active K_gating across all workers in the
-    /// global LocalArena. Each worker's per-tier AdaptiveWorker
-    /// flips its active tag with a single Release-store; new
-    /// pushes route to the new backing immediately.
+    /// global LocalArena. Each worker moves its own per-tier deques
+    /// the next time it goes idle, and an external slot when a caller
+    /// next claims it, so a busy worker keeps its backing until then
+    /// and no job already pushed is left where nobody looks.
     ///
     /// Use this when the application observes a workload shift
     /// (e.g., the burst-vs-single profile crosses a threshold)
     /// and wants to switch the per-op deque primitive without
-    /// respawning the worker pool. Migration cost: one
-    /// Release-store per worker per tier (~30 atomic stores on
-    /// a 16-worker arena with 4 tiers); per-op cost on new
-    /// pushes is unchanged from the existing AtomicU32-tag
-    /// dispatch.
+    /// respawning the worker pool. The call is one store per
+    /// sub-arena; per-op cost on pushes, pops and steals is
+    /// unchanged.
     pub fn migrate_k_gating(&self, gating: KGating) {
         let arena = crate::sched::arena::global_local_arena();
         arena.migrate_all_workers_k_gating(gating);

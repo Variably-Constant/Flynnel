@@ -126,8 +126,51 @@ Describe 'Get-FlynnelLever' {
             Should -Throw -ExpectedMessage '*oncore_spread*'
     }
 
+    It 'writes every lever a wildcard pattern matches' {
+        $spin = @(Get-FlynnelLever -Name 'spin_*' | ForEach-Object Name)
+        foreach ($lever in 'spin_adaptive', 'spin_window', 'spin_monitor') {
+            $spin | Should -Contain $lever
+        }
+        foreach ($name in $spin) {
+            $name | Should -BeLike 'spin_*'
+        }
+        @(Get-FlynnelLever -Name '*').Count | Should -Be $script:Levers.Count
+    }
+
+    It 'matches a pattern without regard to case, as -like does' {
+        $names = @(Get-FlynnelLever -Name 'SERVE_POL*' | ForEach-Object Name)
+        $names.Count | Should -Be 1
+        $names[0] | Should -Be 'serve_policy'
+    }
+
+    It 'writes nothing for a pattern no lever matches' {
+        { Get-FlynnelLever -Name 'no_such_*' } | Should -Not -Throw
+        @(Get-FlynnelLever -Name 'no_such_*').Count | Should -Be 0
+    }
+
+    It 'refuses a malformed pattern while binding' {
+        { Get-FlynnelLever -Name 'spin_[' } |
+            Should -Throw -ErrorId 'ParameterArgumentValidationError*' -ExpectedMessage '*not a wildcard pattern*'
+    }
+
+    It 'says in its help that -Name takes wildcards' {
+        $attributes = (Get-Command Get-FlynnelLever).Parameters['Name'].Attributes
+        @($attributes | Where-Object { $_ -is [System.Management.Automation.SupportsWildcardsAttribute] }).Count |
+            Should -Be 1
+    }
+
     It 'answers to its Fly alias' {
         @(Get-FlyLever).Count | Should -Be $script:Levers.Count
+    }
+
+    It 'pages what it matched with -First, -Skip and -IncludeTotalCount' {
+        $all = @(Get-FlynnelLever)
+        @(Get-FlynnelLever -First 2).Name | Should -Be @($all[0].Name, $all[1].Name)
+        @(Get-FlynnelLever -Skip 1 -First 1).Name | Should -Be $all[1].Name
+        $matched = @(Get-FlynnelLever -Name 'join_*')
+        $counted = @(Get-FlynnelLever -Name 'join_*' -IncludeTotalCount -First 0)
+        $counted.Count | Should -Be 1
+        $counted[0] | Should -Be $matched.Count
     }
 }
 
@@ -160,6 +203,18 @@ Describe 'Set-FlynnelLever' {
         $after.EffectiveMatchesVariable | Should -BeFalse
         @($warned).Count | Should -BeGreaterThan 0 -Because 'a set that did not take must say so'
         ($warned -join ' ') | Should -Match 'oncore_spread'
+    }
+
+    It 'writes nothing and answers nothing under WhatIf' {
+        $before = Get-FlynnelLever -Name oncore_spread
+        $opposite = if ($before.VariableValue -eq 'on') { 'off' } else { 'on' }
+        @(Set-FlynnelLever -Name oncore_spread -Value $opposite -WhatIf).Count | Should -Be 0
+        (Get-FlynnelLever -Name oncore_spread).VariableValue | Should -Be $before.VariableValue
+    }
+
+    It 'refuses an unknown lever under WhatIf as well' {
+        { Set-FlynnelLever -Name 'no_such_lever' -Value on -WhatIf } |
+            Should -Throw -ExpectedMessage '*oncore_spread*'
     }
 
     It 'takes effect on a lever nothing has read' {

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "flynnel"
+description = "A K-aware, NUMA-aware work-stealing scheduler, bound to Rust directly."
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Mark Newton" }]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: POSIX :: BSD :: FreeBSD",
+]
+dynamic = ["version"]
+
+[tool.maturin]
+# The crate is its own package beside the scheduler's, so the manifest is
+# named rather than found by walking up from here.
+manifest-path = "Cargo.toml"
+features = ["extension-module"]
+python-source = "python"
+module-name = "flynnel._flynnel"

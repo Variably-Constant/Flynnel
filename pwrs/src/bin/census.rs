@@ -1,4 +1,4 @@
-//! Proves the binding covers the scheduler, by reading the scheduler.
+//! Proves a binding covers the scheduler, by reading the scheduler.
 //!
 //! A binding is missing a function and nothing says so: the module
 //! imports, every suite passes, and the gap is invisible until someone
@@ -6,6 +6,11 @@
 //! that, because the module is what is incomplete. So this reads the
 //! crate's own source and asks, of every public item, whether the
 //! binding exposes it or the census says why not.
+//!
+//! One tool covers every binding surface, picked with `--surface`:
+//! `pwrs`, the PowerShell module, which is the default; `python`, the
+//! `flynnel` package; and `c`, the C ABI in `capi/`. Each surface has a
+//! census table of its own with the same six reasons.
 //!
 //! # What it reads
 //!
@@ -17,23 +22,37 @@
 //! only when every module above it is `pub mod`. Counting unreachable
 //! items would make the census a list of work nobody can do.
 //!
-//! `census.toml`, which names every public item deliberately not bound
-//! and why.
+//! An item that a reachable module re-exports with `pub use` out of a
+//! private module is reachable by the re-export's path:
+//! `crate::kernels::map` for the `map` that `kernels` takes from its
+//! private `arrays`, with the methods of a re-exported type beneath it.
+//! Every surface checks these items like any other.
 //!
-//! The built module's own manifest, `target/pwrs/Flynnel/Flynnel.psd1`,
-//! whose CmdletsToExport and AliasesToExport are what is bound. Given
-//! as the one positional argument. There is no separate descriptor
-//! file: the manifest is what the build writes, and it is checked
-//! rather than assumed because a tool reading a file that does not
-//! exist would report every item uncovered and look like a finding.
+//! The surface's census table, `census.toml` beside this crate for pwrs,
+//! `../py/census.toml` for python and `../capi/census.toml` for c, which
+//! names every public item deliberately not bound and why.
+//!
+//! The surface's built list of what is bound, given as the one positional
+//! argument. For pwrs it is the built module's own manifest,
+//! `target/pwrs/Flynnel/Flynnel.psd1`, whose CmdletsToExport and
+//! AliasesToExport are matched to items by name. For python it is the
+//! list the py gate writes from `flynnel.__binds__` after building the
+//! package, one `name<TAB>crate::path` line for each item a name binds,
+//! matched to items exactly by path. For c it is the list capi's `binds`
+//! example prints from that crate's table, in the same form and matched
+//! the same way. There is no separate descriptor
+//! file: the list is what the build makes, and it is checked rather than
+//! assumed because a tool reading a file that does not exist would report
+//! every item uncovered and look like a finding.
 //!
 //! # What it fails on
 //!
 //! A public item in neither. A census entry for an item that no longer
 //! exists. A reason that is not one of the six. A
-//! `takes-a-rust-closure` entry that names no cmdlet reaching the
+//! `takes-a-rust-closure` entry that names nothing reaching the
 //! primitive. A `pending-on-main` entry whose commit is already an
-//! ancestor of HEAD, so the reminder cannot be forgotten.
+//! ancestor of `HEAD`, so the reminder cannot be forgotten. On the python
+//! and c surfaces, a bound path that is not a public item.
 //!
 //! # It stops rather than skipping
 //!
@@ -42,7 +61,8 @@
 //! non-zero naming the thing. None of them is skipped. A completeness
 //! tool that quietly drops what it could not read reports a smaller
 //! surface and calls it covered, which is the defect it exists to
-//! catch, wearing its own uniform.
+//! catch, wearing its own uniform. A `pub use` leaf naming something this
+//! tool does not collect, an item of another crate or a macro, is listed.
 //!
 //! Exit 0 is the only quiet answer, and it prints the counts anyway,
 //! because a gate that prints nothing when it passes cannot be told
@@ -63,6 +83,68 @@ const REASONS: [&str; 6] = [
     "pending-on-main",
 ];
 
+/// How many re-exports one `pub use` chain may pass through. Rust refuses
+/// a cycle of re-exports, so a chain this long is a defect in this tool's
+/// reading of the tree, and it stops rather than looping.
+const MAX_HOPS: usize = 8;
+
+/// A binding surface the census checks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    /// The PowerShell module, whose bound names come from its manifest and
+    /// match items by name.
+    Pwrs,
+    /// The Python package, whose bound items come from `__binds__` and
+    /// match items exactly by path.
+    Python,
+    /// The C ABI in `capi/`, whose bound items come from its table of what
+    /// each entry exposes and match items exactly by path.
+    C,
+}
+
+impl Surface {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pwrs => "pwrs",
+            Self::Python => "python",
+            Self::C => "c",
+        }
+    }
+
+    /// What to pass as the built list, for the line that says none was.
+    fn list_hint(self) -> &'static str {
+        match self {
+            Self::Pwrs => "target/pwrs/Flynnel/Flynnel.psd1",
+            Self::Python => "the name<TAB>path list the py gate writes from flynnel.__binds__",
+            Self::C => "the name<TAB>path list capi's binds example prints",
+        }
+    }
+}
+
+/// What a surface binds, as its built list gives it.
+enum Bound {
+    /// Names, matched to items loosely by their last segment.
+    Names(BTreeSet<String>),
+    /// Crate paths, each with the names that bind it, matched exactly.
+    Paths(BTreeMap<String, Vec<String>>),
+}
+
+impl Bound {
+    fn binds(&self, path: &str) -> bool {
+        match self {
+            Self::Names(names) => names.iter().any(|b| binds(b, path)),
+            Self::Paths(paths) => paths.contains_key(path),
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Names(names) => format!("{} bound name(s)", names.len()),
+            Self::Paths(paths) => format!("{} bound path(s)", paths.len()),
+        }
+    }
+}
+
 /// Stop, naming what could not be done. Exit 2 is distinct from the
 /// exit 1 a census gap gives, so a broken tool and a real finding are
 /// never the same answer to a caller.
@@ -76,11 +158,65 @@ fn fail(what: impl std::fmt::Display) -> ! {
 struct Item {
     /// The path a caller would write, as `crate::a::b::Name`.
     path: String,
-    /// fn, struct, enum, trait, method, const, type.
+    /// The module the item is defined in, as `a::b`.
+    module: String,
+    /// fn, struct, enum, trait, method, const, static, type.
     kind: &'static str,
     /// The feature or target this item is gated behind, joined where
     /// there is more than one. Empty for an ungated item.
     cfg: String,
+    /// Whether every module above the definition, and the one it sits
+    /// in, is `pub mod`.
+    reachable: bool,
+}
+
+/// One leaf of a `pub use`: what it names, and by which name it is
+/// reachable in the module the `use` sits in.
+#[derive(Debug, Clone)]
+struct Reexport {
+    /// The module the `use` sits in.
+    module: String,
+    /// The module the leaf names something in, resolved from its path.
+    from: String,
+    /// The name taken from `from`, or None for a glob.
+    name: Option<String>,
+    /// The name it is reachable by in `module`. Empty for a glob.
+    alias: String,
+    /// The cfg gating the `use`.
+    cfg: String,
+}
+
+/// One leaf of a `use` tree.
+enum Leaf {
+    /// A name, and the name it is reachable by, which `as` changes.
+    Name { name: String, alias: String },
+    /// `*`.
+    Glob,
+}
+
+/// Everything read from the crate's modules.
+#[derive(Default)]
+struct Collected {
+    /// Every public item, in reachable modules and private ones.
+    items: Vec<Item>,
+    /// Every `pub use` leaf naming a module of this crate.
+    uses: Vec<Reexport>,
+    /// Every module walked, file and inline, with whether it is reachable.
+    modules: BTreeMap<String, bool>,
+    /// The `pub use` leaves naming no module of this crate, as written.
+    foreign: Vec<String>,
+}
+
+/// What following one `pub use` leaf found.
+enum Resolved<'a> {
+    /// Items defined in a private module under the name, with the cfg of
+    /// every re-export the chain passed through.
+    Items(Vec<&'a Item>, String),
+    /// An item a reachable module defines or re-exports, which is
+    /// collected at that module's path.
+    Reachable,
+    /// Nothing this tool collects.
+    Missing,
 }
 
 /// One entry of census.toml.
@@ -119,8 +255,45 @@ fn covering_entry<'a>(entries: &'a [Entry], path: &str) -> Option<&'a str> {
     best
 }
 
+/// How many items the entry naming `item` covers. Every entry is counted
+/// from zero before the pass, so an absent one is a defect in this tool.
+fn covered_count(covered: &BTreeMap<&str, usize>, item: &str) -> usize {
+    match covered.get(item) {
+        Some(count) => *count,
+        None => fail(format!("{item} was never counted, which is a defect in this tool")),
+    }
+}
+
+/// The surface and the built list, from the command line. An option this
+/// tool does not take stops it, since a misspelt `--surface` that fell
+/// through to the default would check the wrong binding.
+fn arguments() -> (Surface, Option<String>) {
+    let mut surface = Surface::Pwrs;
+    let mut list = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--surface" {
+            surface = match args.next().as_deref() {
+                Some("pwrs") => Surface::Pwrs,
+                Some("python") => Surface::Python,
+                Some("c") => Surface::C,
+                other => fail(format!(
+                    "--surface takes pwrs, python or c, and was given {other:?}"
+                )),
+            };
+        } else if arg.starts_with('-') {
+            fail(format!("{arg} is not an option this tool takes; it takes --surface"));
+        } else if list.is_some() {
+            fail(format!("{arg} is a second built list, and the tool takes one"));
+        } else {
+            list = Some(arg);
+        }
+    }
+    (surface, list)
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let (surface, list) = arguments();
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let Some(parent) = manifest_dir.parent() else {
         fail(format!(
@@ -132,69 +305,87 @@ fn main() {
     if !crate_src.is_dir() {
         fail(format!("{} is not a directory", crate_src.display()));
     }
-    let census_path = manifest_dir.join("census.toml");
-    // The built module's manifest. Optional because the tool is useful
-    // before the module has been built, but its absence is stated
-    // rather than treated as an empty binding: an empty binding would
-    // make every item look uncensused and bury the real gaps in noise.
-    let manifest = args.iter().skip(1).find(|a| !a.starts_with('-')).cloned();
+    let census_path = match surface {
+        Surface::Pwrs => manifest_dir.join("census.toml"),
+        Surface::Python => parent.join("py").join("census.toml"),
+        Surface::C => parent.join("capi").join("census.toml"),
+    };
+    let table = census_path.display().to_string();
 
-    let mut items = Vec::new();
+    let tree = module_tree(&crate_src);
+    let mut found = Collected::default();
     let mut files = 0usize;
-    let reachable = reachable_modules(&crate_src);
-    walk(&crate_src, &crate_src, &reachable, &mut items, &mut files);
+    let mut unnamed = 0usize;
+    walk(&crate_src, &crate_src, &tree, &mut found, &mut files, &mut unnamed);
+    let (reexported, unresolved) = reexported_items(&found);
+    let mut items: Vec<Item> = found.items.iter().filter(|i| i.reachable).cloned().collect();
+    let own = items.len();
+    items.extend(reexported.iter().cloned());
     items.sort_by(|a, b| a.path.cmp(&b.path));
 
-    println!("census: read {files} file(s) under {}", crate_src.display());
+    println!("census: surface {}", surface.name());
+    println!(
+        "census: read {files} module file(s) under {}, and {unnamed} file(s) no `mod` names",
+        crate_src.display()
+    );
     println!(
         "census: {} module(s) reachable from the crate root",
-        reachable.len()
+        tree.values().filter(|reachable| **reachable).count()
     );
-    println!("census: {} public item(s) in them", items.len());
+    println!("census: {own} public item(s) in them");
+    println!(
+        "census: {} item(s) reachable only through a `pub use` out of a private module",
+        reexported.len()
+    );
+    if !unresolved.is_empty() {
+        println!(
+            "census: {} `pub use` leaf(s) name nothing this tool collects, an item of another \
+             crate or a macro:",
+            unresolved.len()
+        );
+        for leaf in &unresolved {
+            println!("  {leaf}");
+        }
+    }
 
     let (entries, mut failures) = read_census(&census_path);
-    println!(
-        "census: {} entry(ies) in {}",
-        entries.len(),
-        census_path.display()
-    );
+    println!("census: {} entry(ies) in {table}", entries.len());
 
-    let bound = match &manifest {
+    // The built list. Optional because the tool is useful before the
+    // binding has been built, but its absence is stated rather than
+    // treated as an empty binding: an empty binding would make every
+    // item look uncensused and bury the real gaps in noise.
+    let bound = match &list {
         Some(path) => {
-            let set = read_descriptor(Path::new(path));
-            println!("census: {} bound name(s) from {path}", set.len());
-            Some(set)
+            let bound = match surface {
+                Surface::Pwrs => Bound::Names(read_descriptor(Path::new(path))),
+                Surface::Python | Surface::C => Bound::Paths(read_binds(Path::new(path))),
+            };
+            println!("census: {} from {path}", bound.describe());
+            Some(bound)
         }
         None => {
             println!(
-                "census: no module manifest given, so what is bound was not checked. Pass \
-                 target/pwrs/Flynnel/Flynnel.psd1 to check it."
+                "census: no built list given, so what is bound was not checked. Pass {} to \
+                 check it.",
+                surface.list_hint()
             );
             None
         }
     };
 
-    // Whether an entry names something real is checked by the
-    // covers-nothing pass further down, and only there.
-    //
-    // This used to also require the entry's path to be a public item
-    // exactly, which is wrong for the subtree entries the file's own
-    // header documents. A module is not among the public items this
-    // tool collects, so every module-level entry failed the check
-    // while covering its contents correctly. Ten of them did, across
-    // the ring family and the backend family, and the failure hid
-    // among the real gaps because the run fails on those anyway.
-    //
-    // The covers-nothing pass subsumes it. A misspelt leaf path covers
-    // nothing and is caught; a path whose item was deleted covers
-    // nothing and is caught; a module prefix that matches its contents
-    // is legitimate and is not. One check, and it is the one that asks
-    // the question that matters: does this entry describe anything
-    // that is here.
+    // Whether an entry names something real is asked by the
+    // covers-nothing pass further down, and only there. A module is not
+    // among the items this tool collects, so an entry naming a module
+    // covers its contents while naming no item itself, and asking whether
+    // each entry is an item would fail every module-level entry. The
+    // covers-nothing pass asks the question that matters: a misspelt leaf
+    // path covers nothing, a path whose item was deleted covers nothing,
+    // and a module prefix covers what is in the module.
     for entry in &entries {
         if !REASONS.contains(&entry.reason.as_str()) {
             failures.push(format!(
-                "census.toml:{} gives {} the reason {:?}, which is not one of: {}",
+                "{table}:{} gives {} the reason {:?}, which is not one of: {}",
                 entry.line,
                 entry.item,
                 entry.reason,
@@ -203,23 +394,23 @@ fn main() {
         }
         if entry.reason == "takes-a-rust-closure" && entry.reaches.is_empty() {
             failures.push(format!(
-                "census.toml:{} says {} takes a Rust closure but names no cmdlet that \
-                 reaches it. A closure-taking primitive is reachable by running a declared \
-                 kernel, and the entry has to say which.",
+                "{table}:{} says {} takes a Rust closure but names nothing that reaches it. \
+                 A closure-taking primitive is reachable by running a declared kernel, and \
+                 the entry has to say which.",
                 entry.line, entry.item
             ));
         }
         if entry.reason == "pending-on-main" {
             if entry.commit.is_empty() {
                 failures.push(format!(
-                    "census.toml:{} is pending-on-main and names no commit, so nothing can \
-                     tell when it stops being pending.",
+                    "{table}:{} is pending-on-main and names no commit, so nothing can tell \
+                     when it stops being pending.",
                     entry.line
                 ));
             } else if is_ancestor(&entry.commit) {
                 failures.push(format!(
-                    "census.toml:{} holds {} as pending-on-main behind {}, which is already \
-                     an ancestor of HEAD. Bind it and delete the entry.",
+                    "{table}:{} holds {} as pending-on-main behind {}, which is already an \
+                     ancestor of HEAD. Bind it and delete the entry.",
                     entry.line, entry.item, entry.commit
                 ));
             }
@@ -232,7 +423,7 @@ fn main() {
     // a type's entry covers its methods and a module's entry covers
     // its contents. Exact paths alone cannot express the fact that
     // actually holds here - a whole family is behind a feature this
-    // module does not ship - and spelling that as three hundred
+    // binding does not ship - and spelling that as three hundred
     // identical entries would be a worse record of it, not a better
     // one: nobody reads three hundred lines to learn one thing, and
     // the next person to add a function to that family has to
@@ -252,7 +443,7 @@ fn main() {
                 *covered.entry(entry).or_insert(0) += 1;
                 continue;
             }
-            if bound.iter().any(|b| binds(b, &item.path)) {
+            if bound.binds(&item.path) {
                 continue;
             }
             failures.push(format!(
@@ -271,11 +462,24 @@ fn main() {
         // record of something that is not there, which is the failure
         // this tool exists to prevent, pointed at its own input.
         for entry in &entries {
-            if covered.get(entry.item.as_str()).copied().unwrap_or(0) == 0 {
+            if covered_count(&covered, &entry.item) == 0 {
                 failures.push(format!(
-                    "census.toml:{} covers nothing: {} matches no public item and no subtree",
+                    "{table}:{} covers nothing: {} matches no public item and no subtree",
                     entry.line, entry.item
                 ));
+            }
+        }
+        // A bound path that is no public item binds something that is not
+        // there, or names an item by a path no caller can write.
+        if let Bound::Paths(paths) = bound {
+            let known: BTreeSet<&str> = items.iter().map(|i| i.path.as_str()).collect();
+            for (path, names) in paths {
+                if !known.contains(path.as_str()) {
+                    failures.push(format!(
+                        "{} bind(s) {path}, which is not a public item of the crate",
+                        names.join(", ")
+                    ));
+                }
             }
         }
     }
@@ -288,17 +492,14 @@ fn main() {
             println!(
                 "  {}: {} item(s)",
                 entry.item,
-                covered.get(entry.item.as_str()).copied().unwrap_or(0)
+                covered_count(&covered, &entry.item)
             );
         }
     }
-    let mut by_reason: BTreeMap<&str, usize> = BTreeMap::new();
-    for entry in &entries {
-        *by_reason.entry(entry.reason.as_str()).or_insert(0) += 1;
-    }
     println!("census: entries by reason");
     for reason in REASONS {
-        println!("  {reason}: {}", by_reason.get(reason).copied().unwrap_or(0));
+        let count = entries.iter().filter(|e| e.reason == reason).count();
+        println!("  {reason}: {count}");
     }
     let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
     for item in &items {
@@ -310,19 +511,18 @@ fn main() {
     }
 
     if failures.is_empty() {
-        // Saying PASS here without a manifest would be this tool
-        // reporting success for the one question it exists to answer
-        // and did not ask. Everything above still ran, so the counts
-        // are real and worth printing; what is missing is the
-        // comparison against what the module actually binds, and a
-        // caller reading an exit code cannot see the line that says
-        // so. Exit 2 for the same reason `fail` uses it: the tool was
-        // not given what it needs, which is not the same answer as a
-        // census gap.
+        // Printing `census: PASS` here with no built list would be this
+        // tool reporting success for the one question it exists to answer
+        // and did not ask. Everything above still ran, so the counts are
+        // real and worth printing; what is missing is the comparison
+        // against what the binding actually binds, and a caller reading
+        // an exit code cannot see the line that says so. Exit 2 for the
+        // same reason `fail` uses it: the tool was not given what it
+        // needs, which is not the same answer as a census gap.
         if bound.is_none() {
             eprintln!(
-                "census: NOT CHECKED, no module manifest was given, so nothing above says \
-                 whether the binding is complete"
+                "census: NOT CHECKED, no built list was given, so nothing above says whether \
+                 the binding is complete"
             );
             std::process::exit(2);
         }
@@ -344,15 +544,19 @@ fn main() {
 /// record and this is only the shortcut that keeps the obvious cases
 /// out of it.
 fn binds(bound: &str, path: &str) -> bool {
-    // A path with no separator is its own last segment, which is the
-    // answer rather than a fallback for one.
-    let tail = match path.rfind("::") {
-        Some(at) => &path[at + 2..],
-        None => path,
-    };
+    let tail = last_segment(path);
     let squashed: String = bound.chars().filter(|c| *c != '-' && *c != '.').collect();
     let pascal = to_pascal(tail);
     squashed.eq_ignore_ascii_case(&pascal) || squashed.ends_with(&pascal)
+}
+
+/// A path's last segment. A path with no separator is its own last
+/// segment, which is the answer rather than a fallback for one.
+fn last_segment(path: &str) -> &str {
+    match path.rfind("::") {
+        Some(at) => &path[at + 2..],
+        None => path,
+    }
 }
 
 /// A snake_case name as PascalCase, which is how the binding spells it.
@@ -386,52 +590,51 @@ fn parse(path: &Path) -> syn::File {
     }
 }
 
-/// The module paths reachable from the crate root through `pub mod`
-/// declarations only.
+/// Every module of the crate's tree that lives in a file of its own,
+/// reached from the root through `mod` declarations, each with whether
+/// it is reachable: it and every module above it declared `pub mod`.
 ///
 /// A `pub fn` inside a private module is not public surface, and
-/// listing it would make the census a list of work nobody can do.
-fn reachable_modules(src: &Path) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    out.insert(String::new());
-    // Repeated until nothing new is added, rather than recursed: the
-    // file reads stay flat and a cycle a malformed tree could make
-    // still terminates.
-    loop {
-        let before = out.len();
-        let known: Vec<String> = out.iter().cloned().collect();
-        for parent in known {
-            for child in pub_mods_of(src, &parent) {
-                let path = if parent.is_empty() {
-                    child
-                } else {
-                    format!("{parent}::{child}")
-                };
-                out.insert(path);
+/// listing it would make the census a list of work nobody can do; the
+/// private modules are still walked, because a reachable module's
+/// `pub use` can make their items public. Each module's file is read
+/// once.
+fn module_tree(src: &Path) -> BTreeMap<String, bool> {
+    let mut out = BTreeMap::new();
+    out.insert(String::new(), true);
+    let mut frontier = vec![(String::new(), true)];
+    while let Some((parent, reachable)) = frontier.pop() {
+        for (child, public) in file_mods_of(src, &parent) {
+            let path = if parent.is_empty() {
+                child
+            } else {
+                format!("{parent}::{child}")
+            };
+            if !out.contains_key(&path) {
+                let child_reachable = reachable && public;
+                out.insert(path.clone(), child_reachable);
+                frontier.push((path, child_reachable));
             }
         }
-        if out.len() == before {
-            return out;
-        }
     }
+    out
 }
 
-/// The `pub mod` names a module's own file declares that live in
-/// files of their own.
+/// The `mod` names a module's own file declares that live in files of
+/// their own, each with whether it is declared `pub`.
 ///
-/// An inline `pub mod name { ... }` has no file and is not returned:
-/// its items are collected by the recursion in `collect`, at the
-/// deeper path, when the enclosing file is read. Returning it here
-/// would send the walk looking for a file that was never meant to
-/// exist, which is what `gpu_peer::linalg::cpu` did.
-fn pub_mods_of(src: &Path, module: &str) -> Vec<String> {
+/// An inline `mod name { ... }` has no file and is not returned: its
+/// items are collected by the recursion in `collect`, at the deeper
+/// path, when the enclosing file is read. Returning it here would send
+/// the walk looking for a file that was never meant to exist.
+fn file_mods_of(src: &Path, module: &str) -> Vec<(String, bool)> {
     let file = module_file(src, module);
     parse(&file)
         .items
         .iter()
         .filter_map(|item| match item {
-            syn::Item::Mod(m) if is_public(&m.vis) && m.content.is_none() => {
-                Some(m.ident.to_string())
+            syn::Item::Mod(m) if m.content.is_none() => {
+                Some((m.ident.to_string(), is_public(&m.vis)))
             }
             _ => None,
         })
@@ -466,14 +669,16 @@ fn module_file(src: &Path, module: &str) -> PathBuf {
     ))
 }
 
-/// Walk the source tree, collecting public items from every reachable
-/// module.
+/// Walk the source tree, collecting the public items and `pub use`
+/// leaves of every module in it. A file no `mod` declaration names is
+/// not part of the crate; it is counted in `unnamed` and not read.
 fn walk(
     src: &Path,
     dir: &Path,
-    reachable: &BTreeSet<String>,
-    out: &mut Vec<Item>,
+    tree: &BTreeMap<String, bool>,
+    found: &mut Collected,
     files: &mut usize,
+    unnamed: &mut usize,
 ) {
     let listing = match std::fs::read_dir(dir) {
         Ok(listing) => listing,
@@ -489,18 +694,19 @@ fn walk(
     paths.sort();
     for path in paths {
         if path.is_dir() {
-            walk(src, &path, reachable, out, files);
+            walk(src, &path, tree, found, files, unnamed);
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) != Some("rs") {
             continue;
         }
-        *files += 1;
         let module = module_of(src, &path);
-        if !reachable.contains(&module) {
+        let Some(&reachable) = tree.get(&module) else {
+            *unnamed += 1;
             continue;
-        }
-        collect(&parse(&path).items, &module, String::new(), out);
+        };
+        *files += 1;
+        collect(&parse(&path).items, &module, String::new(), reachable, found);
     }
 }
 
@@ -552,100 +758,388 @@ fn is_public(vis: &syn::Visibility) -> bool {
     matches!(vis, syn::Visibility::Public(_))
 }
 
-/// Join an inherited cfg with an item's own.
+/// Join an inherited cfg with an item's own, writing a condition the
+/// inherited one already carries once.
 fn join_cfg(outer: &str, own: String) -> String {
-    match (outer.is_empty(), own.is_empty()) {
-        (true, _) => own,
-        (false, true) => outer.to_string(),
-        (false, false) => format!("{outer} and {own}"),
+    if outer.is_empty() {
+        return own;
+    }
+    if own.is_empty() || outer == own || outer.split(" and ").any(|part| part == own) {
+        return outer.to_string();
+    }
+    format!("{outer} and {own}")
+}
+
+/// The path of item `name` in `module`.
+fn item_path(module: &str, name: &str) -> String {
+    if module.is_empty() {
+        format!("crate::{name}")
+    } else {
+        format!("crate::{module}::{name}")
     }
 }
 
-/// Collect the public items of one module's item list.
-fn collect(items: &[syn::Item], module: &str, outer_cfg: String, out: &mut Vec<Item>) {
-    let where_ = if module.is_empty() {
+/// A module as the messages name it.
+fn module_label(module: &str) -> String {
+    if module.is_empty() {
         "the crate root".to_string()
     } else {
         format!("module {module}")
+    }
+}
+
+/// Collect the public items, `pub use` leaves and modules of one module's
+/// item list, inline modules included at their deeper paths.
+fn collect(
+    items: &[syn::Item],
+    module: &str,
+    outer_cfg: String,
+    reachable: bool,
+    found: &mut Collected,
+) {
+    found.modules.insert(module.to_string(), reachable);
+    let where_ = module_label(module);
+    // The modules this list declares, so a `use` path's first segment
+    // naming one of them can be told from another crate's name.
+    let children: BTreeSet<String> = items
+        .iter()
+        .filter_map(|item| match item {
+            syn::Item::Mod(m) => Some(m.ident.to_string()),
+            _ => None,
+        })
+        .collect();
+    let item = |path: String, kind: &'static str, attrs: &[syn::Attribute]| Item {
+        path,
+        module: module.to_string(),
+        kind,
+        cfg: join_cfg(&outer_cfg, cfg_of(attrs, &where_)),
+        reachable,
     };
-    let name = |ident: &syn::Ident| {
-        if module.is_empty() {
-            format!("crate::{ident}")
-        } else {
-            format!("crate::{module}::{ident}")
-        }
-    };
-    for item in items {
-        match item {
-            syn::Item::Fn(f) if is_public(&f.vis) => out.push(Item {
-                path: name(&f.sig.ident),
-                kind: "fn",
-                cfg: join_cfg(&outer_cfg, cfg_of(&f.attrs, &where_)),
-            }),
-            syn::Item::Struct(s) if is_public(&s.vis) => out.push(Item {
-                path: name(&s.ident),
-                kind: "struct",
-                cfg: join_cfg(&outer_cfg, cfg_of(&s.attrs, &where_)),
-            }),
-            syn::Item::Enum(e) if is_public(&e.vis) => out.push(Item {
-                path: name(&e.ident),
-                kind: "enum",
-                cfg: join_cfg(&outer_cfg, cfg_of(&e.attrs, &where_)),
-            }),
-            syn::Item::Trait(t) if is_public(&t.vis) => out.push(Item {
-                path: name(&t.ident),
-                kind: "trait",
-                cfg: join_cfg(&outer_cfg, cfg_of(&t.attrs, &where_)),
-            }),
-            syn::Item::Const(c) if is_public(&c.vis) => out.push(Item {
-                path: name(&c.ident),
-                kind: "const",
-                cfg: join_cfg(&outer_cfg, cfg_of(&c.attrs, &where_)),
-            }),
-            syn::Item::Type(t) if is_public(&t.vis) => out.push(Item {
-                path: name(&t.ident),
-                kind: "type",
-                cfg: join_cfg(&outer_cfg, cfg_of(&t.attrs, &where_)),
-            }),
+    for entry in items {
+        match entry {
+            syn::Item::Fn(f) if is_public(&f.vis) => {
+                let found_item = item(item_path(module, &f.sig.ident.to_string()), "fn", &f.attrs);
+                found.items.push(found_item);
+            }
+            syn::Item::Struct(s) if is_public(&s.vis) => {
+                let found_item = item(item_path(module, &s.ident.to_string()), "struct", &s.attrs);
+                found.items.push(found_item);
+            }
+            syn::Item::Enum(e) if is_public(&e.vis) => {
+                let found_item = item(item_path(module, &e.ident.to_string()), "enum", &e.attrs);
+                found.items.push(found_item);
+            }
+            syn::Item::Trait(t) if is_public(&t.vis) => {
+                let found_item = item(item_path(module, &t.ident.to_string()), "trait", &t.attrs);
+                found.items.push(found_item);
+            }
+            syn::Item::Const(c) if is_public(&c.vis) => {
+                let found_item = item(item_path(module, &c.ident.to_string()), "const", &c.attrs);
+                found.items.push(found_item);
+            }
+            syn::Item::Type(t) if is_public(&t.vis) => {
+                let found_item = item(item_path(module, &t.ident.to_string()), "type", &t.attrs);
+                found.items.push(found_item);
+            }
+            syn::Item::Static(s) if is_public(&s.vis) => {
+                let found_item = item(item_path(module, &s.ident.to_string()), "static", &s.attrs);
+                found.items.push(found_item);
+            }
             // Inherent methods, which are most of the surface a script
             // reaches. Trait impls are skipped: a trait method is
             // bound through its trait, not once per implementation.
             syn::Item::Impl(i) if i.trait_.is_none() => {
                 let owner = type_name(&i.self_ty, &where_);
                 let impl_cfg = join_cfg(&outer_cfg, cfg_of(&i.attrs, &where_));
-                let base = if module.is_empty() {
-                    format!("crate::{owner}")
-                } else {
-                    format!("crate::{module}::{owner}")
-                };
+                let base = item_path(module, &owner);
                 for sub in &i.items {
                     if let syn::ImplItem::Fn(f) = sub
                         && is_public(&f.vis)
                     {
-                        out.push(Item {
+                        found.items.push(Item {
                             path: format!("{base}::{}", f.sig.ident),
+                            module: module.to_string(),
                             kind: "method",
                             cfg: join_cfg(&impl_cfg, cfg_of(&f.attrs, &where_)),
+                            reachable,
                         });
                     }
                 }
             }
-            // An inline `pub mod` inside a file, whose items belong to
-            // a deeper path than the file's own.
-            syn::Item::Mod(m) if is_public(&m.vis) => {
-                if let Some((_, inner)) = &m.content {
+            // An inline module inside a file, whose items belong to a
+            // deeper path than the file's own. A private one is walked as
+            // well, since a `pub use` can make its items public.
+            syn::Item::Mod(m) => {
+                if let Some((_brace, inner)) = &m.content {
                     let deeper = if module.is_empty() {
                         m.ident.to_string()
                     } else {
                         format!("{module}::{}", m.ident)
                     };
                     let cfg = join_cfg(&outer_cfg, cfg_of(&m.attrs, &where_));
-                    collect(inner, &deeper, cfg, out);
+                    collect(inner, &deeper, cfg, reachable && is_public(&m.vis), found);
+                }
+            }
+            syn::Item::Use(u) if is_public(&u.vis) => {
+                let cfg = join_cfg(&outer_cfg, cfg_of(&u.attrs, &where_));
+                let mut leaves = Vec::new();
+                use_leaves(&u.tree, &mut Vec::new(), &mut leaves);
+                for (prefix, leaf) in leaves {
+                    let (name, alias, shown) = match leaf {
+                        Leaf::Name { name, alias } => {
+                            let shown = format!("{}::{name}", prefix.join("::"));
+                            (Some(name), alias, shown)
+                        }
+                        Leaf::Glob => (None, String::new(), format!("{}::*", prefix.join("::"))),
+                    };
+                    match resolve_module(module, &prefix, &children) {
+                        Some(from) => found.uses.push(Reexport {
+                            module: module.to_string(),
+                            from,
+                            name,
+                            alias,
+                            cfg: cfg.clone(),
+                        }),
+                        None => found.foreign.push(format!("{where_}: pub use {shown}")),
+                    }
                 }
             }
             _ => {}
         }
     }
+}
+
+/// A `use` tree's leaves, each with the path segments above it.
+fn use_leaves(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Vec<(Vec<String>, Leaf)>) {
+    match tree {
+        syn::UseTree::Path(p) => {
+            prefix.push(p.ident.to_string());
+            use_leaves(&p.tree, prefix, out);
+            prefix.pop();
+        }
+        syn::UseTree::Name(n) => out.push((
+            prefix.clone(),
+            Leaf::Name {
+                name: n.ident.to_string(),
+                alias: n.ident.to_string(),
+            },
+        )),
+        syn::UseTree::Rename(r) => out.push((
+            prefix.clone(),
+            Leaf::Name {
+                name: r.ident.to_string(),
+                alias: r.rename.to_string(),
+            },
+        )),
+        syn::UseTree::Glob(_star) => out.push((prefix.clone(), Leaf::Glob)),
+        syn::UseTree::Group(g) => {
+            for tree in &g.items {
+                use_leaves(tree, prefix, out);
+            }
+        }
+    }
+}
+
+/// A module path as its segments, the root as none.
+fn segments(module: &str) -> Vec<String> {
+    if module.is_empty() {
+        Vec::new()
+    } else {
+        module.split("::").map(str::to_string).collect()
+    }
+}
+
+/// The module a `use` path's segments name, read from the module the `use`
+/// sits in: `crate`, `self` and `super` as Rust reads them, and a first
+/// segment naming a module the same list declares. None for any other
+/// first segment, which names another crate.
+fn resolve_module(current: &str, prefix: &[String], children: &BTreeSet<String>) -> Option<String> {
+    let (first, rest) = prefix.split_first()?;
+    let mut base = match first.as_str() {
+        "crate" => Vec::new(),
+        "self" => segments(current),
+        "super" => {
+            let mut above = segments(current);
+            above.pop()?;
+            above
+        }
+        child if children.contains(child) => {
+            let mut below = segments(current);
+            below.push(child.to_string());
+            below
+        }
+        _other_crate => return None,
+    };
+    for segment in rest {
+        match segment.as_str() {
+            "super" => {
+                base.pop()?;
+            }
+            "self" => {}
+            named => base.push(named.to_string()),
+        }
+    }
+    Some(base.join("::"))
+}
+
+/// The items reachable only through a `pub use` in a reachable module out
+/// of a private one, each at the re-export's path with a re-exported
+/// type's methods beneath it, and the leaves that name nothing collected.
+///
+/// A chain is followed through private modules only. One that leads into
+/// a reachable module names an item collected at that module's own path,
+/// or a re-export that module makes itself, so it adds nothing here.
+fn reexported_items(found: &Collected) -> (Vec<Item>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut missing = found.foreign.clone();
+    for r in &found.uses {
+        if found.modules.get(&r.module).copied() != Some(true) {
+            continue;
+        }
+        match &r.name {
+            Some(name) => match resolve(found, &r.from, name, 0) {
+                Resolved::Items(defs, cfg) => {
+                    let path = item_path(&r.module, &r.alias);
+                    let cfg = join_cfg(&r.cfg, cfg);
+                    for def in defs {
+                        out.extend(repath(found, def, &path, &cfg));
+                    }
+                }
+                Resolved::Reachable => {}
+                Resolved::Missing => missing.push(format!(
+                    "{}: pub use of {}",
+                    module_label(&r.module),
+                    item_path(&r.from, name)
+                )),
+            },
+            None => {
+                if found.modules.get(&r.from).copied() == Some(false) {
+                    glob(found, &r.from, &r.module, &r.cfg, 0, &mut out, &mut missing);
+                }
+            }
+        }
+    }
+    (out, missing)
+}
+
+/// Every item a glob `pub use` of private module `from` brings into
+/// `module`: what `from` defines, and what `from` re-exports itself.
+fn glob(
+    found: &Collected,
+    from: &str,
+    module: &str,
+    cfg: &str,
+    hops: usize,
+    out: &mut Vec<Item>,
+    missing: &mut Vec<String>,
+) {
+    if hops > MAX_HOPS {
+        fail(format!(
+            "a glob `pub use` chain through module {from} runs past {MAX_HOPS} hops"
+        ));
+    }
+    for def in found
+        .items
+        .iter()
+        .filter(|i| i.module == from && i.kind != "method")
+    {
+        let path = item_path(module, last_segment(&def.path));
+        out.extend(repath(found, def, &path, cfg));
+    }
+    for inner in found.uses.iter().filter(|u| u.module == from) {
+        let cfg = join_cfg(cfg, inner.cfg.clone());
+        match &inner.name {
+            Some(name) => match resolve(found, &inner.from, name, hops + 1) {
+                Resolved::Items(defs, more) => {
+                    let path = item_path(module, &inner.alias);
+                    let cfg = join_cfg(&cfg, more);
+                    for def in defs {
+                        out.extend(repath(found, def, &path, &cfg));
+                    }
+                }
+                Resolved::Reachable => {}
+                Resolved::Missing => missing.push(format!(
+                    "{}: pub use of {}",
+                    module_label(from),
+                    item_path(&inner.from, name)
+                )),
+            },
+            None => {
+                if found.modules.get(&inner.from).copied() == Some(false) {
+                    glob(found, &inner.from, module, &cfg, hops + 1, out, missing);
+                }
+            }
+        }
+    }
+}
+
+/// What `name` names in module `from`, followed through the re-exports
+/// of private modules only.
+fn resolve<'a>(found: &'a Collected, from: &str, name: &str, hops: usize) -> Resolved<'a> {
+    if hops > MAX_HOPS {
+        fail(format!(
+            "a `pub use` chain through {} runs past {MAX_HOPS} hops",
+            item_path(from, name)
+        ));
+    }
+    match found.modules.get(from).copied() {
+        Some(true) => return Resolved::Reachable,
+        Some(false) => {}
+        None => return Resolved::Missing,
+    }
+    let path = item_path(from, name);
+    let defs: Vec<&Item> = found
+        .items
+        .iter()
+        .filter(|i| i.path == path && i.kind != "method")
+        .collect();
+    if !defs.is_empty() {
+        return Resolved::Items(defs, String::new());
+    }
+    for r in found.uses.iter().filter(|r| r.module == from) {
+        let next = match &r.name {
+            Some(taken) if r.alias == name => resolve(found, &r.from, taken, hops + 1),
+            Some(_other_name) => continue,
+            None => resolve(found, &r.from, name, hops + 1),
+        };
+        match next {
+            Resolved::Items(defs, cfg) => return Resolved::Items(defs, join_cfg(&r.cfg, cfg)),
+            Resolved::Reachable => return Resolved::Reachable,
+            Resolved::Missing => {
+                if r.name.is_some() {
+                    return Resolved::Missing;
+                }
+            }
+        }
+    }
+    Resolved::Missing
+}
+
+/// `def` at `path` instead of its own, with every method defined under it
+/// moved beneath the new path, all under `cfg` as well as their own.
+fn repath(found: &Collected, def: &Item, path: &str, cfg: &str) -> Vec<Item> {
+    let mut out = vec![Item {
+        path: path.to_string(),
+        module: def.module.clone(),
+        kind: def.kind,
+        cfg: join_cfg(cfg, def.cfg.clone()),
+        reachable: true,
+    }];
+    let below = format!("{}::", def.path);
+    for method in found
+        .items
+        .iter()
+        .filter(|i| i.kind == "method" && i.path.starts_with(&below))
+    {
+        out.push(Item {
+            path: format!("{path}::{}", &method.path[below.len()..]),
+            module: method.module.clone(),
+            kind: "method",
+            cfg: join_cfg(cfg, method.cfg.clone()),
+            reachable: true,
+        });
+    }
+    out
 }
 
 /// The bare name of a type in an inherent impl header.
@@ -666,7 +1160,7 @@ fn type_name(ty: &syn::Type, where_: &str) -> String {
     }
 }
 
-/// Read census.toml.
+/// Read a census table.
 ///
 /// Hand-parsed rather than through a toml crate, on the same reasoning
 /// the crate's own target test uses: the shape is a repeated block of
@@ -786,7 +1280,48 @@ fn read_descriptor(path: &Path) -> BTreeSet<String> {
     out
 }
 
-/// Whether a commit is already an ancestor of HEAD.
+/// The python or c surface's bound paths, from the list the py gate writes
+/// or capi's `binds` example prints: one `name<TAB>crate::path` line for
+/// each item a name binds, read into each path with the names binding it.
+///
+/// A line of any other shape stops the run rather than being skipped, and
+/// so does a list with no lines, which would read as a surface that binds
+/// nothing.
+fn read_binds(path: &Path) -> BTreeMap<String, Vec<String>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) => fail(format!(
+            "could not read the bound list {}: {e}",
+            path.display()
+        )),
+    };
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (index, raw) in text.lines().enumerate() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, item)) = line.split_once('\t') else {
+            fail(format!(
+                "{}:{} is not a name<TAB>crate::path line: {line}",
+                path.display(),
+                index + 1
+            ))
+        };
+        match out.get_mut(item) {
+            Some(names) => names.push(name.to_string()),
+            None => {
+                out.insert(item.to_string(), vec![name.to_string()]);
+            }
+        }
+    }
+    if out.is_empty() {
+        fail(format!("{} carried no bound paths", path.display()));
+    }
+    out
+}
+
+/// Whether a commit is already an ancestor of `HEAD`.
 ///
 /// A pending-on-main entry whose commit has landed is a reminder that
 /// has expired, and the whole point of the mechanism is that it cannot

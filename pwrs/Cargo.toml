@@ -2,12 +2,27 @@
 name = "flynnel-pwrs"
 # Tracks the flynnel crate, so a gallery listing says which scheduler is
 # inside it.
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.98"
 license = "MIT"
 repository = "https://github.com/Variably-Constant/Flynnel"
-authors = ["Markus Newton"]
+authors = ["Mark Newton"]
+description = "A K-aware, NUMA-aware work-stealing scheduler as PowerShell cmdlets and objects."
+keywords = ["powershell", "scheduler", "parallel", "numa", "work-stealing"]
+categories = ["concurrency", "api-bindings"]
+# Ships as a PowerShell module rather than to crates.io.
+publish = false
+
+# What the gallery shows that a cargo manifest has no field for, or holds
+# in a shape the registry caps. `license` above is the SPDX name and the
+# listing wants a link, a copyright line and release notes have nowhere
+# else to live, and the icon is fetched as an image by whoever renders the
+# listing, so it names the raw file rather than the page GitHub wraps
+# around it. The listing's description is a paragraph and its tags are the
+# words a PowerShell user searches, where the package's own keep the
+# registry's one line and five keywords.
+[package.metadata.pwrs]
 description = """A K-aware, NUMA-aware work-stealing scheduler as PowerShell \
 cmdlets and objects. The host's NUMA topology, CPU facts and cache allocation; \
 job plans that resolve a worker count, a leaf shape and an execution tier for \
@@ -26,41 +41,26 @@ prefix. Windows x64 and Linux x64 in one module, on PowerShell 7 and Windows \
 PowerShell 5.1. Source and issues at \
 https://github.com/Variably-Constant/Flynnel; the binding framework at \
 https://github.com/Variably-Constant/PWRS and https://crates.io/crates/PoWerRuSt."""
-# The gallery's tags: the words a PowerShell user searches, which are not
-# the words the crate registers under. The registry's five-keyword cap
-# does not apply, since this crate ships to the gallery and not to
-# crates.io.
-keywords = ["powershell", "scheduler", "parallel", "numa", "work-stealing", "cmdlet", "bindings"]
-categories = ["concurrency", "api-bindings"]
-# Ships as a PowerShell module rather than to crates.io.
-publish = false
-
-# What the gallery shows that a cargo manifest has no field for.
-# `license` above is the SPDX name and the listing wants a link, a
-# copyright line and release notes have nowhere else to live, and the
-# icon is fetched as an image by whoever renders the listing, so it names
-# the raw file rather than the page GitHub wraps around it.
-[package.metadata.pwrs]
+tags = ["powershell", "scheduler", "parallel", "numa", "work-stealing", "cmdlet", "bindings"]
 license-uri = "https://github.com/Variably-Constant/Flynnel/blob/main/LICENSE"
 icon-uri = "https://raw.githubusercontent.com/Variably-Constant/Flynnel/main/assets/icon.png"
-copyright = "Copyright (c) 2026 Markus Newton"
+copyright = "(c) 2026 Mark Newton"
 company = "Variably Constant"
 release-notes = """First release."""
 
 # The wasmtime repository's license, `Apache-2.0 WITH LLVM-exception`, as the
-# wasmtime 49.0.1 and cranelift-codegen 0.136.1 packages ship it, for the
+# wasmtime 50.0.1 and cranelift-codegen 0.137.1 packages ship it, for the
 # crates of that repository the library links whose own packages carry no
 # license file. The notices quote it under each. Every entry names the
 # version the lock resolves, and cargo-pwrs refuses an entry for a version
 # the library does not link, so a wasmtime move moves these with it.
 [package.metadata.pwrs.license-files]
-"cranelift-assembler-x64@0.136.1" = "licenses/wasmtime-LICENSE.txt"
-"cranelift-bitset@0.136.1" = "licenses/wasmtime-LICENSE.txt"
-"pulley-interpreter@49.0.1" = "licenses/wasmtime-LICENSE.txt"
-"wasmtime-internal-component-util@49.0.1" = "licenses/wasmtime-LICENSE.txt"
-"wasmtime-internal-core@49.0.1" = "licenses/wasmtime-LICENSE.txt"
-"wasmtime-internal-jit-debug@49.0.1" = "licenses/wasmtime-LICENSE.txt"
-"wasmtime-internal-jit-icache-coherence@49.0.1" = "licenses/wasmtime-LICENSE.txt"
+"cranelift-assembler-x64@0.138.2" = "licenses/wasmtime-LICENSE.txt"
+"cranelift-bitset@0.138.2" = "licenses/wasmtime-LICENSE.txt"
+"pulley-interpreter@51.0.2" = "licenses/wasmtime-LICENSE.txt"
+"wasmtime-internal-component-util@51.0.2" = "licenses/wasmtime-LICENSE.txt"
+"wasmtime-internal-core@51.0.2" = "licenses/wasmtime-LICENSE.txt"
+"wasmtime-internal-jit-icache-coherence@51.0.2" = "licenses/wasmtime-LICENSE.txt"
 
 [lib]
 crate-type = ["cdylib"]
@@ -80,23 +80,23 @@ flynnel = { path = ".." }
 # library. Registered under the project's own name because crates.io
 # carries an unrelated `pwrs` from 2015; the library it builds is still
 # `pwrs`, which is what the source writes.
-pwrs = { package = "PoWerRuSt", version = "0.2.3" }
+pwrs = { package = "PoWerRuSt", version = "1.2.0" }
 # The same BLAKE3 flynnel's verify-chain feature already links, pinned
 # to the same version so cargo unifies them and the binary carries one
 # copy. The verify cmdlets digest each chunk they are handed with it
 # (src/verify.rs); the file kernels hash through flynnel::kernels.
-blake3 = "1.8.7"
+blake3 = "1.8.9"
 # The census tool's parser, and only its. Optional and behind the
 # `census` feature so a module build never compiles it: the tool reads
 # the scheduler's source to prove the binding covers it, and nothing
 # the shipped library does needs a Rust parser.
-syn = { version = "3.0.6", features = ["full", "parsing", "clone-impls"], optional = true }
+syn = { version = "3.0.10", features = ["full", "parsing", "clone-impls"], optional = true }
 
 [dev-dependencies]
 # Reads each cmdlet's descriptor in the test that holds it to the
 # crate's kernel descriptor. The same serde_json flynnel's default
 # features already link.
-serde_json = "1.0.151"
+serde_json = "1.0.157"
 
 [features]
 # Builds src/bin/census.rs, which walks ../src and fails when a public

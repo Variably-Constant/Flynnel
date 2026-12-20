@@ -38,12 +38,12 @@ Terms specific to Flynnel and the broader extended-Flynn-taxonomy vocabulary.
 | Plan | A [`JobPlan`](JobPlan-Reference.md) struct. Carries `k_outer`, `batch_size`, `hw_class`, `variant`, `backend_hint`, and tuning hints. |
 | Variant | One of `Variant::{Correct, Faithful, Fast}`. Precision contract a primitive offers. |
 | HwClass | Hardware class a primitive targets (`Scalar`, `Avx512f`, `AmxBf16`, `TensorCoreHopper`, etc.). |
-| Backend | One of `Backend::{Cpu, Cuda, Rocm, Metal, Tpu, Ane, Wasm, SharedMemoryWorker, Custom(u32)}`. Dispatch-target taxonomy. |
+| Backend | One of `Backend::{Cpu, Cuda, Rocm, Metal, Tpu, Ane, Wasm, SharedMemoryWorker, Wgpu, Custom(u32)}`. Dispatch-target taxonomy. |
 | DispatchProfile | Scheduler-native work classification (`LatencyBound`, `PortBound`, `MemoryBound`, `Unspecified`). Drives SMT activation, per-element cost estimate, and leaf-count oversubscription together. |
 | OpClass | Trait every domain-specific op enum implements; carries `is_latency_bound()`. Map your enum to a `DispatchProfile` to inherit cost / oversubscription defaults via `JobPlan::set_profile`. |
 | WorkloadClass | User-facing classification (`FineGrain` / `PortBound` / `LatencyBound` / `MemoryBound`) that maps to a `DispatchProfile`. The process-global active class drives `JobPlan::new`'s defaults; flip at runtime via `migrate_workload_class`. |
 | WorkloadShape | Declarative shape hint (`Streaming` / `ProducerFast` / `WorkSteal` / `Cooperative` / `VariantRace`) the dispatcher maps to `(k_gating, mailbox, oversubscription)` knob triples at plan-construction time. |
-| KGating | Per-worker K_inner=3 deque-backing selector (`Auto` / `CounterOnly` / `PerSlot`). `Auto` lets the per-host calibration pick KHL vs Fcl; flip every worker at runtime via `LocalArena::migrate_all_workers_k_gating`. |
+| KGating | Per-worker K_inner=3 deque-backing selector (`Auto` / `CounterOnly` / `PerSlot`). `Auto` lets the per-host calibration pick KHL vs Fcl; move every worker at runtime via `LocalArena::migrate_all_workers_k_gating`, each at its next idle. |
 | AdaptiveDispatcher | Unified user-facing dispatcher in [`flynnel::sched::dispatch`](Sched-Module-Reference.md#dispatch). Picks the Flynn-axis entry point (SISD / MIMD / SIMC / MIMC / MISD) from one `WorkloadShape` hint; exposes runtime migration for K_gating, WorkloadClass, DispatchProfile, and Backend. |
 | AdaptiveWorker | Per-worker K_inner=3 deque holder. AtomicU32 tag selects between the KHL and Fcl backings; per push / pop the worker reads the tag (~1 ns) and branches. Migration is one `AtomicU32::Release-store` per worker. |
 

@@ -5,7 +5,7 @@ weight: 3
 
 Flynnel as PowerShell commands and objects, bound straight to the Rust with [PWRS](https://crates.io/crates/PoWerRuSt). The cmdlets are the library: nothing here shells out, and no result is parsed from text.
 
-115 commands, 86 object types and 38 enumerations. Every command answers to a shorter name with the `Fly` prefix, so `Measure-FlyReduce` is `Measure-FlynnelReduce`.
+183 commands, 124 object types and 53 enumerations. Every command answers to a shorter name with the `Fly` prefix, so `Measure-FlyReduce` is `Measure-FlynnelReduce`.
 
 Windows x64 and Linux x64 in one module, on PowerShell 7 and Windows PowerShell 5.1.
 
@@ -129,11 +129,11 @@ Five questions answer on any host, including one with no accelerator of any kind
 
 ```powershell
 # What the processor is, and whether a worker here can wait without a
-# syscall. The two feature columns are separate because having
-# MONITORX and not WAITPKG is the ordinary AMD case before Zen 5.
+# syscall. WAITPKG is Intel's pair and MONITORX AMD's; no AMD part has
+# WAITPKG. WaitpkgRuns says whether the reported pair ran here.
 Get-FlynnelCpuInfo |
     Select-Object Vendor, Family, Model, PhysicalCores, LogicalThreads,
-                  HasWaitpkg, HasMonitorx
+                  HasWaitpkg, WaitpkgRuns, HasMonitorx
 
 # Which backends exist, which are reachable, and which this host's own
 # sweep found. Three separate columns, because they come apart.
@@ -157,7 +157,7 @@ Get-FlynnelWavePlan -Width 32 -BarrierNs 4000 -GenerationNs 90000 |
 
 Every one of these is a decision or a reading, never a launch. The watchdog reading loads NVML once and caches it, because neither the hardware nor the driver configuration can change under a running process; the other four touch nothing outside this process.
 
-**A feature column says the instruction decodes, not that it is worth using.** `HasMonitorx` true means a worker can wait in-core rather than in a kernel park, and whether that is faster is a property of the part and the load. The scheduler picks WAITPKG where present, then MONITORX, then the kernel park, and detects at runtime a host whose monitor will not hold, falling back for the life of the process when it finds one.
+**A feature column says the instruction decodes, not that it is worth using.** `HasMonitorx` true means a worker can wait in-core rather than in a kernel park, and whether that is faster is a property of the part and the load. `HasWaitpkg` is what CPUID reports and `WaitpkgRuns` whether the three instructions ran once in this process without a fault, which a hypervisor that reports them without enabling them makes false. A park starts on the kernel park on every host, and the scheduler races the monitor wait the host has, WAITPKG where it runs and MONITORX otherwise, against it, keeping whichever wakes faster here. A wait whose monitor does not hold ends in the kernel park on its own; the next wait tries again.
 
 **A failed read is not an absent answer.** Where the watchdog's driver model or registry read fails, the documented delay is taken and `Basis` names which read failed. A watchdog that is present and treated as absent ends in a device reset; one treated as present only shortens slices.
 

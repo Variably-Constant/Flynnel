@@ -22,8 +22,9 @@
 //! - The [`calibrate_k_gating`] function that runs both primitives
 //!   in a controlled microbench and returns the winner for this
 //!   host.
-//! - The [`CALIBRATED_GATING`] static that caches the calibration
-//!   result so subsequent calls are zero-cost.
+//! - The [`CALIBRATED_GATING`] static that caches the winner, read
+//!   from the host's calibration table where one is stored and
+//!   measured otherwise, so subsequent calls are zero-cost.
 //!
 //! The current `crate::sched::arena_local::WorkerCtx` uses KHL
 //! exclusively (the Zen+ measurement showed KHL 1.74-1.99x
@@ -34,7 +35,7 @@
 
 #![allow(clippy::missing_errors_doc)]
 
-use std::sync::OnceLock;
+use crate::sched::set_once::SetOnce;
 use std::time::Instant;
 
 /// Publication-signal dispatch axis. See module docs.
@@ -59,15 +60,24 @@ impl KGating {
     #[inline]
     pub fn resolved(self) -> KGating {
         match self {
-            KGating::Auto => *CALIBRATED_GATING.get_or_init(calibrate_k_gating),
+            KGating::Auto => *CALIBRATED_GATING.get_or_build(stored_or_calibrated),
             other => other,
         }
     }
 }
 
-/// Cached calibration result. Lazily initialized on first
+/// Cached winner. Lazily initialized on first
 /// `KGating::Auto.resolved()` call.
-static CALIBRATED_GATING: OnceLock<KGating> = OnceLock::new();
+static CALIBRATED_GATING: SetOnce<KGating> = SetOnce::new();
+
+/// The winner the host's calibration table holds, or one measured here.
+fn stored_or_calibrated() -> KGating {
+    #[cfg(feature = "persisted-calibration")]
+    if let Some(winner) = crate::sched::calibration_store::stored_gating() {
+        return winner;
+    }
+    calibrate_k_gating()
+}
 
 /// Calibration result with the underlying timings.
 #[derive(Debug, Clone, Copy)]
@@ -93,11 +103,8 @@ pub struct CalibrationResult {
 /// same workload shape under the same single-thread access
 /// pattern.
 ///
-/// Per-host expected outcomes:
-/// - Zen+ / Zen 2/3/4 (store-buffer-rich): PerSlot wins
-/// - Sapphire Rapids+ (similar): PerSlot wins
-/// - ARM Cortex-A (smaller store buffers): CounterOnly may win
-/// - In-order embedded cores: CounterOnly likely wins
+/// The winner is a property of the host: a Ryzen 9 7900X picks
+/// CounterOnly by 1.2x on each of ten runs.
 pub fn calibrate_k_gating() -> KGating {
     run_calibration().winner
 }

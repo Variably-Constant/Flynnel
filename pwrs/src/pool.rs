@@ -35,6 +35,11 @@ pub struct Pool {
     /// Whether anything has pushed at all, which is what tells a
     /// starting 0.5 from a measured one.
     pub has_pushed: bool,
+    /// Whether a foreground dispatch is running on the pool at the
+    /// read: one from a thread outside the pool, with a plan not in the
+    /// background, that took the pool's workers. A dispatch whose plan
+    /// is in the background starts no further leaf while this holds.
+    pub foreground_waiting: bool,
 }
 
 pub(crate) fn pool_snapshot() -> Pool {
@@ -55,6 +60,7 @@ pub(crate) fn pool_snapshot() -> Pool {
         local_workers: arena.local_worker_count() as u64,
         burst_ratio: arena.global_burst_ratio(),
         has_pushed: pushed > 0,
+        foreground_waiting: flynnel::sched::foreground_waiting(),
     }
 }
 
@@ -73,9 +79,12 @@ pub(crate) fn pool_snapshot() -> Pool {
 ///
 /// `(Start-FlynnelPool).PrimaryWorkers`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Start",
     noun = "FlynnelPool",
     alias = "Start-FlyPool",
+    supports_should_process,
+    confirm_impact = "Low",
     output = ["Flynnel.Pool"]
 )]
 #[derive(Default)]
@@ -83,6 +92,10 @@ pub struct StartFlynnelPool {}
 
 impl Cmdlet for StartFlynnelPool {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
+        if !ps.should_process("the worker pool", "start it if it is not running")? {
+            return Ok(());
+        }
         ps.write(pool_snapshot())
     }
 }
@@ -99,6 +112,7 @@ impl Cmdlet for StartFlynnelPool {
 ///
 /// `Get-FlynnelPool | Format-List`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelPool",
     alias = "Get-FlyPool",
@@ -109,6 +123,7 @@ pub struct GetFlynnelPool {}
 
 impl Cmdlet for GetFlynnelPool {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         ps.write(pool_snapshot())
     }
 }
@@ -158,9 +173,11 @@ pub struct WorkerStat {
 ///
 /// `Get-FlynnelWorker | Sort-Object TimesStolenFrom -Descending | Select-Object -First 5`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelWorker",
     alias = "Get-FlyWorker",
+    supports_paging,
     output = ["Flynnel.WorkerStat"]
 )]
 #[derive(Default)]
@@ -213,10 +230,8 @@ pub(crate) fn worker_rows(include_external_slot: bool) -> Vec<WorkerStat> {
 
 impl Cmdlet for GetFlynnelWorker {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
-        for row in worker_rows(self.include_external_slot) {
-            ps.write(row)?;
-        }
-        Ok(())
+        let _said = crate::notes::say(ps)?;
+        crate::paging::write_paged(ps, worker_rows(self.include_external_slot))
     }
 }
 
@@ -256,6 +271,26 @@ pub struct SpinState {
     /// 2^i, and the last from 2^14 up. Filled on the same terms as
     /// LongYields.
     pub yield_histogram: Vec<u64>,
+    /// Workers that committed to a park, since process start or the last
+    /// Reset-FlynnelSpinStats. With the adaptive controller on, each of
+    /// its decisions restarts this count as well, so a script reading it
+    /// as a total runs with the controller off, which is the default.
+    pub park_events: u64,
+    /// Workers that found work inside the spin window after going sleepy,
+    /// without parking, counted as ParkEvents is.
+    pub rescue_events: u64,
+    /// Times a worker that had published itself as sleeping found work or
+    /// shutdown on its recheck and stayed awake, counted from process
+    /// start.
+    pub self_rescues: u64,
+    /// Times a worker backed off instead of spinning, counted from process
+    /// start. Zero unless workers are being denied a park.
+    pub sleepless_backoffs: u64,
+    /// Idle rounds spent in a monitor wait, counted from process start.
+    /// Zero unless the spin_monitor lever is on and the host's monitor
+    /// holds, so it tells a run that engaged the monitor from one that
+    /// did not.
+    pub monitor_rounds: u64,
 }
 
 pub(crate) fn spin_snapshot() -> SpinState {
@@ -267,6 +302,11 @@ pub(crate) fn spin_snapshot() -> SpinState {
         join_parks: flynnel::total_join_parks(),
         long_yields: flynnel::total_long_yields(),
         yield_histogram: flynnel::yield_histogram().to_vec(),
+        park_events: flynnel::total_park_events(),
+        rescue_events: flynnel::total_rescue_events(),
+        self_rescues: flynnel::total_self_rescues(),
+        sleepless_backoffs: flynnel::total_sleepless_backoffs(),
+        monitor_rounds: flynnel::total_monitor_rounds(),
     }
 }
 
@@ -279,6 +319,7 @@ pub(crate) fn spin_snapshot() -> SpinState {
 ///
 /// `(Get-FlynnelSpinWindow).TotalIdleYields`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelSpinWindow",
     alias = "Get-FlySpinWindow",
@@ -289,6 +330,7 @@ pub struct GetFlynnelSpinWindow {}
 
 impl Cmdlet for GetFlynnelSpinWindow {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         ps.write(spin_snapshot())
     }
 }
@@ -309,9 +351,12 @@ impl Cmdlet for GetFlynnelSpinWindow {
 ///
 /// `Set-FlynnelSpinWindow -Rounds 500`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Set",
     noun = "FlynnelSpinWindow",
     alias = "Set-FlySpinWindow",
+    supports_should_process,
+    confirm_impact = "Low",
     output = ["Flynnel.SpinState"]
 )]
 #[derive(Default)]
@@ -323,6 +368,11 @@ pub struct SetFlynnelSpinWindow {
 
 impl Cmdlet for SetFlynnelSpinWindow {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
+        let action = format!("set every worker's spin window to {} rounds", self.rounds);
+        if !ps.should_process("the pool's spin window", &action)? {
+            return Ok(());
+        }
         flynnel::set_spin_window(self.rounds);
         let now = spin_snapshot();
         if now.window_rounds != self.rounds {
@@ -352,10 +402,13 @@ impl Cmdlet for SetFlynnelSpinWindow {
 ///
 /// `Set-FlynnelSpinAdaptive -Off`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Set",
     noun = "FlynnelSpinAdaptive",
     alias = "Set-FlySpinAdaptive",
     default_parameter_set = "On",
+    supports_should_process,
+    confirm_impact = "Low",
     output = ["Flynnel.SpinState"]
 )]
 #[derive(Default)]
@@ -370,6 +423,15 @@ pub struct SetFlynnelSpinAdaptive {
 
 impl Cmdlet for SetFlynnelSpinAdaptive {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
+        let action = if self.off {
+            "stop the controller moving it"
+        } else {
+            "let the controller move it"
+        };
+        if !ps.should_process("the pool's spin window", action)? {
+            return Ok(());
+        }
         flynnel::set_spin_adaptive(!self.off);
         ps.write(spin_snapshot())
     }
@@ -384,9 +446,12 @@ impl Cmdlet for SetFlynnelSpinAdaptive {
 ///
 /// `Reset-FlynnelSpinStats; Invoke-FlynnelMap -InputObject $a -Operation Square; Get-FlynnelSpinWindow`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Reset",
     noun = "FlynnelSpinStats",
     alias = "Reset-FlySpinStats",
+    supports_should_process,
+    confirm_impact = "Low",
     output = ["Flynnel.SpinState"]
 )]
 #[derive(Default)]
@@ -394,6 +459,13 @@ pub struct ResetFlynnelSpinStats {}
 
 impl Cmdlet for ResetFlynnelSpinStats {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
+        if !ps.should_process(
+            "the pool's spin statistics",
+            "discard what they have accumulated",
+        )? {
+            return Ok(());
+        }
         flynnel::reset_spin_stats();
         ps.write(spin_snapshot())
     }
@@ -456,6 +528,7 @@ pub(crate) fn split_snapshot() -> SplitState {
 ///
 /// `(Get-FlynnelSplitMultiplier).PerItemCv2PerMille`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelSplitMultiplier",
     alias = "Get-FlySplitMultiplier",
@@ -466,6 +539,7 @@ pub struct GetFlynnelSplitMultiplier {}
 
 impl Cmdlet for GetFlynnelSplitMultiplier {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         ps.write(split_snapshot())
     }
 }
@@ -483,9 +557,12 @@ impl Cmdlet for GetFlynnelSplitMultiplier {
 ///
 /// `Set-FlynnelSplitMultiplier -Value 4`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Set",
     noun = "FlynnelSplitMultiplier",
     alias = "Set-FlySplitMultiplier",
+    supports_should_process,
+    confirm_impact = "Low",
     output = ["Flynnel.SplitState"]
 )]
 #[derive(Default)]
@@ -497,6 +574,11 @@ pub struct SetFlynnelSplitMultiplier {
 
 impl Cmdlet for SetFlynnelSplitMultiplier {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
+        let action = format!("set it to {}", self.value);
+        if !ps.should_process("the pool's split multiplier", &action)? {
+            return Ok(());
+        }
         flynnel::sched::split_observer::set_split_multiplier(self.value);
         let now = split_snapshot();
         if now.multiplier != self.value {
@@ -518,9 +600,12 @@ impl Cmdlet for SetFlynnelSplitMultiplier {
 ///
 /// `Reset-FlynnelSplitStats`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Reset",
     noun = "FlynnelSplitStats",
     alias = "Reset-FlySplitStats",
+    supports_should_process,
+    confirm_impact = "Low",
     output = ["Flynnel.SplitState"]
 )]
 #[derive(Default)]
@@ -528,6 +613,13 @@ pub struct ResetFlynnelSplitStats {}
 
 impl Cmdlet for ResetFlynnelSplitStats {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
+        if !ps.should_process(
+            "the pool's split statistics",
+            "discard what they have accumulated",
+        )? {
+            return Ok(());
+        }
         flynnel::sched::split_observer::reset_leaf_stats();
         ps.write(split_snapshot())
     }
@@ -548,9 +640,12 @@ impl Cmdlet for ResetFlynnelSplitStats {
 ///
 /// `Start-FlynnelSplitObserver`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Start",
     noun = "FlynnelSplitObserver",
     alias = "Start-FlySplitObserver",
+    supports_should_process,
+    confirm_impact = "Low",
     output = ["Flynnel.SplitState"]
 )]
 #[derive(Default)]
@@ -558,7 +653,16 @@ pub struct StartFlynnelSplitObserver {}
 
 impl Cmdlet for StartFlynnelSplitObserver {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let has_io_pool = flynnel::sched::global_io_pool().is_some();
+        let action = if has_io_pool {
+            "start it on the IO pool"
+        } else {
+            "start it, which does nothing without an IO pool"
+        };
+        if !ps.should_process("the split observer", action)? {
+            return Ok(());
+        }
         flynnel::sched::split_observer::spawn_observer();
         if !has_io_pool {
             pwrs::warning!(
@@ -597,12 +701,7 @@ impl IoPool {
     /// New-FlynnelIoPool's help says why.
     pub fn new(worker_count: u32) -> PsResult<IoPool> {
         if worker_count == 0 {
-            return Err(PsError::new(
-                ErrorCategory::InvalidArgument,
-                "FlynnelArgument",
-                "WorkerCount must be at least one",
-            )
-            .terminating());
+            return Err(no_workers().terminating());
         }
         let inner = flynnel::sched::io_pool::IoPool::new(worker_count as usize);
         Ok(IoPool {
@@ -615,6 +714,25 @@ impl IoPool {
     pub fn workers(&self) -> PsResult<u64> {
         Ok(self.inner.worker_count() as u64)
     }
+}
+
+/// The refusal of a pool with no workers, which the constructor and
+/// New-FlynnelIoPool's binder give in the same words.
+fn no_workers() -> PsError {
+    PsError::new(
+        ErrorCategory::InvalidArgument,
+        "FlynnelArgument",
+        "WorkerCount must be at least one",
+    )
+}
+
+/// Refuses a pool with no workers while WorkerCount binds, so the
+/// refusal names the parameter and comes before any confirmation.
+fn at_least_one_worker(value: &PsObject) -> PsResult<()> {
+    if u32::from_ps(value)? == 0 {
+        return Err(no_workers());
+    }
+    Ok(())
 }
 
 /// Makes a pool of threads for blocking work.
@@ -633,8 +751,8 @@ impl IoPool {
 /// typed cmdlet parameter.
 ///
 /// The process-wide pool is built from the environment before the
-/// first dispatch: `global_io_pool()` is a `OnceLock`, so a session
-/// that has already dispatched cannot gain one afterward.
+/// first dispatch: `global_io_pool()` publishes its pool once, so a
+/// session that has already dispatched cannot gain one afterward.
 ///
 /// What this cmdlet is good for, then, is starting a pool and reading
 /// the width it actually got. It is said plainly because the
@@ -651,20 +769,28 @@ impl IoPool {
 ///
 /// `(New-FlynnelIoPool -WorkerCount 4).WorkerCount`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "New",
     noun = "FlynnelIoPool",
     alias = "New-FlyIoPool",
+    supports_should_process,
+    confirm_impact = "Low",
     output = ["Flynnel.IoPool"]
 )]
 #[derive(Default)]
 pub struct NewFlynnelIoPool {
-    /// How many threads.
-    #[param(mandatory, position = 0)]
+    /// How many threads, at least one.
+    #[param(mandatory, position = 0, validate_with = at_least_one_worker)]
     pub worker_count: u32,
 }
 
 impl Cmdlet for NewFlynnelIoPool {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
+        let action = format!("start {} threads", self.worker_count);
+        if !ps.should_process("a new IO pool", &action)? {
+            return Ok(());
+        }
         ps.write(IoPool::new(self.worker_count)?)
     }
 }
@@ -679,6 +805,7 @@ impl Cmdlet for NewFlynnelIoPool {
 ///
 /// `Get-FlynnelIoPool`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelIoPool",
     alias = "Get-FlyIoPool",
@@ -689,6 +816,7 @@ pub struct GetFlynnelIoPool {}
 
 impl Cmdlet for GetFlynnelIoPool {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         let Some(pool) = flynnel::sched::io_pool::global_io_pool() else {
             pwrs::warning!(
                 ps,

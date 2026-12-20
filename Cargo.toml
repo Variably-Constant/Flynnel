@@ -1,8 +1,8 @@
 [package]
 name = "flynnel"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.98"
 description = "K-aware NUMA-aware work-stealing scheduler with extended-Flynn-taxonomy dispatch (MIMD / SIMC / MIMC / MISD / SIMT / MIMT): a rayon-shaped pool reshaped around per-call execution-class plans with first-class CPU+GPU hybrid (join_hybrid, hybrid_pipeline) and per-call dispatch profiles."
 license = "MIT"
 repository = "https://github.com/Variably-Constant/Flynnel"
@@ -16,6 +16,11 @@ categories = ["concurrency", "asynchronous"]
 # explicit list keeps the on-disk workspace and the packaged crate
 # in agreement.
 autoexamples = false
+# build.rs exports the path of `kernels/` as `DEP_FLYNNEL_KERNELS` to a
+# direct dependent's build script, which compiles user ops against
+# `kernels/flynnel_wave.cuh`. Cargo passes such metadata only from a
+# package that declares `links`.
+links = "flynnel"
 
 # Files kept OUT of the crates.io tarball. The wiki lives on GitHub
 # Wiki; agent-instruction docs are for local tooling; hidden
@@ -31,12 +36,6 @@ exclude = [
     "/CLAUDE.md",
     "/assets/*.psd",
     "/wiki/**",
-    "/examples/audit_real_workloads_routing.rs",
-    "/examples/classifier_audit.rs",
-    "/examples/observe_grep.rs",
-    "/examples/observe_workloads.rs",
-    "/examples/probe_k_gating.rs",
-    "/examples/migrate_observability.rs",
     "/examples/analyze_trace.py",
     "/examples/pair_orders.py",
     "/examples/lever_report.py",
@@ -45,7 +44,6 @@ exclude = [
     "/examples/lever_rounds.sh",
     "/examples/width_report.py",
     "/examples/width_rounds.sh",
-    "/examples/trace_real_grep.rs",
     "/kaggle/**",
     "/tpu/**",
     "/pwrs/**",
@@ -56,16 +54,19 @@ exclude = [
 # path is available in every build; on platforms where pinning is
 # unsupported the calls degrade to OS-managed placement.
 core_affinity = "0.8.3"
+# Enters the stack a caller keeps for running its own job, on Linux and
+# FreeBSD; Windows switches to a fiber instead.
+psm = "0.1.32"
 # BLAKE3 hashing for the VerifyChain primitive (CPU/GPU bit-exact
 # trace verification). Optional because not every consumer needs the
 # verification surface; gate with the `verify-chain` feature.
-blake3 = { version = "1.8.7", optional = true }
+blake3 = { version = "1.8.9", optional = true }
 # Cross-platform dlopen wrapper used by `crate::backend::detect` to
 # probe whether GPU runtimes (libcuda, libamdhip64) are loadable on
 # the host WITHOUT linking the SDK at build time. ~50 KB no-deps
 # crate; non-optional because detection is a stable surface and the
 # binary cost is trivial.
-libloading = "0.9.0"
+libloading = "0.9.1"
 # CUDA reference backend (optional). cudarc with the
 # `fallback-dynamic-loading` feature dlopens libcuda at runtime, so no
 # nvcc or CUDA SDK is required at build time. The `cuda-13010` feature
@@ -77,19 +78,31 @@ cudarc = { version = "0.19.10", optional = true, default-features = false, featu
 # build time; the host needs python3 + jax installed at runtime
 # for kernel launches to succeed (detection probe + graceful
 # degradation when missing).
-serde = { version = "1.0.229", optional = true, features = ["derive"] }
-serde_json = { version = "1.0.151", optional = true }
+serde = { version = "1.0.230", optional = true, features = ["derive"] }
+serde_json = { version = "1.0.157", optional = true }
 # WebAssembly reference backend (optional). wasmtime is a pure-Rust
 # embeddable WASM runtime; no system shared library is required at
 # build or run time. Gated by `wasm-reference` so hosts that do not
 # need WASM dispatch do not pull it in.
-wasmtime = { version = "49.0.1", optional = true, default-features = false, features = ["cranelift", "runtime"] }
+wasmtime = { version = "51.0.2", optional = true, default-features = false, features = ["cranelift", "runtime"] }
 # Memory-mapped file primitive used by the shared-memory worker
 # backend. Pure-Rust, no system library at build time; relies on
 # OS mmap (POSIX) / CreateFileMapping (Windows) at runtime. Gated
 # by `shared-memory-worker-reference` so hosts that do not need
 # cross-process dispatch do not pull it in.
-memmap2 = { version = "0.9.11", optional = true }
+memmap2 = { version = "0.9.12", optional = true }
+# xxh3-128 over a shared pin's bytes, which names the block identical
+# bytes share (`gpu_peer::GpuPeer::pin_shared`). Pulled in by `gpu-peer`.
+xxhash-rust = { version = "0.8.21", optional = true, features = ["xxh3"] }
+# The wgpu reference backend (`crate::backend::wgpu::WgpuBackend`):
+# compute on a GPU wgpu opens through Vulkan, Metal, Direct3D 12 or
+# OpenGL ES. Each graphics API is loaded at run time, so nothing is needed
+# to build it. naga reads a kernel's bindings and workgroup size; glow, at
+# the version wgpu-hal uses, makes and maps the GL buffers an OpenGL ES
+# device's reads go through. Pulled in by `wgpu-reference`.
+wgpu = { version = "31.0.1", optional = true, default-features = false, features = ["std", "wgsl", "spirv", "vulkan", "metal", "dx12", "gles"] }
+naga = { version = "31.0.1", optional = true, features = ["wgsl-in", "spv-in"] }
+glow = { version = "0.18.0", optional = true }
 
 [dev-dependencies]
 # Reference scheduler for the taxonomy Flynnel inherits from. Not
@@ -109,10 +122,15 @@ criterion = { version = "0.8.2", features = ["html_reports"] }
 # both. Windows needs no dependency: that arm declares the two kernel32
 # symbols it calls.
 [target.'cfg(unix)'.dev-dependencies]
-libc = "0.2.189"
+libc = "0.2.192"
+
+# Maps the stack a caller keeps for running its own job, with a guard page
+# on each side, on Linux and FreeBSD.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.192"
 
 [features]
-# EVERYTHING ON BY DEFAULT (owner directive, 2026-08-04). A release
+# Every feature is on by default. A release
 # build ships the whole substrate - the CUDA backend and the GPU-peer
 # MMF among it - because a capability that is compiled out is a
 # capability nobody can use, and "default = []" quietly meant no
@@ -130,7 +148,16 @@ default = [
     "shared-memory-worker-reference",
     "tpu-jax-reference",
     "wasm-reference",
+    "wgpu-reference",
+    "link-markers",
 ]
+# The 16 link markers in src/sched (`__flynnel_marker_*`) carry
+# #[unsafe(no_mangle)], so `nm` finds each one by its name in a binary that
+# links the scheduler. Without this feature they are ordinary statics,
+# which a shared library built from the crate does not export: the C ABI in
+# capi/ builds the crate with every default but this one, so its library
+# exports only the entries its header declares.
+link-markers = []
 # Enable the per-host calibration table
 # (`crate::sched::calibration_store`): the measured dispatch thresholds
 # and device capabilities live in a memory-mapped file keyed by a host
@@ -166,14 +193,20 @@ tpu-jax-reference = ["dep:serde", "dep:serde_json"]
 # cranelift compiler + runtime. Self-contained: no system runtime
 # library required, the WASM engine ships inside the binary.
 wasm-reference = ["dep:wasmtime"]
+# Enable the wgpu reference backend (`crate::backend::wgpu::WgpuBackend`):
+# compute on any GPU wgpu opens, through Vulkan, Metal, Direct3D 12 or
+# OpenGL ES, as `Backend::Wgpu`. Every graphics API is loaded at run time,
+# so nothing is needed to build it; a host with no GPU lists no adapter,
+# and opening one returns BackendError::DeviceUnavailable.
+wgpu-reference = ["dep:wgpu", "dep:naga", "dep:glow"]
 # Enable the GPU-peer substrate (`crate::gpu_peer`): the GPU joins the
 # scheduler as a shared-memory peer over a cudarc-registered memory-
 # mapped region - Lamport SPSC lanes with doorbell dispatch, host-
-# calibrated timing constants (doorbell RTT, clock offset, Fischer
-# margin) measured at init on the running machine, and a bounded-
+# calibrated timing constants (doorbell RTT, clock offset, launch
+# cost) measured at init on the running machine, and a bounded-
 # quantum persistent poller kernel shipped as pre-generated PTX
 # (driver-JIT'd; no CUDA toolkit needed at build time).
-gpu-peer = ["dep:cudarc", "dep:memmap2"]
+gpu-peer = ["dep:cudarc", "dep:memmap2", "dep:xxhash-rust"]
 # Enable the reference shared-memory worker backend
 # (`crate::backend::shared_mem::SharedMemoryChaseLevBackend`). Pulls
 # in memmap2 for the memory-mapped Chase-Lev work-stealing deque +
@@ -213,6 +246,9 @@ name = "class_loop_cost"
 name = "smt_recovery"
 
 [[example]]
+name = "background_lane"
+
+[[example]]
 name = "profile_cost"
 
 [[example]]
@@ -237,6 +273,25 @@ required-features = ["persisted-calibration"]
 [[example]]
 name = "calibration_cost"
 required-features = ["persisted-calibration"]
+
+[[example]]
+name = "cold_start_cost"
+
+[[example]]
+name = "site_race_cost"
+required-features = ["persisted-calibration"]
+
+[[example]]
+name = "gpu_shared_pins"
+required-features = ["gpu-peer"]
+
+[[example]]
+name = "gpu_recipe_pins"
+required-features = ["gpu-peer"]
+
+[[example]]
+name = "wgpu_launch"
+required-features = ["wgpu-reference"]
 
 [[example]]
 name = "leaf_overhead"
@@ -383,6 +438,18 @@ name = "gpu_peer_generation_barrier"
 required-features = ["gpu-peer"]
 
 [[example]]
+name = "gpu_peer_serial_slowdown"
+required-features = ["gpu-peer"]
+
+[[example]]
+name = "gpu_peer_converge"
+required-features = ["gpu-peer"]
+
+[[example]]
+name = "gpu_peer_sparse_ship"
+required-features = ["gpu-peer"]
+
+[[example]]
 name = "chunk_stack_headroom"
 
 [[example]]
@@ -437,6 +504,15 @@ required-features = ["shared-memory-worker-reference"]
 name = "dispatcher_routing"
 harness = false
 required-features = ["shared-memory-worker-reference"]
+
+[[bench]]
+name = "registry_lookup"
+harness = false
+required-features = ["shared-memory-worker-reference"]
+
+[[bench]]
+name = "race_dispatch"
+harness = false
 
 [[bench]]
 name = "parker_wait_strategy"
@@ -494,6 +570,11 @@ harness = false
 
 [[bench]]
 name = "gpu_linalg"
+harness = false
+required-features = ["gpu-peer"]
+
+[[bench]]
+name = "gpu_peer_doorbell"
 harness = false
 required-features = ["gpu-peer"]
 

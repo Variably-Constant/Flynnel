@@ -1,20 +1,14 @@
 //! Every file under a target directory is a target cargo knows about.
 //!
-//! Declaring any target of a kind turns off cargo's discovery for that
-//! whole kind. A file it then does not know about is not built, not
-//! linted, not run, and fails nothing, so a green gate says nothing
-//! about it either way.
+//! A kind whose `auto<kind>s` key is `false` in `[package]` builds only
+//! the targets the manifest declares. A file it does not declare is then
+//! not built, not linted, not run, and fails nothing, so a green gate
+//! says nothing about it either way. This manifest sets
+//! `autoexamples = false` and declares every example.
 //!
-//! This manifest declares every example, and a file was added to
-//! examples/ without one. Nothing compiled it and the gate passed.
-//! Seven older files were in the same state, one of which no longer
-//! satisfied clippy.
-//!
-//! A kind with no declarations at all is discovering its files, so
-//! every one of them is already a target and the kind is skipped. That
-//! is what tests/ does today, and it is one `[[test]]` block away from
-//! not doing it: adding one would strand every other suite here, and
-//! the count of suites that ran would fall with nothing failing.
+//! A kind whose discovery is on builds every file in its directory
+//! whether or not some of them are declared, because a declaration only
+//! configures the target of that name. Such a kind is skipped.
 
 use std::path::Path;
 
@@ -50,6 +44,28 @@ fn declared_names(manifest: &str, kind: &str) -> Vec<String> {
     out
 }
 
+/// Whether `[package]` sets `key = false`, which turns off cargo's
+/// discovery of that kind of target.
+fn discovery_off(manifest: &str, key: &str) -> bool {
+    let mut in_package = false;
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_package = trimmed == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if let Some((name, value)) = trimmed.split_once('=')
+            && name.trim() == key
+        {
+            return value.split('#').next().is_some_and(|v| v.trim() == "false");
+        }
+    }
+    false
+}
+
 /// Stems of the `.rs` files directly under `dir`, sorted.
 ///
 /// A directory that is not there has none, which is not a failure: a
@@ -80,6 +96,19 @@ fn source_stems(dir: &Path) -> Vec<String> {
 }
 
 #[test]
+fn discovery_is_off_only_where_the_package_says_false() {
+    let manifest = "[package]\nname = \"x\"\nautoexamples = false\nautotests = true # kept\n\
+                    [lib]\nautobenches = false\n";
+    assert!(discovery_off(manifest, "autoexamples"));
+    assert!(!discovery_off(manifest, "autotests"));
+    assert!(
+        !discovery_off(manifest, "autobenches"),
+        "a key outside [package] configures nothing"
+    );
+    assert!(!discovery_off(manifest, "autobins"));
+}
+
+#[test]
 fn every_source_file_is_a_target_cargo_knows_about() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let manifest = std::fs::read_to_string(root.join("Cargo.toml"))
@@ -88,14 +117,15 @@ fn every_source_file_is_a_target_cargo_knows_about() {
     let mut census = Vec::new();
     let mut missing = Vec::new();
 
-    for (kind, dir) in [
-        ("example", "examples"),
-        ("bench", "benches"),
-        ("test", "tests"),
-        ("bin", "src/bin"),
+    for (kind, key, dir) in [
+        ("example", "autoexamples", "examples"),
+        ("bench", "autobenches", "benches"),
+        ("test", "autotests", "tests"),
+        ("bin", "autobins", "src/bin"),
     ] {
         let declared = declared_names(&manifest, kind);
         let files = source_stems(&root.join(dir));
+        let off = discovery_off(&manifest, key);
 
         // Recorded for every kind, including the ones that pass, so a
         // failure message distinguishes a census that found nothing
@@ -104,10 +134,10 @@ fn every_source_file_is_a_target_cargo_knows_about() {
             "{kind:<8} files={:<3} declared={:<3}{}",
             files.len(),
             declared.len(),
-            if declared.is_empty() { "  (discovering)" } else { "" }
+            if off { "" } else { "  (discovering)" }
         ));
 
-        if declared.is_empty() {
+        if !off {
             continue;
         }
         for file in &files {

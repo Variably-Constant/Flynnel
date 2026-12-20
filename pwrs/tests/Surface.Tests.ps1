@@ -142,9 +142,19 @@ Describe 'what a cmdlet declares' {
         # Update-FlynnelArray is here deliberately: it changes the
         # caller's buffer in place and writing the array back would
         # cost the very crossing it exists to avoid.
+        # The GPU writes and frees here change device state the caller
+        # already names by handle; a returned object would only repeat it.
         $emitNothing = @('Clear-FlynnelTrace', 'Reset-FlynnelLeafStat',
                          'Reset-FlynnelSpinStats', 'Reset-FlynnelSplitStats',
-                         'Start-FlynnelSplitObserver', 'Update-FlynnelArray')
+                         'Start-FlynnelSplitObserver', 'Update-FlynnelArray',
+                         'Write-FlynnelGpuResident', 'Remove-FlynnelGpuResident',
+                         'Add-FlynnelGpuWaveSegment', 'Set-FlynnelGpuWaveSegment',
+                         'Remove-FlynnelGpuWave', 'Remove-FlynnelGpuMirror',
+                         'Send-FlynnelGpuSignal', 'Remove-FlynnelGpuSemaphore',
+                         'Remove-FlynnelGpuRecipe', 'Write-FlynnelWgpuBuffer',
+                         'Wait-FlynnelWgpuDevice', 'Wait-FlynnelGpuWideKernel',
+                         'Remove-FlynnelGpuWideKernel', 'Unregister-FlynnelAccelOp',
+                         'Set-FlynnelAccelKernel')
         $missing = @()
         foreach ($cmdlet in $script:Cmdlets) {
             if ($cmdlet.Name -in $emitNothing) { continue }
@@ -153,6 +163,34 @@ Describe 'what a cmdlet declares' {
         }
         $missing.Count | Should -Be 0 -Because ("these declare no OutputType: " +
             ($missing -join ', '))
+    }
+
+    It 'gives -AsJob to the long and input-sized cmdlets, and to no other' {
+        # The measurements, races and draws that run for a long time, and
+        # the kernels whose time grows with their input, run as jobs; a
+        # getter, a constructor or a quick probe does not.
+        $asJob = @(
+            'Measure-FlynnelClassThreshold', 'Measure-FlynnelHostDispatch', 'Measure-FlynnelKGating',
+            'Measure-FlynnelCrossProcessRouting', 'Measure-FlynnelHybridJoin',
+            'Measure-FlynnelHybridPlacement', 'Measure-FlynnelHybridSplit',
+            'Measure-FlynnelHybridPipeline', 'Measure-FlynnelOccupancy', 'Measure-FlynnelRaceAny',
+            'Measure-FlynnelExploreSelect', 'Measure-FlynnelPlanRace', 'Measure-FlynnelPlanExplore',
+            'Measure-FlynnelPrimitive', 'Measure-FlynnelGpuL2',
+            'Invoke-FlynnelMap', 'Invoke-FlynnelZip', 'Measure-FlynnelReduce', 'Invoke-FlynnelSort',
+            'Measure-FlynnelFileHash', 'Test-FlynnelFileHash', 'Search-FlynnelFile',
+            'Measure-FlynnelFileLine', 'Measure-FlynnelFileByte', 'Search-FlynnelText',
+            'Measure-FlynnelTextCount', 'Split-FlynnelText', 'Invoke-FlynnelGpuGemm',
+            'Invoke-FlynnelGpuEigen', 'Invoke-FlynnelGpuSvd', 'Invoke-FlynnelGpuLu',
+            'Invoke-FlynnelGpuSolve', 'Invoke-FlynnelGpuEinsum', 'Invoke-FlynnelAccelOp',
+            'Invoke-FlynnelGpuMirror', 'Compare-FlynnelVerifyChain', 'Invoke-FlynnelWgpuKernel',
+            'Invoke-FlynnelGpuWideKernel')
+        $asJob.Count | Should -Be 38
+        $taking = @($script:Cmdlets | Where-Object { (Get-Command $_.Name).Parameters.ContainsKey('AsJob') } |
+            ForEach-Object Name | Sort-Object)
+        $missing = @($asJob | Where-Object { $_ -notin $taking })
+        $extra = @($taking | Where-Object { $_ -notin $asJob })
+        $missing.Count | Should -Be 0 -Because ("these take no -AsJob: " + ($missing -join ', '))
+        $extra.Count | Should -Be 0 -Because ("these take -AsJob and are not listed: " + ($extra -join ', '))
     }
 }
 
@@ -228,8 +266,9 @@ Describe 'help' {
                 # invoking this cmdlet are read. Without that split,
                 # -Descending on a trailing Sort-Object is charged to
                 # the cmdlet at the head of the line, and a parameter
-                # of a nested call in parentheses to its caller.
-                foreach ($segment in ($code -split '[|;()]')) {
+                # of a nested call in parentheses or a script block to
+                # its caller.
+                foreach ($segment in ($code -split '[|;(){}]')) {
                     $commands = [regex]::Matches($segment, '\b[A-Z][A-Za-z]*-[A-Za-z]+')
                     if ($commands.Count -eq 0) { continue }
                     if ($commands[0].Value -ne $cmdlet.Name) { continue }
@@ -290,7 +329,7 @@ Describe 'help' {
         foreach ($cmdlet in $script:Cmdlets) {
             $help = Get-Help $cmdlet.Name -ErrorAction SilentlyContinue
             $text = ($help | Out-String)
-            foreach ($hit in [regex]::Matches($text, '\b[A-Z][A-Za-z]*-Flynnel[A-Za-z]*\b')) {
+            foreach ($hit in [regex]::Matches($text, '\b[A-Z][A-Za-z]*-Flynnel[A-Za-z0-9]*\b')) {
                 if ($known -contains $hit.Value) { continue }
                 $bad += "$($cmdlet.Name): $($hit.Value)"
             }
@@ -469,7 +508,7 @@ Describe 'the wiki reference page' {
     }
 
     It 'lists every exported command in a table, and no other' {
-        $listed = @([regex]::Matches($script:Page, '(?m)^\| `([A-Z][a-z]+-Flynnel[A-Za-z]*)`') |
+        $listed = @([regex]::Matches($script:Page, '(?m)^\| `([A-Z][a-z]+-Flynnel[A-Za-z0-9]*)`') |
             ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
         $exported = @($script:Cmdlets | ForEach-Object Name | Sort-Object -Unique)
         $missing = @($exported | Where-Object { $listed -notcontains $_ })
@@ -512,7 +551,7 @@ Describe 'the wiki reference page' {
             $h = [regex]::Match($section, '^## (.*) - (\d+) commands?\r?\n')
             if (-not $h.Success) { continue }
             $stated = [int]$h.Groups[2].Value
-            $rows = [regex]::Matches($section, '(?m)^\| `[A-Z][a-z]+-Flynnel[A-Za-z]*`').Count
+            $rows = [regex]::Matches($section, '(?m)^\| `[A-Z][a-z]+-Flynnel[A-Za-z0-9]*`').Count
             if ($rows -ne $stated) { $wrong += "$($h.Groups[1].Value) states $stated and lists $rows" }
             $sum += $stated
         }

@@ -242,11 +242,11 @@ Describe 'Get-FlynnelWavePlan' {
             Should -Throw -ExpectedMessage '*at least one*'
     }
 
-    It 'refuses a width of zero and a cost that is not one' {
+    It 'refuses a width of zero and a cost that is not one while binding' {
         { Get-FlynnelWavePlan -Width 0 -BarrierNs 100 -GenerationNs 1000 } |
-            Should -Throw -ExpectedMessage '*above zero*'
+            Should -Throw -ErrorId 'ParameterArgumentValidationError*' -ExpectedMessage '*above zero*'
         { Get-FlynnelWavePlan -Width 8 -BarrierNs -1 -GenerationNs 1000 } |
-            Should -Throw -ExpectedMessage '*at or above zero*'
+            Should -Throw -ErrorId 'ParameterArgumentValidationError*' -ExpectedMessage '*at or above zero*'
     }
 }
 
@@ -290,24 +290,34 @@ Describe 'New-FlynnelGpuPeerConfig' {
             Should -Be 3
     }
 
-    It 'refuses no lanes at all' {
-        { New-FlynnelGpuPeerConfig -Lanes 0 } | Should -Throw -ExpectedMessage '*above zero*'
+    It 'refuses no lanes at all while binding' {
+        { New-FlynnelGpuPeerConfig -Lanes 0 } |
+            Should -Throw -ErrorId 'ParameterArgumentValidationError*' -ExpectedMessage '*above zero*'
     }
 
-    It 'has no parameter for user-op source' {
-        # The boundary this module does not open: CUDA C from a script,
-        # compiled by NVRTC when the peer starts. A parameter appearing
-        # here later would be that door opening by accident.
-        $names = (Get-Command New-FlynnelGpuPeerConfig).Parameters.Keys
-        $names | Should -Not -Contain 'UserOpsCuda'
-        $names | Should -Not -Contain 'UserOpsNvrtcOptions'
+    It 'takes user ops as source with its options, as PTX or as native code, and only one of them' {
+        $source = New-FlynnelGpuPeerConfig -UserOpsCuda 'the source' -UserOpsNvrtcOption '--fmad=false'
+        $source.UserOpsCuda | Should -Be 'the source'
+        $source.UserOpsNvrtcOptions | Should -Be @('--fmad=false')
+        (New-FlynnelGpuPeerConfig -UserOpsPtx 'one', 'two').UserOpsPtx | Should -Be @('one', 'two')
+        $objects = [byte[][]]@([byte[]]@(1, 2, 3), [byte[]]@(4, 5))
+        $native = (New-FlynnelGpuPeerConfig -UserOpsNative $objects).UserOpsNative
+        $native.Count | Should -Be 2
+        $native[0] -join ',' | Should -Be '1,2,3'
+        $native[1] -join ',' | Should -Be '4,5'
+        { New-FlynnelGpuPeerConfig -UserOpsCuda 'the source' -UserOpsPtx 'one' } |
+            Should -Throw -ExpectedMessage '*only one of them*'
+        { New-FlynnelGpuPeerConfig -UserOpsNative $objects -UserOpsPtx 'one' } |
+            Should -Throw -ExpectedMessage '*only one of them*'
+        { New-FlynnelGpuPeerConfig -UserOpsNative $objects -UserOpsCuda 'the source' } |
+            Should -Throw -ExpectedMessage '*only one of them*'
     }
 }
 
 Describe '[Flynnel.GpuPeerConfig]::new' {
     # The constructor and the cmdlet run the same Rust function, so a
     # config built either way must agree on every property. One case per
-    # arity, from none to all twelve, each setting only its last
+    # arity, from none to all eighteen, each setting only its last
     # argument, so a positional slot bound to the wrong field shows as
     # a difference.
 
@@ -355,6 +365,31 @@ Describe '[Flynnel.GpuPeerConfig]::new' {
            Ctor = { [Flynnel.GpuPeerConfig]::new($null, 3, $null, $null, $null, $null, $null,
                         $null, $null, $null, $null, [uint32[]]@(1, 2, 4)) }
            Cmdlet = { New-FlynnelGpuPeerConfig -Lanes 3 -LaneTeams @(1, 2, 4) } }
+        @{ Name = 'a compressible large pool'
+           Ctor = { [Flynnel.GpuPeerConfig]::new($null, $null, $null, $null, $null, $null, $null,
+                        $null, $null, $null, $null, $null, $true) }
+           Cmdlet = { New-FlynnelGpuPeerConfig -CompressLargePool } }
+        @{ Name = 'a pause cutoff'
+           Ctor = { [Flynnel.GpuPeerConfig]::new($null, $null, $null, $null, $null, $null, $null,
+                        $null, $null, $null, $null, $null, $null, 123456) }
+           Cmdlet = { New-FlynnelGpuPeerConfig -PauseCutoffNs 123456 } }
+        @{ Name = 'user-op source'
+           Ctor = { [Flynnel.GpuPeerConfig]::new($null, $null, $null, $null, $null, $null, $null,
+                        $null, $null, $null, $null, $null, $null, $null, 'the source') }
+           Cmdlet = { New-FlynnelGpuPeerConfig -UserOpsCuda 'the source' } }
+        @{ Name = 'NVRTC options'
+           Ctor = { [Flynnel.GpuPeerConfig]::new($null, $null, $null, $null, $null, $null, $null,
+                        $null, $null, $null, $null, $null, $null, $null, $null, [string[]]@('--fmad=false')) }
+           Cmdlet = { New-FlynnelGpuPeerConfig -UserOpsNvrtcOption '--fmad=false' } }
+        @{ Name = 'user-op PTX'
+           Ctor = { [Flynnel.GpuPeerConfig]::new($null, $null, $null, $null, $null, $null, $null,
+                        $null, $null, $null, $null, $null, $null, $null, $null, $null, [string[]]@('one', 'two')) }
+           Cmdlet = { New-FlynnelGpuPeerConfig -UserOpsPtx 'one', 'two' } }
+        @{ Name = 'user-op native code'
+           Ctor = { [Flynnel.GpuPeerConfig]::new($null, $null, $null, $null, $null, $null, $null,
+                        $null, $null, $null, $null, $null, $null, $null, $null, $null, $null,
+                        [byte[][]]@([byte[]]@(1, 2, 3), [byte[]]@(4, 5))) }
+           Cmdlet = { New-FlynnelGpuPeerConfig -UserOpsNative ([byte[][]]@([byte[]]@(1, 2, 3), [byte[]]@(4, 5))) } }
     ) {
         $built = & $Ctor
         $built | Should -BeOfType [Flynnel.GpuPeerConfig]
@@ -455,8 +490,9 @@ Describe 'Get-FlynnelLinalgMethod' {
         $r.Batch | Should -Be 1024
     }
 
-    It 'refuses a dimension of zero' {
-        { Get-FlynnelLinalgMethod -N 0 } | Should -Throw -ExpectedMessage '*above zero*'
+    It 'refuses a dimension of zero while binding' {
+        { Get-FlynnelLinalgMethod -N 0 } |
+            Should -Throw -ErrorId 'ParameterArgumentValidationError*' -ExpectedMessage '*above zero*'
     }
 }
 
@@ -482,6 +518,15 @@ Describe 'the peer lifecycle' {
         { New-FlynnelGpuPeer } | Should -Throw -ExpectedMessage '*no loadable CUDA driver*'
     }
 
+    It 'refuses to start without a driver under WhatIf as well, before it asks' {
+        $cuda = Get-FlynnelBackend | Where-Object { $_.Kind -eq 'Cuda' -and $_.Available }
+        if ($cuda) {
+            Set-ItResult -Skipped -Because 'this host has a loadable CUDA driver'
+            return
+        }
+        { New-FlynnelGpuPeer -WhatIf } | Should -Throw -ExpectedMessage '*no loadable CUDA driver*'
+    }
+
     It 'leaves nothing running after a refused start' {
         $cuda = Get-FlynnelBackend | Where-Object { $_.Kind -eq 'Cuda' -and $_.Available }
         if ($cuda) {
@@ -501,6 +546,27 @@ Describe 'the peer lifecycle' {
     It 'warns when there was nothing to remove' {
         Remove-FlynnelGpuPeer -WarningVariable warned | Out-Null
         @($warned).Count | Should -BeGreaterThan 0
+    }
+
+    It 'answers false for removing nothing under WhatIf too, since nothing would change' {
+        Remove-FlynnelGpuPeer -WhatIf -WarningAction SilentlyContinue | Should -BeFalse
+    }
+
+    It 'starts nothing and tears nothing down under WhatIf' {
+        $cuda = Get-FlynnelBackend | Where-Object { $_.Kind -eq 'Cuda' -and $_.Available }
+        if (-not $cuda) {
+            Set-ItResult -Skipped -Because 'no loadable CUDA driver on this host'
+            return
+        }
+        @(New-FlynnelGpuPeer -WhatIf).Count | Should -Be 0
+        (Get-FlynnelGpuPeer).Running | Should -BeFalse
+        try {
+            $null = New-FlynnelGpuPeer
+            @(Remove-FlynnelGpuPeer -WhatIf).Count | Should -Be 0
+            (Get-FlynnelGpuPeer).Running | Should -BeTrue
+        } finally {
+            Remove-FlynnelGpuPeer -WarningAction SilentlyContinue | Out-Null
+        }
     }
 
     It 'starts, reports and tears down on a host with a device' {
@@ -540,6 +606,34 @@ Describe 'the peer lifecycle' {
             $p.BlocksPerLaneRequested | Should -Be 4096
             $p.TeamSize | Should -BeLessThan 4096
             $p.TeamNarrowed | Should -BeTrue
+        } finally {
+            Remove-FlynnelGpuPeer -WarningAction SilentlyContinue | Out-Null
+        }
+    }
+
+    It 'keeps a pool over 256 MiB plain unless CompressLargePool asks' {
+        $cuda = Get-FlynnelBackend | Where-Object { $_.Kind -eq 'Cuda' -and $_.Available }
+        if (-not $cuda) {
+            Set-ItResult -Skipped -Because 'no loadable CUDA driver on this host'
+            return
+        }
+        # The default pool is compressible exactly where the device offers
+        # it, which a large pool that asks must match.
+        try {
+            $offered = (New-FlynnelGpuPeer).PoolCompressed
+        } finally {
+            Remove-FlynnelGpuPeer -WarningAction SilentlyContinue | Out-Null
+        }
+        $large = @{ VramBlockBytes = 1048576; VramBlocks = 512 }
+        try {
+            (New-FlynnelGpuPeer -Config (New-FlynnelGpuPeerConfig @large)).PoolCompressed |
+                Should -BeFalse
+        } finally {
+            Remove-FlynnelGpuPeer -WarningAction SilentlyContinue | Out-Null
+        }
+        try {
+            (New-FlynnelGpuPeer -Config (New-FlynnelGpuPeerConfig @large -CompressLargePool)).PoolCompressed |
+                Should -Be $offered
         } finally {
             Remove-FlynnelGpuPeer -WarningAction SilentlyContinue | Out-Null
         }

@@ -16,12 +16,12 @@
 //! has, so a caller built for the other form refuses rather than calls.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf;
 use pwrs::prelude::*;
 
+use crate::handles::HandleTable;
 use crate::kernels::band_for;
 use crate::plan::Plan;
 
@@ -184,10 +184,12 @@ fn run_chunks(
         // An explicit leaf shape with a batch of at least eight is the
         // one plan pick_tier never routes Inline, so the pool always
         // takes this join. Called from outside the pool the whole join
-        // is injected onto a worker and the caller blocks; called from a
-        // worker it runs where it already is.
-        let onto_a_worker =
-            flynnel::JobPlan::new(0, 8).with_leaf_shape(flynnel::LeafShape::PortCompute);
+        // is injected onto a worker and the caller blocks, never running
+        // it itself however long the pool takes; called from a worker it
+        // runs where it already is.
+        let onto_a_worker = flynnel::JobPlan::new(0, 8)
+            .with_leaf_shape(flynnel::LeafShape::PortCompute)
+            .with_caller_runs(false);
         flynnel::join(
             &onto_a_worker,
             || dispatch_chunks(n, min_leaf, site, plan, body, ctx_addr, &stop),
@@ -228,6 +230,10 @@ fn dispatch_chunks(
         None => flynnel::JobPlan::new(band_for(n), n.min(u32::MAX as usize) as u32),
     }
     .with_site(flynnel::site_for_key(site));
+    // v1 answers 0 only when every chunk ran, which a dispatch that stopped
+    // for a foreground one could not keep, so a plan in the background runs
+    // here as a foreground one.
+    let plan = flynnel::JobPlan { background: false, ..plan };
     // One zero-sized slot per index. The indexed helper splits a slice,
     // and a slice of unit values carries the range and allocates nothing.
     let mut slots = vec![(); n];
@@ -248,29 +254,14 @@ fn dispatch_chunks(
 }
 
 /// The plans `New-FlynnelNativePlan` has handed out, each under the handle
-/// its object carries. An entry lives exactly as long as that object.
-static PLANS: Mutex<Vec<(u64, flynnel::JobPlan)>> = Mutex::new(Vec::new());
-
-/// Strictly increasing handles from 1, so 0 names no plan and a handle
-/// is never reused within a process.
-static NEXT_PLAN: AtomicU64 = AtomicU64::new(1);
-
-/// The plan table, recovered from poisoning: nothing here keeps an
-/// invariant across two steps, so a panic while the lock was held leaves
-/// the entries sound.
-fn plans() -> MutexGuard<'static, Vec<(u64, flynnel::JobPlan)>> {
-    match PLANS.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
+/// its object carries. An entry lives exactly as long as that object, and
+/// 0 names no plan; a handle whose object is gone names nothing, even
+/// after its slot holds another plan.
+static PLANS: HandleTable<flynnel::JobPlan> = HandleTable::new();
 
 /// The plan `handle` names, if its object still lives.
 fn plan_for(handle: u64) -> Option<flynnel::JobPlan> {
-    plans()
-        .iter()
-        .find(|(h, _)| *h == handle)
-        .map(|(_, plan)| *plan)
+    PLANS.get(handle)
 }
 
 /// Removes a plan's entry when the object holding its handle goes, by
@@ -280,10 +271,7 @@ struct PlanGuard(u64);
 
 impl Drop for PlanGuard {
     fn drop(&mut self) {
-        let mut table = plans();
-        if let Some(at) = table.iter().position(|(h, _)| *h == self.0) {
-            table.remove(at);
-        }
+        PLANS.remove(self.0);
     }
 }
 
@@ -317,6 +305,7 @@ pub struct NativePlan {
 ///
 /// `$native = New-FlynnelPlan -KOuter 8 -BatchSize 100000 -Workers 4 | New-FlynnelNativePlan`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "New",
     noun = "FlynnelNativePlan",
     alias = "New-FlyNativePlan",
@@ -331,6 +320,7 @@ pub struct NewFlynnelNativePlan {
 
 impl Cmdlet for NewFlynnelNativePlan {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         ps.write(native_plan(&self.plan)?)
     }
 }
@@ -338,8 +328,7 @@ impl Cmdlet for NewFlynnelNativePlan {
 /// Registers `plan` and answers the object that keeps its handle live.
 fn native_plan(plan: &Plan) -> PsResult<NativePlan> {
     let job = plan.to_job_plan()?;
-    let handle = NEXT_PLAN.fetch_add(1, Ordering::Relaxed);
-    plans().push((handle, job));
+    let handle = PLANS.insert(job);
     Ok(NativePlan {
         handle,
         k_outer: job.k_outer,
@@ -406,6 +395,7 @@ pub struct NativeEntry {
 ///
 /// `Get-FlynnelNativeEntry`
 #[cmdlet(
+    help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Get",
     noun = "FlynnelNativeEntry",
     alias = "Get-FlyNativeEntry",
@@ -416,6 +406,7 @@ pub struct GetFlynnelNativeEntry {}
 
 impl Cmdlet for GetFlynnelNativeEntry {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let _said = crate::notes::say(ps)?;
         ps.write(NativeEntry {
             run_chunks_v1: flynnel_run_chunks_v1 as RunChunksV1 as usize as u64,
             abi_version: NATIVE_ABI_VERSION,
