@@ -3,7 +3,8 @@
 // Source of record for kernels/gpu_peer.ptx, which is the artifact the
 // crate embeds (include_str!) and the driver JIT-compiles at runtime.
 // Consumers of the crate never need the CUDA toolkit; regenerating the
-// PTX after editing this file requires nvcc:
+// PTX after editing this file requires CUDA 12.0's nvcc, which writes PTX
+// ISA 8.0 for drivers from the 525 series on (kernels/build_ptx.bat):
 //
 //   nvcc -ptx -arch=compute_75 gpu_peer.cu -o gpu_peer.ptx
 //

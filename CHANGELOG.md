@@ -5,6 +5,21 @@ measurements from `benches/` and `tests/` on the two bench hosts, an
 RTX 3070 with a Ryzen 7 2700 (16 threads) and an RTX 5070 with a
 Ryzen 9 7900X (24 threads); the wiki carries the full tables.
 
+## 0.7.1
+
+### Changed
+
+- **The GPU code loads on NVIDIA drivers from the 525 series on.** The
+  checked-in PTX of the GPU peer (`kernels/gpu_peer.ptx` and
+  `gpu_peer_linked.ptx`) declared PTX ISA version 9.3 and that of the
+  linear-algebra, Ozaki and bisection kernels version 9.1, because they
+  were built with CUDA 13.3's and 13.1's nvcc, so a driver older than
+  those releases refused them, and with no NVRTC on the host
+  `GpuPeer::init` failed. All six are now built by CUDA 12.0's nvcc and
+  declare version 8.0, with the same entry points; nothing in them needs
+  an instruction past 8.0. `kernels/build_ptx.bat` runs CUDA 12.0's nvcc
+  and builds `gpu_peer_linked.ptx` too.
+
 ## 0.7.0
 
 This release is the `flynnel` crate. The PowerShell module in `pwrs/`,

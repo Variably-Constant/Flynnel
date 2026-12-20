@@ -2,7 +2,7 @@
 name = "flynnel-py"
 # Tracks the flynnel crate, so an installed package says which scheduler
 # is inside it.
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
