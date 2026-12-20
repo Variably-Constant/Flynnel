@@ -49,7 +49,7 @@ company = "Variably Constant"
 release-notes = """First release."""
 
 # The wasmtime repository's license, `Apache-2.0 WITH LLVM-exception`, as the
-# wasmtime 50.0.1 and cranelift-codegen 0.137.1 packages ship it, for the
+# wasmtime 51.0.2 and cranelift-codegen 0.138.2 packages ship it, for the
 # crates of that repository the library links whose own packages carry no
 # license file. The notices quote it under each. Every entry names the
 # version the lock resolves, and cargo-pwrs refuses an entry for a version
@@ -61,6 +61,12 @@ release-notes = """First release."""
 "wasmtime-internal-component-util@51.0.2" = "licenses/wasmtime-LICENSE.txt"
 "wasmtime-internal-core@51.0.2" = "licenses/wasmtime-LICENSE.txt"
 "wasmtime-internal-jit-icache-coherence@51.0.2" = "licenses/wasmtime-LICENSE.txt"
+# The wgpu backend links profiling and spirv, and neither package has a
+# license file. profiling's is its repository's MIT text, one of the two
+# licenses its `MIT OR Apache-2.0` offers; spirv's is the rspirv
+# repository's Apache-2.0 text at the spirv-0.4.0 tag.
+"profiling@1.0.18" = "licenses/profiling-LICENSE-MIT.txt"
+"spirv@0.4.0+sdk-1.4.341.0" = "licenses/spirv-LICENSE.txt"
 
 [lib]
 crate-type = ["cdylib"]
