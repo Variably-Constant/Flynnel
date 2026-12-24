@@ -516,7 +516,7 @@ if (-not (Test-FlynnelBackend -Kind Cuda).Available) {
     return
 }
 
-# Op 100 squares the f64s of its one input. The payload holds the input
+# Op 100 squares the f64s of its one input. The payload contains the input
 # count and the params' length as two u32s, then each input's offset from
 # the output in bytes as an i64 and its length as a u64; thread 0 reads the
 # offset once for the block.
@@ -605,7 +605,7 @@ A prefix is not a corrupted chunk. Two chains of different lengths that agree on
 
 Two hashers root differently over the same bytes. A comparison across them says nothing about the traces, so `HashersDiffer` is a column and the cmdlet warns.
 
-`Get-FlynnelMatrixBackend` writes one row, the scalar fallback. The crate includes the CGRA substrate and no tile backend implements it yet, so a host with AMX or SME has nothing here to select. That is a row saying so rather than an empty listing, which would read as a family that failed to enumerate.
+`Get-FlynnelMatrixBackend` writes one row, the scalar fallback. The crate includes the CGRA substrate and no tile backend implements it yet, so a host with AMX or SME has nothing here to select. That row shows it, where an empty listing would read as a family that failed to enumerate.
 
 ## Levers (5 commands)
 

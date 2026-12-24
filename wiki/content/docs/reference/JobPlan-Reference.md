@@ -154,7 +154,7 @@ The BLIS K_inner axis: how many output cells the batched matmul's inner loop com
 
 [`k_inner_lanes`](#k_inner_lanes) resolves it to the cell count, and the batched-matmul tandem split (`gpu_peer::linalg::gemm_tandem_batched`) passes that to the CPU half's lane-blocked inner loop (`gpu_peer::linalg::cpu::gemm_batched_lanes`). It steers that loop and nothing else: the device half is untouched, and no other op reads it.
 
-Every output cell still accumulates over `k` in the same order against the same operands whatever the width, so the result is bit-identical to the one-cell loop. What the width changes is how many accumulators are live at once, which lets a group of them sit in registers. The width that pays is a property of the host's register file and the matrix shape, so the source recommends none: `benches/gemm_k_inner.rs` measures it on a given host. A width wider than the matrix's column count costs nothing and gains nothing, since every column falls to the one-at-a-time tail.
+Every output cell still accumulates over `k` in the same order against the same operands whatever the width, so the result is bit-identical to the one-cell loop. What the width changes is how many accumulators are live at once, so a group of them can be in registers. The width that pays is a property of the host's register file and the matrix shape, so the source recommends none: `benches/gemm_k_inner.rs` measures it on a given host. A width wider than the matrix's column count costs nothing and gains nothing, since every column falls to the one-at-a-time tail.
 
 ### `backend_hint: Option<Backend>`
 

@@ -183,7 +183,7 @@ Get-FlynnelCpuInfo |
     Select-Object Vendor, Family, Model, PhysicalCores, LogicalThreads,
                   HasWaitpkg, WaitpkgRuns, HasMonitorx
 
-# Which backends exist, which are reachable, and which this host's own
+# Which backends exist, which are available, and which this host's own
 # sweep found. Three separate columns, because they come apart.
 Get-FlynnelBackend | Select-Object Kind, Registered, Available, Detected
 

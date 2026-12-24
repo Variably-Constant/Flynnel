@@ -223,11 +223,11 @@ reads on one thread as any user op does:
 
 | Offset | Type | Contents |
 |---|---|---|
-| 0 | `u32` | how many inputs |
-| 4 | `u32` | how many bytes of params |
-| 8, then every 16 | `i64` | an input's first byte, as an offset from `block` |
-| 16, then every 16 | `u64` | that input's length |
-| after the inputs | | the call's params |
+| 0 | `u32` | How many inputs. |
+| 4 | `u32` | How many bytes of params. |
+| 8, then every 16 | `i64` | An input's first byte, as an offset from `block`. |
+| 16, then every 16 | `u64` | That input's length. |
+| After the inputs | | The call's params. |
 
 Every input must have finished, so a pin must have returned and a ticket
 must have completed. An imported buffer is refused as an input, and a call
@@ -330,7 +330,7 @@ stream would have made it wait the full 40 ms. So a workload can
 interleave doorbell ops and wide ops without one stalling the other.
 
 The same reasoning is why lanes have separate streams from each
-other. Measured on an RTX 3070 with one lane held resident by a
+other. Measured on an RTX 3070 with one lane occupied by a
 device-side spin and another timed after a 10 ms gap, a shared
 stream made the timed lane wait out the busy lane's whole op: 139.9
 ms against a 150 ms spin and 389.9 ms against a 400 ms one, the
@@ -793,7 +793,7 @@ Measured with the barrier probe on Windows 11 Pro on an AMD Ryzen 9
 7900X with an RTX 5070, 48 SMs, with 1.6 to 2.4 cores of the host busy
 (medians, forward and reverse passes, counters in VRAM, 64 generations):
 
-| team | steady wait, no work | steady wait, 250 us work | period, 250 us work | generation-0 wait |
+| Team | Steady wait, no work | Steady wait, 250 us work | Period, 250 us work | Generation-0 wait |
 |---|---|---|---|---|
 | 2 | 0.35 us | 0.35 us | 261.6 / 261.0 us | 1.5 / 1.7 us |
 | 4 | 0.35 us | 2.43 us | 263.2 / 264.2 us | 4.5 us |
@@ -822,15 +822,15 @@ What the measurements show:
 segments do nothing but push their children, from 64 roots to depths 2,
 4, 6 and 8. Each depth runs five times as each of three frontiers:
 global, a partition that never rebalances, and a partition that
-rebalances every generation. The medians are kept.
+rebalances every generation. The table shows the medians.
 
-| cost | from |
+| Cost | From |
 |---|---|
-| `fixed_ns`, `segment_ps` | least-squares line through the global frontier's host round trip against its segment count |
-| `barrier_ns` | global frontier's device time above the non-rebalancing partition's, summed over every depth, per generation |
-| `start_skew_ns` | median first-barrier wait of the global frontier, as its blocks pick up the slot; 0 for a team of one, which enters no barrier there |
-| `rebalance_fixed_ns`, `copy_ps_per_id` | non-negative least-squares fit of block 0's time in rebalances against the rebalances run and the ids they moved, over every depth of the partition that rebalances every generation |
-| `generation_ns` | longest generation any run measured |
+| `fixed_ns`, `segment_ps` | Least-squares line through the global frontier's host round trip against its segment count. |
+| `barrier_ns` | Global frontier's device time above the non-rebalancing partition's, summed over every depth, per generation. |
+| `start_skew_ns` | Median first-barrier wait of the global frontier, as its blocks take the slot; 0 for a team of one, which enters no barrier there. |
+| `rebalance_fixed_ns`, `copy_ps_per_id` | Non-negative least-squares fit of block 0's time in rebalances against the rebalances run and the ids they moved, over every depth of the partition that rebalances every generation. |
+| `generation_ns` | Longest generation any run measured. |
 
 Device time is the slice time block 0 sums in the span. A difference
 that comes out negative is recorded as zero. The op is built with the wave
@@ -884,7 +884,7 @@ flush instead of 200.
 
 `pause_poller` / `resume_poller` quiesce the busy-polling doorbell
 poller. The poller spins its lanes while resident, occupying the SMs;
-a co-running memory-bound wide op wants those SMs to keep
+a co-running memory-bound wide op needs those SMs to keep
 enough warps in flight to saturate memory bandwidth. Pause the poller
 around a heavy wide batch to give it the whole device, then resume;
 small doorbell ops submitted while paused simply queue and are
@@ -919,14 +919,14 @@ at build or run time), over resident blocks:
 
 | Op | Kernel | Contract |
 |---|---|---|
-| einsum | `flynnel_einsum_f64` | Any `"ij,jk->ik"`-style contraction over one or two operands (matmul, outer product, n-d outer, axis sums, trace, transposed contractions), batched; one thread per output element, fma-accumulated in ascending contracted-index order |
-| GEMM | `flynnel_gemm_batched_f64` | Batched row-major `C = A x B`, 16x16 shared-memory tiles, fma with `k` ascending |
-| symmetric eigen | `flynnel_syev_jacobi_f64_{blk,thr}` | Batched Jacobi eigendecomposition, `n <= 64`; eigenvalues in diagonal order plus optional eigenvectors |
-| SVD | `flynnel_gesvd_jacobi_f64_{blk,thr}` | Batched one-sided Jacobi SVD, `m >= n`, `m <= 64`; `A` is overwritten with `U`, singular values in column order, optional `V` |
-| symmetric eigen (bisection) | `flynnel_syev_bisect_f64_blk` (`linalg_bisect_f64.ptx`) | Batched Householder tridiagonalization (EISPACK tred2) then bisection with Sturm counts, one thread per eigenvalue; eigenvectors by inverse iteration with cluster orthonormalization; `n <= 64`, one block per matrix; eigenvalues ascending |
-| SVD (bisection) | `flynnel_gesvd_bisect_f64_blk` (`linalg_bisect_f64.ptx`) | Batched Householder bidiagonalization (LINPACK dsvdc) then bisection on the Golub-Kahan tridiagonal for the singular values, inverse iteration for the vectors; `m >= n`, `m <= 64`; `A` is overwritten with `U`, singular values descending, optional `V`, needs a scratch buffer |
-| LU | `flynnel_getrf_f64_blk`, `flynnel_getrs_f64_blk` (`linalg_lu_f64.ptx`) | Batched LU with partial pivoting, one block per matrix, `n <= 64`: the factor packs `U` and the unit-lower multipliers in place with the pivot row per step and a flag one past the first zero pivot; the solve takes `n x nrhs` right-hand sides (`nrhs <= 64`) or, with the identity flag, writes the inverse; every update is an explicit fused multiply-add in the host reference's order |
-| GEMM (Ozaki) | `flynnel_ozaki_{rowexp,colexp,split_a,split_bt,gemm}_f64` (`ozaki_f64.ptx`) | `C = A x B` on the int8 tensor cores: operands split into eight 7-bit slices aligned to their row (A) or column (B) maximum exponent, 36 slice pairs multiplied exactly by int8 mma into int32, recombined in f64 with two-sum compensation; `m`, `n`, `k` multiples of 32, `k <= 16384`, finite operands |
+| einsum | `flynnel_einsum_f64` | Any `"ij,jk->ik"`-style contraction over one or two operands (matmul, outer product, n-d outer, axis sums, trace, transposed contractions), batched; one thread per output element, fma-accumulated in ascending contracted-index order. |
+| GEMM | `flynnel_gemm_batched_f64` | Batched row-major `C = A x B`, 16x16 shared-memory tiles, fma with `k` ascending. |
+| Symmetric eigen | `flynnel_syev_jacobi_f64_{blk,thr}` | Batched Jacobi eigendecomposition, `n <= 64`; eigenvalues in diagonal order plus optional eigenvectors. |
+| SVD | `flynnel_gesvd_jacobi_f64_{blk,thr}` | Batched one-sided Jacobi SVD, `m >= n`, `m <= 64`; `A` is overwritten with `U`, singular values in column order, optional `V`. |
+| Symmetric eigen (bisection) | `flynnel_syev_bisect_f64_blk` (`linalg_bisect_f64.ptx`) | Batched Householder tridiagonalization (EISPACK tred2) then bisection with Sturm counts, one thread per eigenvalue; eigenvectors by inverse iteration with cluster orthonormalization; `n <= 64`, one block per matrix; eigenvalues ascending. |
+| SVD (bisection) | `flynnel_gesvd_bisect_f64_blk` (`linalg_bisect_f64.ptx`) | Batched Householder bidiagonalization (LINPACK dsvdc) then bisection on the Golub-Kahan tridiagonal for the singular values, inverse iteration for the vectors; `m >= n`, `m <= 64`; `A` is overwritten with `U`, singular values descending, optional `V`, needs a scratch buffer. |
+| LU | `flynnel_getrf_f64_blk`, `flynnel_getrs_f64_blk` (`linalg_lu_f64.ptx`) | Batched LU with partial pivoting, one block per matrix, `n <= 64`: the factor packs `U` and the unit-lower multipliers in place with the pivot row per step and a flag one past the first zero pivot; the solve takes `n x nrhs` right-hand sides (`nrhs <= 64`) or, with the identity flag, writes the inverse; every update is an explicit fused multiply-add in the host reference's order. |
+| GEMM (Ozaki) | `flynnel_ozaki_{rowexp,colexp,split_a,split_bt,gemm}_f64` (`ozaki_f64.ptx`) | `C = A x B` on the int8 tensor cores: operands split into eight 7-bit slices aligned to their row (A) or column (B) maximum exponent, 36 slice pairs multiplied exactly by int8 mma into int32, recombined in f64 with two-sum compensation; `m`, `n`, `k` multiples of 32, `k <= 16384`, finite operands. |
 
 Two Jacobi kernel shapes exist because the best one depends on `n` and on the batch:
 
@@ -1060,7 +1060,7 @@ Every call of a cell is made from the same source line: the helpers are `#[track
 
 Cells whose pins would exceed half the 1.5 GiB pool are skipped (n = 64 at batch 8192). RTX 3070 with the Ryzen 7 2700 (16 threads), idle machine.
 
-| op | n | batch | 3070 GPU ms | 3070 CPU-par ms | 3070 tandem ms | 3070 GPU/tan | 3070 par/tan | 3070 share | 3070 cpu-side ms | 3070 dev-side ms |
+| Op | n | Batch | 3070 GPU ms | 3070 CPU-par ms | 3070 tandem ms | 3070 GPU/tan | 3070 par/tan | 3070 share | 3070 cpu-side ms | 3070 dev-side ms |
 |---|---|---|---|---|---|---|---|---|---|---|
 | gemm | 16 | 1024 | 6.751 | 1.379 | 2.081 | 3.24x | 0.66x | 789 | 0.975 | 1.035 |
 | syev | 16 | 1024 | 8.880 | 22.253 | 8.643 | 1.03x | 2.57x | 460 | 6.148 | 6.797 |
@@ -1082,7 +1082,7 @@ The same section on the RTX 5070 with the Ryzen 9 7900X (24 threads);
 another process's accuracy pass was running on one thread, the host's load sampled 1 percent
 before the section and 0 percent after it.
 
-| op | n | batch | 5070 GPU ms | 5070 CPU-par ms | 5070 tandem ms | 5070 GPU/tan | 5070 par/tan | 5070 share | 5070 cpu-side ms | 5070 dev-side ms |
+| Op | n | Batch | 5070 GPU ms | 5070 CPU-par ms | 5070 tandem ms | 5070 GPU/tan | 5070 par/tan | 5070 share | 5070 cpu-side ms | 5070 dev-side ms |
 |---|---|---|---|---|---|---|---|---|---|---|
 | gemm | 16 | 1024 | 1.758 | 0.694 | 0.854 | 2.06x | 0.81x | 826 | 0.590 | 0.444 |
 | syev | 16 | 1024 | 4.985 | 7.565 | 3.196 | 1.56x | 2.37x | 570 | 2.700 | 2.756 |
@@ -1111,7 +1111,7 @@ CPU-par the CPU reference through `collect_indexed` with 64 matrices
 per item, serial the reference on one thread. Pin+fetch is the
 host-buffer helper's transfer cost per call.
 
-| op | n | batch | GPU ms | CPU-par ms | serial ms | GPU/par | GPU/ser | pin+fetch ms |
+| Op | n | Batch | GPU ms | CPU-par ms | serial ms | GPU/par | GPU/ser | pin+fetch ms |
 |---|---|---|---|---|---|---|---|---|
 | getrf | 8 | 1024 | 0.229 | 0.195 | 0.694 | 0.85x | 3.0x | 1.57 |
 | getrs | 8 | 1024 | 0.102 | 0.204 | 0.360 | 2.0x | 3.5x | 0.43 |
@@ -1141,7 +1141,7 @@ host-buffer helper's transfer cost per call.
 The same section on the RTX 5070 with the Ryzen 9 7900X (24 threads),
 idle machine, same day:
 
-| op | n | batch | GPU ms | CPU-par ms | serial ms | GPU/par | GPU/ser | pin+fetch ms |
+| Op | n | Batch | GPU ms | CPU-par ms | serial ms | GPU/par | GPU/ser | pin+fetch ms |
 |---|---|---|---|---|---|---|---|---|
 | getrf | 8 | 1024 | 0.188 | 0.095 | 0.307 | 0.50x | 1.6x | 0.99 |
 | getrs | 8 | 1024 | 0.080 | 0.073 | 0.186 | 0.91x | 2.3x | 0.33 |
@@ -1170,7 +1170,7 @@ idle machine, same day:
 
 #### Batched GEMM (m = n = k)
 
-| n | batch | 3070 GPU ms | 3070 CPU-par ms | 3070 serial ms | 3070 GPU/par | 3070 GPU/ser | 5070 GPU ms | 5070 CPU-par ms | 5070 serial ms | 5070 GPU/par | 5070 GPU/ser |
+| n | Batch | 3070 GPU ms | 3070 CPU-par ms | 3070 serial ms | 3070 GPU/par | 3070 GPU/ser | 5070 GPU ms | 5070 CPU-par ms | 5070 serial ms | 5070 GPU/par | 5070 GPU/ser |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | 8 | 1024 | 0.037 | 0.192 | 0.466 | 5.2x | 12.6x | 0.018 | 0.089 | 0.363 | 4.9x | 20.2x |
 | 8 | 8192 | 0.118 | 3.132 | 4.778 | 26.5x | 40.5x | 0.092 | 1.855 | 3.276 | 20.2x | 35.6x |
@@ -1186,7 +1186,7 @@ idle machine, same day:
 
 #### einsum outer product `"i,j->ij"` and row sum `"ij->i"`
 
-| op | n | batch | 3070 GPU ms | 3070 serial ms | 3070 GPU/ser | 5070 GPU ms | 5070 serial ms | 5070 GPU/ser |
+| Op | n | Batch | 3070 GPU ms | 3070 serial ms | 3070 GPU/ser | 5070 GPU ms | 5070 serial ms | 5070 GPU/ser |
 |---|---|---|---|---|---|---|---|---|
 | outer | 16 | 8192 | 0.591 | 23.893 | 40.4x | 0.195 | 20.283 | 104.0x |
 | outer | 16 | 65536 | 4.620 | 196.956 | 42.6x | 1.152 | 166.092 | 144.2x |
@@ -1200,7 +1200,7 @@ idle machine, same day:
 `thr` is thread-per-matrix and exists for `n <= 16`; the shape rule
 above follows from these two tables.
 
-| n | batch | 3070 blk ms | 3070 thr ms | 3070 CPU-par ms | 3070 serial ms | 5070 blk ms | 5070 thr ms | 5070 CPU-par ms | 5070 serial ms |
+| n | Batch | 3070 blk ms | 3070 thr ms | 3070 CPU-par ms | 3070 serial ms | 5070 blk ms | 5070 thr ms | 5070 CPU-par ms | 5070 serial ms |
 |---|---|---|---|---|---|---|---|---|---|
 | 4 | 1024 | 0.580 | 0.254 | 0.318 | 1.661 | 0.447 | 0.169 | 0.211 | 1.280 |
 | 4 | 2048 | 1.097 | 0.255 | 0.622 | 3.354 | 0.874 | 0.172 | 0.307 | 3.240 |
@@ -1229,7 +1229,7 @@ above follows from these two tables.
 
 #### Symmetric eigenvalues (Jacobi): best shape against the CPU
 
-| n | batch | 3070 best/CPU-par | 3070 best/serial | 5070 best/CPU-par | 5070 best/serial |
+| n | Batch | 3070 best/CPU-par | 3070 best/serial | 5070 best/CPU-par | 5070 best/serial |
 |---|---|---|---|---|---|
 | 4 | 1024 | 1.3x | 6.5x | 1.2x | 7.6x |
 | 4 | 2048 | 2.4x | 13.2x | 1.8x | 18.8x |
@@ -1258,7 +1258,7 @@ above follows from these two tables.
 
 #### Singular values (one-sided Jacobi): kernel wall per shape
 
-| n | batch | 3070 blk ms | 3070 thr ms | 3070 CPU-par ms | 3070 serial ms | 5070 blk ms | 5070 thr ms | 5070 CPU-par ms | 5070 serial ms |
+| n | Batch | 3070 blk ms | 3070 thr ms | 3070 CPU-par ms | 3070 serial ms | 5070 blk ms | 5070 thr ms | 5070 CPU-par ms | 5070 serial ms |
 |---|---|---|---|---|---|---|---|---|---|
 | 4 | 1024 | 0.484 | 0.284 | 0.363 | 1.225 | 0.436 | 0.237 | 0.156 | 0.798 |
 | 4 | 2048 | 0.831 | 0.281 | 0.488 | 2.785 | 0.915 | 0.268 | 0.252 | 1.537 |
@@ -1287,7 +1287,7 @@ above follows from these two tables.
 
 #### Singular values (one-sided Jacobi): best shape against the CPU
 
-| n | batch | 3070 best/CPU-par | 3070 best/serial | 5070 best/CPU-par | 5070 best/serial |
+| n | Batch | 3070 best/CPU-par | 3070 best/serial | 5070 best/CPU-par | 5070 best/serial |
 |---|---|---|---|---|---|
 | 4 | 1024 | 1.3x | 4.3x | 0.7x | 3.4x |
 | 4 | 2048 | 1.7x | 9.9x | 0.9x | 5.7x |
@@ -1320,7 +1320,7 @@ Commit `03ed261`, both hosts idle on the GPU; kernel wall per call
 after the same ramp, operands resident, the Ozaki workspace pinned
 once per shape.
 
-| n | batch | 3070 native ms | 3070 Ozaki ms | 3070 native/Ozaki | 5070 native ms | 5070 Ozaki ms | 5070 native/Ozaki |
+| n | Batch | 3070 native ms | 3070 Ozaki ms | 3070 native/Ozaki | 5070 native ms | 5070 Ozaki ms | 5070 native/Ozaki |
 |---|---|---|---|---|---|---|---|
 | 64 | 1024 | 1.723 | 3.081 | 0.56x | 1.056 | 2.126 | 0.50x |
 | 64 | 8192 | 12.616 | 23.785 | 0.53x | 8.122 | 16.328 | 0.50x |
@@ -1335,7 +1335,7 @@ Commit `03ed261`, eigenvalues only. The 5070's CPU column is omitted:
 that host's CPU was saturated by other work during the run, so only
 its GPU-to-GPU ratio is reported.
 
-| n | batch | 3070 Jacobi ms | 3070 bisection ms | 3070 CPU-par ms | 3070 Jacobi/bisection | 5070 Jacobi ms | 5070 bisection ms | 5070 Jacobi/bisection |
+| n | Batch | 3070 Jacobi ms | 3070 bisection ms | 3070 CPU-par ms | 3070 Jacobi/bisection | 5070 Jacobi ms | 5070 bisection ms | 5070 Jacobi/bisection |
 |---|---|---|---|---|---|---|---|---|
 | 32 | 1024 | 17.658 | 10.143 | 77.978 | 1.74x | 12.009 | 8.472 | 1.42x |
 | 32 | 8192 | 134.069 | 75.448 | 469.958 | 1.78x | 93.507 | 65.924 | 1.42x |
@@ -1346,7 +1346,7 @@ its GPU-to-GPU ratio is reported.
 
 Same run, singular values only, square `m = n`.
 
-| n | batch | 3070 Jacobi ms | 3070 bisection ms | 3070 CPU-par ms | 3070 Jacobi/bisection | 5070 Jacobi ms | 5070 bisection ms | 5070 Jacobi/bisection |
+| n | Batch | 3070 Jacobi ms | 3070 bisection ms | 3070 CPU-par ms | 3070 Jacobi/bisection | 5070 Jacobi ms | 5070 bisection ms | 5070 Jacobi/bisection |
 |---|---|---|---|---|---|---|---|---|
 | 32 | 1024 | 19.496 | 27.960 | 79.311 | 0.70x | 17.990 | 22.969 | 0.78x |
 | 32 | 8192 | 148.754 | 209.385 | 506.507 | 0.71x | 133.232 | 180.310 | 0.74x |
@@ -1515,7 +1515,7 @@ totals, transfers included, as one sample of the site's model.
 runs one dependent chain, x <- x * m mod 2^(32K) by low-half
 schoolbook multiplication over K `u32` words, for 1000 steps, three
 ways: on the calling thread; as one doorbell user op on a single block,
-whose 256 threads share each step's column sums while thread 0 carries;
+whose 256 threads share each step's column sums while thread 0 propagates the carries;
 and as a segmented wave of one segment per step, resumed on the device.
 Both device figures come from the device's global timer around the
 whole chain, so no round trip is in them, and every device result is

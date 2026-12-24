@@ -103,7 +103,7 @@ Convenience: builds `JobPlan::new(k_outer, batch_size)` and calls `join`. Use th
 pub fn global_local_arena() -> &'static Arc<NumaArena> {
 ```
 
-The lazily started, process-global NUMA-aware arena. On a single-NUMA host it is one sub-arena; on a multi-NUMA host (Genoa, dual-socket Xeon, Threadripper) it has one sub-arena per NUMA node, sized from `cpu_info` with the environment overrides. Workers are pinned to CPUs only with `FLYNNEL_SCHED_PIN=on`; by default they are not pinned. Starting it also starts this process's dispatch calibration on a thread of its own, so no caller's dispatch carries the draw. `global_local_arena_started()` reports whether it has started without starting it.
+The lazily started, process-global NUMA-aware arena. On a single-NUMA host it is one sub-arena; on a multi-NUMA host (Genoa, dual-socket Xeon, Threadripper) it has one sub-arena per NUMA node, sized from `cpu_info` with the environment overrides. Workers are pinned to CPUs only with `FLYNNEL_SCHED_PIN=on`; by default they are not pinned. Starting it also starts this process's dispatch calibration on a thread of its own, so the draw is never part of a caller's dispatch. `global_local_arena_started()` reports whether it has started without starting it.
 
 No caller waits on the start. First callers that meet each build a pool, the first published is the one used and the others are dropped having started no thread, and the published pool's release spawns one worker per node, which starts the rest off the caller's thread. A dispatch that arrives before they are up queues in the pool and runs as they come, or, from a caller holding a slot, on that caller once its spin is spent.
 
@@ -771,7 +771,7 @@ pub fn race_statistical<F>(plan: &JobPlan, n: usize, opts: StatOpts, sample: F) 
 where F: Fn(usize) -> f64 + Sync,
 ```
 
-The trials are noisy, so wall-clock and single-result selection both mislead: one lucky sample means nothing. Each candidate accumulates samples in rounds, and after each round a Hoeffding bound tests whether a candidate's optimistic estimate is already worse than the leader's pessimistic one. If so, that candidate is dropped. Use it to compare noisy estimators, such as a Monte Carlo variant, a stochastic policy or an A/B arm, without paying the full sample budget for every one. The radius is `value_range * sqrt(ln(2/delta) / (2 * n_samples))`; the race stops at one survivor or when `max_samples` is reached.
+The trials are noisy, so wall-clock and single-result selection both mislead: one lucky sample means nothing. Each candidate accumulates samples in rounds, and after each round a Hoeffding bound tests whether a candidate's optimistic estimate is already worse than the leader's pessimistic one. If so, that candidate is dropped. Use it to compare noisy estimators, such as a Monte Carlo variant, a stochastic policy or an A/B arm, without paying the full sample budget for every one. The radius is `value_range * sqrt(ln(2/delta) / (2 * n_samples))`; the race stops at one survivor or at `max_samples`.
 
 ### `CancelToken`
 

@@ -150,7 +150,7 @@ The table is symmetric, with zeros on the diagonal.
 
 When a [`JobPlan`](JobPlan-Reference.md) is dispatched:
 
-1. [`pick_tier(plan, numa_topology())`](Foundation-Types-Reference.md#schedtier) returns the scheduler tier, reading `is_multi_node()` to decide whether `Hierarchical` work runs as `Local`.
+1. [`pick_tier(plan, numa_topology())`](Foundation-Types-Reference.md#schedtier) returns the scheduler tier. It reads `is_multi_node()`, and on a single-node host `Hierarchical` work runs as `Local`.
 2. The arena reads `cpu_info()` to size each node's workers: as many primaries as physical cores in the node, and `primaries * (smt - 1)` SMT extension workers.
 3. NUMA-aware allocations (`NumaAlloc`, `bg_zero::prepare`) read `numa_topology()` to find the local node.
 4. Cooperative calls ([`cooperative_join_n`](Sched-Module-Reference.md#cooperative_join_n)) read `topology_latency_table()`, where it exists, to check whether the call's sync cost is worth the parallelism.

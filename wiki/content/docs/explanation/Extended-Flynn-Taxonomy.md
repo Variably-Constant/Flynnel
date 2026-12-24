@@ -350,7 +350,7 @@ execute_cooperative_mailbox gives the same: true
 execute_indexed: sum 523776, fell back to the CPU: false
 ```
 
-Eight closures sit below the mailbox gate on any pool, so both cooperative calls run the deque fan-out here.
+Eight closures are below the mailbox gate on any pool, so both cooperative calls run the deque fan-out here.
 
 ### Migration methods
 
