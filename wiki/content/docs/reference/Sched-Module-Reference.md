@@ -1609,7 +1609,7 @@ impl LocalArena {
     pub fn debug_snapshot(&self) -> String {
 ```
 
-`new` starts `n_workers` workers and pins them to CPUs only when `FLYNNEL_SCHED_PIN` is `on`, `1` or `true`; by default it passes no CPU set and the OS places the workers. `with_cpu_set` and `with_smt_extension` pin the workers round-robin over the set they are given, and `None` skips pinning. `with_smt_extension` adds `smt_extension` SMT-sibling workers after the `primary_count` primaries; `worker_count`, `primary_count` and `smt_extension_count` report the sizes.
+`new` starts `n_workers` workers and pins them to CPUs only when `FLYNNEL_SCHED_PIN` is `on`, `1` or `true`; by default it passes no CPU set and the OS places the workers. `with_cpu_set` and `with_smt_extension` pin the workers round-robin over the set they are given, and `None` or an empty set skips pinning. `with_smt_extension` adds `smt_extension` SMT-sibling workers after the `primary_count` primaries; `worker_count`, `primary_count` and `smt_extension_count` report the sizes.
 
 The siblings park while the arena's SMT request counter is 0. `acquire_smt` raises the counter, wakes the siblings, and returns an `SmtGuard` that lowers it on drop, so nested guards compose and the siblings park again after the last one drops.
 

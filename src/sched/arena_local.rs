@@ -1203,8 +1203,8 @@ impl LocalArena {
     /// `cpu_set` covers both primaries and siblings: worker `idx`
     /// binds to `cpu_set[idx % cpu_set.len()]`, primaries first, so a
     /// set listing physical cores before their siblings pins each
-    /// group to its own. `None` skips pinning and the OS scheduler
-    /// places both groups.
+    /// group to its own. `None`, or an empty set, skips pinning and
+    /// the OS scheduler places both groups.
     pub fn with_smt_extension(
         primary_count: usize,
         smt_extension: usize,
@@ -1330,8 +1330,10 @@ impl LocalArena {
             (0..total_n).map(|_| Arc::new(WorkerStats::default())).collect();
         let peer_stats: Arc<[Arc<WorkerStats>]> = stats_vec.iter().map(Arc::clone).collect();
 
-        // Use the caller-supplied cpu set. None means skip pinning.
-        let core_ids = cpu_set;
+        // The caller-supplied cpu set. None, or a set with no cores in
+        // it, skips pinning: a worker binds to `ids[idx % ids.len()]`,
+        // which an empty set has no entry for.
+        let core_ids = cpu_set.filter(|ids| !ids.is_empty());
 
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let smt_requests: Arc<AtomicU32> = Arc::new(AtomicU32::new(0));
@@ -2727,6 +2729,12 @@ mod tests {
         }
         assert_eq!(arena.stealers.len(),
             arena.worker_total + EXTERNAL_SLOT_COUNT);
+    }
+
+    #[test]
+    fn an_empty_cpu_set_starts_the_workers_unpinned() {
+        let arena = LocalArena::with_smt_extension(2, 1, Some(Vec::new()));
+        assert_eq!(arena.worker_count(), 3);
     }
 
     #[test]
