@@ -11,7 +11,7 @@ Flynnel reads the following environment variables. All are optional, and the def
 
 Workers per NUMA node. `N` is a positive integer; anything else is ignored. On a host with several NUMA nodes the total is `N` times the node count.
 
-Default: every logical CPU in a node, counted from node 0's CPU mask (see [`cpu_info()`](NUMA-And-Topology.md#cpuinfo)).
+Default: every logical CPU in a node, counted from node 0's CPU mask (see [`cpu_info()`](../explanation/NUMA-And-Topology.md#cpuinfo)).
 
 Use it to:
 

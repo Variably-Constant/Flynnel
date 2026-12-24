@@ -51,7 +51,6 @@ const UNCONVERTED: &[&str] = &[
     "docs/explanation/Comparison-To-Other-Schedulers.md",
     "docs/explanation/Extended-Flynn-Taxonomy.md",
     "docs/explanation/Internals-Work-Stealing.md",
-    "docs/explanation/NUMA-And-Topology.md",
     "docs/reference/GPU-Peer-Reference.md",
     "docs/reference/JobPlan-Reference.md",
     "docs/reference/Sched-Module-Reference.md",
