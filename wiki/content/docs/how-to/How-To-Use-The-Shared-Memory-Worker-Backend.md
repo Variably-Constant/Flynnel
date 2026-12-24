@@ -3,151 +3,122 @@ title: How To Use The Shared-Memory Worker Backend
 weight: 6
 ---
 
-End-to-end recipe for dispatching work from an originator process into one or more peer worker processes over a memory-mapped Chase-Lev work-stealing deque + memory-mapped latch arena. Per-call cost lands in the **342-881 ns** range on Zen+ R7 2700 depending on which coherence tier the dispatcher + drainer pair land on.
+This page sends work from one process, the originator, to another, a worker, through two memory-mapped files on the same host: a Chase-Lev work-stealing deque the originator pushes onto and workers steal from, and a latch arena where each worker publishes its reply. Per call, the measured cost is 342 to 881 ns on a Ryzen 7 2700, depending on the coherence tier the originator and the worker are on. [Shared-Memory Worker Backend](../explanation/Shared-Memory-Worker-Backend.md) describes the architecture, the protocol and the cost model.
 
-This page is the setup-and-run guide; the architecture, protocol, and cost model are described in [Shared-Memory Worker Backend](../explanation/Shared-Memory-Worker-Backend.md).
-
-## Prerequisites
-
-- Cargo feature `shared-memory-worker-reference` enabled.
-- The originator and every peer process must be the same crate version (they share an MMF byte layout).
-- Same host. The kernel page cache is what aliases the MMF onto the same physical pages across address spaces.
+The backend is in the crate's default features. The originator and every worker must be built from the same crate version, because they share the files' byte layout, and must run on the same host, whose page cache maps both files onto the same physical pages in every process.
 
 ```toml
 [dependencies]
-flynnel = { version = "0.7", features = ["shared-memory-worker-reference"] }
+flynnel = "0.7"
 ```
 
-## Step 1 - decide your handler protocol
+The two programs below are binaries of one package that depends on `flynnel`. Start the worker, and while it waits, the originator, from one folder:
 
-Each cross-process call sends `(closure_id: u32, args: [u8; 48])`. The peer resolves `closure_id` to a registered handler that takes the raw arg bytes and returns a raw reply blob.
-
-Pick stable string names for every handler. The `closure_id` derives deterministically via FNV-1a hash so peers do not need to coordinate numeric ids:
-
-```rust
-use flynnel::backend::shared_mem::hash_name;
-
-const ADD_ID: u32 = 0; // populated at runtime; const slot for readability
-let add_id = hash_name("flynnel.demo.add");
+```sh
+cargo run --release --bin worker & cargo run --release --bin originator; wait
 ```
 
-The wire shape is up to you; this example uses two `u32` operands serialized little-endian:
+## The handler protocol
 
-```rust
-fn encode_add(a: u32, b: u32) -> [u8; 8] {
-    let mut buf = [0u8; 8];
-    buf[..4].copy_from_slice(&a.to_le_bytes());
-    buf[4..].copy_from_slice(&b.to_le_bytes());
-    buf
-}
+Each call sends a handler id and up to 48 bytes of arguments. The worker looks the id up in its own registry of handlers, runs the handler on the argument bytes, and publishes the bytes it returns. `hash_name` turns a handler's name into its id, so the processes agree on ids by agreeing on names. The bytes' layout is yours: here an add job is two `u32` operands, little-endian.
 
-fn decode_add(args: &[u8]) -> (u32, u32) {
-    let a = u32::from_le_bytes(args[0..4].try_into().unwrap());
-    let b = u32::from_le_bytes(args[4..8].try_into().unwrap());
-    (a, b)
-}
-```
+## The worker
 
-## Step 2 - originator creates the MMF files
+The worker opens the two files the originator made, registers every handler the originator will call, and then drains the deque: `drain_one` steals a slot, runs its handler and publishes the reply in one call, and returns `None` when the deque is empty. This worker stops after ten jobs; a long-running one stops on a signal or a sentinel job.
 
-The originator process calls `SharedMemoryChaseLevBackend::create` against two paths it owns. The first file is the work deque; the second is the latch arena where peer-published results land.
+```rust {filename="src/bin/worker.rs" alongside="true"}
+use std::time::{Duration, Instant};
 
-```rust
-use flynnel::backend::shared_mem::SharedMemoryChaseLevBackend;
+use flynnel::backend::shared_mem::{SharedMemoryChaseLevBackend, hash_name, register};
 
-let backend = SharedMemoryChaseLevBackend::create(
-    /* backend_id     */ 0,
-    /* deque path     */ "/tmp/flynnel-demo-deque.bin",
-    /* latches path   */ "/tmp/flynnel-demo-latches.bin",
-    /* deque capacity */ 64,
-    /* latch capacity */ 128,
-)?;
-```
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The originator makes the files; wait up to ten seconds for them.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let backend = loop {
+        match SharedMemoryChaseLevBackend::open(0, "deque.bin", "latches.bin") {
+            Ok(backend) => break backend,
+            Err(_not_made_yet) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(e.into()),
+        }
+    };
 
-Capacities round up to the next power of two. Deque capacity is the maximum in-flight dispatches before the originator must back off or drain locally; latch capacity is the wrap-around horizon for the bump allocator.
+    register(hash_name("demo.add"), |args| {
+        let a = u32::from_le_bytes(args[0..4].try_into().expect("four bytes for the first operand"));
+        let b = u32::from_le_bytes(args[4..8].try_into().expect("four bytes for the second operand"));
+        Ok(a.wrapping_add(b).to_le_bytes().to_vec())
+    });
 
-## Step 3 - peer processes attach
-
-Each peer process opens the same two files. The originator owns the deque (only the originating process pushes / pops `bottom`); peers are thieves (any number of processes can `steal` from `top`).
-
-```rust
-use flynnel::backend::shared_mem::{
-    SharedMemoryChaseLevBackend, hash_name, register,
-};
-
-let backend = SharedMemoryChaseLevBackend::open(
-    /* backend_id   */ 0,
-    /* deque path   */ "/tmp/flynnel-demo-deque.bin",
-    /* latches path */ "/tmp/flynnel-demo-latches.bin",
-)?;
-```
-
-Before the peer's drain loop starts, it must register every handler the originator will dispatch:
-
-```rust
-register(hash_name("flynnel.demo.add"), |args| {
-    let (a, b) = decode_add(args);
-    Ok((a + b).to_le_bytes().to_vec())
-});
-```
-
-## Step 4 - peer drain loop
-
-The peer steals slots, executes the handler, and publishes the reply. `drain_one()` does all three in one call:
-
-```rust
-loop {
-    match backend.drain_one()? {
-        Some(()) => { /* one slot processed */ }
-        None => std::hint::spin_loop(),
+    let mut done = 0;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while done < 10 {
+        match backend.drain_one()? {
+            Some(()) => done += 1,
+            None if Instant::now() < deadline => std::hint::spin_loop(),
+            None => return Err("the originator sent fewer than ten jobs".into()),
+        }
     }
-    // graceful shutdown: break on a signal / sentinel slot / etc.
+    println!("worker: ran {done} jobs");
+    Ok(())
 }
 ```
 
-The peer never sees the originator's calling code. It only ever resolves `closure_id` via its local `pass_registry` and decodes the args bytes the handler expects.
-
-## Step 5 - originator dispatch + wait
-
-The originator builds the args blob, dispatches, and waits on the returned handle:
-
-```rust
-use flynnel::backend::KernelArg;
-use flynnel::backend::DispatchBackend;
-
-let handle = backend.register_kernel("flynnel.demo.add", &[])?;
-
-backend.dispatch_kernel(handle, 1, &[KernelArg::U32(3), KernelArg::U32(4)])?;
+```text {filename="Output"}
+worker: ran 10 jobs
 ```
 
-For replies, use the typed Marshal path:
+## The originator
 
-```rust
-let args = encode_add(3, 4);
-let dispatch = backend.dispatch_marshal(hash_name("flynnel.demo.add"), &args)?;
-let result = backend.wait_handle(dispatch, 1024)?;
-let sum = u32::from_le_bytes(result.expect("ok")[..4].try_into().unwrap());
-assert_eq!(sum, 7);
+The originator creates the two files, which makes it the deque's owner, sends ten add jobs with `dispatch_marshal`, and waits for each reply with `wait_handle`. `wait_handle` spins on the reply's latch for the number of checks it is given, then yields between checks until the reply is there. `poll_handle` is the form that does not wait, for a caller with many calls in flight. A deque capacity is how many calls can be in flight before the originator must wait or drain jobs itself, and a latch capacity is how many replies the arena holds before it wraps; both round up to a power of two.
+
+```rust {filename="src/bin/originator.rs"}
+use flynnel::backend::shared_mem::{SharedMemoryChaseLevBackend, hash_name};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let backend = SharedMemoryChaseLevBackend::create(0, "deque.bin", "latches.bin", 64, 128)?;
+    let add = hash_name("demo.add");
+
+    let mut calls = Vec::new();
+    for i in 0..10u32 {
+        let mut args = [0u8; 8];
+        args[..4].copy_from_slice(&i.to_le_bytes());
+        args[4..].copy_from_slice(&100u32.to_le_bytes());
+        calls.push(backend.dispatch_marshal(add, &args)?);
+    }
+
+    let mut total = 0u32;
+    for call in calls {
+        // The outer error is the backend's; the inner one is the
+        // worker's diagnostic, such as an id it has no handler for.
+        let reply = backend.wait_handle(call, 1024)??;
+        total += u32::from_le_bytes(reply[..4].try_into()?);
+    }
+    println!("originator: the ten sums add to {total}");
+    Ok(())
+}
 ```
 
-`wait_handle` spins on the latch cell's `state` byte with `Acquire` ordering up to the iter budget, then yields. `poll_handle` is the non-blocking equivalent for callers that need to poll many in-flight dispatches.
+```text {filename="Output"}
+originator: the ten sums add to 1045
+```
+
+The backend also implements the `DispatchBackend` trait, so `register_kernel` and `dispatch_kernel` reach the same workers through the trait the scheduler routes by; see [Backend System](../reference/Backend-System.md).
 
 ## What can go wrong
 
-- **Unregistered handler.** Peer drains a slot whose `closure_id` is not in its local `pass_registry`. The peer publishes a `PassError::UnknownClosureId(id)` diagnostic into the latch cell (state = `ERR`); the originator's `wait_handle` returns `Err(diagnostic)` instead of `Ok(bytes)`. No deadlock; the failure is named.
-- **Args don't fit.** The deque slot's inline-args payload is 48 bytes. Larger payloads need a separate transport (typed allocator + device pointer).
-- **Deque full.** The deque has fixed capacity. `dispatch_kernel` returns a `BackendError::Launch("chase-lev push failed: Full")` when the originator is faster than every peer combined. The originator can spin, back off, or drain locally via the owner-side pop.
-- **Peer dies.** The originator's `wait_handle` will spin forever on an unpublished latch cell. Production code wires a watchdog (the deque header has an `epoch` field the owner advances on `close_owner()`); peers and originators can check it.
+- **An id with no handler.** A worker that steals a slot whose id it has no handler for publishes `PassError::UnknownClosureId(id)` in the reply's latch, and the originator's `wait_handle` returns it as the inner error. Nothing waits forever, and the error names the id.
+- **Arguments that do not fit.** A slot carries 48 bytes of arguments. A larger payload needs another transport.
+- **A full deque.** The deque has a fixed capacity, and a call made when it is full fails with `BackendError::Launch("chase-lev push failed: Full")`. The originator can wait, back off, or run jobs itself with the owner's pop.
+- **A worker that dies.** The originator's `wait_handle` waits forever on a reply nobody publishes. The deque's header has an `epoch` field the owner advances in `close_owner()`, which workers and originators can check to build a watchdog.
 
-## Runnable example
+## A larger example
 
-[`examples/chase_lev_mmf_steal.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/chase_lev_mmf_steal.rs) ships an end-to-end cross-process demo: the parent process creates the deque + arena, spawns the same binary as a child process pointing at the same files, dispatches 100 add-jobs, and verifies all 100 results round-trip bit-exact through the cross-process steal path.
+[`examples/chase_lev_mmf_steal.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/chase_lev_mmf_steal.rs) starts the worker itself, as a child process of the same binary, sends 100 add jobs and checks that every result comes back exact:
 
 ```sh
-cargo run --release --features shared-memory-worker-reference --example chase_lev_mmf_steal
+cargo run --release --example chase_lev_mmf_steal
 ```
 
 ## See also
 
-- [Shared-Memory Worker Backend](../explanation/Shared-Memory-Worker-Backend.md) - architecture, per-tier latency matrix, protocol details.
-- [Backend System](../reference/Backend-System.md) - the `DispatchBackend` trait the shared-memory backend implements.
+- [Shared-Memory Worker Backend](../explanation/Shared-Memory-Worker-Backend.md): the architecture, the per-tier latency matrix and the protocol.
+- [Backend System](../reference/Backend-System.md): the `DispatchBackend` trait the backend implements.
