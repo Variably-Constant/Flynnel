@@ -49,7 +49,6 @@ const PLAY: &str = "FLYNNEL_WIKI_PROGRAM";
 /// until it is taken off.
 const UNCONVERTED: &[&str] = &[
     "docs/reference/GPU-Peer-Reference.md",
-    "docs/reference/JobPlan-Reference.md",
     "docs/reference/Sched-Module-Reference.md",
 ];
 
