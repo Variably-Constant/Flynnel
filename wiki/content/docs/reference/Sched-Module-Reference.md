@@ -1583,42 +1583,103 @@ See [`KGating`](Foundation-Types-Reference.md#kgating) for the user-facing enum 
 
 Single-NUMA-node work-stealing thread pool. Defined in [`src/sched/arena_local.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/arena_local.rs).
 
-```rust
-pub struct LocalArena { /* opaque */ }
-
+```rust,ignore {listing="true"}
 impl LocalArena {
-    pub fn new(n_workers: usize) -> Arc<Self>;
-    pub fn with_cpu_set(n_workers: usize, cpu_set: Option<Vec<CoreId>>) -> Arc<Self>;
-    pub fn with_smt_extension(primary_count: usize, smt_extension: usize, cpu_set: Option<Vec<CoreId>>) -> Arc<Self>;
-    pub fn submit(&self, job: JobRef);
-    pub fn try_run_one(&self) -> bool;
-    pub fn acquire_smt(&self) -> SmtGuard;
-    pub fn migrate_all_workers_k_gating(&self, gating: KGating);
-    pub fn global_burst_ratio(&self) -> f32;
-    pub fn injector_len(&self) -> usize;
-    pub fn wait_injector_drained(&self);
-}
+    pub fn new(n_workers: usize) -> Arc<Self> {
+    pub fn with_cpu_set(
+        n_workers: usize,
+        cpu_set: Option<Vec<core_affinity::CoreId>>,
+    ) -> Arc<Self> {
+    pub fn with_smt_extension(
+        primary_count: usize,
+        smt_extension: usize,
+        cpu_set: Option<Vec<core_affinity::CoreId>>,
+    ) -> Arc<Self> {
+    pub fn acquire_smt(self: &Arc<Self>) -> SmtGuard {
+    pub fn try_run_one(&self, rng_state: &mut u64) -> bool {
+    pub fn wait_injector_drained(&self) {
+    pub fn migrate_all_workers_k_gating(&self, gating: KGating) {
+    pub fn global_burst_ratio(&self) -> f32 {
+    pub fn worker_count(&self) -> usize {
+    pub fn primary_count(&self) -> usize {
+    pub fn smt_extension_count(&self) -> usize {
+    pub fn worker_stats(&self) -> &[Arc<WorkerStats>] {
+    pub fn mailbox_census(&self) -> Vec<usize> {
+    pub fn parked_census(&self) -> Vec<usize> {
+    pub fn debug_snapshot(&self) -> String {
 ```
 
-Each worker has an [`AdaptiveWorker`](#adaptive_worker) per-tier stack (4 tiers from `SmtLocal` to `Public`). The arena's `injector` is the in-house [`Injector<JobRef>`](#injector); per-worker mailboxes are [`FlynnelRing<JobRef>`](#flynnel_ring) (capacity 16, used by `push_to_mailbox` for cross-worker hand-offs).
+`new` starts `n_workers` workers and pins them to CPUs only when `FLYNNEL_SCHED_PIN` is `on`, `1` or `true`; by default it passes no CPU set and the OS places the workers. `with_cpu_set` and `with_smt_extension` pin the workers round-robin over the set they are given, and `None` skips pinning. `with_smt_extension` adds `smt_extension` SMT-sibling workers after the `primary_count` primaries; `worker_count`, `primary_count` and `smt_extension_count` report the sizes.
+
+The siblings park while the arena's SMT request counter is 0. `acquire_smt` raises the counter, wakes the siblings, and returns an `SmtGuard` that lowers it on drop, so nested guards compose and the siblings park again after the last one drops.
+
+Each worker has one [`AdaptiveWorker`](#adaptive_worker) deque per tier, four tiers: `SmtLocal`, `IntraCcx`, `CrossCcx` and `Public`. External submissions go to the arena's [`Injector<JobRef>`](#injector). Each worker also has a mailbox, a [`FlynnelRing<JobRef>`](#flynnel_ring) of 16 slots that only that worker drains; a push to a full mailbox falls back to a regular tier push. `worker_stats` borrows the per-worker counters the split observer reads for steal pressure.
+
+`try_run_one` runs at most one job, trying the injector first, and returns `true` if it ran one. A thread waiting on a latch calls it in its wait loop to help instead of yielding, passing its own xorshift state in `rng_state` so different waiters draw different victims. `wait_injector_drained` yields until the injector is empty; a job taken from it may still be running, so a caller that needs completion uses its own signal, such as a latch.
+
+`global_burst_ratio` is the share of pushes across all workers that went through `push_burst` rather than `push`, from 0.0 to 1.0, and 0.5 before any push. An application's workload-shift detector reads it as the signal for calling `migrate_all_workers_k_gating`, which stores a request each worker applies the next time it goes idle (see [`adaptive_worker`](#adaptive_worker)).
+
+`mailbox_census` returns the indices of mailboxes that are not empty, and `parked_census` the indices of parked workers, for a dispatch that has stopped making progress. A worker index in both lists is parked on work that only it can take. `debug_snapshot` formats the sleep counters, each worker's per-tier deque occupancy, block state and counters, and every external slot that is claimed or has work, for a hang report.
 
 ## `arena_numa`
 
 Multi-NUMA composition. Defined in [`src/sched/arena_numa.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/arena_numa.rs).
 
-```rust
-pub struct NumaArena { /* opaque */ }
+```rust,ignore {listing="true"}
+impl NumaArena {
+    pub fn new(workers_per_node: Option<usize>) -> Arc<Self> {
+    pub fn node_count(&self) -> usize {
+    pub fn is_single_numa(&self) -> bool {
+    pub fn single_node_arc(&self) -> Option<Arc<super::arena_local::LocalArena>> {
+    pub fn node_arc(&self, node_hint: Option<u32>) -> Arc<super::arena_local::LocalArena> {
+    pub fn try_run_one(&self, rng_state: &mut u64) -> bool {
+    pub fn acquire_smt(&self) -> Vec<super::arena_local::SmtGuard> {
+    pub fn try_acquire_smt_single(&self) -> Option<super::arena_local::SmtGuard> {
+    pub fn migrate_all_workers_k_gating(&self, gating: super::k_gating::KGating) {
+    pub fn global_burst_ratio(&self) -> f32 {
+    pub fn total_workers(&self) -> usize {
+    pub fn primary_workers(&self) -> usize {
+    pub fn smt_extension_workers(&self) -> usize {
+    pub fn local_worker_count(&self) -> usize {
+    pub fn iter_worker_stats(&self) -> impl Iterator<Item = &Arc<super::arena_local::WorkerStats>> {
+    pub fn mailbox_census(&self) -> Vec<usize> {
+    pub fn mailbox_census_by_node(&self) -> Vec<Vec<usize>> {
+    pub fn parked_census_by_node(&self) -> Vec<Vec<usize>> {
+    pub fn debug_snapshot(&self) -> String {
 ```
 
-Composes one `LocalArena` per NUMA node. On single-NUMA hosts (most desktops) it collapses to a single underlying `LocalArena`; cross-node code paths are dead branches with zero overhead. On multi-NUMA hosts it routes work to the caller's current-thread node by default and rebalances via cross-node steal when one node is idle.
+`new` builds one `LocalArena` per NUMA node. Each node gets `workers_per_node` primaries, or its physical cores when that is `None`, plus one parked SMT sibling per primary for each further SMT thread where the primaries leave some of the node's logical CPUs uncovered. A node's workers are pinned to that node's CPUs only when `FLYNNEL_SCHED_PIN` turns pinning on. On a host with one NUMA node there is one sub-arena, which `single_node_arc` returns, and `try_acquire_smt_single` takes its SMT guard without allocating; on more nodes both return `None`.
+
+Work submitted from outside the pool goes to the sub-arena its plan's `numa_hint` names, or to the calling thread's node when the plan has no hint, names `NUMA_NODE_LOCAL`, or names a node past the last; `node_arc` returns the same sub-arena. Workers steal only from their own node's deques and injector. The one cross-node path is `try_run_one`, which tries the calling thread's node first and then the other nodes' injectors, starting at a rotating offset so different waiters probe different nodes first.
+
+`acquire_smt` takes one SMT guard per node. `total_workers` counts every worker across the nodes, primaries and SMT siblings together, whether or not the siblings are awake; `primary_workers` counts the always-active ones and `smt_extension_workers` the siblings. `local_worker_count` counts the calling thread's node only, which is the population a fan-out dispatched from that thread can use.
+
+`mailbox_census` covers the calling thread's node, and `mailbox_census_by_node` and `parked_census_by_node` cover every node, for a watchdog thread that may run on a different node from the stalled fan-out. `migrate_all_workers_k_gating`, `global_burst_ratio` and `iter_worker_stats` apply across every node, and `debug_snapshot` joins each node's `LocalArena::debug_snapshot` under a `node i:` line.
 
 ## `numa_latency`
 
-Cross-core cache-line round-trip latency table. Defined in [`src/sched/numa_latency.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/numa_latency.rs).
+Cross-core sync latency table. Defined in [`src/sched/numa_latency.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/numa_latency.rs).
 
-```rust
-pub struct TopologyLatencyTable { /* opaque */ }
-pub fn topology_latency_table() -> &'static TopologyLatencyTable;
+```rust,ignore {listing="true"}
+pub struct TopologyLatencyTable {
+    n: usize,
+    entries_ns: Vec<u32>,
+    pub iters: u32,
+    pub calibration_wall_ns: u64,
+}
+
+impl TopologyLatencyTable {
+    pub fn n(&self) -> usize {
+    pub fn latency_ns(&self, src: usize, dst: usize) -> u32 {
+    pub fn mean_offdiag_ns(&self) -> f64 {
+    pub fn min_offdiag_ns(&self) -> u32 {
+    pub fn max_offdiag_ns(&self) -> u32 {
+    pub fn format_as_matrix(&self) -> String {
+
+pub fn calibrate_table(iters: u32) -> Option<TopologyLatencyTable> {
+pub fn topology_latency_table() -> Option<&'static TopologyLatencyTable> {
 ```
 
-Ping-pong measured at startup between pinned cores; lets the dispatcher order peer-steal victims by coherence distance instead of drawing them at random.
+`topology_latency_table` measures the table on its first call and caches it for the process; it returns `None` where `core_affinity::get_core_ids()` reports no cores. For each pair of cores, two threads pinned to the pair run a cache-line ping-pong on a shared `AtomicU64`, and the table stores half the average round trip as the one-way latency in nanoseconds. A host with more than 32 cores is measured on a stride sample of 32. `calibrate_table` runs a new sweep without caching it; `iters` is clamped to 32 through 4096 per pair, and the cached table uses 200.
+
+`latency_ns(src, dst)` reads one entry, and returns 0 on the diagonal or for an index out of range. `mean_offdiag_ns`, `min_offdiag_ns` and `max_offdiag_ns` summarize the off-diagonal entries, `format_as_matrix` prints the table, and `calibration_wall_ns` records the sweep's wall time. No dispatch path reads the table.
