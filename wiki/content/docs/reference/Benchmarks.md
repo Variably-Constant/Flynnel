@@ -55,7 +55,7 @@ Audit comments are inline in the bench source above each contender.
 
 Bench transparency: every flynnel cell in this tree measures the adaptive default (`JobPlan::new(K, batch)`) unless the row name says otherwise. Concretely:
 
-- Adaptive rows (headline cells): `JobPlan::new(K, n)` constructed inside `iter_batched_ref`. `JobPlan::new` consults the process-global `active_dispatch_profile()` via one `AtomicU8::Acquire-load` at construction; `KGating::Auto` lets the AdaptiveWorker set KHL vs Fcl per worker.
+- Adaptive rows (headline cells): `JobPlan::new(K, n)` constructed inside `iter_batched_ref`. `JobPlan::new` classifies from its own `K` and `n` and reads no process-wide profile; `KGating::Auto` lets the AdaptiveWorker set KHL vs Fcl per worker.
 - `flynnel_for_profile_*` rows (variant cells): `JobPlan::set_profile(K, n, DispatchProfile::*)` constructed inside `iter_batched_ref`. These pin the override for the row's named profile (`LatencyBound` activates SMT siblings; `PortBound` parks them; `MemoryBound` activates them with cache-miss interleaving defaults).
 - `flynnel_v_*` rows (per-variant cells): `JobPlan::new(K, n).with_bisect_variant(v)` for one of the two pinned [`BisectVariant`](Foundation-Types-Reference.md#bisectvariant) entries. On AMD + `PortBound` + the right batch size the adaptive routing resolves to the same variant automatically (see [`adaptive_variant_routing`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/adaptive_variant_routing.rs)).
 

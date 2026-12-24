@@ -250,7 +250,7 @@ The classification an application states for its workload, which maps to a [`Dis
 | `MemoryBound` | `MemoryBound` | Irregular memory-bound access: sparse matvec, pointer chasing, hash probes; SMT siblings overlap the misses. |
 | `Streaming` | `Streaming` | Sequential bandwidth-bound scans: byte scans, image kernels, histograms; SMT siblings stay parked. |
 
-`FineGrain` and `PortBound` share `DispatchProfile::PortBound` because the inline collapse sizes each call separately from SMT activation. `migrate_workload_class` changes the process-wide class with one release store, and every `JobPlan::new` after it uses the new class; `active_workload_class` reads it with one acquire load. A plan's construction pays the load, and a dispatch pays nothing.
+`FineGrain` and `PortBound` share `DispatchProfile::PortBound` because the inline collapse sizes each call separately from SMT activation. `migrate_workload_class` stores the class's profile as the process-wide active profile with one release store, and `active_workload_class` reads it back with one acquire load. Two things read the active profile: an `AdaptiveDispatcher` with no class of its own, when it builds a plan, and the leaf observer, which compares the class it measures against it before migrating it. `JobPlan::new` does not read it; it classifies from its own `k_outer` and `batch_size`. A dispatch pays nothing for any of this.
 
 ## `WorkloadShape`
 
