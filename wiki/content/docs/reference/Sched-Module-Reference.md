@@ -1227,11 +1227,16 @@ Three-arm outcome of `Worker::pop` and `Stealer::steal`: `Success(T)` / `Empty` 
 
 Bounded MPMC Vyukov per-slot-sequence ring. Defined in [`src/sched/flynnel_ring.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/flynnel_ring.rs).
 
-```rust
-pub struct FlynnelRing<T: Send> { /* opaque */ }
+```rust,ignore {listing="true"}
+pub enum PushResult<T> {
+    Ok,
+    Full(T),
+}
 
-pub enum PushResult<T> { Ok, Full(T) }
-pub enum PopResult<T>  { Ok(T), Empty }
+pub enum PopResult<T> {
+    Ok(T),
+    Empty,
+}
 ```
 
 - `FlynnelRing::new(capacity) -> Self`: rounded up to next pow2, minimum 2.
@@ -1247,24 +1252,38 @@ Used as the per-worker mailbox in [`arena_local`](#arena_local) (replaced `cross
 
 Single-producer single-consumer Lamport ring with zero CAS. Defined in [`src/sched/flynnel_ring_spsc.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/flynnel_ring_spsc.rs).
 
-```rust
-pub fn new_spsc<T: Send>(capacity: usize) -> (Producer<T>, Consumer<T>)
+```rust,ignore {listing="true"}
+pub fn new_spsc<T: Send>(capacity: usize) -> (Producer<T>, Consumer<T>) {
 
-pub enum SpscPushResult<T> { Ok, Full(T) }
-pub enum SpscPopResult<T>  { Ok(T), Empty }
+pub enum SpscPushResult<T> {
+    Ok,
+    Full(T),
+}
+
+pub enum SpscPopResult<T> {
+    Ok(T),
+    Empty,
+}
 ```
 
-Producer Release-stores `tail`; consumer Release-stores `head`; counters are on separate cache lines. The Acquire/Release pair synchronizes the slot data write with the consumer's slot data read. Faster than `FlynnelRing` for SPSC because the MPMC ring's per-slot CAS is pure overhead when only one producer and one consumer race.
+The producer Release-stores `tail` and the consumer Release-stores `head`, and the two counters are on separate cache lines. The Acquire/Release pair orders the producer's slot write before the consumer's slot read. It needs none of the per-slot CAS that the MPMC ring pays on every push and pop.
 
 ## `flynnel_ring_mpsc`
 
 Multi-producer single-consumer ring. CAS on the producer side, no CAS on the consumer side. Defined in [`src/sched/flynnel_ring_mpsc.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/flynnel_ring_mpsc.rs).
 
-```rust
-pub fn new_mpsc<T: Send>(capacity: usize) -> (MpscProducer<T>, Consumer<T>)
+```rust,ignore {listing="true"}
+pub fn new_mpsc<T: Send>(capacity: usize) -> (MpscProducer<T>, MpscConsumer<T>) {
 
-pub enum MpscPushResult<T> { Ok, Full(T) }
-pub enum MpscPopResult<T>  { Ok(T), Empty }
+pub enum MpscPushResult<T> {
+    Ok,
+    Full(T),
+}
+
+pub enum MpscPopResult<T> {
+    Ok(T),
+    Empty,
+}
 ```
 
 `MpscProducer<T>` is `Clone` and `Send`; any number of producer threads can hold one. The single consumer reads via `Release-store` on `head` with no contention.
@@ -1273,9 +1292,17 @@ pub enum MpscPopResult<T>  { Ok(T), Empty }
 
 N-by-M Lamport SPSC grid: MPMC built from `N * M` per-pair SPSC rings instead of one Vyukov MPMC. Per-producer FIFO preserved; global FIFO traded for per-op throughput. Defined in [`src/sched/flynnel_ring_composed.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/flynnel_ring_composed.rs).
 
-```rust
-pub fn new_composed_mpsc<T: Send>(n_producers: usize, capacity_per_producer: usize) -> ComposedMpsc<T>
-pub fn new_composed_mpmc<T: Send>(n_producers: usize, n_consumers: usize, capacity_per_pair: usize) -> ComposedMpmc<T>
+```rust,ignore {listing="true"}
+pub fn new_composed_mpsc<T: Send>(
+    n_producers: usize,
+    capacity_per_producer: usize,
+) -> ComposedMpsc<T> {
+
+pub fn new_composed_mpmc<T: Send>(
+    n_producers: usize,
+    n_consumers: usize,
+    capacity_per_pair: usize,
+) -> ComposedMpmc<T> {
 
 pub struct ComposedMpsc<T: Send> {
     pub producers: Vec<SpscProducer<T>>,
@@ -1290,7 +1317,7 @@ pub struct ComposedMpmc<T: Send> {
 
 The MPSC variant fits the per-worker mailbox shape (N producers -> 1 consumer); the MPMC grid fits the cross-process dispatch surface (N producers -> M consumers, each producer sends to a target consumer round-robin).
 
-Headline measured win on 44T Genoa Heavy/100k MPMC: composed grid 21.08 M/s vs Vyukov 9.81 M/s = 2.15x faster; buffer-normalized 19.44 M/s vs 9.81 M/s = 1.98x faster (proves the architectural win, not buffer-disparity).
+Measured on a 44-thread AMD EPYC Genoa machine in the Heavy/100k MPMC cell, the composed grid moved 21.08 M items/s against the Vyukov ring's 9.81 M/s, 2.15 times as many, and 19.44 M/s against 9.81 M/s, 1.98 times as many, with both given the same total buffer.
 
 ## `injector`
 
