@@ -1531,24 +1531,32 @@ cargo run --release --features cuda-reference,wasm-reference --example adaptive_
 
 Declarative shape API. Defined in [`src/sched/workload_shape.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/workload_shape.rs). The enum is written at the call site; the dispatcher maps shape -> `(k_gating, mailbox, oversubscription)` knob triples once at plan construction, and the per-call dispatch path stays direct atomic ops.
 
-```rust
+```rust,ignore {listing="true"}
 pub enum WorkloadShape {
     Streaming,
-    ProducerFast { burst: u32 },
-    WorkSteal { n_consumers: u32, batch_size: u32 },
-    Cooperative { n_cores: u32 },
-    VariantRace,
-}
-
-impl WorkloadShape {
-    pub fn hints(&self) -> WorkloadShapeHints;
+    ProducerFast {
+        burst: u32,
+    },
+    WorkSteal {
+        n_consumers: u32,
+        batch_size: u32,
+    },
+    Cooperative {
+        n_cores: u32,
+    },
+    VariantRace {
+        n_variants: u32,
+    },
 }
 
 pub struct WorkloadShapeHints {
-    pub k_gating: KGating,
     pub use_mailbox_routing: bool,
     pub oversubscription_log2: Option<u8>,
+    pub use_burst: bool,
 }
+
+impl WorkloadShape {
+    pub const fn hints(self) -> WorkloadShapeHints {
 ```
 
 Consumed by [`JobPlan::with_workload_shape(shape)`](JobPlan-Reference.md#builder-methods) and by [`AdaptiveDispatcher::with_shape(shape)`](#dispatch). See [`WorkloadShape`](Foundation-Types-Reference.md#workloadshape) for the per-variant axis mapping.
@@ -1557,10 +1565,14 @@ Consumed by [`JobPlan::with_workload_shape(shape)`](JobPlan-Reference.md#builder
 
 Per-worker K_inner=3 deque-backing selector + per-host calibration. Defined in [`src/sched/k_gating.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/k_gating.rs).
 
-```rust
-pub enum KGating { Auto, CounterOnly, PerSlot }
+```rust,ignore {listing="true"}
+pub enum KGating {
+    CounterOnly,
+    PerSlot,
+    Auto,
+}
 
-pub fn calibrate_k_gating() -> KGating;
+pub fn calibrate_k_gating() -> KGating {
 ```
 
 `calibrate_k_gating()` runs a short probe (push/pop bursts against both backings) and returns the faster backing for this host. The first `KGating::Auto` a process resolves reads the winner stored in the host's calibration table, or runs the probe where none is stored, and caches it, so later ones land on the winner without calibrating again. A dispatch profile the process stores includes the winner.
