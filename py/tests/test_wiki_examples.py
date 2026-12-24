@@ -2,8 +2,9 @@
 
 A ```python block that names a file (```python {filename="plan.py"}) is a
 program. A page's Python programs run in page order from one fresh
-folder, with the temporary directory pointed at it as well and a
-calibration table of their own in a folder under it, each as a
+folder, with the temporary directory pointed at it as well, a
+calibration table of their own in a folder under it and none of the
+suite's FLYNNEL_ variables, each as a
 process of its own under the interpreter running these tests, so they
 import the package built for this run. Each runs to its end before the
 next starts unless it is marked alongside="true", and none runs longer
@@ -187,10 +188,11 @@ def start(program, folder):
     target = folder / program["filename"]
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(program["source"], encoding="utf-8")
-    # The calibration table goes in a folder under the page's, so no program
-    # reads what another process on this host measured.
-    env = dict(
-        os.environ,
+    # None of the FLYNNEL_ variables this process has, which its other tests
+    # set, and the calibration table in a folder under the page's, so no
+    # program reads what another process on this host measured.
+    env = {name: value for name, value in os.environ.items() if not name.upper().startswith("FLYNNEL_")}
+    env.update(
         TEMP=str(folder),
         TMP=str(folder),
         TMPDIR=str(folder),

@@ -181,8 +181,9 @@ function New-FWWikiFolder {
 # Start $Program in $Folder as a process of $Exe, the host running the
 # suite, with the temporary directory pointed at $Folder, the calibration
 # table in a folder under it so no program reads what another process on
-# this host measured, and $ModuleRoot, the folder that has the module's own
-# folder in it, first on the module path.
+# this host measured, none of the FLYNNEL_ variables the suite's own
+# process has, which its other tests set, and $ModuleRoot, the folder that
+# has the module's own folder in it, first on the module path.
 function Start-FWWikiProgram {
     param($Program, [string] $Folder, [string] $Exe, [string] $ModuleRoot)
     $file = Join-Path $Folder $Program.Filename
@@ -197,6 +198,9 @@ function Start-FWWikiProgram {
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    foreach ($name in @($psi.EnvironmentVariables.Keys)) {
+        if ($name -like 'FLYNNEL_*') { $psi.EnvironmentVariables.Remove($name) }
+    }
     $psi.EnvironmentVariables['TEMP'] = $Folder
     $psi.EnvironmentVariables['TMP'] = $Folder
     $psi.EnvironmentVariables['TMPDIR'] = $Folder
