@@ -5,7 +5,7 @@ weight: 4
 
 The low-level mechanics inside Flynnel's CPU arena. This page is for contributors and curious users; nothing here is required for normal use.
 
-## The five primitives
+## The primitives
 
 A work-stealing pool is built from interlocking primitives. Flynnel's are all in-house (`pub(crate)` for the worker-only ones; `pub` for the user-facing ring/notify primitives):
 
@@ -25,22 +25,17 @@ Above them, [`LocalArena`](#localarena) in `src/sched/arena_local.rs` is the per
 
 Defined in [`src/sched/job.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/job.rs).
 
-```rust
-pub(crate) struct JobRef {
-    pointer: *const (),
-    execute_fn: unsafe fn(*const ()),
-    pub k_outer: u8,
-    pub numa_hint: u8,
-    pub variant: u8,
-    pub reserved: u8,
-}
-```
+| Field | Contains |
+|-------|----------|
+| `pointer` | The job's captured state, as `*const ()`. |
+| `execute_fn` | The function that runs it, `unsafe fn(*const ())`. |
+| `k_outer`, `numa_hint`, `variant`, `reserved` | Four `u8` tags, public, in the alignment slack after the two words. |
 
-Two-word handle plus four tag bytes in the alignment slack. Direct adaptation of rayon-core's `JobRef`. The vtable indirection means thieves can classify a job (read tags) without dereferencing the captured-state pointer (avoiding the cache miss until they take it).
+A two-word handle plus four tag bytes. Direct adaptation of rayon-core's `JobRef`. The vtable indirection means thieves can classify a job (read tags) without dereferencing the captured-state pointer (avoiding the cache miss until they take it).
 
 `Send + Sync` because every `Job` impl guarantees the needed bounds at construction time. Concrete `Job` impls in the same file:
 
-- `StackJob` - stack-resident job for `join` (caller's stack frame contains the captured state; latch ensures the worker never reads after free). This is the only `Job` impl Flynnel ships - every entry point reaches the work-stealing pool through it.
+- `StackJob`: the stack-resident job for `join` (the caller's stack frame contains the captured state, and the latch ensures the worker never reads it after it is freed). It is the only `Job` implementation Flynnel ships: every entry point uses it to put work on the pool.
 
 ## `CoreLatch` state machine
 
@@ -91,19 +86,7 @@ Each worker tier has a documented spin floor:
 | `Hierarchical` | 32 | Multi-microsecond work amortizes the park / unpark pair. |
 | `Federated` | 0 | Millisecond-scale jobs; throughput beats latency. |
 
-The actual loop body:
-
-```rust
-for _ in 0..spin_rounds {
-    std::thread::yield_now();
-    if predicate() { return true; }
-    if is_shutdown() { return false; }
-}
-std::thread::park();
-predicate()
-```
-
-After the yield-spin window, the worker enters real park. The CoreLatch two-phase handshake makes the park safe.
+`Parker::park_until(is_ready)` in [`src/sched/sleep.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/sleep.rs) runs the floor. Each of its `spin_rounds` rounds checks for shutdown, which returns false, then `is_ready()`, which returns true, then calls `thread::yield_now()`. After the floor it checks both once more and waits by the strategy the wait controller measured cheapest on the host (a WAITPKG or MONITORX monitor wait where the processor runs one, a kernel park otherwise), and it returns true when it is unparked, whatever `is_ready()` would say, so the caller searches again for work the predicate cannot see. The CoreLatch two-phase handshake makes the park safe.
 
 ## `LocalArena`
 
@@ -111,11 +94,13 @@ Defined in [`src/sched/arena_local.rs`](https://github.com/Variably-Constant/Fly
 
 ### Construction
 
-```rust
-pub fn new(n_workers: usize) -> Arc<Self>
-pub fn with_cpu_set(n_workers, cpu_set: Option<Vec<CoreId>>) -> Arc<Self>
-pub fn with_smt_extension(primary_count, smt_extension, cpu_set) -> Arc<Self>
-```
+| Constructor | Spawns |
+|-------------|--------|
+| `new(n_workers: usize)` | `n_workers` primaries, at least 1, pinned to `core_affinity::get_core_ids()` only when `FLYNNEL_SCHED_PIN` turns pinning on. |
+| `with_cpu_set(n_workers: usize, cpu_set: Option<Vec<core_affinity::CoreId>>)` | The same as `with_smt_extension(n_workers, 0, cpu_set)`. |
+| `with_smt_extension(primary_count: usize, smt_extension: usize, cpu_set: Option<Vec<core_affinity::CoreId>>)` | `primary_count` primaries and `smt_extension` SMT siblings; `cpu_set` covers both, primaries first. |
+
+Each returns an `Arc<LocalArena>`.
 
 `with_smt_extension` is the production constructor. It spawns `primary_count + smt_extension` worker threads:
 
@@ -133,7 +118,7 @@ Each worker runs:
 3. **Mailbox pop**. Owner-directed hand-offs from peers. (The wait-loop counterpart, `WorkerCtx::find_work`, additionally gates this pop on the process-global `MAILBOX_EVER_USED` flag.)
 4. **Local deque tier walk**. LIFO from this worker's own per-tier deques, SmtLocal through Public.
 5. **Injector steal**. From the arena's global MPMC injector.
-6. **Held external slots**. The deques of the external slots callers currently hold (one bit per held slot in `Sleep::claimed_slots`), across the tiers the steal discipline allows. A slot contains at most one caller's wrapped join, and this probe finds it within a round.
+6. **Held external slots**. The deques of the external slots callers have claimed (one bit per claimed slot in `Sleep::claimed_slots`), across the tiers the steal discipline allows. A slot contains at most one caller's wrapped join, and this probe finds it within a round.
 7. **Peer-steal probe**. Adaptive probe of worker deques across the tiers the steal discipline allows; the external slots are not in the random population. Strategy: prefer the last-successful victim (warm L2 + recursive-split bursts), else a victim drawn at random by xorshift. Probe count is clamped (`PROBE_LARGE = 4` for pools larger than 8 workers; full walk for smaller pools).
 8. **JEC sleep**. The worker calls `sleep.no_work_found(idle_state, has_injected_jobs)` after the steal probes come up empty. Internally the call yields `ROUNDS_UNTIL_SLEEPY` (32) times while counted as `awake_but_idle`, then announces itself as `Sleepy` by incrementing JEC, yields a further spin-window's worth of rounds (default 500; producers have that window to bump JEC back and rescue it), then finally locks its mutex and waits on the condvar as `Sleeping`. Producer-side `new_internal_jobs` re-engages the worker through the same channel.
 
@@ -143,7 +128,7 @@ Each worker runs:
 |----------|-------|-----------|
 | `LOCAL_SPIN_ROUNDS` | 64 | ~64 us hot window; covers most Criterion inter-iteration gaps so workers don't park-and-rewake every iteration. |
 | `PROBE_FULL_CUTOFF` | 8 | At pool sizes <= 8 (Zen+ physical-core count), walk all peers per loop iteration. |
-| `PROBE_LARGE` | 4 | At pool sizes > 8, clamp probes to 4 per loop iteration to keep deque-head cache traffic bounded. |
+| `PROBE_LARGE` | 4 | At pool sizes > 8, clamp probes to 4 per loop iteration so deque-head cache traffic stays bounded. |
 | `MIN_LEAF_ITEMS` | 256 (in par_iter) | SLAW bisect floor; below this a chunk runs serially. |
 | `ADAPTIVE_SLOT_CAPACITY` | 256 slots per tier per worker | Ring size of each worker deque; a slot stores up to 3 jobs. |
 
