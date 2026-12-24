@@ -51,7 +51,6 @@ const UNCONVERTED: &[&str] = &[
     "docs/explanation/Internals-Work-Stealing.md",
     "docs/explanation/NUMA-And-Topology.md",
     "docs/explanation/Shared-Memory-Worker-Backend.md",
-    "docs/how-to/How-To-Use-The-PowerShell-Module.md",
     "docs/how-to/How-To-Use-The-Shared-Memory-Worker-Backend.md",
     "docs/how-to/How-To-Write-A-Backend.md",
     "docs/how-to/Reference-Backends-CUDA-And-TPU.md",
