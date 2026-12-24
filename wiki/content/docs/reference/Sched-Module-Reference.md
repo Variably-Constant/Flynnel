@@ -434,31 +434,37 @@ All 16 closures run the same function body (`d[lo..hi].iter().sum`) over differe
 
 #### Example: MIMC (heterogeneous closures, role specialization)
 
-```rust
+```rust {filename="mimc.rs"}
+use std::sync::Arc;
+
 use flynnel::{JobPlan, cooperative_join_n};
 
-let plan = JobPlan::new(8, 1024);
-let data = std::sync::Arc::new(vec![1.0_f64, 2.0, 3.0, 4.0, 5.0]);
-
-let d_a = std::sync::Arc::clone(&data);
-let d_b = std::sync::Arc::clone(&data);
-let d_c = std::sync::Arc::clone(&data);
-let d_probe = std::sync::Arc::clone(&data);
-
-// Wrap each role's result in an enum so the closures can return
-// different concrete values via a single shared return type.
+// Each role returns a different kind of value, so the results share one enum.
 #[derive(Debug)]
-enum Role { Sum(f64), Max(f64), Count(usize), Probe(bool) }
+enum Role {
+    Sum(f64),
+    Max(f64),
+    Count(usize),
+    Probe(bool),
+}
 
-let closures: Vec<Box<dyn FnOnce() -> Role + Send>> = vec![
-    Box::new(move || Role::Sum(d_a.iter().sum())),                       // role A
-    Box::new(move || Role::Max(d_b.iter().cloned().fold(f64::MIN, f64::max))), // role B
-    Box::new(move || Role::Count(d_c.iter().filter(|&&x| x > 2.0).count())),   // role C
-    Box::new(move || Role::Probe(d_probe.iter().all(|&x| x.is_finite()))),     // role D (calibration probe)
-];
+fn main() {
+    let data = Arc::new(vec![1.0_f64, 2.0, 3.0, 4.0, 5.0]);
+    let (a, b, c, d) = (Arc::clone(&data), Arc::clone(&data), Arc::clone(&data), Arc::clone(&data));
+    let closures: Vec<Box<dyn FnOnce() -> Role + Send>> = vec![
+        Box::new(move || Role::Sum(a.iter().sum())),
+        Box::new(move || Role::Max(b.iter().copied().fold(f64::MIN, f64::max))),
+        Box::new(move || Role::Count(c.iter().filter(|&&x| x > 2.0).count())),
+        // The calibration probe: whether every input is finite.
+        Box::new(move || Role::Probe(d.iter().all(|x| x.is_finite()))),
+    ];
+    let results = cooperative_join_n(&JobPlan::new(8, 1024), closures);
+    println!("{results:?}");
+}
+```
 
-let results = cooperative_join_n(&plan, closures);
-// results[0] = Role::Sum(15.0), results[1] = Role::Max(5.0), etc.
+```text {filename="Output"}
+[Sum(15.0), Max(5.0), Count(3), Probe(true)]
 ```
 
 Four closures, four distinct roles, one cooperative sync boundary. MIMC.
@@ -471,7 +477,7 @@ The MIMT entry point. Defined in [`src/sched/hybrid.rs`](https://github.com/Vari
 
 ### `join_hybrid`
 
-```rust
+```rust,ignore {listing="true"}
 pub fn join_hybrid<RA, RB, A, B>(plan: &JobPlan, cpu_work: A, gpu_work: B) -> (RA, RB)
 where
     A: FnOnce() -> RA,
@@ -488,23 +494,31 @@ Panic propagation: either half panicking propagates through. A panic from the GP
 
 #### Example
 
-```rust
-use flynnel::{JobPlan, Backend, join_hybrid};
+```rust {filename="join_hybrid.rs"}
+use flynnel::{Backend, JobPlan, join_hybrid};
 
-let plan = JobPlan::new(8, 1024).with_backend(Backend::Cuda { device_id: 0 });
-let (cpu_sum, gpu_sum) = join_hybrid(
-    &plan,
-    || (0..512u64).sum::<u64>(),
-    || (512..1024u64).sum::<u64>(),
-);
-assert_eq!(cpu_sum + gpu_sum, (0..1024u64).sum::<u64>());
+fn main() {
+    // The second closure runs on the CUDA backend when one is registered for
+    // device 0, and on the CPU backend otherwise.
+    let plan = JobPlan::new(8, 1024).with_backend(Backend::Cuda { device_id: 0 });
+    let (cpu_sum, gpu_sum) = join_hybrid(
+        &plan,
+        || (0..512u64).sum::<u64>(),
+        || (512..1024u64).sum::<u64>(),
+    );
+    println!("{cpu_sum} + {gpu_sum} = {}", cpu_sum + gpu_sum);
+}
+```
+
+```text {filename="Output"}
+130816 + 392960 = 523776
 ```
 
 ### `hybrid_pipeline`
 
-```rust
+```rust,ignore {listing="true"}
 pub fn hybrid_pipeline<I, F1, F2, F3, A, B, R>(
-    plan: &JobPlan,
+    _plan: &JobPlan,
     inputs: I,
     pre_cpu: F1,
     gpu: F2,
@@ -521,70 +535,65 @@ where
     R: Send + 'static,
 ```
 
-Streaming three-stage CPU - GPU - CPU pipeline. Each input flows through `pre_cpu` -> `gpu` -> `post_cpu`, and the three stages run on dedicated OS threads connected by depth-2 bounded channels so stage[N+1] of an earlier pipeline position overlaps stage[N] of a later one. After pipeline-fill the steady-state throughput is `1 / max(t_pre_cpu, t_gpu, t_post_cpu)` per input - the smaller stages hide entirely behind the largest.
+A streaming three-stage pipeline: CPU, then GPU, then CPU. Each input goes through `pre_cpu`, `gpu` and `post_cpu` in turn. The three stages run on their own OS threads, joined by bounded channels of depth 2, so a later stage of one input runs while an earlier stage of the next does.
 
 This is the algorithmically meaningful MIMT shape: the GPU half consumes outputs the prior CPU stage produced and feeds the next CPU stage. Compare against [`join_hybrid`](#join_hybrid), which only handles one (cpu, gpu) pair and does not pipeline across iterations.
 
-Channel depth: each inter-stage channel is bounded at 2 (the "ping-pong" depth). The producer stays one item ahead of the consumer without unbounded buffering. Pipeline-fill cost is one stage time; steady-state throughput is bounded by the slowest stage.
+Channel depth: each channel between two stages has room for 2 items, so a producer is at most one item ahead of its consumer and nothing buffers without bound.
 
-Backend hint: `plan.backend_hint` is informational only here - the `gpu` closure body determines which backend (and which CUDA stream) it actually invokes. Pass an `Arc<YourBackend>` into the closure via `move` capture.
+Backend hint: the plan is not read here (the parameter is `_plan`), so the `gpu` closure's body names the backend, and the CUDA stream, it calls. Pass an `Arc<YourBackend>` into the closure with a `move` capture.
 
 Panic propagation: a panic on any stage thread propagates to the calling thread when that stage's `join` is awaited. The other stages run to completion before the panic is re-raised so partial results up to the panic point are not lost in-flight.
 
-#### Theoretical speedup
-
-The ceiling for a 3-stage pipeline with stages of cost `a, b, c` is `(a+b+c) / max(a, b, c)`. For perfectly balanced stages (`a = b = c`) that's 3x. For an extreme one-stage dominator (e.g., `c >> a, b`), the speedup approaches 1x. Pushing toward 3x is purely a question of stage balance: match the CPU stage cost to the GPU stage cost.
-
 #### When to use
 
-- Win: the algorithm has a CPU -> GPU -> CPU dependency chain repeated per iteration (MCMC, batched CG, MCTS-with-NN-eval).
-- Win: the three stages are within ~3x of each other in cost.
-- Win: the number of iterations is large enough that pipeline-fill (one stage time) amortizes (~8+ iterations).
-- Loss: when the GPU stage dominates by 10x or more, the pipelining win shrinks to ~10%.
-- Loss: when iterations have intra-iter cross-stage dependencies (the CPU stage cannot start until the GPU returns and the GPU cannot start until the CPU returns for the same iteration). Use [`join_hybrid`](#join_hybrid) for that one-pair shape.
+- It fits an algorithm with a CPU, GPU, CPU chain repeated for each input, such as MCMC, batched CG or MCTS with a network evaluation.
+- It does not fit when one input's stages depend on each other both ways, the CPU stage waiting on the GPU and the GPU on the CPU for the same input. Use [`join_hybrid`](#join_hybrid) for that one-pair shape.
 
 #### Example (Metropolis MCMC shape)
 
-```rust
-use std::sync::Arc;
+```rust {filename="pipeline.rs"}
 use flynnel::{JobPlan, hybrid_pipeline};
 
-let plan = JobPlan::new(8, 1024);
+fn main() {
+    let plan = JobPlan::new(8, 1024);
 
-// CPU stage 1: adaptive proposal generation (branchy).
-let pre_cpu = |seed: u64| -> Vec<f32> {
-    (0..1024)
-        .map(|i| ((seed * 1103515245 + 12345 + i as u64) & 0xFFFF) as f32 / 65536.0)
-        .collect()
-};
+    // CPU stage 1: a proposal of 1024 values from each seed.
+    let pre_cpu = |seed: u64| -> Vec<f32> {
+        (0..1024u64)
+            .map(|i| ((seed * 1103515245 + 12345 + i) & 0xFFFF) as f32 / 65536.0)
+            .collect()
+    };
 
-// GPU stage: capture backend handle here and dispatch a kernel.
-// A placeholder (a real call would invoke CudaBackend).
-let gpu = |proposal: Vec<f32>| -> (Vec<f32>, f32) {
-    let loglik: f32 = proposal.iter().map(|x| -x * x).sum();
-    (proposal, loglik)
-};
+    // The GPU stage. A real one dispatches a kernel through a backend the
+    // closure captures; this one computes the log-likelihood on the CPU.
+    let gpu = |proposal: Vec<f32>| -> (Vec<f32>, f32) {
+        let loglik: f32 = proposal.iter().map(|x| -x * x).sum();
+        (proposal, loglik)
+    };
 
-// CPU stage 3: Metropolis accept/reject + adaptive step update.
-let post_cpu = |state: (Vec<f32>, f32)| -> f32 {
-    let (_proposal, loglik) = state;
-    if loglik > -100.0 { loglik } else { -100.0 }
-};
+    // CPU stage 3: the log-likelihood, floored at -100.
+    let post_cpu = |state: (Vec<f32>, f32)| -> f32 { state.1.max(-100.0) };
 
-let accepted: Vec<f32> = hybrid_pipeline(&plan, 0..16u64, pre_cpu, gpu, post_cpu);
-assert_eq!(accepted.len(), 16);
+    let accepted: Vec<f32> = hybrid_pipeline(&plan, 0..16u64, pre_cpu, gpu, post_cpu);
+    println!("{} results", accepted.len());
+}
 ```
 
-See [`benches/mimt_coupled.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/benches/mimt_coupled.rs) for three full coupled-algorithm bench files (MCMC, batched CG, AlphaZero-shape MCTS). On Zen+/16T + RTX 3070 they measured 1.96x for Metropolis MCMC, 2.35x for batched CG and 1.84x for MCTS. The [Benchmarks page](Benchmarks.md#flynn-axes-bench-flynn_axes--simc_--mimt_coupled) says how to run them.
+```text {filename="Output"}
+16 results
+```
+
+See [`benches/mimt_coupled.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/benches/mimt_coupled.rs) for three full coupled-algorithm bench files (MCMC, batched CG, AlphaZero-shape MCTS). On a Ryzen 7 2700 with an RTX 3070 they measured 1.96x for Metropolis MCMC, 2.35x for batched CG and 1.84x for MCTS. The [Benchmarks page](Benchmarks.md#flynn-axes-bench-flynn_axes--simc_--mimt_coupled) says how to run them.
 
 ### `hybrid_auto`
 
-```rust
+```rust,ignore {listing="true"}
 pub fn hybrid_auto<R, C, G>(plan: &JobPlan, cpu_impl: C, gpu_impl: G) -> (R, Placement)
 where
+    R: Send + 'static,
     C: FnOnce() -> R,
     G: FnOnce() -> R + Send + 'static,
-    R: Send + 'static,
 ```
 
 Measured CPU-vs-backend placement for two implementations of the same computation. The placement keys on the caller-location-resolved `CallSiteState` (or the caller's `plan.site` attachment) bucketed by log2 of `batch_size`:
@@ -597,12 +606,12 @@ Returns `(result, Placement)` where [`Placement`](#call_site) reports `Cpu`, `Ba
 
 ### `hybrid_auto_split`
 
-```rust
+```rust,ignore {listing="true"}
 pub fn hybrid_auto_split<T, CF, GF>(
     plan: &JobPlan,
     items: &mut [T],
-    cpu_impl: CF,
-    backend_impl: GF,
+    cpu_fn: CF,
+    gpu_fn: GF,
 ) -> SplitReport
 where
     T: Send + 'static,
@@ -622,19 +631,19 @@ Data-parallel variant: splits `items` between the CPU and the backend at a measu
 
 ### `hybrid_auto_split_ranges`
 
-```rust
+```rust,ignore {listing="true"}
 pub fn hybrid_auto_split_ranges<CF, GF>(
     plan: &JobPlan,
     n: usize,
-    cpu_impl: CF,
-    backend_impl: GF,
+    cpu_fn: CF,
+    gpu_fn: GF,
 ) -> SplitReport
 where
-    CF: FnOnce(Range<usize>),
-    GF: FnOnce(Range<usize>) + Send + 'static,
+    CF: FnOnce(std::ops::Range<usize>),
+    GF: FnOnce(std::ops::Range<usize>) + Send + 'static,
 ```
 
-The same measured split over `n` divisible items addressed by index instead of by slice: `cpu_impl` receives `0..mid` and `backend_impl` receives `mid..n`. Neither side is passed data, so the backend side may launch on buffers already resident on the device and the CPU side may walk host data the caller owns. The caller merges results by index.
+The same measured split over `n` divisible items addressed by index instead of by slice: `cpu_fn` receives `0..mid` and `gpu_fn` receives `mid..n`. Neither side is passed data, so the backend side may launch on buffers already resident on the device and the CPU side may walk host data the caller owns. The caller merges results by index.
 
 The share is measured per call site and per log2 bucket of `n` (`CallSiteState::split_cpu_share_per_mille_for` / `record_split_for`), falling back to the site-wide model while a bucket is cold, because per-item cost on each side moves with the batch size. Both halves run concurrently in the `join_hybrid` shape and the call blocks until both return.
 
