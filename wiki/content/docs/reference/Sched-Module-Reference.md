@@ -1498,37 +1498,27 @@ Wired by [`AdaptiveDispatcher`](#dispatch) for `migrate_backend` / `active_backe
 
 Unified user-facing dispatcher: [`AdaptiveDispatcher`](#dispatch). Defined in [`src/sched/dispatch.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/dispatch.rs). Picks the Flynn-axis entry point (SISD / MIMD / SIMC / MIMC / MISD) from a single [`WorkloadShape`](Foundation-Types-Reference.md#workloadshape) hint.
 
-```rust
-pub struct AdaptiveDispatcher { /* opaque */ }
-
+```rust,ignore {listing="true"}
 impl AdaptiveDispatcher {
-    pub fn new() -> Self;
-
-    // Builders (per-call hints).
-    pub fn with_shape(self, shape: WorkloadShape) -> Self;
-    pub fn with_workload_class(self, class: WorkloadClass) -> Self;
-    pub fn with_smt(self) -> Self;
-    pub fn with_variant(self, variant: Variant) -> Self;
-
-    // Execute entry points (one per Flynn axis).
-    pub fn execute_streaming<R, F: FnOnce() -> R>(self, op: F) -> R;
-    pub fn execute_cooperative<R: Send + 'static>(self, closures: Vec<Box<dyn FnOnce() -> R + Send>>) -> Vec<R>;
-    pub fn execute_cooperative_mailbox<R: Send + 'static>(self, closures: Vec<Box<dyn FnOnce() -> R + Send>>) -> Vec<R>;
-    pub fn execute_for_each<T: Send, F: Fn(&mut [T]) + Sync + Send>(self, items: &mut [T], op: F);
-    pub fn execute_indexed<F: Fn(u32) + Send + Sync>(self, count: u32, work: F) -> bool;
-
-    // Runtime migration (atomic tag swaps).
-    pub fn migrate_k_gating(&self, gating: KGating);
-    pub fn migrate_workload_class(&self, class: WorkloadClass);
-    pub fn migrate_dispatch_profile(&self, profile: DispatchProfile);
-    pub fn migrate_backend(&self, backend: Backend);
-
-    // State inspection.
-    pub fn active_dispatch_profile(&self) -> DispatchProfile;
-    pub fn active_backend_id(&self) -> Backend;
-    pub fn resolve_active_backend(&self) -> (BackendRef, bool);
-}
+    pub fn new() -> Self {
+    pub fn with_shape(mut self, shape: WorkloadShape) -> Self {
+    pub fn with_workload_class(mut self, class: WorkloadClass) -> Self {
+    pub fn with_smt(mut self) -> Self {
+    pub fn with_variant(mut self, variant: Variant) -> Self {
+    pub fn execute_streaming<R, F>(self, op: F) -> R
+    pub fn execute_cooperative<R>(
+    pub fn execute_cooperative_mailbox<R>(
+    pub fn execute_for_each<T, F>(self, items: &mut [T], op: F)
+    pub fn execute_indexed<F>(self, count: u32, work: F) -> bool
+    pub fn migrate_k_gating(&self, gating: KGating) {
+    pub fn migrate_workload_class(&self, class: WorkloadClass) {
+    pub fn migrate_dispatch_profile(&self, profile: DispatchProfile) {
+    pub fn migrate_backend(&self, backend: Backend) {
+    pub fn active_dispatch_profile(&self) -> DispatchProfile {
+    pub fn active_backend_id(&self) -> Backend {
 ```
+
+The builders set per-call hints; the `execute_` entry points are one per Flynn axis, and the two cooperative ones take their closures as a `Vec<Box<dyn FnOnce() -> R + Send>>`; the `migrate_` methods swap atomic tags; `active_dispatch_profile`, `active_backend_id` and `resolve_active_backend` read state.
 
 End-to-end demo covering all four Flynn-axis dispatches + all four migration surfaces (K_gating, WorkloadClass, DispatchProfile, Backend) is at [`examples/adaptive_dispatcher_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/adaptive_dispatcher_demo.rs):
 
