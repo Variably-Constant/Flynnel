@@ -172,6 +172,7 @@ every value above 1: true
 
 `cooperative_join_n` runs a list of closures across the pool and waits
 for all of them once, returning their results in the list's order.
+
 Fewer than three closures, or fewer closures than the calling node has
 workers, run as a balanced tree of joins. A longer list is pushed onto
 the calling worker's own deque for other workers to steal, and a list of
@@ -293,8 +294,9 @@ the backend the plan names with `with_backend`, such as a CUDA device;
 with no backend named, or one that is not registered, the second closure
 runs on the CPU backend. The second closure is your own device code: a
 kernel launch through the backend's API, here a plain sum so the program
-runs on any host. `hybrid_pipeline` runs a list of iterations through
-three stages, a CPU stage, a device stage and a CPU stage, and overlaps
+runs on any host.
+
+`hybrid_pipeline` runs a list of iterations through three stages, a CPU stage, a device stage and a CPU stage, and overlaps
 consecutive iterations, so once the pipeline is full each iteration takes
 about as long as its slowest stage.
 

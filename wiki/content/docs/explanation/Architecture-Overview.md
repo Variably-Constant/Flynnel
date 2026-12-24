@@ -73,13 +73,13 @@ Flynnel is a layered work-stealing scheduler. This page walks the layers top-dow
 
 ## Walkthrough: `flynnel::join(&plan, a, b)`
 
-1. **Top-level alias** resolves to `sched::arena::join` (one `pub use` indirection).
+1. The top-level alias resolves to `sched::arena::join` (one `pub use` indirection).
 2. `join` is a thin wrapper over `join_context` that drops the `injected` / `stolen` callback parameters.
 3. `join_context` calls [`pick_tier(plan, numa_topology())`](Foundation-Types-Reference.md#schedtier) to get a [`SchedTier`](Foundation-Types-Reference.md#schedtier) from `plan.k_outer` + `plan.batch_size` + the cached NUMA topology.
 4. For `SchedTier::Inline` the call resolves to `inline_join_context(a, b)`: closure `a` runs first on the calling thread, then closure `b`. Returns immediately.
 5. For `SchedTier::Local` (or `Hierarchical` / `Federated`, which collapse to local on single-NUMA hosts) the call dispatches into `local_join_context`. Two paths:
-   - **In-worker fast path** (calling thread is a Flynnel worker, observable via `current_worker_ctx()`): push the right-half `StackJob` onto the worker's own Chase-Lev deque (LIFO, single-owner-writer, ~5 ns), run `a` inline, then pop the right-half back. If it's still there, run it inline with `stolen = false`. If a peer thief took it, drain the local deque and steal until the latch flips.
-   - **External path** (calling thread is not a worker): push the right-half job to the `NumaArena`'s `Injector` (the in-house FlynnelRing-backed global MPMC queue), run `a` on the calling thread, then call `arena.try_run_one()` cooperatively until the latch flips.
+   - In-worker fast path (calling thread is a Flynnel worker, observable via `current_worker_ctx()`): push the right-half `StackJob` onto the worker's own Chase-Lev deque (LIFO, single-owner-writer, ~5 ns), run `a` inline, then pop the right-half back. If it's still there, run it inline with `stolen = false`. If a peer thief took it, drain the local deque and steal until the latch flips.
+   - External path (calling thread is not a worker): push the right-half job to the `NumaArena`'s `Injector` (the in-house FlynnelRing-backed global MPMC queue), run `a` on the calling thread, then call `arena.try_run_one()` cooperatively until the latch flips.
 6. The right-half `StackJob` is on the caller's stack; the worker that executes it writes the result into the embedded slot and then sets the `CoreLatch` with a `swap(SET, AcqRel)`. The caller waits on the latch before returning, so the stack-resident job is never freed while a worker is still reading it.
 7. The return tuple `(RA, RB)` is in caller-supplied order regardless of which thread executed which half. This is the determinism contract bit-exact reductions rely on.
 
@@ -91,7 +91,7 @@ Flynnel is a layered work-stealing scheduler. This page walks the layers top-dow
 4. The recursion bottoms out when:
    - `items.len() <= MIN_LEAF_ITEMS` (256), or
    - `splits == 0` and `migrated == false` (no steal pressure, budget exhausted).
-5. **SLAW adaptive replenish**: each `join_context` reports back via the `stolen` flag whether the right-half was peer-stolen. If yes, `migrated = true` propagates to the recursive call, and that subtree replenishes its budget to `max_budget`. This is the SLAW ("Scalable Locality-aware Adaptive Work-stealing") pattern from Guo-Zhao-Cavé-Sarkar (IPDPS 2010): more splits where there is observed contention, fewer where workers are saturated.
+5. SLAW adaptive replenish: each `join_context` reports back via the `stolen` flag whether the right-half was peer-stolen. If yes, `migrated = true` propagates to the recursive call, and that subtree replenishes its budget to `max_budget`. This is the SLAW ("Scalable Locality-aware Adaptive Work-stealing") pattern from Guo-Zhao-Cavé-Sarkar (IPDPS 2010): more splits where there is observed contention, fewer where workers are saturated.
 
 ## Backend dispatch (orthogonal to the arena)
 
@@ -121,10 +121,10 @@ This is deliberately a different quantity from *how busy* the machine is. A neig
 
 ## Why these layers exist
 
-- **Tier resolution** separates "what work is this?" from "how should it run?". The same primitive code calls work at K=4 and K=12 without conditionalizing on size; `pick_tier` handles the per-call dispatch.
-- **Adaptive plan** separates "what shape is this workload right now?" from "what knobs does the scheduler turn?". `JobPlan::new` is adaptive: a static classifier on `(K, batch)` assigns the `WorkloadClass` (FineGrain / PortBound / LatencyBound / MemoryBound / Streaming) for call-1 routing, K_gating (KHL vs Fcl K_inner=3 backing) is `Auto` and resolved per-host, and per-call-site measured classes refine unpinned plans on later calls. The process-global class drives the `AdaptiveDispatcher` surface; `migrate_workload_class()` flips it in one atomic store. `JobPlan::set_profile(K, batch, profile)` and `with_workload_shape(WorkloadShape::*)` are explicit per-call overrides for sites where the caller knows the profile better than calibration would.
-- **Worker arena** separates parallelism mechanics (deque, latch, sleep) from the scheduling policy. The arena exposes only `submit`, `try_run_one`, `acquire_smt`; the call sites above set the policy.
-- **Backend system** separates "where does this run?" from "how does it run?". A CUDA backend reuses the same `JobPlan` plumbing; a Custom consumer backend slots in alongside.
+- Tier resolution separates "what work is this?" from "how should it run?". The same primitive code calls work at K=4 and K=12 without conditionalizing on size; `pick_tier` handles the per-call dispatch.
+- The adaptive plan separates "what shape is this workload right now?" from "what knobs does the scheduler turn?". `JobPlan::new` is adaptive: a static classifier on `(K, batch)` assigns the `WorkloadClass` (FineGrain / PortBound / LatencyBound / MemoryBound / Streaming) for call-1 routing, K_gating (KHL vs Fcl K_inner=3 backing) is `Auto` and resolved per-host, and per-call-site measured classes refine unpinned plans on later calls. The process-global class drives the `AdaptiveDispatcher` surface; `migrate_workload_class()` flips it in one atomic store. `JobPlan::set_profile(K, batch, profile)` and `with_workload_shape(WorkloadShape::*)` are explicit per-call overrides for sites where the caller knows the profile better than calibration would.
+- The worker arena separates parallelism mechanics (deque, latch, sleep) from the scheduling policy. The arena exposes only `submit`, `try_run_one`, `acquire_smt`; the call sites above set the policy.
+- The backend system separates "where does this run?" from "how does it run?". A CUDA backend reuses the same `JobPlan` plumbing; a Custom consumer backend slots in alongside.
 
 ## Where to look next
 

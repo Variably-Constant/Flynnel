@@ -110,7 +110,13 @@ The source's per-op figures, on Zen 3 with `FpN<8>`:
 
 Three readers trust only an explicit value: `pick_tier`'s heavy-item override, `with_leaf_shape`'s re-classification, and the leaf width the chunked walks derive from [`optimal_chunk_count_for`](#optimal_chunk_count_for).
 
-Without an explicit value, `for_each_chunk`'s probe measures the per-item cost. It times item 0 first and trusts a reading far enough above the timer's bracket as a heavy item. A first call at a site pays one-time costs that read the same way: a one-add item measured 30 us on a quiet 16-worker host and 79 us under a saturated one, against an 80 us dispatch floor there and a 40 us floor on 8 workers. So a single trusted reading below four floors, with a tail at least a worker's width, is confirmed by up to three more items timed one at a time, taking the minimum (preemption only inflates a reading) and stopping at the first reading that puts the tail under the floor. A light batch costs one confirmation; a heavy one at most three items, each under the allowance.
+Without an explicit value, `for_each_chunk`'s probe measures the per-item cost. It times item 0 first and trusts a reading far enough above the timer's bracket as a heavy item.
+
+A first call at a site pays one-time costs that read the same way: a one-add item measured 30 us on a quiet 16-worker host and 79 us under a saturated one. So a single trusted reading below four times the [collapse threshold](Sched-Module-Reference.md#host-dispatch-profile), with a tail at least a worker's width, is confirmed:
+
+- Up to three more items are timed one at a time, and the minimum is taken, since preemption only inflates a reading.
+- Confirmation stops at the first reading that puts the tail under the threshold.
+- A light batch costs one confirmation, and a heavy one at most three items, each under the allowance.
 
 ### `spin_before_yield_ns: Option<u64>`
 
@@ -189,7 +195,9 @@ Hard cap on the worker count for this dispatch. `None` means every available wor
 
 ### `caller_runs: bool`
 
-Whether a caller outside the pool may run its own job. A dispatch from a thread that is not a worker puts its job in the caller's slot and spins for the plan's budget; when that budget is spent with the job still in the slot, the caller runs the job itself, on a worker-sized stack reserved for its thread, taking work only from its own slot's deques. `true` unless [`with_caller_runs(false)`](#builder-methods) turns it off, so that no body of the dispatch runs on the calling thread: such a caller parks until a worker takes the job. The native chunk runner turns it off, since `flynnel_run_chunks_v1` promises that no body runs on the calling thread.
+Whether a caller outside the pool may run its own job. A dispatch from a thread that is not a worker puts its job in the caller's slot and spins for the plan's budget. When that budget is spent with the job still in the slot, the caller runs the job itself, on a worker-sized stack reserved for its thread, taking work only from its own slot's deques.
+
+`true` unless [`with_caller_runs(false)`](#builder-methods) turns it off, so that no body of the dispatch runs on the calling thread: such a caller parks until a worker takes the job. The native chunk runner turns it off, since `flynnel_run_chunks_v1` promises that no body runs on the calling thread.
 
 ### `background: bool`
 
@@ -197,11 +205,26 @@ Whether the plan's dispatches are background work, which gives way to foreground
 
 A foreground dispatch is one made from a thread outside the pool, with a plan not in the background, that takes the pool's workers: it has claimed an external slot, or went through the injector because all 32 slots were claimed. [`flynnel::sched::foreground_waiting()`](Sched-Module-Reference.md#foreground_waiting) reports whether one is running. A dispatch that runs on its calling thread alone, and one made from inside a pool job, are not counted. The host calibration's draw dispatches from outside the pool and counts while it runs, so a background dispatch made as a process starts can stop at its first boundary, having run nothing.
 
-Through `par_iter::for_each_chunk_indexed_min_leaf` and the entries built on it (`for_each_chunk_indexed`, `for_each_indexed`, `for_each_chunk_ref`), a background dispatch reads `foreground_waiting()` before each leaf, each entry-probe unit and each split, and between the pieces each leaf runs in: a background leaf calls its body once per `min_leaf` items, the last piece taking the remainder, so no call has fewer than `min_leaf` items. The first read that returns true stops it: no further piece starts, the pieces already running finish, and the call returns once they have, with `par_iter::last_background_stopped()` returning true on the calling thread. The stopped call's skipped leaves, a leaf the stop cut between pieces, and its wall time are not recorded at its call site. A leaf body with long work can read `foreground_waiting()` itself and return early, so a foreground dispatch waits on no more of that leaf than the stretch between two reads; the items it skips are the body's own to account for.
+Through `par_iter::for_each_chunk_indexed_min_leaf` and the entries built on it (`for_each_chunk_indexed`, `for_each_indexed`, `for_each_chunk_ref`), a background dispatch reads `foreground_waiting()` at these points:
+
+- Before each leaf, each entry-probe unit and each split.
+- Between the pieces each leaf runs in. A background leaf calls its body once per `min_leaf` items, the last piece taking the remainder, so no call has fewer than `min_leaf` items.
+
+The first read that returns true stops it: no further piece starts, the pieces already running finish, and the call returns once they have, with `par_iter::last_background_stopped()` returning true on the calling thread. The stopped call's skipped leaves, a leaf the stop cut between pieces, and its wall time are not recorded at its call site.
+
+A leaf body with long work can read `foreground_waiting()` itself and return early, so a foreground dispatch waits on no more of that leaf than the stretch between two reads. The items it skips are the body's own to account for.
 
 Everything else about the plan is unchanged, so a background dispatch takes the routing, widths and placement a foreground one at the same call site would. Every other entry runs every leaf of a background plan. A background dispatch's slot is not a foreground dispatch, so background dispatches do not stop each other.
 
-A whole call can be background work. `par_iter::in_background_scope(|| work) -> Result<R, BackgroundStopped>` makes every dispatch the calling thread makes while `work` runs background work, as if each plan had `in_background()`, without marking any plan. A dispatch that stops does not return into `work`: once the leaves it started have finished, it unwinds to the scope with a payload of Flynnel's, and the scope returns `Err(BackgroundStopped)`. A panic of any other kind passes through unchanged, and a Flynnel dispatch that either kind unwinds through records nothing at its call site. Every frame between the scope and the dispatch must be safe to unwind through: state the caller updates in steps between two dispatches is left as its last completed step left it. A dispatch made from a leaf running on a pool worker, or on the calling thread as part of a pool job, belongs to that job and runs as it would outside a scope. The dispatches Flynnel makes that must run every item run as foreground work inside a scope: the CPU backend's `dispatch_parallel_for`, and the CPU runs of the tandem linear-algebra forms, which run beside device work in flight. Scopes nest, and a stop ends the innermost. The scope is built only where panics unwind (`panic = "unwind"`).
+A whole call can be background work. `par_iter::in_background_scope(|| work) -> Result<R, BackgroundStopped>` makes every dispatch the calling thread makes while `work` runs background work, as if each plan had `in_background()`, without marking any plan.
+
+A dispatch that stops does not return into `work`. Once the leaves it started have finished, it unwinds to the scope with a payload of Flynnel's, and the scope returns `Err(BackgroundStopped)`. A panic of any other kind passes through unchanged, and a Flynnel dispatch that either kind unwinds through records nothing at its call site.
+
+Every frame between the scope and the dispatch must be safe to unwind through: state the caller updates in steps between two dispatches is left as its last completed step left it.
+
+A dispatch made from a leaf running on a pool worker, or on the calling thread as part of a pool job, belongs to that job and runs as it would outside a scope. The dispatches Flynnel makes that must run every item run as foreground work inside a scope: the CPU backend's `dispatch_parallel_for`, and the CPU runs of the tandem linear-algebra forms, which run beside device work in flight.
+
+Scopes nest, and a stop ends the innermost. The scope is built only where panics unwind (`panic = "unwind"`).
 
 `par_iter::in_background_scope_until(stop, work)` also reads `stop: impl Fn() -> bool + Sync` at every boundary, beside `foreground_waiting()`, for foreground work the pool cannot see, such as the caller's own work on its own thread that makes no dispatch. `stop` runs on whichever thread arrives at the boundary, pool workers included, once per boundary. A scope opened inside one with a stop condition reads that condition as well as its own.
 
@@ -233,7 +256,11 @@ Per-call routing for `cooperative_join_n`. `new`, `set_profile` and `for_op_gene
 
 ### `site: Option<crate::sched::call_site::SiteRef>`
 
-Per-call-site adaptive state (`CallSiteState`) this dispatch records leaf timings into and reads its routing from. Each generic dispatch entry (`for_each_chunk`, `collect_indexed`, and the rest of that family) is `#[track_caller]` and attaches the state resolved from the caller's source location (`call_site::caller_site()`) through `with_site_if_none`, so distinct call sites accumulate independent classifier, variance, policy-arm and hybrid-placement history, and interleaved heterogeneous workloads do not contaminate one another through the process-global tag, which stays the cold-start prior and the fallback for site-less plans. Attach a caller-owned `static CallSiteState` with `with_site` to share one identity across several entries, or to read the measured state back (see `examples/site_classifier_demo.rs`).
+Per-call-site adaptive state (`CallSiteState`) this dispatch records leaf timings into and reads its routing from. Each generic dispatch entry (`for_each_chunk`, `collect_indexed`, and the rest of that family) is `#[track_caller]` and attaches the state resolved from the caller's source location (`call_site::caller_site()`) through `with_site_if_none`.
+
+Distinct call sites therefore accumulate independent classifier, variance, policy-arm and hybrid-placement history, and interleaved heterogeneous workloads do not contaminate one another through the process-global tag, which stays the cold-start prior and the fallback for site-less plans.
+
+Attach a caller-owned `static CallSiteState` with `with_site` to share one identity across several entries, or to read the measured state back (see `examples/site_classifier_demo.rs`).
 
 ### `profile_explicit: bool`
 

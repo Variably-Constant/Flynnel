@@ -120,7 +120,9 @@ Default: unset, and the host is measured.
 
 Prints every sample behind each point of the host dispatch calibration to stderr: the minimum, the median, the maximum and the sorted samples. Read by [`src/sched/par_iter.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/par_iter.rs) in `measure_host_dispatch`, so it costs nothing outside the one calibration a process runs.
 
-The profile reports the fastest of nine samples per point, which estimates the left tail rather than the center. This variable shows how far apart those are on a given host: on a Ryzen 7 2700 a serial point repeats to within a percent (4000 ns against a 4100 ns median), while a dispatched point reads 6200 ns against a 9600 ns median of the same nine samples. The bias is deliberate. A median follows the heavy tail upward, and a high reading raises the collapse threshold and moves work off the pool: a median-based calibration measured a 38 700 ns dispatch cost and took the light 10k cell from 25.8 to 49.4 us. Under-estimating dispatch costs bounded overhead on work that did not need the pool; over-estimating it gives up the parallelism entirely.
+The profile reports the fastest of nine samples per point, which estimates the left tail rather than the center. This variable shows how far apart those are on a given host: on a Ryzen 7 2700 a serial point repeats to within a percent (4000 ns against a 4100 ns median), while a dispatched point reads 6200 ns against a 9600 ns median of the same nine samples.
+
+The bias is deliberate. A median follows the heavy tail upward, and a high reading raises the collapse threshold and moves work off the pool: a median-based calibration measured a 38 700 ns dispatch cost and took the light 10k cell from 25.8 to 49.4 us. Under-estimating dispatch costs bounded overhead on work that did not need the pool; over-estimating it gives up the parallelism entirely.
 
 Default: off.
 

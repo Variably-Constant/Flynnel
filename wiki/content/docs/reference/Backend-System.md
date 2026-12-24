@@ -369,7 +369,14 @@ pub struct AccelReport {
 }
 ```
 
-Flynnel registers its batched linear algebra this way: `gpu_peer::linalg::register_linalg_accel_ops()` and `bind_linalg_kernels(&ops, Backend::Cuda { .. })` make batched GEMM, Jacobi symmetric eigendecomposition and Jacobi SVD routable operations whose CPU side is the `linalg::cpu` reference and whose kernel side is the shipped PTX (see the [GPU-Peer reference](GPU-Peer-Reference.md#batched-linear-algebra-gpu_peerlinalg)). In [`examples/accel_route_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/accel_route_demo.rs) the gate sends a 64-item batch to the CPU, the cold bucket races, and 9 of 9 warm rounds run on the GPU on both bench hosts, for a 262 144-element Newton square root: CPU 7.4 ms against GPU 174 us on an AVX2 host with an RTX 3070, and CPU 2.7 ms against GPU 87 us on an AVX-512 host with an RTX 5070.
+Flynnel registers its batched linear algebra this way: `gpu_peer::linalg::register_linalg_accel_ops()` and `bind_linalg_kernels(&ops, Backend::Cuda { .. })` make batched GEMM, Jacobi symmetric eigendecomposition and Jacobi SVD routable operations. Their CPU side is the `linalg::cpu` reference and their kernel side is the shipped PTX (see the [GPU-Peer reference](GPU-Peer-Reference.md#batched-linear-algebra-gpu_peerlinalg)).
+
+In [`examples/accel_route_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/accel_route_demo.rs) the gate sends a 64-item batch to the CPU, the cold bucket races, and 9 of 9 warm rounds run on the GPU on both bench hosts, for a 262 144-element Newton square root:
+
+| Host | CPU | GPU |
+|---|---|---|
+| An AVX2 host with an RTX 3070 | 7.4 ms | 174 us |
+| An AVX-512 host with an RTX 5070 | 2.7 ms | 87 us |
 
 ## Detection probes
 
@@ -459,15 +466,34 @@ A wasmtime sandbox compiled into the binary, with Cranelift; the host needs no r
 
 ### `WgpuBackend` (feature `wgpu-reference`)
 
-`Backend::Wgpu { device_id }` is `backend::wgpu::WgpuBackend`: a GPU wgpu opens through Vulkan, Metal, Direct3D 12 or OpenGL ES, where `device_id` is the adapter's position in `backend::wgpu::adapters()`. Its kernels are WGSL text or SPIR-V, and a kernel's arguments are the buffers and immediate data its entry point uses. `dispatch_kernel` takes them by position: buffers in group, then binding order, and scalar arguments in the immediate data (`var<immediate>`), in order. `WgpuBackend::launch` takes a `Launch`, whose `bindings` name each binding's resource by variable name or `group:binding`: a whole buffer, a range of one, or host bytes copied for the launch. Its `size` is a workgroup count in x, y and z, invocations divided by the kernel's workgroup size, or counts the device reads from a buffer `alloc_indirect` made. `binding_info` lists what a kernel declares, and every buffer binds with an explicit size, so `arrayLength` counts what was given.
+`Backend::Wgpu { device_id }` is `backend::wgpu::WgpuBackend`: a GPU wgpu opens through Vulkan, Metal, Direct3D 12 or OpenGL ES, where `device_id` is the adapter's position in `backend::wgpu::adapters()`. Its kernels are WGSL text or SPIR-V, and a kernel's arguments are the buffers and immediate data its entry point uses.
 
-`dispatch_kernel` and `launch` return once the work is on its way: they submit on the calling thread, or pass the work to a submission thread of the backend's when the submit `open` measured costs more than a cold thread hop, and launches enter the queue in the order they were made either way. `submit_mode` and `set_submit_mode` read and override that mode, and `measured_submit_ns` and `measured_hop_ns` give the measurements it was set from. The submission thread looks for more work for 50 µs before it sleeps, and sleeps with no timeout. On a Ryzen 9 7900X with an RTX 5070 through Vulkan, `open` measured a 16.2 µs submit against a 9.4 µs hop and used the thread: in `examples/wgpu_launch.rs` a stream of launches cost the caller a median of 10.6 to 11.3 µs a call against 19.9 to 20.1 µs inline, and took 25.1 to 25.4 µs a launch to its end against 25.7 to 26.1 µs. `dispatch_kernel_sync` and `launch_sync` submit on the calling thread and wait, with no timeout, for the work to finish; `launch_sync` with `timed` set also reports the nanoseconds the device spent in the pass, on a device with `TIMESTAMP_QUERY`.
+- `dispatch_kernel` takes them by position: buffers in group, then binding order, and scalar arguments in the immediate data (`var<immediate>`), in order.
+- `WgpuBackend::launch` takes a `Launch`, whose `bindings` name each binding's resource by variable name or `group:binding`: a whole buffer, a range of one, or host bytes copied for the launch. Its `size` is a workgroup count in x, y and z, invocations divided by the kernel's workgroup size, or counts the device reads from a buffer `alloc_indirect` made.
+- `binding_info` lists what a kernel declares, and every buffer binds with an explicit size, so `arrayLength` counts what was given.
 
-Registered, it takes part in measured placement as any backend does: `bind_accel_kernel` binds a kernel to an operation, and `dispatch_accel` races it against the CPU side and uses the faster. On that host, in `examples/wgpu_launch.rs`, 65,536 words of a 16-round hash took a median of 76 µs on the RTX 5070 through Vulkan against 464 µs on one CPU thread, and placement stayed on the device; on WARP they took 24 ms, and it stayed on the CPU. On OpenGL ES its buffers are GL buffers it makes itself, read with the driver's own `glMapBufferRange`, and a synchronous dispatch ends with `glFinish`: there wgpu's own wait can return before a compute dispatch finishes, and a read through wgpu's mapping waited about 170 ms whatever its size on a Mali-T820, against 0.1 ms through the driver's map.
+`dispatch_kernel` and `launch` return once the work is on its way. They submit on the calling thread, or pass the work to a submission thread of the backend's when the submit `open` measured costs more than a cold thread hop, and launches enter the queue in the order they were made either way. `submit_mode` and `set_submit_mode` read and override that mode, and `measured_submit_ns` and `measured_hop_ns` give the measurements it was set from. The submission thread looks for more work for 50 µs before it sleeps, and sleeps with no timeout.
+
+On a Ryzen 9 7900X with an RTX 5070 through Vulkan, `open` measured a 16.2 µs submit against a 9.4 µs hop and used the thread. In `examples/wgpu_launch.rs` a stream of launches measured:
+
+| Path | Caller's median per call | Launch to its end |
+|---|---|---|
+| Submission thread | 10.6 to 11.3 µs | 25.1 to 25.4 µs |
+| Inline | 19.9 to 20.1 µs | 25.7 to 26.1 µs |
+
+`dispatch_kernel_sync` and `launch_sync` submit on the calling thread and wait, with no timeout, for the work to finish. `launch_sync` with `timed` set also reports the nanoseconds the device spent in the pass, on a device with `TIMESTAMP_QUERY`.
+
+Registered, it takes part in measured placement as any backend does: `bind_accel_kernel` binds a kernel to an operation, and `dispatch_accel` races it against the CPU side and uses the faster. On that host, in `examples/wgpu_launch.rs`, 65,536 words of a 16-round hash took a median of 76 µs on the RTX 5070 through Vulkan against 464 µs on one CPU thread, and placement stayed on the device. On WARP they took 24 ms, and it stayed on the CPU.
+
+On OpenGL ES its buffers are GL buffers it makes itself, read with the driver's own `glMapBufferRange`, and a synchronous dispatch ends with `glFinish`. There wgpu's own wait can return before a compute dispatch finishes, and a read through wgpu's mapping waited about 170 ms whatever its size on a Mali-T820, against 0.1 ms through the driver's map.
 
 ### `SharedMemoryChaseLevBackend` (feature `shared-memory-worker-reference`)
 
-Dispatch into one or more peer worker processes over a memory-mapped Chase-Lev work-stealing deque and a memory-mapped latch arena. Its one dependency is `memmap2`, which is Rust. The wire format is `RemoteJobSlot { closure_id, args_inline[48], latch_offset }`; each peer process registers `closure_id -> handler` at startup through `pass_registry::register`, so no closure code crosses between address spaces. `register_kernel(name, _)` derives the wire id from `hash_name(name)`, so every peer computes the same one. A call costs 342 to 881 ns on Zen+ depending on the coherence tier, faster than `std::sync::mpsc` in every measured pinning tier and 25 to 60 times faster than pipe-based IPC.
+Dispatch into one or more peer worker processes over a memory-mapped Chase-Lev work-stealing deque and a memory-mapped latch arena. Its one dependency is `memmap2`, which is Rust.
+
+The wire format is `RemoteJobSlot { closure_id, args_inline[48], latch_offset }`. Each peer process registers `closure_id -> handler` at startup through `pass_registry::register`, so no closure code crosses between address spaces. `register_kernel(name, _)` derives the wire id from `hash_name(name)`, so every peer computes the same one.
+
+A call costs 342 to 881 ns on Zen+ depending on the coherence tier, faster than `std::sync::mpsc` in every measured pinning tier and 25 to 60 times faster than pipe-based IPC.
 
 `dispatch_one` panics on this backend, because a Rust closure cannot cross a process boundary; route through `register_kernel` and `dispatch_kernel`. `dispatch_parallel_for` runs nothing for the same reason: fan-out across processes comes from attaching several peers to one deque. See [Shared-Memory Worker Backend](Shared-Memory-Worker-Backend.md) for the design and the [how-to](How-To-Use-The-Shared-Memory-Worker-Backend.md) for a worker and an originator.
 

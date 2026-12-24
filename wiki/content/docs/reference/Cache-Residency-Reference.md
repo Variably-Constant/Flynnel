@@ -7,7 +7,12 @@ One thesis, three silicons: reserve fast on-chip memory for a hot working set an
 
 ## The honest split across silicon
 
-Can you `mmap` a cache? Almost never: a cache is a content-addressed mirror of DRAM with no address of its own, so there is nothing for a page table to point at. The one true exception is Intel Cache Pseudo-Locking, which exposes a pinned region as an mmap-able character device; it is Intel-only and shrinking on newer parts. AMD never shipped it; through Zen 5 and Turin, AMD offers L3 CAT partitioning (reserve ways) plus transparent 3D V-Cache (make the cache huge, keep it automatic). GPUs give a middle path: reserve part of L2 and mark an address window persisting. TPUs invert the question entirely: the fast on-chip memory *is* a software-managed scratchpad, so you never map a cache because there is no cache.
+Can you `mmap` a cache? Almost never: a cache is a content-addressed mirror of DRAM with no address of its own, so there is nothing for a page table to point at.
+
+- Intel Cache Pseudo-Locking is the one true exception: it exposes a pinned region as an mmap-able character device. It is Intel-only and shrinking on newer parts.
+- AMD never shipped it. Through Zen 5 and Turin, AMD offers L3 CAT partitioning (reserve ways) plus transparent 3D V-Cache (make the cache huge, keep it automatic).
+- GPUs give a middle path: reserve part of L2 and mark an address window persisting.
+- TPUs invert the question entirely: the fast on-chip memory *is* a software-managed scratchpad, so you never map a cache because there is no cache.
 
 Each lever below matches one of those realities.
 

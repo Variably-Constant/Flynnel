@@ -24,7 +24,7 @@ cargo pwrs test --release --manifest-dir pwrs
 
 ## The one rule
 
-**Anything over many items crosses in one call.**
+Anything over many items crosses in one call.
 
 Measured at this boundary in the sibling SubEtha module's `bench/CallShapes.ps1`, on PowerShell 7.6 and Windows PowerShell 5.1:
 
@@ -97,7 +97,7 @@ The scheduler's own in-process queues are bound over a byte payload, because a s
 
 Two things determine how a script uses them.
 
-**A ring refuses; it does not park.** A full ring returns the item and the caller retries, backs off or drops it. `PushMany` pushes in order and stops at the first item the ring refuses: its outcomes are one per item it tried, `Accepted` true for each taken and false, with the item, for the one refused. What was not taken is that item and every item after it, so a full ring costs a retry and never costs data.
+A ring refuses; it does not park. A full ring returns the item and the caller retries, backs off or drops it. `PushMany` pushes in order and stops at the first item the ring refuses: its outcomes are one per item it tried, `Accepted` true for each taken and false, with the item, for the one refused. What was not taken is that item and every item after it, so a full ring costs a retry and never costs data.
 
 ```powershell {filename="ring.ps1"}
 Import-Module Flynnel
@@ -120,7 +120,7 @@ taken: 4, to retry: 2
 popped: 4
 ```
 
-**The blocking forms are not bound.** The crate has `push_blocking`, `pop_blocking`, `NotifySender::send` and `NotifyReceiver::recv`; none of them is bound in PowerShell. Each waits inside Rust with no way to see the pipeline's stopping flag, so calling one would hang a host that Ctrl-C cannot stop, and `push_blocking` on a ring nobody drains spins forever by construction. A script that wants to wait writes the loop, where its own `Start-Sleep` and Ctrl-C both work.
+The blocking forms are not bound. The crate has `push_blocking`, `pop_blocking`, `NotifySender::send` and `NotifyReceiver::recv`; none of them is bound in PowerShell. Each waits inside Rust with no way to see the pipeline's stopping flag, so calling one would hang a host that Ctrl-C cannot stop, and `push_blocking` on a ring nobody drains spins forever by construction. A script that wants to wait writes the loop, where its own `Start-Sleep` and Ctrl-C both work.
 
 The two ends of a single-producer single-consumer ring come back as two objects, because the ring is only correct with one thread on each:
 
@@ -205,9 +205,11 @@ Get-FlynnelWavePlan -Width 32 -BarrierNs 4000 -GenerationNs 90000 |
 
 Every one of these returns a plan or a reading and launches nothing. The watchdog reading loads NVML once and caches it, because neither the hardware nor the driver configuration can change under a running process; the other four access nothing outside this process.
 
-**A feature column is whether the instruction decodes, not whether it is worth using.** `HasMonitorx` true means a worker can wait in-core rather than in a kernel park, and whether that is faster is a property of the part and the load. `HasWaitpkg` is what CPUID reports and `WaitpkgRuns` whether the three instructions ran once in this process without a fault, which a hypervisor that reports them without enabling them makes false. A park starts on the kernel park on every host, and the scheduler races the monitor wait the host has, WAITPKG where it runs and MONITORX otherwise, against it, and uses whichever wakes faster here. A wait whose monitor does not stay armed ends in the kernel park on its own; the next wait tries again.
+A feature column is whether the instruction decodes, not whether it is worth using. `HasMonitorx` true means a worker can wait in-core rather than in a kernel park, and whether that is faster is a property of the part and the load. `HasWaitpkg` is what CPUID reports and `WaitpkgRuns` whether the three instructions ran once in this process without a fault, which a hypervisor that reports them without enabling them makes false.
 
-**A failed read does not mean absent.** Where the watchdog's driver model or registry read fails, the documented delay is taken and `Basis` names which read failed. A watchdog that is present and treated as absent ends in a device reset; one treated as present only shortens slices.
+A park starts on the kernel park on every host, and the scheduler races the monitor wait the host has, WAITPKG where it runs and MONITORX otherwise, against it, and uses whichever wakes faster here. A wait whose monitor does not stay armed ends in the kernel park on its own; the next wait tries again.
+
+A failed read does not mean absent. Where the watchdog's driver model or registry read fails, the documented delay is taken and `Basis` names which read failed. A watchdog that is present and treated as absent ends in a device reset; one treated as present only shortens slices.
 
 ## Starting a GPU peer
 
@@ -260,9 +262,9 @@ On a host with no registered device the backend side is the CPU backend, called 
 
 Two conventions matter before quoting anything.
 
-**A counter that has measured nothing shows it.** The pool's burst ratio starts at 0.5 with nothing pushed, which is not a measurement of a half-burst workload; `HasPushed` is what tells the two apart. A ring's stat row includes `DepthKnown`, because the SPSC, MPSC, composed and grid handles expose no reader for the ring behind them and a zero depth from one of those would otherwise read as an empty ring.
+A counter that has measured nothing shows it. The pool's burst ratio starts at 0.5 with nothing pushed, which is not a measurement of a half-burst workload; `HasPushed` is what tells the two apart. A ring's stat row includes `DepthKnown`, because the SPSC, MPSC, composed and grid handles expose no reader for the ring behind them and a zero depth from one of those would otherwise read as an empty ring.
 
-**A trust verdict names what it is made of.** A stored CPU calibration's `IsTrustworthy` is `Samples` and `Confirmations` both above zero, not a spread test: reproducibility is a property of two draws, and no statistic over one draw's samples substitutes for a second draw agreeing. `OccupancyPerMille` is next to them, because the spread is whether the samples agreed with each other and only occupancy is whether they agreed on the wrong number because a neighbor was using half the machine.
+A trust verdict names what it is made of. A stored CPU calibration's `IsTrustworthy` is `Samples` and `Confirmations` both above zero, not a spread test: reproducibility is a property of two draws, and no statistic over one draw's samples substitutes for a second draw agreeing. `OccupancyPerMille` is next to them, because the spread is whether the samples agreed with each other and only occupancy is whether they agreed on the wrong number because a neighbor was using half the machine.
 
 `Get-FlynnelSpread` reports two statistics over a caller's samples rather than one. The spread reads the extremes and one stalled sample moves it; the interquartile range reads the middle half and does not. A run with a wide spread and a narrow range was steady with an interruption in it, which is a different finding from one that was not steady.
 

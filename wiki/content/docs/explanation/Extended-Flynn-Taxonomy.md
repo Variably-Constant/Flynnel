@@ -84,7 +84,11 @@ Flynnel emits no SIMD instructions itself: the closure body passed to `for_each_
 
 ### MISD: variant racing
 
-[`race_variants(plan, fast, faithful, correct)`](Sched-Module-Reference.md#race_variants) is the MISD primitive: three closures compute the same result at three accuracy tiers, all at once. `fast` and `faithful` return `Option<R>`, `None` when the tier missed its tolerance for this input, and `correct` returns `R`. The first result stored wins and sets the shared `CancelToken`. The call returns the winner and its `Variant` once all three closures have returned, so a losing tier saves time only by polling the token and returning early. This is the Ziv speculative-widening pattern: a cheap tier that meets its contract supplies the result, and the correct tier is the safety net. `race_variants` forks on a copy of the plan with SMT on, its profile pinned and its worker cap dropped, so the three tiers always run at once.
+[`race_variants(plan, fast, faithful, correct)`](Sched-Module-Reference.md#race_variants) is the MISD primitive: three closures compute the same result at three accuracy tiers, all at once. `fast` and `faithful` return `Option<R>`, `None` when the tier missed its tolerance for this input, and `correct` returns `R`.
+
+The first result stored wins and sets the shared `CancelToken`. The call returns the winner and its `Variant` once all three closures have returned, so a losing tier saves time only by polling the token and returning early.
+
+This is the Ziv speculative-widening pattern: a cheap tier that meets its contract supplies the result, and the correct tier is the safety net. `race_variants` forks on a copy of the plan with SMT on, its profile pinned and its worker cap dropped, so the three tiers always run at once.
 
 In the program below each cheap tier estimates an integer square root in floating point and returns it only if it checks exactly. Neither estimate is exact for this input, so the correct tier's result is the one stored. When more than one tier meets its contract, the first to store wins, and which tier that is varies from run to run.
 
@@ -194,7 +198,15 @@ Here the `gpu` stage sums on the CPU; in a real pipeline it would launch a kerne
 
 [`cooperative_join_n(plan, closures)`](Sched-Module-Reference.md#cooperative_join_n) runs N closures under one sync boundary and returns their results in the order given, whichever worker ran each, so partial results combine deterministically. Unlike `join`, which runs two independent halves, it dispatches all N together and returns once every one has finished. The shape matches reductions across a cache-coherent complex.
 
-N counts closures, not cores. It may exceed the pool width, and the execution shape depends on both. Below the worker count of the calling thread's node the call bisects as a tree of `join`s. At or above it the flat fan-out pushes every closure onto the calling worker's own deque and random peer-steal distributes them. Only at or above 32 times the worker count does it switch to owner-directed mailbox placement, the one shape that targets a worker per closure. Below that gate the deque shape measured 2 to 22 percent faster on a 24-worker Zen 4, because mailbox mode leaves the parent and every untargeted worker idle for the wait. `JobPlan::with_cooperative_routing` forces one shape for a plan. The result order is deterministic in every shape; the placement is not, so a closure must not depend on landing on a particular worker or on any two closures running at the same time.
+N counts closures, not cores. It may exceed the pool width, and the execution shape depends on both:
+
+- Below the worker count of the calling thread's node, the call bisects as a tree of `join`s.
+- At or above it, the flat fan-out pushes every closure onto the calling worker's own deque, and random peer-steal distributes them.
+- At or above 32 times the worker count, it switches to owner-directed mailbox placement, the one shape that targets a worker per closure.
+
+Below that gate the deque shape measured 2 to 22 percent faster on a 24-worker Zen 4, because mailbox mode leaves the parent and every untargeted worker idle for the wait. `JobPlan::with_cooperative_routing` forces one shape for a plan.
+
+The result order is deterministic in every shape; the placement is not, so a closure must not depend on landing on a particular worker or on any two closures running at the same time.
 
 ```rust {filename="cooperative.rs"}
 use flynnel::{JobPlan, cooperative_join_n};

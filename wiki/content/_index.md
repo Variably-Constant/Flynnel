@@ -18,11 +18,11 @@ A K-aware, NUMA-aware work-stealing scheduler for Rust with extended-Flynn-taxon
 
 ## Quick links
 
-- **New here?** [Getting Started](Getting-Started.md): 5-minute quickstart with `join` + `for_each_chunk`.
-- **Architecture orientation?** [Architecture Overview](Architecture-Overview.md): the layered design from `JobPlan` down to Chase-Lev deques.
-- **Picking a tier or backend?** [JobPlan Reference](JobPlan-Reference.md) and [Backend System](Backend-System.md).
-- **Comparing schedulers?** [Comparison To Other Schedulers](Comparison-To-Other-Schedulers.md).
-- **Need numbers?** [Benchmarks](Benchmarks.md): the internal bench harness organized by category (dispatch overhead / data-parallel workloads / deque backing / cross-mode dispatch).
+- New here? [Getting Started](Getting-Started.md): 5-minute quickstart with `join` + `for_each_chunk`.
+- Architecture orientation? [Architecture Overview](Architecture-Overview.md): the layered design from `JobPlan` down to Chase-Lev deques.
+- Picking a tier or backend? [JobPlan Reference](JobPlan-Reference.md) and [Backend System](Backend-System.md).
+- Comparing schedulers? [Comparison To Other Schedulers](Comparison-To-Other-Schedulers.md).
+- Need numbers? [Benchmarks](Benchmarks.md): the internal bench harness organized by category (dispatch overhead / data-parallel workloads / deque backing / cross-mode dispatch).
 
 ## What Flynnel is
 
@@ -47,17 +47,17 @@ Every `JobPlan::new` call runs a static classifier on `(K, batch)` that assigns 
 
 Three adaptive surfaces compose without user coordination:
 
-- **K_gating**: every worker's per-tier deque backing (KHL per-slot Vyukov vs Fcl counter-only Chase-Lev) swaps via `AtomicU32::Release-store`. Calibrated at startup by the host probe; at runtime `migrate_all_workers_k_gating` stores a request for every worker to swap, and each swaps at its next idle.
-- **WorkloadClass**: a process-global atomic that drives the default `DispatchProfile` for `AdaptiveDispatcher` plans. `set_profile(...)` and `with_workload_class(...)` override it per-call.
-- **Backend**: `migrate_backend(Backend::Cuda { device_id: 0 })` re-points dispatch through a different registered backend; `resolve_active_backend()` falls back to CPU when the requested backend is not registered.
+- K_gating: every worker's per-tier deque backing (KHL per-slot Vyukov vs Fcl counter-only Chase-Lev) swaps via `AtomicU32::Release-store`. Calibrated at startup by the host probe; at runtime `migrate_all_workers_k_gating` stores a request for every worker to swap, and each swaps at its next idle.
+- WorkloadClass: a process-global atomic that drives the default `DispatchProfile` for `AdaptiveDispatcher` plans. `set_profile(...)` and `with_workload_class(...)` override it per-call.
+- Backend: `migrate_backend(Backend::Cuda { device_id: 0 })` re-points dispatch through a different registered backend; `resolve_active_backend()` falls back to CPU when the requested backend is not registered.
 
 A full end-to-end demo covering all three is at [`examples/adaptive_dispatcher_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/adaptive_dispatcher_demo.rs); run with `cargo run --release --example adaptive_dispatcher_demo` (add `--features cuda-reference,wasm-reference` to engage real backends).
 
 ## What Flynnel is not
 
-- **Not an async runtime.** No `Future`, no `async`/`await`, no I/O reactor. For async I/O use `tokio` or `async-std`.
-- **Not a job scheduler service.** No persistent queues, no cross-process work distribution, no retry storage. The scope is in-process compute parallelism.
-- **Not a GPU kernel codegen toolkit.** The `cuda-reference` and `tpu-jax-reference` backends launch consumer-supplied PTX / Python kernels; Flynnel doesn't compile Rust to GPU code.
+- Not an async runtime. No `Future`, no `async`/`await`, no I/O reactor. For async I/O use `tokio` or `async-std`.
+- Not a job scheduler service. No persistent queues and no retry storage. Work crosses processes only on one host, through the [shared-memory worker backend](Shared-Memory-Worker-Backend.md).
+- Not a GPU kernel codegen toolkit. The `cuda-reference` and `tpu-jax-reference` backends launch consumer-supplied PTX / Python kernels; Flynnel doesn't compile Rust to GPU code.
 
 ## Wiki contents
 

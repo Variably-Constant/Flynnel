@@ -68,7 +68,11 @@ Defined in [`src/cpu_info.rs`](https://github.com/Variably-Constant/Flynnel/blob
 | `vendor` | `Intel`, `Amd` or `Other`, from CPUID leaf 0's vendor string; `Other` off x86-64. |
 | `family`, `model`, `stepping` | CPUID leaf 1's EAX, with the extended family and model added as Intel's SDM and AMD's APM define them; 0 off x86-64. |
 
-The HTT bit says the package can run more than one logical processor, not that a core runs two, and the probe does not compare it with the thread count. So on an x86-64 host with SMT turned off, or with cores that have none, `smt_threads_per_core` is still 2 and `physical_cores` is half the real count. Intel hybrid parts (two-thread P-cores beside one-thread E-cores) read as two threads a core. On other architectures the probe reports one thread a core, which under-reports a POWER8 or POWER9 host running eight; a caller can construct a `CpuInfo` with the right values. The `vendor` field sets the bisect-variant routing (see [`BisectVariant`](Foundation-Types-Reference.md#bisectvariant)).
+The HTT bit says the package can run more than one logical processor, not that a core runs two, and the probe does not compare it with the thread count. So on an x86-64 host with SMT turned off, or with cores that have none, `smt_threads_per_core` is still 2 and `physical_cores` is half the real count. Intel hybrid parts (two-thread P-cores beside one-thread E-cores) read as two threads a core.
+
+On other architectures the probe reports one thread a core, which under-reports a POWER8 or POWER9 host running eight; a caller can construct a `CpuInfo` with the right values.
+
+The `vendor` field sets the bisect-variant routing (see [`BisectVariant`](Foundation-Types-Reference.md#bisectvariant)).
 
 ## `NumaTopology`
 

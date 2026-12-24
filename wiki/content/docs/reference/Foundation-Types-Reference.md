@@ -355,4 +355,6 @@ pub fn active_variant_routing() -> VariantRouting {
 pub fn migrate_variant_routing(routing: VariantRouting) {
 ```
 
-`Auto` resolves from CPUID: `ComputeBatchAdaptive` on AMD and `Default` on Intel and others. `Default` sets no variant. `ComputeBatchAdaptive` sets `ProducerMaxLenWorkers` for a `PortBound` profile at a batch of 50 000 or more (`COMPUTE_BATCH_LARGE_N`) and `RayonStyleReplenish` below it, and none for any other profile; `WorkloadClass::FineGrain` and `PortBound` both map to that profile. On a 12-thread Xeon Cascade Lake, a 44-thread EPYC 9B14 and a 16-thread Zen 3 5700G it won on AMD Compute and never slowed AMD Heavy, lost 5 to 9 percent on Intel Compute and Heavy/100k, and tied on Genoa, which is why only AMD defaults to it. `with_bisect_variant` on a plan takes precedence over the routing.
+`Auto` resolves from CPUID: `ComputeBatchAdaptive` on AMD and `Default` on Intel and others. `Default` sets no variant. `ComputeBatchAdaptive` sets `ProducerMaxLenWorkers` for a `PortBound` profile at a batch of 50 000 or more (`COMPUTE_BATCH_LARGE_N`) and `RayonStyleReplenish` below it, and none for any other profile; `WorkloadClass::FineGrain` and `PortBound` both map to that profile.
+
+On a 12-thread Xeon Cascade Lake, a 44-thread EPYC 9B14 and a 16-thread Zen 3 5700G it won on AMD Compute and never slowed AMD Heavy, lost 5 to 9 percent on Intel Compute and Heavy/100k, and tied on Genoa, which is why only AMD defaults to it. `with_bisect_variant` on a plan takes precedence over the routing.

@@ -56,7 +56,7 @@ The MIMD entry points. Defined in [`src/sched/arena.rs`](https://github.com/Vari
 
 ### `join`
 
-```rust
+```rust {listing="true"}
 pub fn join<A, B, RA, RB>(plan: &JobPlan, a: A, b: B) -> (RA, RB)
 where
     A: FnOnce() -> RA + Send,
@@ -65,11 +65,11 @@ where
     RB: Send,
 ```
 
-Two-way fork-join. Both closures run concurrently on the work-stealing arena when `pick_tier` selects `Local` (or higher); otherwise they run serially in caller order. The returned tuple is in caller-supplied order regardless of which thread executed which half.
+Two-way fork-join. When `pick_tier` places the plan at `Local` or above, `b` goes onto the calling worker's deque, where a peer may steal it, while `a` runs; a `b` nobody stole is popped back and run by the same worker. At `Inline`, or with a plan capped at one worker, `a` then `b` run serially on the caller. The returned tuple is in caller-supplied order regardless of which thread ran which half.
 
 ### `join_context`
 
-```rust
+```rust {listing="true"}
 pub fn join_context<A, B, RA, RB>(plan: &JobPlan, a: A, b: B) -> (RA, RB)
 where
     A: FnOnce(bool) -> RA + Send,
@@ -81,7 +81,7 @@ Variant of `join` that exposes the migrated / stolen flag to each closure. `a` i
 
 ### `join_default`
 
-```rust
+```rust {listing="true"}
 pub fn join_default<A, B, RA, RB>(
     k_outer: u8,
     batch_size: u32,
@@ -99,11 +99,11 @@ Convenience: builds `JobPlan::new(k_outer, batch_size)` and calls `join`. Use th
 
 ### `global_local_arena`
 
-```rust
-pub fn global_local_arena() -> &'static Arc<NumaArena>
+```rust {listing="true"}
+pub fn global_local_arena() -> &'static Arc<NumaArena> {
 ```
 
-Lazily-initialized process-global NUMA-aware arena. On single-NUMA hosts this is a single sub-arena; on multi-NUMA hosts (Genoa, dual-socket Xeon / Threadripper) it has one sub-arena per NUMA node, each pinned to its node's CPUs.
+The lazily started, process-global NUMA-aware arena. On a single-NUMA host it is one sub-arena; on a multi-NUMA host (Genoa, dual-socket Xeon, Threadripper) it has one sub-arena per NUMA node, sized from `cpu_info` with the environment overrides. Workers are pinned to CPUs only with `FLYNNEL_SCHED_PIN=on`; by default they are not pinned. Starting it also starts this process's dispatch calibration on a thread of its own, so no caller's dispatch carries the draw. `global_local_arena_started()` reports whether it has started without starting it.
 
 No caller waits on the start. First callers that meet each build a pool, the first published is the one used and the others are dropped having started no thread, and the published pool's release spawns one worker per node, which starts the rest off the caller's thread. A dispatch that arrives before they are up queues in the pool and runs as they come, or, from a caller holding a slot, on that caller once its spin is spent.
 
@@ -111,13 +111,21 @@ No caller waits on the start. First callers that meet each build a pool, the fir
 
 ### `foreground_waiting`
 
-```rust
-pub fn foreground_waiting() -> bool
+```rust {listing="true"}
+pub fn foreground_waiting() -> bool {
 ```
 
-Whether a foreground dispatch is running on the pool: one made from a thread outside the pool, with a plan not in the background ([`JobPlan::in_background`](JobPlan-Reference.md#background-bool)), that holds an external slot or went through the injector because every slot was held. A dispatch that runs on its calling thread alone takes no worker and is not counted, and neither is one made from inside a pool job, which is part of that job's own dispatch. The pool's start-up calibration of its dispatch cost dispatches from a thread of its own and counts while it runs.
+Whether a foreground dispatch is running on the pool. A foreground dispatch is one that:
 
-A foreground dispatch's slot claim is the mark, so its own path reads nothing it did not read before: the slot word stores each held slot's bit in its low half and, for a background dispatch's slot, the same bit in its high half, and this reads one word per node. The background dispatch entries read it between leaves and start no further leaf once it returns true; a leaf body with long work can read it too and return early. It does not start the pool, and returns false until the pool has started. Reachable as `flynnel::sched::foreground_waiting`.
+- Is made from a thread outside the pool.
+- Has a plan not in the background ([`JobPlan::in_background`](JobPlan-Reference.md#background-bool)), with no background scope open on its thread.
+- Has claimed an external slot, or went through the injector because every slot was claimed.
+
+A dispatch that runs on its calling thread alone takes no worker and is not counted, and neither is one made from inside a pool job, which is part of that job's own dispatch. The pool's start-up calibration dispatches from a thread of its own and counts while it runs.
+
+A foreground dispatch's slot claim is the mark, so marking costs its own path no extra read. The slot word stores each held slot's bit in its low half and, for a background dispatch's slot, the same bit in its high half, and this reads one word per node.
+
+The background dispatch entries read it between leaves and start no further leaf once it returns true. A leaf body with long work can read it too and return early. It does not start the pool, and returns false until the pool has started. It is exported as `flynnel::sched::foreground_waiting`.
 
 ## `par_iter`
 
@@ -125,26 +133,31 @@ The bisecting parallel-iterator family. Defined in [`src/sched/par_iter.rs`](htt
 
 ### `for_each_chunk`
 
-```rust
+```rust {listing="true"}
 pub fn for_each_chunk<T, F>(plan: &JobPlan, items: &mut [T], op: F)
 where
     T: Send,
     F: Fn(&mut [T]) + Sync,
 ```
 
-Recursively bisect `items` and apply `op` to each leaf chunk in parallel. Leaf-size floor is `MIN_LEAF_ITEMS = 256`. Uses the SLAW ("Scalable Locality-aware Adaptive Work-stealing", Guo-Zhao-Cavé-Sarkar, IPDPS 2010) adaptive splitter: more splits where there is observed contention, fewer where workers are saturated.
+Recursively bisect `items` and apply `op` to each leaf chunk in parallel. The leaf floor is `MIN_LEAF_ITEMS` (256); `for_each_chunk_min_leaf` takes a caller's floor instead. The splitter is SLAW (Scalable Locality-aware Adaptive Work-stealing; Guo, Zhao, Cavé and Sarkar, IPDPS 2010): the split budget halves at each level and refills to its maximum when a half is stolen.
 
 ### `for_each_fixed_chunk`
 
-```rust
-pub fn for_each_fixed_chunk<T, F>(plan: &JobPlan, items: &mut [T], chunk_size: usize, op: F)
+```rust {listing="true"}
+pub fn for_each_fixed_chunk<T, F>(
+    plan: &JobPlan,
+    items: &mut [T],
+    chunk_size: usize,
+    op: F,
+)
 ```
 
 Variant with a fixed chunk size instead of the adaptive floor. Useful when the caller knows a SIMD-optimal chunk shape (e.g., AVX-512 16-lane FpN<16> = 64 items per chunk to fill 16 ZMM registers x 4 lanes each).
 
 ### `for_each_chunk_triple` and `for_each_chunk_triple_min_leaf`
 
-```rust
+```rust {listing="true"}
 pub fn for_each_chunk_triple<T1, T2, T3, F>(
     plan: &JobPlan,
     out: &mut [T1],
@@ -154,41 +167,65 @@ pub fn for_each_chunk_triple<T1, T2, T3, F>(
 )
 ```
 
-Apply `op` to every chunk-triple of `(out, a, b)` in parallel. All three slices must have the same length. Used for `out = f(a, b)` slice kernels (mul_slice / add_slice / sub_slice). The `_min_leaf` variant takes a caller-supplied leaf floor (use `min_leaf = 1` for heavy per-element work like row-update or per-row spmv). With an explicit per-item estimate on the plan whose total is under the host's measured collapse threshold (`par_iter::inline_collapse_threshold_ns`, floored at the pool's measured dispatch cost), both run `op` once over the whole slices on the calling thread, as `for_each_chunk` does (Ryzen 7 2700, 1 ns per item: 1000 items 0.5 us against 13.7 us dispatched).
+Apply `op` to every chunk-triple of `(out, a, b)` in parallel. All three slices must have the same length. Used for `out = f(a, b)` slice kernels (mul_slice / add_slice / sub_slice). The `_min_leaf` variant takes a caller-supplied leaf floor (use `min_leaf = 1` for heavy per-element work like row-update or per-row spmv). With an explicit per-item estimate on the plan whose total is under the host's measured collapse threshold (`par_iter::inline_collapse_threshold_ns`, floored at the pool's measured dispatch cost), both run `op` once over the whole slices on the calling thread, as `for_each_chunk` does.
 
 `min_leaf` is a floor on leaf size and `out.len() / min_leaf` caps the leaf count, and the Tiny-Tasks sizing described under [`for_each_chunk_indexed_min_leaf`](#for_each_chunk_indexed-and-for_each_chunk_indexed_min_leaf) applies here too.
 
 ### `for_each_chunk_indexed` and `for_each_chunk_indexed_min_leaf`
 
-```rust
+```rust {listing="true"}
 pub fn for_each_chunk_indexed<T, F>(plan: &JobPlan, items: &mut [T], op: F)
 ```
 
 Indexed-collect pattern: closure receives `(start_idx, &mut [T])` so the body can know the absolute slot index. The `_min_leaf` variant takes a caller-supplied floor (use `min_leaf = 1` for heavy per-element work like matmul O(k), spmv O(nnz_per_row), LU row update, Jacobi rotation, etc.). With an explicit per-item estimate on the plan whose total is under the host's measured collapse threshold (`par_iter::inline_collapse_threshold_ns`, floored at the pool's measured dispatch cost), both run the body once on the calling thread, as `for_each_chunk` does.
 
-**What `min_leaf` bounds.** It is a floor on the size of a leaf, not a granularity leaves are multiples of. The recursion stops at `min_leaf` items, so `items.len() / min_leaf` is a hard cap on how many leaves can ever exist, whatever the worker count. Tying it to a cache blocking width therefore caps the parallelism at `items.len() / width`, and a sweep of that width is also a sweep of the leaf count.
+#### What `min_leaf` bounds
 
-**Tiny-Tasks sizing (0.5.1).** When the plan has both `estimated_per_item_ns` and `task_overhead_ns`, the leaf width comes from [`JobPlan::optimal_chunk_count_for`](JobPlan-Reference.md#optimal_chunk_count_for) and `min_leaf` is the floor under it rather than the leaf width itself. A per-item cost the entry probe measured counts as present, so supplying `task_overhead_ns` alone reaches the model on the host's own measurement. A plan with neither, or only the per-item cost, splits exactly as it did before. The model divides by [`resolved_workers`](JobPlan-Reference.md#resolved_workers), the workers that actually run, not the pool width that counts parked SMT siblings.
+It is a floor on the size of a leaf, not a granularity leaves are multiples of. The recursion stops at `min_leaf` items, so `items.len() / min_leaf` is a hard cap on how many leaves can ever exist, whatever the worker count. Tying it to a cache blocking width therefore caps the parallelism at `items.len() / width`, and a sweep of that width is also a sweep of the leaf count.
 
 `for_each_chunk_min_leaf` bounds from the opposite side: there the value caps what `adaptive_min_leaf` may return, so the recursion stops at or below `min_leaf` and the same quotient is a lower bound on the leaf count. `for_each_chunk_ref` takes a chunk width rather than a bisect bound.
 
-**Background plans.** With a plan [`in_background`](JobPlan-Reference.md#background-bool), `for_each_chunk_indexed_min_leaf` and the entries built on it (`for_each_chunk_indexed`, `for_each_indexed`, `for_each_chunk_ref`) read [`foreground_waiting`](#foreground_waiting) before each leaf, entry-probe unit and split. The first read that returns true stops the dispatch: no further leaf starts, the leaves already running finish, and the call returns once they have. `par_iter::last_background_stopped() -> bool` then returns true on the calling thread; it is false until the thread makes a background dispatch, and a dispatch not in the background leaves it as it was. The stopped call's skipped leaves and wall time are not recorded at its call site. `examples/background_lane.rs` times a foreground dispatch arriving while a background one occupies every worker, against the same dispatch alone and with plain and flag-checked dispatches in the background's place.
+#### Tiny-Tasks sizing
+
+When the plan has both `estimated_per_item_ns` and `task_overhead_ns`, the leaf width comes from [`JobPlan::optimal_chunk_count_for`](JobPlan-Reference.md#optimal_chunk_count_for), and `min_leaf` is the floor under it rather than the leaf width itself.
+
+A per-item cost the entry probe measured counts as present, so a plan that sets only `task_overhead_ns` uses the model with the host's own measurement. A plan with neither, or with only the per-item cost, does not use the model.
+
+The model divides by [`resolved_workers`](JobPlan-Reference.md#resolved_workers), the workers that actually run, not the pool width that counts parked SMT siblings.
+
+#### Background plans
+
+With a plan [`in_background`](JobPlan-Reference.md#background-bool), `for_each_chunk_indexed_min_leaf` and the entries built on it (`for_each_chunk_indexed`, `for_each_indexed`, `for_each_chunk_ref`) read [`foreground_waiting`](#foreground_waiting) before each leaf, entry-probe unit and split. The first read that returns true stops the dispatch:
+
+- No further leaf starts.
+- The leaves already running finish, and the call returns once they have.
+- `par_iter::last_background_stopped() -> bool` then returns true on the calling thread. It is false until the thread makes a background dispatch, and a dispatch not in the background leaves it as it was.
+- The stopped call's skipped leaves and wall time are not recorded at its call site.
+
+`examples/background_lane.rs` times a foreground dispatch arriving while a background one occupies every worker, against the same dispatch alone and with plain and flag-checked dispatches in the background's place.
 
 ### `for_each_indexed` and `for_each_chunk_ref`
 
-```rust
+```rust {listing="true"}
 pub fn for_each_indexed<F>(plan: &JobPlan, n: usize, min_leaf: usize, f: F)
-where F: Fn(usize) + Sync,
+where
+    F: Fn(usize) + Sync,
 
 pub fn for_each_chunk_ref<T, F>(plan: &JobPlan, items: &[T], min_leaf: usize, f: F)
-where T: Sync, F: Fn(usize, &[T]) + Sync,
+where
+    T: Sync,
+    F: Fn(usize, &[T]) + Sync,
 ```
 
-`for_each_indexed` calls `f(i)` for every `i` in `0..n` in parallel, each index exactly once, with no slice to mutate: the read-only and side-effect shapes (fill a row of a buffer the closure addresses itself, fault a page per index, declare a cell per id through a shared resolver). It runs the indexed bisect over a zero-sized slice of length `n`, so the probe, the per-call-site statistics and the lazy-steal bisect apply unchanged and nothing is allocated for the slice. `for_each_chunk_ref` is the read-only counterpart of `for_each_chunk_indexed_min_leaf` for a body that needs a fixed batch width and never writes its input: `chunk` is `items[start..start + min_leaf]` except on the trailing chunk, and the chunks tile the slice exactly once. Both are re-exported at the crate root.
+`for_each_indexed` calls `f(i)` for every `i` in `0..n` in parallel, each index exactly once, with no slice to mutate. It fits the read-only and side-effect shapes: fill a row of a buffer the closure addresses itself, fault a page per index, declare a cell per id through a shared resolver. It runs the indexed bisect over a zero-sized slice of length `n`, so the probe, the per-call-site statistics and the lazy-steal bisect apply unchanged and nothing is allocated for the slice.
+
+`for_each_chunk_ref` is the read-only counterpart of `for_each_chunk_indexed_min_leaf`, for a body that needs a fixed batch width and never writes its input. `chunk` is `items[start..start + min_leaf]` except on the trailing chunk, and the chunks tile the slice exactly once.
+
+Both are re-exported at the crate root.
 
 ### `collect_indexed` and variants
 
-```rust
+```rust {listing="true"}
 pub fn collect_indexed<R, F>(plan: &JobPlan, n: usize, min_leaf: usize, f: F) -> Vec<R>
 ```
 
@@ -200,7 +237,7 @@ Parallel `(0..n).map(f).collect()` with `MaybeUninit` backing. Variants:
 
 ### `reduce_chunks`
 
-```rust
+```rust {listing="true"}
 pub fn reduce_chunks<T, A, F, R, I>(
     plan: &JobPlan,
     items: &[T],
@@ -214,7 +251,93 @@ Map-fold-reduce: each leaf chunk folds into an accumulator `A`; chunk-level accu
 
 ### Host dispatch profile
 
-Without an explicit estimate two costs apply per call that an explicit one removes: the total is unknown, so the call takes the JEC wake path rather than the sub-200 us polling path, and the inline-collapse below 50 us of total work never fires. The collapse threshold is one of three values in this host's measured dispatch profile, `par_iter::host_dispatch_profile` (`HostDispatchProfile { dispatch_cost_ns, collapse_threshold_ns, jec_wake_threshold_ns }`), measured once per process (13 to 20 ms on the Ryzen 7 2700) on a thread the pool's start begins, or by `par_iter::calibrate_host_dispatch`. A first query from one of the pool's own workers is measured on a thread outside the pool while that worker runs pool jobs: a worker's own join pops back the half it pushed before a parked peer takes it, so drawn there the dispatch cost would be an inline pass (100 ns on a 24-thread Windows host and 170 to 181 ns on a 16-vCPU Linux guest, against 1300 to 4800 and 1300 to 2200 drawn from outside). A dispatch never waits for a draw in flight: until the draw publishes it routes on `par_iter::routing_dispatch_profile`, which returns the figures of the calibration table's stored record when the table has one and zeros when it does not, which route conservatively. `host_dispatch_profile` waits for the measured figures, except on a pool worker, which gets the routing figures. The calibration runs a compute-bound body (eight dependent multiply-rotate steps per item) after sixteen discarded warm-up dispatches at four leaves. The dispatch cost is the median of 1024 joins of two one-item halves, observed rather than differenced. The collapse threshold is the median of nine sweeps over doubling counts from four leaves, each timing serial against dispatched at the fastest of nine runs per point and taking the serial time at which the dispatched body finishes no later, interpolated between the last two counts and floored at the dispatch cost. The wake threshold is the median of nine such sweeps, dispatched under the polling scope against the wake scope. A sweep whose second side never catches up reports the serial time at the largest count swept, so a loaded host collapses more inline and wakes later, never the reverse. Readers of the profile: the collapse in every walker (`collapse_threshold_ns`), the tier resolution's heavy-item override (the same value), the leaf sizing from an explicit or probed per-item cost (`dispatch_cost_ns` of work per leaf, capped at the leaf floor), the probe's check on whether to dispatch its tail (`collapse_threshold_ns`), and the switch between polling and the sleep-counter wake path (`jec_wake_threshold_ns`). Measured on the Ryzen 7 2700: dispatch cost 1900 to 2700 ns across ten processes, collapse threshold 16.0 to 30.2 us and wake threshold 14.0 to 19.3 us across six; on the Ryzen 9 7900X (one other process on one thread): collapse threshold 14.4 us. The body is compute-bound on purpose: a streaming one-add body measured the memory system instead, and on the Ryzen 9 7900X the pool never beat a serial stream below the cap, which would have collapsed 100000 items of 6 ns compute (717 us serial) that the pool runs in 87 us. Measured: the floor, 50 us, on the Ryzen 7 2700 in three processes (9 to 13 ms each) and on the Ryzen 9 7900X, consistent on the 2700 with 1000 items of 10 ns compute costing 16 us dispatched against 11 us serial and 10000 costing 44 to 70 us against 114. Memory-streaming work behaves differently on that host: 100000 slice adds (33 us serial) cost 65 to 75 us dispatched, so above the threshold such a body pays the pool. The estimate is a whole number of nanoseconds per item, so an item under a nanosecond is stated as one and its total overstated accordingly. The collapse applies in `for_each_chunk`, `for_each_chunk_triple` and `for_each_chunk_triple_min_leaf`, and `for_each_chunk_indexed` and `for_each_chunk_indexed_min_leaf` (so also `for_each_indexed` and `for_each_chunk_ref`, which are built on it): the body runs once on the calling thread. Measured through the triple entry with a 1 ns per-item estimate (medians of 300 calls), registry 0.2.2 against this code. Ryzen 7 2700: 1000 items 0.5 us against 0.4 serial and 13.7 us in 0.2.2; 10000 items 4.4 us against 3.1 serial and 37.7 in 0.2.2; 100000 items, above the threshold, 75.5 us dispatched against 32.6 serial and 71.7 in 0.2.2. Ryzen 9 7900X (idle): 1000 items 0.3 us against 0.1 serial and 5.1 in 0.2.2; 10000 items 1.5 us against 1.5 serial and 14.2 in 0.2.2; 100000 items 32.9 us dispatched against 17.3 serial and 33.4 in 0.2.2. Measured on a Ryzen 7 2700 (16 threads, medians of 300 calls): a few-flop item at n = 10000 takes 28.7 us with `JobPlan::new`, 30.1 us with `set_profile`, 20.9 us with `with_estimated_per_item_ns`, 26.2 us under rayon, 17.8 us serial; a 10 ns item at n = 1000 takes 16.9 / 12.5 / 11.7 / 22.0 / 11.5 us; a 600 ns item at n = 1000 takes 125 / 98.7 / 98.3 / 133 / 599 us, and 82.4 us with both the profile and the estimate.
+```rust {listing="true"}
+pub struct HostDispatchProfile {
+    pub dispatch_cost_ns: u64,
+    pub collapse_threshold_ns: u64,
+    pub jec_wake_threshold_ns: u64,
+}
+
+pub fn host_dispatch_profile() -> HostDispatchProfile {
+pub fn routing_dispatch_profile() -> HostDispatchProfile {
+pub fn calibrate_host_dispatch() -> HostDispatchProfile {
+pub fn inline_collapse_threshold_ns() -> u64 {
+pub fn pool_dispatch_cost_ns() -> u64 {
+pub fn jec_wake_threshold_ns() -> u64 {
+pub fn measured_collapse_threshold_ns() -> Option<u64> {
+```
+
+The profile is three figures in nanoseconds, drawn on this host's pool, and every data-parallel dispatch routes on it.
+
+| Field | What it is |
+|---|---|
+| `dispatch_cost_ns` | The wall time of one join whose two halves are one item each: the median of 1024 such joins. |
+| `collapse_threshold_ns` | The total work below which a body finishes sooner on the calling thread than dispatched, never below `dispatch_cost_ns`. |
+| `jec_wake_threshold_ns` | The total work from which a dispatch that wakes workers through the sleep counter finishes no later than one that only polls. |
+
+`inline_collapse_threshold_ns`, `pool_dispatch_cost_ns` and `jec_wake_threshold_ns` each return one field of `host_dispatch_profile()`. `measured_collapse_threshold_ns` returns the installed collapse threshold, or `None` before a profile is installed, and never starts a calibration.
+
+#### Where the figures come from
+
+The first of these that applies is installed:
+
+1. `FLYNNEL_HOST_PROFILE_NS` pins all three figures, and nothing is measured ([Environment-Variables](Environment-Variables.md#flynnel_host_profile_nsdispatchcollapsewake)).
+2. With the default `persisted-calibration` feature, the calibration table's stored record, when the serve policy admits it and it is within the age bound ([Calibration](Environment-Variables.md#calibration)).
+3. A draw on this host. With the feature, the draw is offered to the table for later processes to read; without it, every process draws its own.
+
+The pool starts the calibration on a thread of its own as it starts. A dispatch never waits for a draw: until the profile is installed it routes on `routing_dispatch_profile`, which returns the stored record's figures while a draw replaces them, and zeros when there is no record. With zeros nothing collapses inline, a leaf sized from a per-item cost has one item, and `for_each_chunk` takes the wake path.
+
+`host_dispatch_profile` waits for the installed figures, and runs the calibration on the calling thread when no other thread has claimed it. On a pool worker it returns `routing_dispatch_profile` instead, because a draw dispatches into the pool. `calibrate_host_dispatch` runs the three steps above now and installs the result for the whole process, whatever its caller does with the returned value.
+
+A draw requested on a pool worker runs on a thread outside the pool while the worker runs pool jobs. On a worker, a join pops back the half it pushed before a parked peer can take it, so a draw there would time an inline pass:
+
+| Host | Dispatch cost drawn on a worker | Drawn outside the pool |
+|---|---|---|
+| A 24-thread Windows host | 100 ns | 1300 to 4800 ns |
+| Ubuntu 24.04 in a 16-processor virtual machine on a Ryzen 7 5700G | 170 to 181 ns | 1300 to 2200 ns |
+
+#### How a draw measures
+
+- The body is eight dependent multiply-rotate steps per item, compute-bound at about 8 ns an item, so the dispatched body scales with cores as estimated work does.
+- Sixteen dispatches of four 256-item leaves run first and are discarded, to wake the pool and fault the buffer in.
+- The dispatch cost is the median of 1024 joins of two one-item halves, timed directly rather than as a difference of two timings.
+- The collapse threshold is the median of nine sweeps, floored at the dispatch cost. A sweep doubles the item count from 1024 to 131072 and times the serial and the dispatched body at each count, each as the fastest of nine runs. Its crossover is the serial time at which the dispatched body first finishes no later, interpolated between the last two counts.
+- The wake threshold is the median of nine sweeps that time the dispatched body under the polling scope against the wake scope.
+- A sweep whose second side never catches up reports its first side's time at the largest count, so a draw on a loaded host collapses more work inline and wakes later, never the reverse.
+
+A streaming body would measure the memory system instead. On a 24-thread host the pool never beat a serial stream at any count the sweep times, so a threshold drawn from one would collapse inline compute that the pool runs eight times faster.
+
+#### Readers
+
+| Reader | Figure | Use |
+|---|---|---|
+| The inline collapse | `collapse_threshold_ns` | A plan whose explicit per-item estimate puts the total under it runs the body once on the calling thread. |
+| The collapse's overrun check | `collapse_threshold_ns` | A collapsed body that runs longer than the threshold stops its call site collapsing for the rest of the process. |
+| The tier resolution's heavy-item override | `collapse_threshold_ns` | An explicit or probed estimate whose total is at least the threshold sends to the pool a small batch the tier would otherwise run inline. |
+| The `for_each_chunk` entry probe | `collapse_threshold_ns` | The probed tail dispatches only when its measured work is at least the threshold. |
+| Leaf sizing | `dispatch_cost_ns` | The leaf floor is the number of items in one dispatch cost of work, at an explicit, probed or call-site-measured per-item cost, and never above the caller's floor. |
+| The polling and wake switch in `for_each_chunk` | `jec_wake_threshold_ns` | A plan whose estimated total is at least the threshold takes the sleep-counter wake path, and one under it only polls. |
+| [`effective_spin_before_yield_ns`](JobPlan-Reference.md#effective_spin_before_yield_ns) | `collapse_threshold_ns` | A waiter polls this long before it yields, or yields at once when the plan's per-item cost is at least the threshold. A plan's own `spin_before_yield_ns` replaces it, and it is zero until a profile is installed. |
+| The notify ring | `collapse_threshold_ns` | A sender at a full ring, or a receiver in an oversubscribed process, polls this long before it parks. |
+| The monitor waits of `FLYNNEL_LEVER_SPIN_MONITOR` and `FLYNNEL_LEVER_LATCH_MONITOR`, both off by default ([Levers](Environment-Variables.md#levers)) | `dispatch_cost_ns` | One monitor-wait round lasts one dispatch cost. |
+
+#### What a per-item estimate changes
+
+`JobPlan::new` gives a plan the classifier's default per-item cost (12, 50 or 600 ns), and the wake switch reads that default. The inline collapse reads only an estimate the caller states with `with_estimated_per_item_ns` or `with_cost_ns_per_elem`, which is the same call. The heavy-item override reads that estimate or the cost the entry probe measured. A plan with no per-item cost, such as one from `JobPlan::bare`, counts its total as unbounded and takes the wake path.
+
+The estimate is a whole number of nanoseconds per item, so an item under a nanosecond is stated as one and its total is overstated.
+
+The collapse applies in `for_each_chunk`, `for_each_chunk_min_leaf`, `for_each_chunk_triple`, `for_each_chunk_triple_min_leaf`, `for_each_chunk_indexed` and `for_each_chunk_indexed_min_leaf`, and so in `for_each_indexed` and `for_each_chunk_ref`, which are built on the indexed entry. Every data-parallel entry runs on the calling thread when the plan is capped to one worker with `with_workers(1)`.
+
+#### Measured figures
+
+| Host | Figure | Processes | Range |
+|---|---|---|---|
+| Ryzen 9 7900X | Dispatch cost | 4 | 900 to 1100 ns |
+| Ryzen 7 2700 | Dispatch cost | 12 | 2100 to 5500 ns |
+| Ryzen 9 7900X running other work | Collapse threshold | 9 | 68.2 to 71.0 us |
+
+Each figure is one process's draw. A draw describes the load its process ran under, so the first draw in a loaded process sets that load's figures for the rest of the process.
 
 ## `k_join`
 
@@ -222,18 +345,21 @@ Const-generic K-recursion driver. Defined in [`src/sched/k_join.rs`](https://git
 
 ### `k_join`
 
-```rust
+```rust {listing="true"}
 pub fn k_join<const K: u32, A, B, RA, RB>(a: A, b: B) -> (RA, RB)
-where ...
+where
+...
 ```
 
-At `K <= 4` the function monomorphizes to inline serial `(a(), b())` - no scheduler call, no `JobPlan` allocation, zero overhead. At `K >= 5` it builds a default `JobPlan::new(K as u8, 1)` and delegates to [`arena::join`](#join).
+At `K <= 4` the function monomorphizes to inline serial `(a(), b())`: no scheduler call, no `JobPlan` built, no overhead. At `K >= 5` it builds a default `JobPlan::new(K as u8, 1)` and delegates to [`arena::join`](#join).
 
 ### `k_join_with_plan`
 
-```rust
+```rust {listing="true"}
 pub fn k_join_with_plan<const K: u32, A, B, RA, RB>(
-    plan: &JobPlan, a: A, b: B,
+    plan: &JobPlan,
+    a: A,
+    b: B,
 ) -> (RA, RB)
 ```
 
@@ -247,7 +373,7 @@ The SIMC and MIMC entry point. Defined in [`src/sched/cooperative.rs`](https://g
 
 ### `cooperative_join_n`
 
-```rust
+```rust {listing="true"}
 pub fn cooperative_join_n<R>(
     plan: &JobPlan,
     closures: Vec<Box<dyn FnOnce() -> R + Send>>,
@@ -260,44 +386,48 @@ Implementation: at `N = 1` runs inline and at `N = 2` invokes [`arena::join`](#j
 
 Under `Auto`, a fan-out narrower than the pool takes the tree shape: a balanced binary bisect, splitting the list in half (left-biased on odd N) and recursing via `arena::join`. One at or above the pool count takes the flat shape, which then applies its own gate:
 
-- below 32 times the worker count, the **deque** fan-out, putting every closure onto the parent worker's own deque for random peer-steal to distribute;
-- at or above it, the **mailbox** fan-out, pushing each closure to one specific worker's mailbox.
+- Below 32 times the worker count, the deque fan-out, putting every closure onto the parent worker's own deque for random peer-steal to distribute.
+- At or above it, the mailbox fan-out, pushing each closure to one specific worker's mailbox.
 
-The 32x gate is measured rather than set by hand. Mailbox mode leaves the parent and every untargeted worker idle for the wait, because peer-steal reads deques and cannot reach a closure in a mailbox. On a 24-worker Zen 4 the deque shape is 2 to 22 percent faster at every width from the pool count to 640, and the mailbox shape wins from 768 upward, reaching 19 percent by 1024. The CHANGELOG has the table.
+The 32x gate is measured rather than set by hand. Mailbox mode leaves the parent and every untargeted worker idle for the wait, because peer-steal reads deques and cannot find a closure in a mailbox. On a 24-worker Zen 4 the deque shape is 2 to 22 percent faster at every width from the pool count to 640, and the mailbox shape wins from 768 upward, by 19 percent at 1024. The CHANGELOG has the table.
 
-Results are in caller-supplied order under every shape. The **result order** is deterministic given N; the **execution shape** is not, because it depends on the worker count of the node the call lands on, so the same N can take different shapes on different hosts.
+Results are in caller-supplied order under every shape. The result order is deterministic given N; the execution shape is not, because it depends on the worker count of the node the call lands on, so the same N can take different shapes on different hosts.
 
 #### SIMC vs MIMC usage
 
 This single primitive covers two distinct Flynn axes depending on what the caller passes in:
 
-- **SIMC (Single Instruction, Multiple Cores)** - all N closures call the same function body over different inputs. Canonical reduction pattern; every closure produces the same kind of partial result that aggregates trivially.
-- **MIMC (Multiple Instruction, Multiple Cores)** - the N closures have different function bodies, one per role. The "Multiple Instruction" axis of Flynn's taxonomy. Canonical pattern in numerical linear algebra ("one closure factors the pivot, N closures apply it"), in MCTS-style search ("one closure selects the leaf, N closures backprop value"), in Bayesian inference ("one closure proposes, N closures evaluate likelihood components in parallel").
+- SIMC (Single Instruction, Multiple Cores): all N closures run the same function body over different inputs. The canonical reduction pattern: every closure produces the same kind of partial result, and the partials combine in the order given.
+- MIMC (Multiple Instruction, Multiple Cores): the N closures have different function bodies, one per role, such as closures summing disjoint parts beside one running a calibration probe over the whole input. The closures run at once with no order among them, so a role that needs another's result (a pivot before its application, a proposal before its evaluation) belongs in a second call after the first returns.
 
-The primitive does not distinguish the two; it accepts any `Vec<Box<dyn FnOnce() -> R + Send>>` and runs them as one cooperative call. The Flynn-axis label is determined by what the caller chose to put inside the boxes.
+The primitive does not distinguish the two; it accepts any `Vec<Box<dyn FnOnce() -> R + Send>>` and runs them as one cooperative call. What the caller puts inside the boxes sets the Flynn axis.
 
 #### Example: SIMC (identical closures, partial-sum reduce)
 
-```rust
+```rust {filename="simc.rs"}
+use std::sync::Arc;
+
 use flynnel::{JobPlan, cooperative_join_n};
 
-let data: Vec<f64> = (0..1_000_000).map(|i| (i as f64).sqrt()).collect();
-let plan = JobPlan::new(8, 1024);
-let n_lanes = 16;
-let chunk = data.len() / n_lanes;
-let arc = std::sync::Arc::new(data);
+fn main() {
+    let data: Arc<Vec<u64>> = Arc::new((0..1_000_000).collect());
+    let n_lanes = 16;
+    let chunk = data.len() / n_lanes;
+    let closures: Vec<Box<dyn FnOnce() -> u64 + Send>> = (0..n_lanes)
+        .map(|i| -> Box<dyn FnOnce() -> u64 + Send> {
+            let d = Arc::clone(&data);
+            let lo = i * chunk;
+            let hi = if i == n_lanes - 1 { d.len() } else { lo + chunk };
+            Box::new(move || d[lo..hi].iter().sum())
+        })
+        .collect();
+    let partials = cooperative_join_n(&JobPlan::new(8, 1024), closures);
+    println!("{} partials, first {}, total {}", partials.len(), partials[0], partials.iter().sum::<u64>());
+}
+```
 
-let closures: Vec<Box<dyn FnOnce() -> f64 + Send>> = (0..n_lanes)
-    .map(|i| {
-        let d = std::sync::Arc::clone(&arc);
-        let lo = i * chunk;
-        let hi = if i == n_lanes - 1 { d.len() } else { lo + chunk };
-        Box::new(move || d[lo..hi].iter().sum::<f64>())
-    })
-    .collect();
-
-let partials = cooperative_join_n(&plan, closures);
-let total: f64 = partials.iter().sum();
+```text {filename="Output"}
+16 partials, first 1953093750, total 499999500000
 ```
 
 All 16 closures run the same function body (`d[lo..hi].iter().sum`) over different ranges. SIMC.
@@ -459,9 +589,9 @@ where
 
 Measured CPU-vs-backend placement for two implementations of the same computation. The placement keys on the caller-location-resolved `CallSiteState` (or the caller's `plan.site` attachment) bucketed by log2 of `batch_size`:
 
-- **Cold bucket**: races both sides via [`join_hybrid`](#join_hybrid), timing each end-to-end (queueing + launch + execution). Racing is the calibration; the CPU result is returned, so the race costs one redundant computation rather than a stalled pipeline.
-- **Warm bucket**: routes to whichever side has the lower EWMA and times just that side, keeping the model current.
-- **Reprobe**: every 32nd call in a bucket re-races so a shifted workload or freed-up device gets re-measured.
+- Cold bucket: races both sides via [`join_hybrid`](#join_hybrid), timing each end-to-end (queueing + launch + execution). Racing is the calibration; the CPU result is returned, so the race costs one redundant computation rather than a stalled pipeline.
+- Warm bucket: routes to whichever side has the lower EWMA and times just that side, so the model stays current.
+- Reprobe: every 32nd call in a bucket re-races so a shifted workload or freed-up device gets re-measured.
 
 Returns `(result, Placement)` where [`Placement`](#call_site) reports `Cpu`, `Backend`, or `Race`. End-to-end wall time on the calling side is the only signal; there is no data-residency model, so transfer cost is captured implicitly in the measured backend time. E2E walkthrough: [`examples/hybrid_auto_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/hybrid_auto_demo.rs).
 
@@ -504,7 +634,11 @@ where
     GF: FnOnce(Range<usize>) + Send + 'static,
 ```
 
-The same measured split over `n` divisible items addressed by index instead of by slice: `cpu_impl` receives `0..mid` and `backend_impl` receives `mid..n`. Neither side is passed data, so the backend side may launch on buffers already resident on the device and the CPU side may walk host data the caller owns; the caller merges results by index. The share is measured per call site and per log2 bucket of `n` (`CallSiteState::split_cpu_share_per_mille_for` / `record_split_for`), falling back to the site-wide model while a bucket is cold, because per-item cost on each side moves with the batch size. Both halves run concurrently in the `join_hybrid` shape and the call blocks until both return. `gpu_peer::linalg::{gemm,syev,gesvd}_tandem_batched` are built on it.
+The same measured split over `n` divisible items addressed by index instead of by slice: `cpu_impl` receives `0..mid` and `backend_impl` receives `mid..n`. Neither side is passed data, so the backend side may launch on buffers already resident on the device and the CPU side may walk host data the caller owns. The caller merges results by index.
+
+The share is measured per call site and per log2 bucket of `n` (`CallSiteState::split_cpu_share_per_mille_for` / `record_split_for`), falling back to the site-wide model while a bucket is cold, because per-item cost on each side moves with the batch size. Both halves run concurrently in the `join_hybrid` shape and the call blocks until both return.
+
+`gpu_peer::linalg::{gemm,syev,gesvd}_tandem_batched` are built on it.
 
 ## `race`
 
@@ -637,7 +771,7 @@ pub fn race_statistical<F>(plan: &JobPlan, n: usize, opts: StatOpts, sample: F) 
 where F: Fn(usize) -> f64 + Sync,
 ```
 
-The trials are noisy, so wall-clock and single-result selection both mislead - one lucky sample means nothing. Each candidate accumulates samples in rounds, and after each round a Hoeffding bound tests whether a candidate's optimistic estimate is already worse than the leader's pessimistic one. If so, that candidate is dropped. Use it to compare noisy estimators - a Monte Carlo variant, a stochastic policy, an A/B arm - without paying the full sample budget for every one. The radius is `value_range * sqrt(ln(2/delta) / (2 * n_samples))`; the race stops at one survivor or when `max_samples` is reached.
+The trials are noisy, so wall-clock and single-result selection both mislead: one lucky sample means nothing. Each candidate accumulates samples in rounds, and after each round a Hoeffding bound tests whether a candidate's optimistic estimate is already worse than the leader's pessimistic one. If so, that candidate is dropped. Use it to compare noisy estimators, such as a Monte Carlo variant, a stochastic policy or an A/B arm, without paying the full sample budget for every one. The radius is `value_range * sqrt(ln(2/delta) / (2 * n_samples))`; the race stops at one survivor or when `max_samples` is reached.
 
 ### `CancelToken`
 
@@ -1069,7 +1203,7 @@ pub struct ComposedMpmc<T: Send> {
 
 The MPSC variant fits the per-worker mailbox shape (N producers -> 1 consumer); the MPMC grid fits the cross-process dispatch surface (N producers -> M consumers, each producer sends to a target consumer round-robin).
 
-Headline measured win on 44T Genoa Heavy/100k MPMC: composed grid 21.08 M/s vs Vyukov 9.81 M/s = **2.15x faster**; buffer-normalized 19.44 M/s vs 9.81 M/s = **1.98x faster** (proves the architectural win, not buffer-disparity).
+Headline measured win on 44T Genoa Heavy/100k MPMC: composed grid 21.08 M/s vs Vyukov 9.81 M/s = 2.15x faster; buffer-normalized 19.44 M/s vs 9.81 M/s = 1.98x faster (proves the architectural win, not buffer-disparity).
 
 ## `injector`
 
@@ -1129,15 +1263,21 @@ pub fn caller_site() -> SiteRef;  // #[track_caller]
 pub fn site_for_location(loc: &'static std::panic::Location<'static>) -> SiteRef;
 ```
 
-`CallSiteState` is the identity that makes the adaptive machinery per-workload instead of process-global. Every generic dispatch entry (`for_each_chunk` and family) is `#[track_caller]`; at entry it resolves `std::panic::Location::caller()` - the (file, line, column) of the user's call - and maps it to a `&'static CallSiteState` via `caller_site()` / `site_for_location()`. The registry is a read-mostly `RwLock<HashMap>` fronted by a per-thread one-slot cache keyed on the `Location` address, so a hot dispatch loop pays two thread-local loads per call after the first. (A `static` inside a generic function cannot provide this identity: Rust instantiates one shared static across all monomorphizations, which would merge every caller into a single measurement pool. The `track_caller` attribute chains through the delegating wrappers, so `for_each_chunk_indexed` and `reduce_chunks` resolve to the outermost user call site.)
+`CallSiteState` is the identity that makes the adaptive machinery per-workload instead of process-global. Every generic dispatch entry (`for_each_chunk` and family) is `#[track_caller]`. At entry it resolves `std::panic::Location::caller()`, the (file, line, column) of the user's call, and maps it to a `&'static CallSiteState` via `caller_site()` / `site_for_location()`.
+
+The registry is a read-mostly `RwLock<HashMap>` fronted by a per-thread one-slot cache keyed on the `Location` address, so a hot dispatch loop pays two thread-local loads per call after the first.
+
+A `static` inside a generic function cannot provide this identity: Rust instantiates one shared static across all monomorphizations, which would merge every caller into a single measurement pool. The `track_caller` attribute chains through the delegating wrappers, so `for_each_chunk_indexed` and `reduce_chunks` resolve to the outermost user call site.
 
 What each site records, all atomically and lock-free:
 
-- **Classifier**: a measured `WorkloadClass` tag with hysteresis (two consecutive agreeing quanta to switch) plus a fast-adapt path (bucket distance >= 2 with >= 64 samples switches immediately). Read via `learned_class()`; `JobPlan::apply_site_class` re-derives routing knobs from it when the caller pinned nothing.
-- **Leaf statistics**: cumulative and delta-window count / sum / sum-of-squares of leaf nanoseconds, exposing `cv2_per_mille()` (squared coefficient of variation) and `leaf_count()`. Leaf batches also flow into the process-global stats, which stay the cold-start prior for site-less plans.
-- **Policy arms**: EWMA per arm (`Slaw` vs `Heartbeat`) with a trial cadence, so irregular workloads converge on the scheduling policy that measures faster at that site.
-- **Hybrid placement**: per-log2-size-bucket CPU vs backend EWMAs feeding [`hybrid_auto`](#hybrid_auto), plus measured per-item split throughputs, site-wide and per log2-size bucket, feeding [`hybrid_auto_split`](#hybrid_auto_split) and [`hybrid_auto_split_ranges`](#hybrid_auto_split_ranges).
-- **Averaging rule**: each of the arm, placement and split averages weights its first eight samples equally, then updates exponentially at 1/8. A site's first sample is a cold one, and seeded straight into an exponential average it would have half the weight until the sixth sample. A placement or split side's first estimate is the cheaper of its first two samples, and a split side then sets aside a sample more than twice its estimate until the next sample is that dear too, so one stalled call does not move the share and a side that has become dearer moves it one call late.
+- Classifier: a measured `WorkloadClass` tag with hysteresis (two consecutive agreeing quanta to switch) plus a fast-adapt path (bucket distance >= 2 with >= 64 samples switches immediately). Read via `learned_class()`; `JobPlan::apply_site_class` re-derives routing knobs from it when the caller pinned nothing.
+- Leaf statistics: cumulative and delta-window count / sum / sum-of-squares of leaf nanoseconds, exposing `cv2_per_mille()` (squared coefficient of variation) and `leaf_count()`. Leaf batches also flow into the process-global stats, which stay the cold-start prior for site-less plans.
+- Policy arms: EWMA per arm (`Slaw` vs `Heartbeat`) with a trial cadence, so irregular workloads converge on the scheduling policy that measures faster at that site.
+- Hybrid placement: per-log2-size-bucket CPU vs backend EWMAs feeding [`hybrid_auto`](#hybrid_auto), plus measured per-item split throughputs, site-wide and per log2-size bucket, feeding [`hybrid_auto_split`](#hybrid_auto_split) and [`hybrid_auto_split_ranges`](#hybrid_auto_split_ranges).
+- Averaging rule: each of the arm, placement and split averages weights its first eight samples equally, then updates exponentially at 1/8.
+
+A site's first sample is a cold one, and seeded straight into an exponential average it would have half the weight until the sixth sample. A placement or split side's first estimate is the cheaper of its first two samples. A split side then sets aside a sample more than twice its estimate until the next sample is that dear too, so one stalled call does not move the share, and a side that has become dearer moves it one call late.
 
 `SiteRef::new(&STATIC_SITE)` wraps a caller-owned static for explicit attachment via [`JobPlan::with_site`](JobPlan-Reference.md#builder-methods); an outer attachment always wins over the entry's own location-resolved site. E2E walkthrough: [`examples/site_classifier_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/site_classifier_demo.rs).
 

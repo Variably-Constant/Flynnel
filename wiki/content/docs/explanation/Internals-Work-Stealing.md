@@ -65,7 +65,7 @@ Flynnel ships three wake-capable wrappers that honor this discipline: `SpinLatch
 
 ## Sleep protocol: JEC + spin floor
 
-The main worker loop uses the **JEC (Jobs Event Counter)** sleep protocol from [`src/sched/jec_sleep.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/jec_sleep.rs), a verbatim port of `rayon-core-1.13.0::sleep::{counters,mod}`. The protocol's central trick is to track two separate worker counts: `awake_but_idle` (spinning in `no_work_found`) and `sleeping` (parked on a `Mutex<Condvar>`). When a producer posts new work, it consults both counters and skips the unpark syscall if there are already enough idle-but-awake workers to absorb the dispatched jobs. The hot path is producer-side `new_internal_jobs(num_jobs, queue_was_empty)`, which:
+The main worker loop uses the JEC (Jobs Event Counter) sleep protocol from [`src/sched/jec_sleep.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/jec_sleep.rs), a verbatim port of `rayon-core-1.13.0::sleep::{counters,mod}`. The protocol's central trick is to track two separate worker counts: `awake_but_idle` (spinning in `no_work_found`) and `sleeping` (parked on a `Mutex<Condvar>`). When a producer posts new work, it consults both counters and skips the unpark syscall if there are already enough idle-but-awake workers to absorb the dispatched jobs. The hot path is producer-side `new_internal_jobs(num_jobs, queue_was_empty)`, which:
 
 1. Increments the global JEC if any worker is in the `Sleepy` phase (signals sleepy workers to re-search before sleeping).
 2. If the queue was non-empty, wakes `min(num_jobs, num_sleepers)` parked workers.
@@ -104,8 +104,8 @@ Each returns an `Arc<LocalArena>`.
 
 `with_smt_extension` is the production constructor. It spawns `primary_count + smt_extension` worker threads:
 
-- Workers `[0..primary_count)` are **primaries**: they run unconditionally and form the always-on pool.
-- Workers `[primary_count..primary_count + smt_extension)` are **SMT siblings**: they park whenever the arena's `smt_requests` counter is 0, and wake when it becomes positive (via `acquire_smt`).
+- Workers `[0..primary_count)` are primaries: they run unconditionally and form the always-on pool.
+- Workers `[primary_count..primary_count + smt_extension)` are SMT siblings: they park whenever the arena's `smt_requests` counter is 0, and wake when it becomes positive (via `acquire_smt`).
 
 The total worker count is sized to the host's logical-thread count when the SMT extension is enabled; otherwise to the physical-core count.
 
@@ -113,14 +113,14 @@ The total worker count is sized to the host's logical-thread count when the SMT 
 
 Each worker runs:
 
-1. **SMT-sibling gate**. If `is_primary == false` and `smt_requests == 0`, park.
-2. **Steal-stash drain**. K_inner=3 batch leftovers from a prior successful steal (locality-warm, coherence already paid).
-3. **Mailbox pop**. Owner-directed hand-offs from peers. (The wait-loop counterpart, `WorkerCtx::find_work`, additionally gates this pop on the process-global `MAILBOX_EVER_USED` flag.)
-4. **Local deque tier walk**. LIFO from this worker's own per-tier deques, SmtLocal through Public.
-5. **Injector steal**. From the arena's global MPMC injector.
-6. **Held external slots**. The deques of the external slots callers have claimed (one bit per claimed slot in `Sleep::claimed_slots`), across the tiers the steal discipline allows. A slot contains at most one caller's wrapped join, and this probe finds it within a round.
-7. **Peer-steal probe**. Adaptive probe of worker deques across the tiers the steal discipline allows; the external slots are not in the random population. Strategy: prefer the last-successful victim (warm L2 + recursive-split bursts), else a victim drawn at random by xorshift. Probe count is clamped (`PROBE_LARGE = 4` for pools larger than 8 workers; full walk for smaller pools).
-8. **JEC sleep**. The worker calls `sleep.no_work_found(idle_state, has_injected_jobs)` after the steal probes come up empty. Internally the call yields `ROUNDS_UNTIL_SLEEPY` (32) times while counted as `awake_but_idle`, then announces itself as `Sleepy` by incrementing JEC, yields a further spin-window's worth of rounds (default 500; producers have that window to bump JEC back and rescue it), then finally locks its mutex and waits on the condvar as `Sleeping`. Producer-side `new_internal_jobs` re-engages the worker through the same channel.
+1. SMT-sibling gate. If `is_primary == false` and `smt_requests == 0`, park.
+2. Steal-stash drain. K_inner=3 batch leftovers from a prior successful steal (locality-warm, coherence already paid).
+3. Mailbox pop. Owner-directed hand-offs from peers. (The wait-loop counterpart, `WorkerCtx::find_work`, additionally gates this pop on the process-global `MAILBOX_EVER_USED` flag.)
+4. Local deque tier walk. LIFO from this worker's own per-tier deques, SmtLocal through Public.
+5. Injector steal. From the arena's global MPMC injector.
+6. Held external slots. The deques of the external slots callers have claimed (one bit per claimed slot in `Sleep::claimed_slots`), across the tiers the steal discipline allows. A slot contains at most one caller's wrapped join, and this probe finds it within a round.
+7. Peer-steal probe. Adaptive probe of worker deques across the tiers the steal discipline allows; the external slots are not in the random population. Strategy: prefer the last-successful victim (warm L2 + recursive-split bursts), else a victim drawn at random by xorshift. Probe count is clamped (`PROBE_LARGE = 4` for pools larger than 8 workers; full walk for smaller pools).
+8. JEC sleep. The worker calls `sleep.no_work_found(idle_state, has_injected_jobs)` after the steal probes come up empty. Internally the call yields `ROUNDS_UNTIL_SLEEPY` (32) times while counted as `awake_but_idle`, then announces itself as `Sleepy` by incrementing JEC, yields a further spin-window's worth of rounds (default 500; producers have that window to bump JEC back and rescue it), then finally locks its mutex and waits on the condvar as `Sleeping`. Producer-side `new_internal_jobs` re-engages the worker through the same channel.
 
 ### Key load-bearing constants
 
@@ -146,7 +146,13 @@ noop cell across both runs.
 
 ### Full-deque refusal
 
-A worker deque is a fixed-size ring. The blocking push (`publish` in the KHL backing, `flush_slot` in the FCL backing) waits for a thief to release the oldest slot when the ring is full. `join_in_worker` never uses it: it pushes the right half through `WorkerCtx::try_push_tier`, which refuses instead of waiting, and on refusal runs both halves inline on the owner. The blocking form deadlocks under a circular wait (every worker's ring full, every worker blocked in its own publish, and no thief left to drain anyone), which is what a 65,536-item `collect_indexed` with `min_leaf = 1` produced on a 16-worker pool (all sixteen rings read 256 in `NumaArena::debug_snapshot`). Refusals are counted in `WorkerStats::push_refusals`; a non-zero count on a workload is the signal that its fan-out is outrunning the pool's ability to steal, not an error.
+A worker deque is a fixed-size ring. The blocking push (`publish` in the KHL backing, `flush_slot` in the FCL backing) waits for a thief to release the oldest slot when the ring is full.
+
+`join_in_worker` never uses it: it pushes the right half through `WorkerCtx::try_push_tier`, which refuses instead of waiting, and on refusal runs both halves inline on the owner.
+
+The blocking form deadlocks under a circular wait: every worker's ring full, every worker blocked in its own publish, and no thief left to drain anyone. A 65,536-item `collect_indexed` with `min_leaf = 1` produced exactly that on a 16-worker pool (all sixteen rings read 256 in `NumaArena::debug_snapshot`).
+
+Refusals are counted in `WorkerStats::push_refusals`. A non-zero count on a workload is the signal that its fan-out is outrunning the pool's ability to steal, not an error.
 
 `NumaArena::debug_snapshot()` (called through `sched::arena::global_local_arena()`) prints the sleep-coordinator counters and, per worker, the unclaimed body count of each deque tier, the JEC block state, and the stat counters; the collect-scale tests print it from their watchdog on a timeout.
 
@@ -175,8 +181,8 @@ Per-node worker count is sized from [`cpu_info()`](NUMA-And-Topology.md#cpuinfo)
 
 The structure is borrowed largely from rayon-core 1.13; the design has been battle-hardened across a decade of edge cases. Flynnel reshapes it around two distinct extensions:
 
-1. **K-axis tier picker** at the entry point. `pick_tier` reads `JobPlan` and the cached NUMA topology to check whether the call needs the arena at all. This avoids paying scheduling overhead on micro-jobs where serial execution beats every parallel strategy.
-2. **Per-NUMA arena composition**. `NumaArena` collapses on single-node hosts and routes intelligently on multi-node hosts. The composition is built on top of the same `LocalArena` primitive so single-NUMA users pay nothing for the multi-NUMA code path.
+1. K-axis tier picker at the entry point. `pick_tier` reads `JobPlan` and the cached NUMA topology to check whether the call needs the arena at all. This avoids paying scheduling overhead on micro-jobs where serial execution beats every parallel strategy.
+2. Per-NUMA arena composition. `NumaArena` collapses on single-node hosts and routes intelligently on multi-node hosts. The composition is built on top of the same `LocalArena` primitive so single-NUMA users pay nothing for the multi-NUMA code path.
 
 Everything else (the worker loop, the latch, the deque, the JEC sleep protocol) is the rayon-core lineage with minor adjustments (env-var-driven pinning default off, SMT-sibling extension model that runs on the simpler `Parker` path on top of the JEC main loop, adaptive peer-probe with last-victim). [`src/sched/jec_sleep.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/jec_sleep.rs) is a verbatim port of `rayon-core-1.13.0::sleep::{counters,mod}`.
 
