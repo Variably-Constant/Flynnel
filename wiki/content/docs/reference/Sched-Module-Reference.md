@@ -1074,11 +1074,11 @@ Submit a list of calibration microbenches to the IO pool. No-op when the IO pool
 
 Software prefetch hints. Defined in [`src/sched/prefetch.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/prefetch.rs).
 
-```rust
-pub fn prefetch_into_l3<T>(slice: &[T])
-pub fn prefetch_into_l2<T>(slice: &[T])
-pub fn prefetch_into_l3_inline<T>(slice: &[T])
-pub fn prefetch_into_l2_inline<T>(slice: &[T])
+```rust,ignore {listing="true"}
+pub fn prefetch_into_l3<T>(slice: &[T]) {
+pub fn prefetch_into_l2<T>(slice: &[T]) {
+pub fn prefetch_into_l3_inline<T>(slice: &[T]) {
+pub fn prefetch_into_l2_inline<T>(slice: &[T]) {
 ```
 
 The non-inline variants submit to the IO pool (async prefetch on the SMT sibling); inline variants emit prefetch instructions on the calling thread. Used by the worker pool to warm captured-state cache lines on successful steals.
@@ -1101,8 +1101,8 @@ Background memory zeroing for next-op allocation. Defined in [`src/sched/bg_zero
 
 ### `prepare`
 
-```rust
-pub fn prepare(n_bytes: usize) -> Handle
+```rust,ignore {listing="true"}
+pub fn prepare(n_bytes: usize) -> Handle {
 ```
 
 Submit a request to allocate + first-touch a `Vec<u8>` of size `n_bytes` on the current thread's NUMA node. Returns a `Handle` the caller can later `.take()` to receive the prepared buffer. When the IO pool is enabled the work runs in the background; otherwise it runs inline on caller demand.
@@ -1113,7 +1113,7 @@ BLAKE3-rooted hash chain for per-stripe verification. Defined in [`src/sched/ver
 
 ### `VerifyHasher` trait
 
-```rust
+```rust,ignore {listing="true"}
 pub trait VerifyHasher: Send + 'static {
     fn update(&mut self, chunk: &[u8]);
     fn finalize(self: Box<Self>) -> [u8; 32];
@@ -1126,13 +1126,11 @@ Returns `Box::new(Blake3Hasher::new())` when `verify-chain` is enabled; otherwis
 
 ### `VerifyChain`
 
-```rust
-pub struct VerifyChain { /* ... */ }
+```rust,ignore {listing="true"}
 impl VerifyChain {
-    pub fn new() -> Self;
-    pub fn submit_chunk(&self, chunk: Vec<u8>);
-    pub fn finalize(self) -> [u8; 32];
-}
+    pub fn new() -> Self {
+    pub fn submit_chunk(&self, chunk: Vec<u8>) {
+    pub fn finalize(self) -> [u8; 32] {
 ```
 
 Running hash chain over a sequence of stripe outputs. `submit_chunk` is non-blocking when the IO pool is enabled (the hash update happens on the SMT sibling). `finalize` blocks until every submitted chunk has been hashed and returns the 32-byte root.
@@ -1143,9 +1141,9 @@ Runtime tuning of the SLAW split-budget multiplier. Defined in [`src/sched/split
 
 ### `split_multiplier` / `set_split_multiplier`
 
-```rust
-pub fn split_multiplier() -> u32
-pub fn set_split_multiplier(value: u32)
+```rust,ignore {listing="true"}
+pub fn split_multiplier() -> u32 {
+pub fn set_split_multiplier(value: u32) {
 ```
 
 The multiplier the data-parallel entries use for the initial split budget (`workers * multiplier`). Defaults to 2. Higher means more aggressive subdivision (better steal granularity at the cost of dispatch overhead).
@@ -1158,16 +1156,22 @@ Per-leaf timing observability. Workers call `record_leaf_time_ns` after each lea
 
 ### `spawn_observer`
 
-```rust
-pub fn spawn_observer()
+```rust,ignore {listing="true"}
+pub fn spawn_observer() {
 ```
 
 Spawn the background observer on the IO pool (no-op when IO pool disabled). The observer samples steal-rate and leaf-time CV every interval and updates `split_multiplier` accordingly.
 
 ### `LeafStats`
 
-```rust
-pub struct LeafStats { /* count, summed time, summed squares, items, summed per-item squares */ }
+```rust,ignore {listing="true"}
+pub struct LeafStats {
+    pub count: u64,
+    pub sum_ns: u64,
+    pub sumsq_scaled: u64,
+    pub items: u64,
+    pub sumsq_per_item: u64,
+}
 ```
 
 Aggregate leaf statistics produced by `snapshot_leaf_stats`. Beside the leaf-time counters it contains the items those leaves covered and the summed per-item squared time, which `observed_per_item_ns` and `per_item_cv_squared_per_mille` read. The per-item pair is what the classifier uses: a leaf's time scales with the items in it, so leaf times alone move when the scheduler splits the same work more finely.
@@ -1176,15 +1180,16 @@ Aggregate leaf statistics produced by `snapshot_leaf_stats`. Beside the leaf-tim
 
 Marker trait for jobs safe to execute more than once. Defined in [`src/sched/idempotent.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/idempotent.rs).
 
-```rust
+```rust,ignore {listing="true"}
 pub trait IdempotentJob: Send + Sync {
-    type Output;
+    type Output: Send;
     fn run(&self, start: usize, end: usize) -> Self::Output;
 }
-pub fn run_idempotent<J: IdempotentJob>(job: &J, start: usize, end: usize) -> J::Output
+
+pub fn run_idempotent<J: IdempotentJob>(job: &J, start: usize, end: usize) -> J::Output {
 ```
 
-Pairs with fence-free work-stealing variants where the cross-worker race can lose a steal-vs-pop conflict by executing the same job twice rather than blocking. Most op bodies are not idempotent (they mutate output buffers or increment counters); pure-read folds and write-once `MaybeUninit` indexed-collect bodies can opt in.
+A job is idempotent when running it twice over the same range gives the same output and no other effect. Most op bodies are not, because they mutate output buffers or increment counters; pure-read folds and write-once `MaybeUninit` indexed-collect bodies are. `run_idempotent` runs the body once and returns its output, and no dispatch path calls it.
 
 ## `chase_lev_local`
 
@@ -1192,8 +1197,8 @@ In-house Chase-Lev work-stealing deque. Defined in [`src/sched/chase_lev_local.r
 
 ### `new_chase_lev`
 
-```rust
-pub fn new_chase_lev<T>(capacity: usize) -> (Worker<T>, Stealer<T>)
+```rust,ignore {listing="true"}
+pub fn new_chase_lev<T>(capacity: usize) -> (Worker<T>, Stealer<T>) {
 ```
 
 Construct a deque with `capacity` slots (rounded up to next power of two, minimum 2). Returns the owner half + one thief handle; call `Worker::stealer()` to clone additional thief handles.
@@ -1202,13 +1207,13 @@ Construct a deque with `capacity` slots (rounded up to next power of two, minimu
 
 Owner half. Single-owner-writer: only one thread may hold a `Worker<T>` at a time.
 
-- `Worker::push(item) -> Result<(), T>` - LIFO push. Returns `Err(item)` on capacity overflow (the in-house deque is bounded).
-- `Worker::pop() -> Steal<T>` - LIFO pop with the SeqCst-fence + CAS-on-top single-item race resolution.
-- `Worker::stealer() -> Stealer<T>` - clone a thief handle.
-- `Worker::is_empty() -> bool` - approximate snapshot.
-- `Worker::len() -> usize` - approximate `bottom - top` snapshot.
-- `Worker::capacity() -> usize` - rounded-up capacity (always power of two).
-- `unsafe fn Worker::slot_ptr(idx) -> *const T` - raw slot pointer for prefetch wiring. The in-house implementation exposes this; the prior crossbeam Worker did not.
+- `Worker::push(item) -> Result<(), T>`: LIFO push. Returns `Err(item)` on capacity overflow (the in-house deque is bounded).
+- `Worker::pop() -> Steal<T>`: LIFO pop with the SeqCst-fence + CAS-on-top single-item race resolution.
+- `Worker::stealer() -> Stealer<T>`: clone a thief handle.
+- `Worker::is_empty() -> bool`: approximate snapshot.
+- `Worker::len() -> usize`: approximate `bottom - top` snapshot.
+- `Worker::capacity() -> usize`: rounded-up capacity (always power of two).
+- `unsafe fn Worker::slot_ptr(idx) -> *const T`: raw slot pointer for prefetch wiring. The in-house implementation exposes this; the prior crossbeam Worker did not.
 
 ### `Stealer<T>`
 
@@ -1229,12 +1234,12 @@ pub enum PushResult<T> { Ok, Full(T) }
 pub enum PopResult<T>  { Ok(T), Empty }
 ```
 
-- `FlynnelRing::new(capacity) -> Self` - rounded up to next pow2, minimum 2.
-- `FlynnelRing::push(item) -> PushResult<T>` - try-push; CAS-loop on slot sequence.
-- `FlynnelRing::pop() -> PopResult<T>` - try-pop; CAS-loop on slot sequence.
-- `FlynnelRing::push_blocking(item)` - infallible push; spins via `spin_loop` on full.
-- `FlynnelRing::pop_blocking() -> T` - blocking pop; spins on empty.
-- `FlynnelRing::len() -> usize`, `is_empty() -> bool`, `capacity() -> usize` - snapshot helpers.
+- `FlynnelRing::new(capacity) -> Self`: rounded up to next pow2, minimum 2.
+- `FlynnelRing::push(item) -> PushResult<T>`: try-push; CAS-loop on slot sequence.
+- `FlynnelRing::pop() -> PopResult<T>`: try-pop; CAS-loop on slot sequence.
+- `FlynnelRing::push_blocking(item)`: infallible push; spins via `spin_loop` on full.
+- `FlynnelRing::pop_blocking() -> T`: blocking pop; spins on empty.
+- `FlynnelRing::len() -> usize`, `is_empty() -> bool`, `capacity() -> usize`: snapshot helpers.
 
 Used as the per-worker mailbox in [`arena_local`](#arena_local) (replaced `crossbeam::queue::ArrayQueue`) and as the backing for [`injector::Injector`](#injector) and [`notify_ring::NotifyHub`](#notify_ring).
 
@@ -1299,12 +1304,12 @@ pub enum InjectorSteal<T> { Success(T), Empty, Retry }
 pub const DEFAULT_INJECTOR_CAPACITY: usize = 4096;
 ```
 
-- `Injector::new() -> Self` - default 4096 slots.
-- `Injector::with_capacity(cap) -> Self` - explicit capacity (rounded up to pow2).
-- `Injector::push(item)` - infallible; spins via `spin_loop` on capacity overflow.
-- `Injector::try_push(item) -> Result<(), T>` - non-blocking push; `Err(item)` on full.
-- `Injector::steal() -> InjectorSteal<T>` - same three-arm Success / Empty / Retry shape as the local deque steal.
-- `Injector::len() -> usize`, `is_empty() -> bool`, `capacity() -> usize` - snapshot helpers.
+- `Injector::new() -> Self`: default 4096 slots.
+- `Injector::with_capacity(cap) -> Self`: explicit capacity (rounded up to pow2).
+- `Injector::push(item)`: infallible; spins via `spin_loop` on capacity overflow.
+- `Injector::try_push(item) -> Result<(), T>`: non-blocking push; `Err(item)` on full.
+- `Injector::steal() -> InjectorSteal<T>`: same three-arm Success / Empty / Retry shape as the local deque steal.
+- `Injector::len() -> usize`, `is_empty() -> bool`, `capacity() -> usize`: snapshot helpers.
 
 In-house implementation of the global injector. Same three-arm `Success` / `Empty` / `Retry` steal contract as the local Chase-Lev deque. Reduced wrapper overhead vs the prior `crossbeam::deque::Injector` dev-dependency; the `sched_overhead_isolation` bench measures this path on the `flynnel_1leaf_per_worker_w100/100000` cell.
 
@@ -1322,12 +1327,12 @@ pub enum NotifySendResult<T>    { Ok, Closed(T) }
 pub enum NotifyTrySendResult<T> { Ok, Full(T), Closed(T) }
 ```
 
-- `NotifyHub::new(capacity, n_consumers) -> Self` - allocates the ring + a fixed-size boxed slice of `n_consumers` set-once `Arc<Parker>` cells. The fixed-size pre-allocation means the wake path is Mutex-free.
-- `NotifyHub::sender() -> NotifySender` - clone a producer handle.
-- `NotifyHub::register_consumer() -> NotifyReceiver` - call from the consumer thread; allocates a `Parker` capturing `thread::current()`, claims the next parker slot, returns the receiver.
-- `NotifyHub::shutdown_on_drop() -> NotifyShutdownOnDrop` - RAII guard that calls `shutdown` on drop. Hold one inside each stage thread so panic-unwind triggers shutdown automatically (replaces the panic-safety crossbeam channels gave via `Sender::Drop`).
-- `NotifySender::send(item) -> NotifySendResult` - spin-on-full push + wake one consumer (round-robin).
-- `NotifyReceiver::recv() -> Option<T>` - blocking pop; spins via `Parker::park_until` then enters the kernel park path. Returns `None` when the hub is shut down and drained.
+- `NotifyHub::new(capacity, n_consumers) -> Self`: allocates the ring + a fixed-size boxed slice of `n_consumers` set-once `Arc<Parker>` cells. The fixed-size pre-allocation means the wake path is Mutex-free.
+- `NotifyHub::sender() -> NotifySender`: clone a producer handle.
+- `NotifyHub::register_consumer() -> NotifyReceiver`: call from the consumer thread; allocates a `Parker` capturing `thread::current()`, claims the next parker slot, returns the receiver.
+- `NotifyHub::shutdown_on_drop() -> NotifyShutdownOnDrop`: RAII guard that calls `shutdown` on drop. Hold one inside each stage thread so panic-unwind triggers shutdown automatically (replaces the panic-safety crossbeam channels gave via `Sender::Drop`).
+- `NotifySender::send(item) -> NotifySendResult`: spin-on-full push + wake one consumer (round-robin).
+- `NotifyReceiver::recv() -> Option<T>`: blocking pop; spins via `Parker::park_until` then enters the kernel park path. Returns `None` when the hub is shut down and drained.
 
 Used by the IO pool ([`io_pool`](#io_pool)), the hybrid pipeline ([`hybrid::hybrid_pipeline`](#hybrid_pipeline)), and the reference backends' per-worker dispatch ring (CUDA, WASM).
 
