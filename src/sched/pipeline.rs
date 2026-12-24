@@ -93,9 +93,9 @@ where
 /// heterogeneously-typed stages chained Type0 -> Type1 -> ... ->
 /// TypeN" without higher-kinded types, the public API takes a
 /// type parameter `T` and assumes every stage is `T -> T`. The
-/// homogeneous-type form covers the K_HIERARCHY.md acceptance
-/// case (every stage operates on `BigFloat`) and the SoA-mask
-/// case (every stage operates on the same buffer type). Stages
+/// homogeneous-type form covers a chain in which every stage
+/// operates on `BigFloat` and the SoA-mask case (every stage
+/// operates on the same buffer type). Stages
 /// with type changes can wrap their values in a sum-type
 /// envelope or use heterogeneous trait-object stages via
 /// [`run_dyn`].

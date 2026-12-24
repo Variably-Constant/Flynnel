@@ -26,13 +26,21 @@ use std::time::{Duration, Instant};
 /// ns) it is ~160 us per pair.
 pub const DEFAULT_PING_PONG_ITERS: u32 = 200;
 
-/// Minimum iterations any caller can specify. Floor exists to
-/// keep the per-pair sample size above LL-cache jitter.
+/// The fewest iterations a pair runs: a request below this is
+/// raised to it, which keeps the per-pair sample size above
+/// LL-cache jitter.
 pub const MIN_PING_PONG_ITERS: u32 = 32;
 
-/// Maximum iterations any caller can specify. Ceiling exists
-/// to keep init-time cost bounded on hosts with many cores.
+/// The most iterations a pair runs: a request above this is
+/// lowered to it, which bounds the sweep's cost on hosts with many
+/// cores.
 pub const MAX_PING_PONG_ITERS: u32 = 4_096;
+
+/// The iterations a pair runs for a requested count: `iters` clamped
+/// to [`MIN_PING_PONG_ITERS`]..=[`MAX_PING_PONG_ITERS`].
+fn clamped_iters(iters: u32) -> u32 {
+    iters.clamp(MIN_PING_PONG_ITERS, MAX_PING_PONG_ITERS)
+}
 
 /// Measured per-host inter-core sync latency in nanoseconds.
 ///
@@ -44,8 +52,8 @@ pub const MAX_PING_PONG_ITERS: u32 = 4_096;
 pub struct TopologyLatencyTable {
     n: usize,
     entries_ns: Vec<u32>,
-    /// Iteration count used for the calibration. Useful for
-    /// telemetry / reproducibility.
+    /// The iterations each pair ran: the requested count clamped to
+    /// [`MIN_PING_PONG_ITERS`]..=[`MAX_PING_PONG_ITERS`].
     pub iters: u32,
     /// Wall-clock cost of the calibration sweep.
     pub calibration_wall_ns: u64,
@@ -173,7 +181,7 @@ impl TopologyLatencyTable {
 /// counter to equal one's own write is satisfied immediately by
 /// the local cache line and skips the cross-core round trip.
 fn measure_pair(core_a: CoreId, core_b: CoreId, iters: u32) -> u64 {
-    let iters = iters.clamp(MIN_PING_PONG_ITERS, MAX_PING_PONG_ITERS);
+    let iters = clamped_iters(iters);
     // Cache-line-aligned counter. Both threads spin on it.
     #[repr(align(64))]
     struct AlignedAtomic(AtomicU64);
@@ -181,16 +189,10 @@ fn measure_pair(core_a: CoreId, core_b: CoreId, iters: u32) -> u64 {
     let counter = AlignedAtomic(AtomicU64::new(0));
 
     // Both sides run on threads this function owns, and neither is the
-    // caller.
-    //
-    // Pinning the caller would be cheaper by one spawn and it is what
-    // this did: it bound the calling thread to `core_a` and never put
-    // it back, so a process that measured its latency table once was
-    // left with its own thread on one cpu for good. On Linux that used
-    // to decide the pool's width, because the width was read from the
-    // calling thread's mask; that reading is now taken from the
-    // process, but a measurement must not move a thread it was only
-    // asked to time.
+    // caller. Pinning the caller would bind it to `core_a` for good,
+    // since nothing restores its affinity, and on Linux would narrow
+    // any width later read from its mask; a measurement must not move
+    // a thread it is only meant to time.
     //
     // A scope joins both threads before it returns, so whatever they
     // do to their own affinity leaves with them.
@@ -283,14 +285,14 @@ fn pin_or_say(core: CoreId) {
 }
 
 /// Build the latency table by measuring every off-diagonal
-/// pair via [`measure_pair`].
+/// pair via [`measure_pair`], `iters` iterations a pair clamped to
+/// [`MIN_PING_PONG_ITERS`]..=[`MAX_PING_PONG_ITERS`]; the table's
+/// `iters` records the clamped count.
 ///
-/// Returns `None` when `core_affinity::get_core_ids` is
-/// unavailable on the host (e.g., sandboxed runner without
-/// affinity API). In that case the heuristic-default tier
-/// table from `docs/K_HIERARCHY.md` remains the source of
-/// truth.
+/// Returns `None` when `core_affinity::get_core_ids` reports no
+/// cores (e.g., a sandboxed runner without the affinity API).
 pub fn calibrate_table(iters: u32) -> Option<TopologyLatencyTable> {
+    let iters = clamped_iters(iters);
     let core_ids = core_affinity::get_core_ids()?;
     let core_ids = limit_cores_for_calibration(core_ids);
     let n = core_ids.len();
@@ -339,9 +341,9 @@ fn limit_cores_for_calibration(cores: Vec<CoreId>) -> Vec<CoreId> {
         .collect()
 }
 
-/// Calibration timeout for the lazy-init path. If the sweep
-/// runs longer than this budget the lazy-init returns a
-/// fallback table populated from the heuristic tier values.
+/// A 500 ms duration that no calibration reads: the process-wide
+/// table's first calibration has no time limit and no fallback, and
+/// measures every pair of up to 32 cores however long that takes.
 pub const CALIBRATION_BUDGET: Duration = Duration::from_millis(500);
 
 /// Process-wide cached table. First call to
@@ -349,15 +351,13 @@ pub const CALIBRATION_BUDGET: Duration = Duration::from_millis(500);
 /// calls return the cached snapshot.
 static GLOBAL_TABLE: SetOnce<TopologyLatencyTable> = SetOnce::new();
 
-/// Return a reference to the process-wide latency table. First
-/// call calibrates (typ ~5-50 ms). Subsequent calls are
-/// wait-free under no-contention.
+/// Return a reference to the process-wide latency table. The first
+/// call calibrates at [`DEFAULT_PING_PONG_ITERS`] a pair, with no
+/// time limit (see [`CALIBRATION_BUDGET`]); later calls read the
+/// cached table.
 ///
-/// Returns `None` ONLY when `core_affinity::get_core_ids` is
-/// unavailable on the host (no pinning support). Callers in
-/// that case should consult the heuristic-default sync-cost
-/// tier values directly from [`crate::sched::
-/// sync_cost_tier_for_levels`].
+/// Returns `None` when `core_affinity::get_core_ids` reports no
+/// cores on the host (no pinning support).
 pub fn topology_latency_table() -> Option<&'static TopologyLatencyTable> {
     if let Some(t) = GLOBAL_TABLE.get() {
         return Some(t);
@@ -522,20 +522,32 @@ mod tests {
             eprintln!("skipping: no core affinity support on this host");
             return;
         };
-        // 32 iters keeps the test fast (~1 ms per pair).
-        let Some(t) = calibrate_table(MIN_PING_PONG_ITERS) else {
+        // A request below the floor runs the floor, 32 iterations a
+        // pair, and the table records that count.
+        let Some(t) = calibrate_table(1) else {
             eprintln!("skipping: calibrate_table returned None");
             return;
         };
         assert!(t.n() > 0, "table must cover at least one core");
-        assert!(
-            t.iters >= MIN_PING_PONG_ITERS,
-            "iters clamp not respected"
+        assert_eq!(
+            t.iters, MIN_PING_PONG_ITERS,
+            "the table records the clamped count each pair ran"
         );
         if t.n() >= 2 {
             // At least one off-diag entry must be set.
             assert!(t.min_offdiag_ns() > 0, "off-diag latencies must be measured");
         }
+    }
+
+    #[test]
+    fn clamped_iters_raises_and_lowers_to_the_bounds() {
+        assert_eq!(clamped_iters(0), MIN_PING_PONG_ITERS);
+        assert_eq!(clamped_iters(MIN_PING_PONG_ITERS - 1), MIN_PING_PONG_ITERS);
+        assert_eq!(clamped_iters(MIN_PING_PONG_ITERS), MIN_PING_PONG_ITERS);
+        assert_eq!(clamped_iters(DEFAULT_PING_PONG_ITERS), DEFAULT_PING_PONG_ITERS);
+        assert_eq!(clamped_iters(MAX_PING_PONG_ITERS), MAX_PING_PONG_ITERS);
+        assert_eq!(clamped_iters(MAX_PING_PONG_ITERS + 1), MAX_PING_PONG_ITERS);
+        assert_eq!(clamped_iters(u32::MAX), MAX_PING_PONG_ITERS);
     }
 
     #[test]

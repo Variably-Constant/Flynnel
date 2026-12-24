@@ -104,15 +104,17 @@ pub fn register(root: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<TopologyLatencyTable>()?;
     module.add_function(wrap_pyfunction!(calibrate_table, &module)?)?;
     module.add_function(wrap_pyfunction!(topology_latency_table, &module)?)?;
-    // Round trips per pair: the process-wide table's count, and the floor
-    // and ceiling a caller's count is held between.
+    // Round trips per pair: the process-wide table's count, and the lowest
+    // and highest count a pair runs; a request outside them is clamped.
     module.add(
         "DEFAULT_PING_PONG_ITERS",
         numa_latency::DEFAULT_PING_PONG_ITERS,
     )?;
     module.add("MIN_PING_PONG_ITERS", numa_latency::MIN_PING_PONG_ITERS)?;
     module.add("MAX_PING_PONG_ITERS", numa_latency::MAX_PING_PONG_ITERS)?;
-    // The crate's calibration budget constant, as a timedelta.
+    // The crate's CALIBRATION_BUDGET, as a timedelta. No calibration
+    // reads it: the process-wide table's first calibration has no time
+    // limit and no fallback.
     module.add("CALIBRATION_BUDGET", numa_latency::CALIBRATION_BUDGET)?;
     Ok(())
 }

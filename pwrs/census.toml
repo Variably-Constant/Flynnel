@@ -1210,7 +1210,7 @@ note = "Measure-FlynnelOccupancy answers the sample and Get-FlynnelThreadTick th
 [[entry]]
 item = "crate::sched::numa_latency"
 reason = "internal-to-another-surface"
-note = "Get-FlynnelLatencyTable writes the table and Get-FlynnelNumaDistance one pair of it. The iteration bounds and the calibration budget are the measurement's own shape; force_calibrate re-measures, which Get-FlynnelLatencyTable does when asked to"
+note = "Get-FlynnelLatencyTable writes the process-wide table and Get-FlynnelNumaDistance one pair of it. The iteration bounds are constants of that measurement, CALIBRATION_BUDGET is read by nothing, and force_calibrate exists only in the crate's own tests"
 
 [[entry]]
 item = "crate::sched::adaptive_profile"

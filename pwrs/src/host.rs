@@ -483,8 +483,8 @@ impl Cmdlet for GetFlynnelLatencyTable {
         let Some(row) = latency_table_row() else {
             pwrs::warning!(
                 ps,
-                "this host has no inter-core latency table: the ping-pong sweep could not \
-                 pin threads or did not finish inside its budget, so nothing was measured"
+                "this host has no inter-core latency table: it lists no cores to pin the \
+                 ping-pong threads to, so nothing was measured"
             )?;
             return Ok(());
         };
