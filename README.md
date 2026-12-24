@@ -13,7 +13,7 @@
 
 **[Documentation](https://wiki.variablyconstant.com/flynnel/)** | [Quick start](#quick-start) | [Tutorial](https://wiki.variablyconstant.com/flynnel/tutorial/Getting-Started/) | [API reference](https://docs.rs/flynnel) | [PowerShell reference](https://wiki.variablyconstant.com/flynnel/reference/PowerShell-Module-Reference/) | [Changelog](https://github.com/Variably-Constant/Flynnel/blob/main/CHANGELOG.md)
 
-Parallel schedulers usually treat every job the same: fork it, join it, done. Flynnel also checks the shape of the parallel work in each call and routes the work to the primitive that fits: independent fork-join, cooperative cross-core vector, hybrid CPU + accelerator pipeline (GPU, TPU, or any registered backend), or speculative variant race. One [`JobPlan`](#dispatch-profiles) contains the hint; the dispatcher handles the rest.
+Parallel schedulers usually treat every job the same: fork it, join it, done. Flynnel also checks the shape of the parallel work in each call and routes it to the primitive that fits: independent fork-join, a cooperative cross-core call, a CPU and accelerator pipeline, or a speculative race. One [`JobPlan`](https://wiki.variablyconstant.com/flynnel/reference/JobPlan-Reference/) describes the call; the dispatcher does the rest.
 
 </div>
 
@@ -22,15 +22,14 @@ Parallel schedulers usually treat every job the same: fork it, join it, done. Fl
 <details>
 <summary><b>Table of contents</b></summary>
 
-- [Why Flynnel](#why-flynnel)
+- [Features](#features)
 - [Quick start](#quick-start)
-- [Extended Flynn taxonomy](#extended-flynn-taxonomy)
-- [Architecture](#architecture)
-- [Dispatch profiles](#dispatch-profiles)
-- [Benchmark results](#benchmark-results)
-- [Primitives](#primitives)
+- [Why Flynnel](#why-flynnel)
+- [Documentation](#documentation)
+- [Performance](#performance)
 - [Cargo features](#cargo-features)
-- [Portability and MSRV](#portability-and-msrv)
+- [Platforms](#platforms)
+- [About the name](#about-the-name)
 - [Credits and influences](#credits-and-influences)
 - [Citations](#citations)
 - [Use of AI Tools](#use-of-ai-tools)
@@ -41,34 +40,22 @@ Parallel schedulers usually treat every job the same: fork it, join it, done. Fl
 
 ---
 
-## Why Flynnel
+## Features
 
-Real workloads rarely fit one shape of parallel. A numerical solver runs independent fork-join across its outer loop, switches to cooperative cross-core reduction at the inner loop, then races a fast-and-faithful pair at the convergence check. A Bayesian inference loop wants the CPU and GPU to overlap stage-by-stage across iterations. A linear-algebra kernel needs one core to factor the pivot while the other seven apply it.
+<details open>
+<summary><b>What you get</b></summary>
 
-Without a scheduler that knows the difference, each shape gets hand-rolled: `rayon::scope` for one, a homegrown `Mutex<Vec>` reduction for another, a bespoke channel pipeline for the GPU stages. Each handcrafted glue layer is a place where the wrong primitive quietly costs a multiplicative factor in coordination overhead.
+- [Fork-join and data-parallel walks](https://wiki.variablyconstant.com/flynnel/reference/Sched-Module-Reference/): `join`, `for_each_chunk`, `for_each_indexed`, `collect_indexed` and `reduce_chunks` on a work-stealing pool.
+- [Cooperative calls](https://wiki.variablyconstant.com/flynnel/explanation/Extended-Flynn-Taxonomy/): `cooperative_join_n` runs N closures under one sync boundary and returns their results in the order given.
+- Racing: `race_variants`, plus hedged, quorum, duel, consensus, anytime, tournament and statistical races.
+- [CPU and accelerator together](https://wiki.variablyconstant.com/flynnel/reference/Backend-System/): `join_hybrid`, `hybrid_pipeline`, and measured placement through `hybrid_auto` and `dispatch_accel`.
+- [Adaptive plans](https://wiki.variablyconstant.com/flynnel/reference/JobPlan-Reference/): `JobPlan::new` classifies each call from its size, and each call site refines its routing from its own measured leaf times.
+- A [dispatch profile](https://wiki.variablyconstant.com/flynnel/reference/Sched-Module-Reference/#host-dispatch-profile) measured on the running host sets when work runs on the calling thread and when a dispatch wakes sleeping workers.
+- [NUMA-aware worker pools](https://wiki.variablyconstant.com/flynnel/explanation/NUMA-And-Topology/) whose SMT siblings run only while a dispatch with SMT on is in flight.
+- Backends for CUDA, TPU through JAX, WebAssembly, wgpu and a cross-process shared-memory worker, plus a [GPU peer](https://wiki.variablyconstant.com/flynnel/reference/GPU-Peer-Reference/) with resident device memory and batched linear algebra.
+- A [PowerShell module](https://wiki.variablyconstant.com/flynnel/how-to/How-To-Use-The-PowerShell-Module/) over the same scheduler, published on the PowerShell Gallery.
 
-What fits fork-join (independent leaves, work-stealing balance) is wrong for cooperative cross-core (uniform closures, single sync boundary), and what fits cooperative is wrong for hybrid CPU + accelerator pipelines (stage-coupled, latency-hidden by overlap). The mismatch hurts most at fine-grain coordination, where per-task setup and sync-barrier latency dominate the leaf body.
-
-Flynnel ships first-class primitives for the six common shapes, all behind one `JobPlan`:
-
-| Shape of work                                                                  | Primitive                             | Flynn axis           |
-|--------------------------------------------------------------------------------|---------------------------------------|----------------------|
-| Independent fork-join                                                          | `join`, `for_each_chunk`              | MIMD                 |
-| Cooperative cross-core vector (uniform closures, single sync boundary)         | `cooperative_join_n`                  | SIMC                 |
-| Heterogeneous-role cooperative (mixed closures, one role per closure)          | `cooperative_join_n`                  | MIMC                 |
-| Speculative variant race (fast path + faithful + correctly-rounded safety)     | `race_variants`                       | MISD                 |
-| Explore-all + best-by-comparator (episode racing / population search)          | `explore_select`                      | MIMD (collect+select)|
-| Hedged / quorum / duel / consensus / anytime / tournament / statistical races  | `race_any`, `race_quorum`, `race_refute`, `race_agree`, `race_deadline`, `race_tournament`, `race_statistical` | MISD / MIMD |
-| Independent CPU + accelerator pair *                                           | `join_hybrid`                         | MIMT (single-pair)   |
-| CPU + accelerator iterated pipeline (each iter's accelerator stage feeds CPU) *| `hybrid_pipeline`                     | MIMT (streamed)      |
-
-<sub>* Accelerator = any backend registered through the `DispatchBackend` trait. Flynnel ships four reference impls: NVIDIA CUDA (`cuda-reference`), Google TPU via JAX (`tpu-jax-reference`), WebAssembly via wasmtime (`wasm-reference`), and a cross-process shared-memory worker over a lock-free MMF ring (`shared-memory-worker-reference`). The MIMT primitives route through `JobPlan::pick_backend()` and work with whatever the consumer registered (ROCm, Metal, FPGA, custom ASIC, sandboxed peer process), no per-target call-site changes.</sub>
-
-Underneath every call, a [`DispatchProfile`](#dispatch-profiles) hint sets SMT-sibling activation correctly per workload: on for Newton-iteration chains where SMT fills stall bubbles; off for IMUL-saturated multiplies where SMT contests the same execution port; on for sparse matvec where the second sibling issues loads while the first stalls on a cache miss. The setting is per call, not per process: no global toggle, no preset to forget.
-
-### About the name
-
-A layered pun on Flynn + flannel. [Michael J. Flynn](https://en.wikipedia.org/wiki/Michael_J._Flynn) classified parallel architectures in 1966 along two orthogonal axes (instruction streams x data streams), producing the original SISD / SIMD / MISD / MIMD quartet this crate's execution-class plan extends to eight. Flannel, the woven fabric, is what you get when you cross two orthogonal sets of threads (warp x weft). Same geometry, different domain. The work-stealing lineage Flynnel inherits from runs MIT Cilk -> Rust rayon -> Flynnel.
+</details>
 
 ## Quick start
 
@@ -77,471 +64,148 @@ A layered pun on Flynn + flannel. [Michael J. Flynn](https://en.wikipedia.org/wi
 flynnel = "0.7"
 ```
 
-### Plan-driven surface (adaptive by default; override when you know better)
-
-`JobPlan` is adaptive out of the box. The default `JobPlan::new(K, batch)`:
-
-- Runs a static classifier on `(K, batch)` that assigns a `WorkloadClass` (FineGrain / PortBound / LatencyBound / MemoryBound / Streaming), so call 1 routes correctly.
-- Sets `k_gating: KGating::Auto`: the scheduler switches between the KHL per-slot Vyukov and Fcl counter-only K_inner=3 backings according to host calibration.
-- Resolves the cooperative-routing and bisect-variant global tags with single AtomicU8 Acquire-loads (~1 ns, zero per-op cost).
-
-Later calls at the same call site refine from that site's measured class; `migrate_workload_class()` flips the process-global class the `AdaptiveDispatcher` surface consults. Calling `JobPlan::new` is enough for ~every typical use case.
-
 ```rust
-use flynnel::{JobPlan, join};
+use flynnel::{JobPlan, for_each_chunk, join};
 
-// Adaptive default: the scheduler sets KHL vs Fcl, mailbox routing,
-// SMT activation, and oversubscription from host calibration +
-// the static classifier's WorkloadClass for (K, batch).
-let plan = JobPlan::new(8, 1024);
+fn main() {
+    // Two independent halves on the work-stealing pool.
+    let plan = JobPlan::new(8, 1024);
+    let (low, high) = join(
+        &plan,
+        || (0..1024u64).sum::<u64>(),
+        || (1024..2048u64).sum::<u64>(),
+    );
+    println!("join: {low} + {high} = {}", low + high);
 
-let (sum_a, sum_b) = join(
-    &plan,
-    || (0..1024).sum::<u32>(),
-    || (1024..2048).sum::<u32>(),
-);
+    // A data-parallel walk: the slice is split into leaves across the workers.
+    let mut data: Vec<u64> = (0..100_000).collect();
+    let plan = JobPlan::new(0, data.len() as u32);
+    for_each_chunk(&plan, &mut data, |chunk| {
+        for x in chunk {
+            *x *= 2;
+        }
+    });
+    println!("for_each_chunk: last = {}", data[data.len() - 1]);
+}
 ```
 
-The constructor arguments:
-
-- `k_outer = 8`: log2 of the logical sub-unit count per operand (used by the tier picker).
-- `batch = 1024`: total item count.
-
-<details>
-<summary><h3>User override (`set_profile`)</h3></summary>
-
-When you know your workload's profile better than the scheduler's calibration would (for example, you're certain this call is port-bound and want SMT siblings parked unconditionally), use `JobPlan::set_profile` to pin the profile for this one call:
-
-```rust
-use flynnel::{JobPlan, DispatchProfile, join};
-
-let plan = JobPlan::set_profile(8, 1024, DispatchProfile::PortBound);
-
-let (sum_a, sum_b) = join(
-    &plan,
-    || (0..1024).sum::<u32>(),
-    || (1024..2048).sum::<u32>(),
-);
+```text
+join: 523776 + 1572352 = 2096128
+for_each_chunk: last = 199998
 ```
 
-`set_profile` overrides the adaptive defaults for this call only: it pins `use_smt`, `estimated_per_item_ns`, `oversubscription_log2`, `use_mailbox_routing`, and `deque_tier_hint` to the profile's defaults. The K_gating axis stays `Auto` so the K_inner=3 backing stays adaptive. The five available profiles (see [Dispatch profiles](#dispatch-profiles) below for the full defaults table):
+The PowerShell module installs from the PowerShell Gallery:
 
-- `DispatchProfile::LatencyBound`: long FP dependency chains, SMT siblings hide stall bubbles (SMT active, 600 ns/elem, 4x oversub).
-- `DispatchProfile::PortBound`: IMUL/FMA saturated, SMT siblings would contest the execution unit (SMT parked, 12 ns/elem, 2x oversub).
-- `DispatchProfile::MemoryBound`: pointer-chasing or sparse gather, SMT siblings interleave cache misses (SMT active, 50 ns/elem, 2x oversub).
-- `DispatchProfile::Streaming`: per-core bandwidth-bound sequential scans; SMT siblings would contest the same L2/L3 bandwidth (SMT parked, 50 ns/elem, 2x oversub).
-- `DispatchProfile::Unspecified`: call site has no classification data; per-call cost-derived tuning is disabled (SMT parked, no cost estimate, 2x oversub).
-
-#### Workload-shape declarative override (`with_workload_shape`)
-
-For an even more explicit-but-still-declarative override, `JobPlan::new(...).with_workload_shape(WorkloadShape::Streaming)` swings the K_gating / mailbox / oversubscription knobs together based on the shape. Use this when the call site has a clean architectural label (streaming pipeline, producer-fast burst, work-steal fan-out, cooperative reduction, variant race). See `flynnel::sched::workload_shape::WorkloadShape`.
-
-Workhorse primitives (`join`, `for_each_chunk`, `JobPlan`, `cooperative_join_n`, `join_hybrid`, `hybrid_pipeline`, `race_variants`, `k_join`) are at the crate root following the rayon / tokio convention. Specialized variants stay namespaced under `flynnel::sched::*`.
-</details>
-
-### Plan-free surface (no `JobPlan` required)
-
-For consumers who prefer a plain-function-call API shape over constructing a `JobPlan` value explicitly, the [`flynnel::flat`](src/flat.rs) module gives plan-free entry points that delegate to the same adaptive scheduler. Both surfaces consult the global `WorkloadClass` / `DispatchProfile` routing transparently, so the choice is purely API ergonomics:
-
-```rust
-let (left, right) = flynnel::flat::join(
-    || (0..1000).sum::<u32>(),
-    || (1000..2000).sum::<u32>(),
-);
-
-let mut data: Vec<u32> = (0..1_000_000).collect();
-flynnel::flat::par_for_each_mut(&mut data, |x| *x = x.wrapping_mul(3));
-
-let mut blocks: Vec<f64> = (1..=1_000_000).map(|i| i as f64).collect();
-flynnel::flat::par_for_each_chunk_mut(&mut blocks, |slice| {
-    for x in slice { *x = x.sqrt(); }
-});
+```powershell
+Install-Module Flynnel
 ```
 
-The three plan-free entry points:
+The [Getting Started](https://wiki.variablyconstant.com/flynnel/tutorial/Getting-Started/) tutorial installs Flynnel, builds a plan and runs work on the pool, and [All Primitives](https://wiki.variablyconstant.com/flynnel/tutorial/All-Primitives-Tutorial/) runs each scheduling primitive once.
 
-| Function | Shape | Behavior |
+## Why Flynnel
+
+Real workloads rarely fit one shape of parallel. A numerical solver runs independent fork-join across its outer loop, switches to a cooperative cross-core reduction at the inner loop, then races a fast and a faithful variant at the convergence check. A Bayesian inference loop wants the CPU and GPU to overlap stage by stage across iterations.
+
+Without a scheduler that knows the difference, each shape gets hand-rolled: `rayon::scope` for one, a homegrown `Mutex<Vec>` reduction for another, a bespoke channel pipeline for the GPU stages. Each glue layer is a place where the wrong primitive costs a multiplicative factor in coordination overhead, most of all at fine grain, where per-task setup and barrier latency dominate the leaf body.
+
+Flynnel ships a primitive for each shape, all behind one `JobPlan`:
+
+| Shape of work | Primitive | Flynn axis |
 |---|---|---|
-| `flynnel::flat::join(a, b)` | Two-way fork-join | Runs both closures concurrently on the work-stealing arena; returns their results in caller order. Delegates to `sched::arena::join` with an auto-constructed `JobPlan`. |
-| `flynnel::flat::par_for_each_mut(&mut v, op)` | Per-element data-parallel | Bisects the slice into per-item leaves; `op` runs once per element concurrently across workers. |
-| `flynnel::flat::par_for_each_chunk_mut(&mut v, op)` | Per-chunk data-parallel | Bisects the slice into chunks whose size is set by the tier resolver and the adaptive splitter; `op` runs once per chunk with a `&mut [T]` argument. Use this when the per-element work is small enough that SIMD or hoisted setup inside the chunk matters. |
+| Independent fork-join | `join`, `for_each_chunk` | MIMD |
+| Cooperative cross-core call with identical closures | `cooperative_join_n` | SIMC |
+| Cooperative call with one role per closure | `cooperative_join_n` | MIMC |
+| Speculative variant race (fast, faithful, correctly rounded) | `race_variants` | MISD |
+| Explore every candidate, return the best | `explore_select` | MIMD |
+| Hedged, quorum, duel, consensus, anytime, tournament and statistical races | `race_any`, `race_quorum`, `race_refute`, `race_agree`, `race_deadline`, `race_tournament`, `race_statistical` | MISD and MIMD |
+| One CPU and accelerator pair | `join_hybrid` | MIMT |
+| An iterated CPU and accelerator pipeline | `hybrid_pipeline` | MIMT |
 
-All three are free functions with no prelude import required.
+An accelerator is any backend registered through the `DispatchBackend` trait. Flynnel ships backends for NVIDIA CUDA, Google TPU through JAX, WebAssembly through wasmtime, wgpu, and a cross-process shared-memory worker, and the MIMT primitives work with whatever a caller registers.
 
+## Documentation
 
-## Extended Flynn taxonomy
+The [wiki](https://wiki.variablyconstant.com/flynnel/) covers the rest:
 
-```mermaid
-flowchart TD
-    Root["JobPlan<br/>per-call execution-class plan"]
-    Root --> SISD["SISD<br/>K_core = 0<br/>inline execution"]
-    Root --> SIMD["SIMD<br/>K_hardware >= 1<br/>vector lanes per instruction"]
-    Root --> MIMD["MIMD<br/>K_core >= 1<br/>independent tasks per core"]
-    Root --> SIMC["SIMC<br/>K_unified >= 1<br/>cooperative cross-core SIMD"]
-    Root --> MIMC["MIMC<br/>K_class within K_unified<br/>heterogeneous per-core roles"]
-    Root --> MISD["MISD<br/>race_variants<br/>variant racing / Ziv speculation"]
-    Root --> SIMT["SIMT<br/>DispatchBackend::<br/>dispatch_parallel_for"]
-    Root --> MIMT["MIMT<br/>join_hybrid /<br/>hybrid_pipeline"]
+- Tutorials: [Getting Started](https://wiki.variablyconstant.com/flynnel/tutorial/Getting-Started/) and [All Primitives](https://wiki.variablyconstant.com/flynnel/tutorial/All-Primitives-Tutorial/).
+- How-to guides: [the PowerShell module](https://wiki.variablyconstant.com/flynnel/how-to/How-To-Use-The-PowerShell-Module/), [writing a backend](https://wiki.variablyconstant.com/flynnel/how-to/How-To-Write-A-Backend/), [the shared-memory worker backend](https://wiki.variablyconstant.com/flynnel/how-to/How-To-Use-The-Shared-Memory-Worker-Backend/) and [the reference backends](https://wiki.variablyconstant.com/flynnel/how-to/Reference-Backends-CUDA-And-TPU/).
+- Explanation: [architecture](https://wiki.variablyconstant.com/flynnel/explanation/Architecture-Overview/), [work stealing internals](https://wiki.variablyconstant.com/flynnel/explanation/Internals-Work-Stealing/), [the extended Flynn taxonomy](https://wiki.variablyconstant.com/flynnel/explanation/Extended-Flynn-Taxonomy/), [NUMA and topology](https://wiki.variablyconstant.com/flynnel/explanation/NUMA-And-Topology/), [the shared-memory worker backend](https://wiki.variablyconstant.com/flynnel/explanation/Shared-Memory-Worker-Backend/) and [how Flynnel compares with other schedulers](https://wiki.variablyconstant.com/flynnel/explanation/Comparison-To-Other-Schedulers/).
+- Reference: [JobPlan](https://wiki.variablyconstant.com/flynnel/reference/JobPlan-Reference/), [the sched module](https://wiki.variablyconstant.com/flynnel/reference/Sched-Module-Reference/), [foundation types](https://wiki.variablyconstant.com/flynnel/reference/Foundation-Types-Reference/), [the backend system](https://wiki.variablyconstant.com/flynnel/reference/Backend-System/), [the GPU peer](https://wiki.variablyconstant.com/flynnel/reference/GPU-Peer-Reference/), [cache residency](https://wiki.variablyconstant.com/flynnel/reference/Cache-Residency-Reference/), [environment variables](https://wiki.variablyconstant.com/flynnel/reference/Environment-Variables/), [benchmarks](https://wiki.variablyconstant.com/flynnel/reference/Benchmarks/), [the PowerShell module](https://wiki.variablyconstant.com/flynnel/reference/PowerShell-Module-Reference/) and [the glossary](https://wiki.variablyconstant.com/flynnel/reference/Glossary/).
 
-    style Root fill:#1e3a8a,stroke:#3b82f6,stroke-width:2px,color:#ffffff
-    style SISD fill:#374151,stroke:#6b7280,color:#f9fafb
-    style SIMD fill:#5b21b6,stroke:#8b5cf6,color:#ffffff
-    style MIMD fill:#5b21b6,stroke:#8b5cf6,color:#ffffff
-    style SIMC fill:#0f766e,stroke:#14b8a6,color:#ffffff
-    style MIMC fill:#0f766e,stroke:#14b8a6,color:#ffffff
-    style MISD fill:#9a3412,stroke:#ea580c,color:#ffffff
-    style SIMT fill:#7f1d1d,stroke:#dc2626,color:#ffffff
-    style MIMT fill:#7f1d1d,stroke:#dc2626,color:#ffffff
-```
+## Performance
 
-<details>
-<summary><b>Full axis-by-axis description</b></summary>
+Measured results, with their hosts and the commands that reproduce them, are on the [Benchmarks](https://wiki.variablyconstant.com/flynnel/reference/Benchmarks/) page. Three of them:
 
-| Acronym | Expansion                                  | Flynnel surface                                                  |
-|---------|--------------------------------------------|------------------------------------------------------------------|
-| SISD    | Single Instruction, Single Data            | `K_core = 0` - inline execution, no fork                         |
-| SIMD    | Single Instruction, Multiple Data          | `K_hardware >= 1` - vector lanes per instruction                 |
-| MISD    | Multiple Instruction, Single Data          | `race_variants` - variant racing / Ziv speculation               |
-| MIMD    | Multiple Instruction, Multiple Data        | `K_core >= 1` - independent tasks per core (`join`, `for_each_chunk`, `explore_select`) |
-| SIMC    | Single Instruction, Multiple Cores         | `K_unified >= 1` - cooperative cross-core SIMD (`cooperative_join_n` with uniform closures) |
-| MIMC    | Multiple Instruction, Multiple Cores       | `K_class within K_unified` - heterogeneous per-core roles in one mega-vector (`cooperative_join_n` with mixed closures) |
-| SIMT    | Single Instruction, Multiple Threads       | `DispatchBackend::dispatch_parallel_for` - any registered accelerator (CUDA, TPU, ROCm, Metal, ANE, WASM, SharedMemoryWorker, Custom). Reference impls: `cuda-reference` (NVIDIA, warp-cooperative kernels under `kernels/`), `tpu-jax-reference` (Google TPU via JAX bridge), `wasm-reference` (wasmtime sandbox, scalar single-threaded), `shared-memory-worker-reference` (cross-process peer worker over an MMF ring) |
-| MIMT    | Multiple Instruction, Multiple Threads     | `join_hybrid` for one CPU + accelerator pair; `hybrid_pipeline` for iterated coupled CPU + accelerator algorithms |
-
-The MISD / MIMC / MIMT rows are the distinctive ones: no general-purpose Rust scheduler ships a cross-algorithm verification primitive, cooperative cross-core SIMD, or first-class CPU + accelerator pipelined dispatch at this granularity.
-
-</details>
-
-## Architecture
-
-```mermaid
-flowchart LR
-    Call["Call site<br/>join / for_each_chunk /<br/>cooperative_join_n /<br/>hybrid_pipeline / race_variants"]
-    Plan["JobPlan<br/>K_outer + batch (required)<br/>K_gating = Auto (adaptive default)<br/>set_profile / with_workload_shape<br/>= optional user overrides"]
-    Adaptive["Adaptive state (global, runtime-swappable)<br/>WorkloadClass: AtomicU8 (FineGrain / PortBound /<br/>LatencyBound / MemoryBound) - migrate_workload_class()<br/>AdaptiveWorker tag: AtomicU32 (KHL vs Fcl)<br/>- per-host calibration at startup<br/>Both reads: ~1 ns Acquire-load, zero per-op cost"]
-    Tier["Tier picker<br/>Inline / Local /<br/>Hierarchical / Federated"]
-    Arena["LocalArena<br/>primary workers +<br/>SMT-extension workers"]
-    Deque["Per-worker AdaptiveWorker<br/>(KHL per-slot Vyukov |<br/>Fcl counter-only, K_inner=3,<br/>AtomicU32 tag swap) +<br/>FlynnelRing mailbox +<br/>shared Injector (FlynnelRing MPMC)"]
-    Worker1["Primary worker<br/>physical core"]
-    Worker2["SMT-extension<br/>worker (parked until<br/>smt_requests > 0)"]
-    Accel["Accelerator backend<br/>cuda-reference (NVIDIA),<br/>tpu-jax-reference (Google TPU),<br/>wasm-reference (wasmtime sandbox),<br/>shared-memory-worker-reference (peer process via MMF ring),<br/>or any DispatchBackend impl<br/>(SIMT / MIMT routes)"]
-
-    Call --> Plan
-    Plan --> Tier
-    Adaptive -.->|consulted at<br/>plan construction| Plan
-    Adaptive -.->|tag read on<br/>each push/pop| Deque
-    Tier --> Arena
-    Arena --> Deque
-    Deque --> Worker1
-    Deque --> Worker2
-    Plan -.->|backend_hint set| Accel
-
-    style Call fill:#1e3a8a,stroke:#3b82f6,color:#ffffff
-    style Plan fill:#1e3a8a,stroke:#3b82f6,color:#ffffff
-    style Adaptive fill:#9a3412,stroke:#ea580c,color:#ffffff
-    style Tier fill:#5b21b6,stroke:#8b5cf6,color:#ffffff
-    style Arena fill:#0f766e,stroke:#14b8a6,color:#ffffff
-    style Deque fill:#0f766e,stroke:#14b8a6,color:#ffffff
-    style Worker1 fill:#374151,stroke:#6b7280,color:#f9fafb
-    style Worker2 fill:#374151,stroke:#6b7280,color:#f9fafb
-    style Accel fill:#7f1d1d,stroke:#dc2626,color:#ffffff
-```
-
-<details>
-<summary><b>Four load-bearing invariants</b></summary>
-
-1. Single pool with primary + SMT-extension workers. A `LocalArena` spawns `primary_count` workers (one per physical core) plus `primary * (smt - 1)` extension workers (one per SMT sibling). Extension workers park at the top of their loop while `smt_requests == 0`. This gives both regimes, primary-only for IMUL / FMA-saturated work and primary + SMT for latency-bound work, out of one worker pool. No oversubscription, ever.
-2. SMT guard lifecycle. `arena.acquire_smt()` is called once at dispatch entry when the plan's effective `use_smt` is true. The guard increments `smt_requests` atomically; on drop (after the latch wait), it decrements. Siblings spin up while at least one guard is alive and re-park when the counter hits zero. Guards are stored in the outer scope so they outlive the latch wait.
-3. Variance-driven SMT suppression. A per-leaf cv-squared observer feeds back into `JobPlan::effective_use_smt()`. Uniform-cost work (low variance) leaves siblings parked even when the dispatch profile would otherwise enable them, because SMT helps when sibling threads can fill stall bubbles in heterogeneous workloads, not when every leaf is the same shape.
-4. Adaptive dispatch at zero per-op cost. The plan-driven surface is adaptive by default along five orthogonal atomic-tag axes, each implemented as an atomic read so the per-op hot path stays bare:
-   - K_gating switches between the KHL (per-slot Vyukov) and Fcl (counter-only Chase-Lev) K_inner=3 backings. The backing is per-worker, swapped via a single `AtomicU32::Release-store` from the calibration cell at startup, or by each worker at its next idle after a runtime call to `migrate_all_workers_k_gating()`. Each push / pop reads the tag with one `Relaxed` load (~1 ns) before branching to the active backing.
-   - WorkloadClass (FineGrain / PortBound / LatencyBound / MemoryBound / Streaming): `JobPlan::new` sets it statically from `(K, batch)` for call-1 routing, per-call-site measured classes refine unpinned plans at the dispatch entries, and the process-global tag drives the `AdaptiveDispatcher` surface. The closing-loop observer `tick_auto_classify()` ingests the per-leaf time variance counters and migrates the active class automatically when observed shape diverges from active by bucket distance >= 2 (instant migrate) or stays at adjacent distance for 2 consecutive ticks (hysteresis migrate). `migrate_workload_class()` is the explicit override, one atomic store.
-   - CooperativeRouting sets tree-bisect / flat-deque / flat-mailbox for `cooperative_join_n` via `active_cooperative_routing()`.
-   - VariantRouting sets the active bisect-variant override for `for_each_chunk` via `active_variant_routing()`.
-   - Backend sets CPU vs accelerator via `active_backend_id()`.
-
-   `JobPlan::set_profile(...)` and `with_workload_shape(...)` are explicit per-call overrides that pin the WorkloadClass for one dispatch only; both leave `K_gating: Auto` so the backing selection stays runtime-swappable.
-
-</details>
-
-<details>
-<summary><b>Hybrid CPU + accelerator pipeline (MIMT), with a GPU as the example</b></summary>
-
-```mermaid
-sequenceDiagram
-    participant CPU as CPU pre-stage
-    participant GPU as GPU kernel
-    participant POST as CPU post-stage
-
-    Note over CPU,POST: After pipeline fill: throughput = 1 / max(t_pre, t_gpu, t_post)
-
-    CPU->>GPU: iter[i] prepared
-    activate GPU
-    CPU->>CPU: iter[i+1] prepare
-    GPU->>POST: iter[i] gpu_out
-    activate POST
-    CPU->>GPU: iter[i+1] prepared
-    activate GPU
-    POST->>POST: iter[i] consume
-    deactivate POST
-    CPU->>CPU: iter[i+2] prepare
-    GPU->>POST: iter[i+1] gpu_out
-    deactivate GPU
-    deactivate GPU
-```
-
-`hybrid_pipeline` runs each iteration as three stages: CPU prepares input, accelerator computes, CPU consumes output. The accelerator stage in the diagram is shown as a GPU, but the same pipeline shape applies when the registered backend is a TPU (via `tpu-jax-reference`) or any custom `DispatchBackend` impl; the primitive does not bake in the device type.
-
-After fill, the smaller stages hide behind the largest, so the bound is the longest single stage. Measured 1.84x-2.35x speedups on RTX 3070 for MCMC / batched-CG / MCTS workloads at `CYCLES_PER_SAMPLE = 64` against the asymptotic 2.91x ceiling for that cycle count (see [bench numbers](#benchmark-results)).
-
-</details>
-
-## Dispatch profiles
-
-`JobPlan::set_profile(K, batch, DispatchProfile::*)` sets SMT routing, per-element cost estimate, and oversubscription together from one of five scheduler-native profiles:
-
-| Profile        | SMT siblings | Cost / elem (ns) | Oversub (log2 / multiplier) | Typical work                                       |
-|----------------|--------------|------------------|------------------------------|----------------------------------------------------|
-| `LatencyBound` | on           | 600              | 2 (4x)                       | Newton iterations, division chains, square roots   |
-| `PortBound`    | off          | 12               | 1 (2x)                       | IMUL / FMA-saturated multiplies, additions         |
-| `MemoryBound`  | on           | 50               | 1 (2x)                       | Pointer-chase / sparse gather / hash probes        |
-| `Streaming`    | off          | 50               | 1 (2x)                       | Per-core bandwidth-bound: byte scan, image kernels, histogram, prefix-sum block sums |
-| `Unspecified`  | off          | None             | 1 (2x)                       | Default when call-site classification is unknown   |
-
-Source: [`src/dispatch_profile.rs`](src/dispatch_profile.rs) and verified by the `for_profile_sets_smt_cost_and_oversubscription_together` test in [`src/sched/plan.rs`](src/sched/plan.rs).
-
-Power-user overrides compose with the profile:
-
-```rust
-use flynnel::{JobPlan, DispatchProfile};
-
-let plan = JobPlan::set_profile(8, 1024, DispatchProfile::MemoryBound)
-    .with_cost_ns_per_elem(80)
-    .with_oversubscription_log2(3)   // leaves per worker; skips the split observer
-    .with_spin_before_yield_ns(0)    // a waiter yields at once instead of polling
-    .with_workers(16);               // 1 runs the body on the calling thread
-```
-
-Each of those replaces a value the scheduler would otherwise compute, rather than adjusting it. An explicit per-element cost skips the probe that would otherwise measure the workload. An explicit oversubscription factor is used in place of the process-global split observer's multiplier. An explicit spin budget replaces the one the classifier and the host profile would have resolved. A worker cap of one is read from the plan alone, so the call uses neither the pool nor the host profile.
-
-## Benchmark results
-
-Flynnel maintains an internal bench harness under [`benches/`](benches/) organized by category. All benches use [criterion 0.8.2](https://crates.io/crates/criterion) unless the `[[bench]]` entry sets `harness = false` (in which case they are standalone binaries with `fn main()`). Reproduction instructions and the recorded cross-host numbers are in [`wiki/content/docs/reference/Benchmarks.md`](wiki/content/docs/reference/Benchmarks.md).
-
-### Bench categories
-
-| Category | Bench files | What it measures |
-|---|---|---|
-| Dispatch overhead isolation | `sched_overhead_isolation`, `join_overhead`, `dispatcher_routing` | Per-call scheduler cost (nanoseconds) on empty / near-empty closures. Isolates the plumbing cost from the workload cost. |
-| Data-parallel workloads | `inline_collapse`, `parameter_sweep`, `cold_workloads` | End-to-end wall-clock on realistic parallel workloads across per-item-cost and batch-size axes. |
-| Cross-process backend | `chase_lev_mmf` | Per-op cost of the memory-mapped Chase-Lev deque that backs the `shared-memory-worker-reference` cross-process dispatch. |
-| Wait-strategy A/B | `parker_wait_strategy` | Parker wake latency on the kernel park, MONITORX and WAITPKG, beside the wait controller's adaptive arm. |
-| Cross-mode dispatch | `flynn_axes`, `mimt_coupled`, `simc_cooperative`, `simc_n12_bisect` | The SIMD / SIMC / MIMD / MIMT / MISD extended-Flynn-taxonomy path costs, including CPU+GPU hybrid dispatch (`join_hybrid`, `hybrid_pipeline`, `cooperative_join_n`, `race_variants`). |
-
-### Workload class taxonomy
-
-The bench matrix exercises five distinct workload classes; each isolates a specific dispatch policy:
-
-| Class | Op shape (per element) | Per-elem cost | Dispatch policy exercised | Winning profile |
-|---|---|---|---|---|
-| Fine-Grain | 3-deep sqrt chain | ~20 ns | Inline-collapse: aggregate work below the parallel-dispatch crossover should run inline-serial without paying the fork cost. | None: the inline path fires, with no parallel dispatch. |
-| Latency-Bound | 100-deep sqrt chain | ~600 ns | SMT activation on the FP-dependency-chain stall pattern (each `sqrtsd` stalls; siblings hide the bubbles). | [`DispatchProfile::LatencyBound`](#dispatch-profiles) (SMT-on, 4x oversubscribe) |
-| Port-Bound | 50-deep u128 IMUL chain | ~12-15 ns | SMT deactivation on the pipe-saturating pattern (single IMUL port; siblings contest, reducing throughput). | [`DispatchProfile::PortBound`](#dispatch-profiles) (SMT-off, 2x oversubscribe) |
-| Memory-Bound | Cache-miss gather (SpMV, PageRank) | 500-2000 ns | Prefetch + oversubscription to interleave stall pairs. | [`DispatchProfile::MemoryBound`](#dispatch-profiles) (SMT-on, cache-miss interleave) |
-| Streaming | Byte-scan / image kernel / histogram | ~10-50 ns | Coarser leaf size (bandwidth-bound; per-leaf-overhead-amortized). SMT parked because sibling threads on the same core contest the same L2/L3 bandwidth. | [`DispatchProfile::Streaming`](#dispatch-profiles) (SMT-off, 2x oversubscribe) |
-
-### Cold-workload measurements
-
-The `cold_workloads` bench (`benches/cold_workloads.rs`, `harness = false`) is the most-representative harness for one-off dispatch latency. It runs each workload shape 10 times with a mandatory 100 ms sleep between samples to force the JEC sleep coordinator to park workers between calls. That matches the real-world reality of a CLI tool, notebook cell, or API handler dispatching one batch and then going idle, as opposed to criterion's iter-back-to-back pattern that keeps workers hot and hides the wake-on-push latency.
-
-Shapes covered by `cold_workloads`:
-
-| Shape | Items | Per-item cost | Total work | What it isolates |
-|---|---|---|---|---|
-| `nmfd_5x100ms` | 5 | 100 ms | 500 ms | Small-N heavy-per-item (NMFD / ML inference batches) |
-| `shallow_4x10ms`, `shallow_8x10ms`, `shallow_16x10ms` | 4/8/16 | 10 ms | 40-160 ms | Shallow bisect depth, heavy items |
-| `medium_32x1ms` | 32 | 1 ms | 32 ms | Balanced medium workload |
-| `medium_128x500us` | 128 | 500 us | 64 ms | Higher-N moderate items |
-| `deep_1024x100us` | 1024 | 100 us | ~102 ms | Deep-recursion bisect |
-| `stream_16k_10us` | 16 384 | 10 us | ~164 ms | Streaming many-light-items |
-
-Each cell reports median + p10 + p90 durations to stderr. Cross-host sweeps run on a local Windows 4C/8T box, a Linux VM on Zen3 (16 threads), and a Linux VPS on EPYC (32 threads); the recorded numbers are in [`wiki/content/docs/reference/Benchmarks.md`](wiki/content/docs/reference/Benchmarks.md).
-
-### Speedup measurements (accelerator paths vs sequential CPU)
-
-The extended-Flynn-taxonomy accelerator paths measure `hybrid_pipeline` and CUDA/TPU dispatch as speedups vs the sequential CPU baseline. Numbers reproduce with `cargo bench --bench flynn_axes --features cuda-reference` and `cargo bench --bench mimt_coupled --features cuda-reference`.
-
-<details open>
-<summary><b>Flynn-axes accelerator paths</b> (Zen+ Ryzen 7 2700 / 16T + RTX 3070; Xeon Cascade Lake / 12T + L4)</summary>
-
-| Axis  | Workload | Zen+ / RTX 3070 vs sequential CPU | Xeon Cascade Lake / L4 vs sequential CPU |
-|---|---|---|---|
-| SIMT | Per-call H2D + kernel + D2H | 6.66x faster | 6.97x faster (3.67ms vs 25.62ms CPU) |
-| SIMT | Persistent device buffer | 255x faster | 602x faster (42.5us vs 25.62ms CPU) |
-| SIMT | Warp-cooperative (`shfl.sync.bfly`) | 313x faster | 1830x faster (14.0us vs 25.62ms CPU); 3.04x faster than persistent buffer |
-| MIMT | Pipelined Metropolis MCMC | 1.96x faster than sequential | 1.52x faster than sequential (hybrid 321.8ms vs sequential 487.9ms) |
-| MIMT | Pipelined batched CG | 2.35x faster than sequential | 2.48x faster than sequential (hybrid 214.4ms vs sequential 532.4ms) |
-| MIMT | Pipelined AlphaZero-shape MCTS | 1.84x faster than sequential | 1.74x faster than sequential (hybrid 204.0ms vs sequential 355.7ms) |
-
-The SIMT and MIMT-pipelined numbers measure the architectural value of Flynnel's first-class CPU + accelerator surface: a single `hybrid_pipeline` call replaces what would otherwise be hand-rolled stream / event / launch-queue plumbing. The Zen+ measurements use NVIDIA RTX 3070; the Xeon measurements use NVIDIA L4 (Ada Lovelace generation, ~30 TFLOPS fp32). On a TPU host the `gpu` closure swaps to a `TpuJaxBackend::dispatch_kernel` call and the rest of the pipeline shape is unchanged.
-
-`cooperative_join_n` is adaptive on N, against the pool width rather than against constants:
-
-- Below the worker count it builds a balanced binary tree of `sched::join` (depth `log2(N)`).
-- From there to 32 times the worker count it uses a flat fan-out of N StackJobs (depth 1) onto the calling worker's own deque, which random peer-steal distributes.
-- At or above 32 times the worker count the flat fan-out switches to owner-directed placement, pushing each closure to one specific worker's mailbox.
-
-The tree amortizes per-StackJob setup across the bisect (wins at short closures, e.g. the pivoted-LU bench's N=8 call at ~17 us); the flat fan-out trims the critical-path nesting the tree's `log2(N)` levels add to the slowest closure (wins at multi-millisecond closures at SMT-pool saturation).
-
-The 32x gate is measured, on a 24-worker Zen 4 with every width run in both registration orders, comparing the deque fan-out against the routed entry point a caller calls: deque is faster at N = 24, 64, 256, 512 and 640, and the routed shape at 768, 896 and 1024, putting the crossing between 640 and 768. Callers whose workload breaks the assumption can call [`cooperative_join_n_tree`](src/sched/cooperative.rs) or [`cooperative_join_n_flat`](src/sched/cooperative.rs) directly, and [`cooperative_join_n_flat_mailbox`](src/sched/cooperative.rs) for owner-directed placement at any width.
-
-</details>
-
-Full bench reproduction instructions and per-cell audit notes are in [`wiki/content/docs/reference/Benchmarks.md`](wiki/content/docs/reference/Benchmarks.md).
-
-<details open>
-<summary><b>Cross-process dispatch (Zen+ Ryzen 7 2700, <code>chase_lev_mmf</code> bench)</b></summary>
-
-| Dispatch mechanism                               | Per-call latency (median) | Ratio vs in-process |
-|--------------------------------------------------|---------------------------|---------------------|
-| `flynnel::flat::join` (in-process scheduler)     | 16.9 ns               | 1x                  |
-| Chase-Lev MMF backend, SMT-siblings pinned       | 342 ns                | 20x slower          |
-| Chase-Lev MMF backend, intra-CCX pinned          | 424 ns                | 25x slower          |
-| Chase-Lev MMF backend, unpinned                  | 533 ns                | 32x slower          |
-| Chase-Lev MMF backend, cross-CCX pinned          | 881 ns                | 52x slower          |
-| `std::sync::mpsc::sync_channel` round-trip       | 909.5 ns              | 54x slower          |
-
-The Chase-Lev MMF backend beats `std::sync::mpsc` in every pinning tier. The architectural point: a Chase-Lev deque's asymmetric ownership (owner's hot path is one Release-store on `bottom`; only thieves CAS the other end on `top`) beats both the MPMC two-contended-atomic-header pattern and `std::sync::mpsc`'s `Mutex<Condvar>` parking, even after paying for full kernel-handle and arg-blob encode/decode on every call.
-
-Per-call cost is 20-52x the in-process scheduler's, depending on which coherence tier the dispatcher + drainer pair lands on. The trade is 100-500x faster than pipe-based IPC (~20-50 us on this host) for the case in-process cannot serve: sandboxed worker farms, cross-language interop with anything that can mmap a file, and process-isolated runtimes that need a dispatch surface cheaper than `Command` + JSON-over-pipe.
-
-</details>
-
-
-## Primitives
-
-<details>
-<summary><b>Crate-root surface</b> (rayon / tokio convention)</summary>
-
-| Primitive             | Flynn axis | Use when                                                                 |
-|-----------------------|------------|--------------------------------------------------------------------------|
-| `join(a, b)`          | MIMD       | Two-way fork-join; the bread-and-butter primitive                        |
-| `for_each_chunk`      | MIMD       | Data-parallel slice sweep with adaptive bisection                        |
-| `for_each_indexed`    | MIMD       | `f(i)` for every index once, no slice to mutate; same probe, site statistics and bisect |
-| `for_each_chunk_ref`  | MIMD       | Read-only chunk walk at a fixed width over a shared slice                |
-| `CancelToken`         | MISD       | Caller-built cancellation shared by the arms of a race composed on `join` or the walkers |
-| `JobPlan`             | -          | Per-call execution-class plan; contains K, batch, profile, overrides     |
-| `cooperative_join_n`  | SIMC/MIMC  | N closures running as one logical mega-vector with sync at boundary      |
-| `join_hybrid`         | MIMT       | One independent CPU + accelerator pair (GPU, TPU, or custom backend)     |
-| `hybrid_pipeline`     | MIMT       | Iterated coupled algorithm where each iter's accelerator stage feeds CPU |
-| `race_variants`       | MISD       | Variant racing / Ziv speculation (first tolerable wins)                  |
-| `explore_select`      | MIMD       | Explore-all + best-by-comparator (episode racing / population search)    |
-| `race_any`            | MISD       | Hedged racing: first of n interchangeable attempts wins (tail latency)   |
-| `race_quorum`         | MISD       | First k of n replicas to finish; stragglers cancel                       |
-| `race_refute`         | MISD       | Prover vs refuter duel; first to settle wins (SAT portfolio, probes)     |
-| `race_agree`          | MISD       | Consensus by vote; disagreement is a detected fault (N-version)          |
-| `race_deadline`       | MIMD       | Anytime racing: best published result at a wall-clock deadline           |
-| `race_tournament`     | MIMD       | Successive halving: prune by interim score, boost survivors' budget      |
-| `race_statistical`    | MIMD       | Hoeffding races: cut noisy candidates by confidence bound                |
-| `L3Reservation`       | -          | CPU L3 cache-way reservation via resctrl / CAT (Zen2+/RDT Linux)          |
-| `k_join`              | -          | K-way fork over a const-generic K                                        |
-| `hybrid_auto_split_ranges` | MIMT  | Measured CPU/backend split of n items by index range, share per call site and batch-size bucket; the backend side may work on resident data |
-| `gpu_peer::linalg`    | SIMT       | House-owned f64 batched einsum, GEMM, symmetric-eig and SVD (Jacobi, and Householder + bisection), LU factor / solve / inverse kernels over resident VRAM blocks (driver-JIT PTX, no vendor library), each with a CPU reference; `*_tandem_batched` helpers split a batch between the device and the CPU pool |
-| `dispatch_accel`      | SIMT/MIMT  | Auto-routes a registered op between its CPU impl and a bound accelerator kernel: launch-amortization cost gate, then per-call-site measured placement (race cold, exploit warm) |
-
-Auto accelerator routing. An op registered once in both forms, a CPU implementation via `register_accel_op` and a per-backend kernel via `bind_accel_kernel`, is routed automatically by `dispatch_accel`:
-
-- Sub-breakeven batches stay on the CPU: estimated total work must clear 4x the backend's launch latency plus the H2D transfer.
-- A cold size bucket races both sides (racing is the calibration).
-- Warm buckets exploit whichever side measured faster, re-racing on a fixed cadence to track drift.
-
-Every failure path lands on the CPU implementation. A Rust closure cannot execute on a GPU, so declared equivalence is the only sound shape for transparent offload; `dispatch_accel` makes that declaration a one-time cost instead of a per-call-site one. E2E: [`examples/accel_route_demo.rs`](examples/accel_route_demo.rs).
-
-SIMT is not a Flynnel primitive. SIMT (32 GPU warp threads executing the same instruction on different data) happens inside the GPU kernel and is the backend's responsibility, not the scheduler's. From Flynnel's side you call `backend.dispatch_kernel(handle, n, &[args])` and the SASS does the SIMT lockstep.
-
-The `flynnel_cuda_warp_cooperative` bench measures a SIMT kernel (the [`kernels/newton_sqrt_warp.cu`](kernels/newton_sqrt_warp.cu) source uses `__shfl_xor_sync` for warp-cooperative reduction), but the dispatch site itself is the same one-line `dispatch_kernel` call any backend uses.
-
-MIMT is a Flynnel primitive because coordinating independent instruction streams across CPU + accelerator threads ([`join_hybrid`](src/sched/hybrid.rs) / [`hybrid_pipeline`](src/sched/hybrid.rs)) is a scheduling concern; SIMT inside one kernel launch is not.
-
-</details>
-
-<details>
-<summary><b>Namespaced under <code>flynnel::sched::*</code></b> (specialized)</summary>
-
-- `flynnel::sched::par_map_in_place`: in-place mutation over a slice; MIMD chunk-parallel ([src/sched/par_iter.rs](src/sched/par_iter.rs)).
-- `flynnel::sched::par_zip_apply`: lockstep `out = f(a, b)` over two slices; MIMD ([src/sched/par_iter.rs](src/sched/par_iter.rs)).
-- `flynnel::sched::par_map_serial_reduce`: parallel map + serial reduce; preserves left-to-right associativity ([src/sched/pipeline.rs](src/sched/pipeline.rs)).
-- `flynnel::sched::pipeline::run`: generic stage-pipeline runner ([src/sched/pipeline.rs](src/sched/pipeline.rs)).
-- `flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf`: heavy-per-element op with caller-chosen leaf floor ([src/sched/par_iter.rs](src/sched/par_iter.rs)).
-- `flynnel::sched::par_iter::for_each_chunk_indexed`: indexed slice sweep ([src/sched/par_iter.rs](src/sched/par_iter.rs)).
-- `flynnel::sched::split_observer`: per-leaf cv-squared instrumentation feeding variance-driven SMT control via `JobPlan::effective_use_smt()` ([src/sched/split_observer.rs](src/sched/split_observer.rs)).
-
-</details>
-
-<details>
-<summary><b>Cross-process dispatch</b> (under <code>shared-memory-worker-reference</code>)</summary>
-
-- `flynnel::backend::shared_mem::SharedMemoryChaseLevBackend`: a `DispatchBackend` impl over an MMF-backed Chase-Lev deque + MMF latch arena. Per-call cost 342-881 ns depending on the coherence tier; pool fan-out by attaching N peer processes to the same deque + arena.
-- `flynnel::backend::shared_mem::pass_registry`: a process-local `closure_id -> handler` table; peers register the same id->handler at startup so what is sent between processes is `(closure_id, args)`, not closure code.
-- `flynnel::backend::shared_mem::MmfChaseLevDeque`: a fixed-capacity Chase-Lev work-stealing deque over an MMF; usable standalone for any cross-thread / cross-process / disk-persistent work queue. One owner pushes / pops one end; any number of thieves CAS the other end ([src/backend/shared_mem/chase_lev_mmf.rs](src/backend/shared_mem/chase_lev_mmf.rs)).
-- `flynnel::backend::shared_mem::MmfLatchArena`: a bump-allocated arena of 64-byte latch cells over an MMF. The deque slot stores the latch-cell offset; the peer publishes its result inline and Release-stores `SET`; the originator polls the cell's `state` byte with `Acquire` ordering. No response ring required ([src/backend/shared_mem/latch_mmf.rs](src/backend/shared_mem/latch_mmf.rs)).
-
-</details>
+- `hybrid_pipeline` ran MCMC, batched CG and MCTS 1.84x to 2.35x faster than the sequential CPU loop on a Ryzen 7 2700 with an RTX 3070.
+- A warp-cooperative CUDA kernel dispatched through the backend ran 313x faster than the sequential CPU baseline on the same host.
+- A cross-process call through the shared-memory backend costs 342 to 881 ns on a Ryzen 7 2700, against 909.5 ns for a `std::sync::mpsc` round trip ([Shared-Memory Worker Backend](https://wiki.variablyconstant.com/flynnel/explanation/Shared-Memory-Worker-Backend/)).
 
 ## Cargo features
 
-| Feature                              | Pulls in                          | What it enables                                                      |
-|--------------------------------------|-----------------------------------|----------------------------------------------------------------------|
-| `verify-chain`                       | `blake3`                          | BLAKE3-rooted trace verification (CPU/accelerator bit-exact reproducibility) |
-| `cuda-reference`                     | `cudarc` (dynamic-loading)        | Reference CUDA backend; no CUDA SDK at build time                    |
-| `tpu-jax-reference`                  | `serde`, `serde_json`             | Python-JAX TPU backend; needs python3 + jax at runtime               |
-| `wasm-reference`                     | `wasmtime` (cranelift + runtime)  | Reference WebAssembly backend; pure-Rust, no host runtime library    |
-| `shared-memory-worker-reference`     | `memmap2`                         | Reference shared-memory worker backend; lock-free MMF ring for cross-process dispatch |
-| `gpu-peer`                           | `cudarc` (dynamic-loading), `memmap2` | GPU-as-peer substrate: CUDA-registered memory-mapped region, doorbell SPSC lanes, host-calibrated timing constants (doorbell RTT, clock error, launch cost), bounded-quantum poller kernel shipped as embedded PTX, device-resident VRAM pool, L2-persistence cache residency (`l2_persist`), and buffers and semaphores that D3D12 or Vulkan exported, imported for the peer's ops to write into and signal (`gpu_peer::external`) |
+Every feature below is on by default. None needs a toolkit at build time: cudarc loads libcuda at run time, and the TPU backend reports itself unavailable when python3 or jax is missing.
 
-Every feature above is on by default. None needs a toolkit at build time: cudarc dlopens libcuda at runtime, and the JAX and WASM backends degrade gracefully when their runtimes are absent. Opt out for a lean CPU-only build:
+<details>
+<summary><b>Feature table</b></summary>
+
+| Feature | Pulls in | What it enables |
+|---|---|---|
+| `verify-chain` | `blake3` | BLAKE3-rooted trace verification for bit-exact CPU and accelerator reproducibility. |
+| `persisted-calibration` | `memmap2` | The calibration table that lets a process read the host's stored dispatch profile instead of measuring it. |
+| `cuda-reference` | `cudarc` (dynamic loading) | The reference CUDA backend, with no CUDA SDK at build time. |
+| `gpu-peer` | `cudarc`, `memmap2`, `xxhash-rust` | The GPU as a peer: a driver-registered mapped region, doorbell lanes, a resident device pool, L2 persistence, external buffers and semaphores, and batched linear algebra. |
+| `tpu-jax-reference` | `serde`, `serde_json` | The TPU backend through a Python JAX bridge; needs python3 and jax at run time. |
+| `wasm-reference` | `wasmtime` (Cranelift and runtime) | The WebAssembly backend, pure Rust with no host runtime library. |
+| `wgpu-reference` | `wgpu`, `naga`, `glow` | The wgpu backend over Vulkan, Metal, Direct3D 12 or OpenGL ES. |
+| `shared-memory-worker-reference` | `memmap2` | The cross-process shared-memory worker backend. |
+| `link-markers` | | `#[unsafe(no_mangle)]` on the scheduler's 16 `__flynnel_marker_*` statics, so `nm` finds each by name in a binary that links the scheduler. |
+
+</details>
+
+A lean CPU-only build turns the defaults off:
 
 ```toml
 flynnel = { version = "0.7", default-features = false, features = ["verify-chain"] }
 ```
 
-## Portability and MSRV
+## Platforms
 
-- Rust 1.96+ (edition 2024, let-chains) per [`Cargo.toml`](Cargo.toml).
-- Bench-host validated: Windows 11, Zen-class 16-logical-thread CPU; other Rust-supported platforms should compile but are not bench-validated.
-- GPU backend (`cuda-reference`): cudarc with `dynamic-loading` dlopens libcuda at runtime; binaries built against the `cuda-12060` ABI run on any host with NVIDIA driver >= 12.6, no CUDA SDK needed at build time.
-- TPU backend (`tpu-jax-reference`): drives a Python child process running `tpu_jax_bridge.py` over line-oriented JSON; host needs python3 + jax at runtime; without them `TpuJaxBackend::new` returns `BackendError::DeviceUnavailable` and the routing helper falls back to the CPU backend.
-- WASM backend (`wasm-reference`): wasmtime ships as a pure-Rust crate (cranelift + runtime, no system shared library). Self-contained at build and run time; the engine compiles and executes registered `.wasm` modules in-process inside the wasmtime sandbox.
-- Shared-memory worker backend (`shared-memory-worker-reference`): memmap2 ships pure-Rust; the backend mmaps a Chase-Lev work-stealing deque + a latch arena so peer worker processes attach via `SharedMemoryChaseLevBackend::open` and serve handlers their `pass_registry` has registered under matching `hash_name(name)` ids. Same-host only (mmap aliasing relies on a shared kernel page cache).
-- CPU pinning: `core_affinity` is a non-optional dependency; on platforms without pinning support the calls degrade to OS-managed placement.
+- Rust 1.98 or later, edition 2024.
+- Measured on Windows 11 on a Ryzen 9 7900X, and on Ubuntu 24.04 and FreeBSD in virtual machines on a Ryzen 7 5700G.
+- CUDA backends: cudarc loads libcuda at run time, so no CUDA SDK is needed to build.
+- TPU backend: needs python3 and jax at run time; without them `TpuJaxBackend::new` returns `BackendError::DeviceUnavailable` and routing falls back to the CPU backend.
+- WebAssembly backend: wasmtime is a pure-Rust crate, self-contained at build and run time.
+- Shared-memory worker backend: one host only, because the shared mapping relies on one kernel page cache.
+- CPU pinning: `core_affinity` is a required dependency; where pinning is not supported, the OS places the threads.
+
+## About the name
+
+A pun on Flynn and flannel. Michael J. Flynn classified parallel architectures in 1966 along two axes, instruction streams and data streams; Flynnel extends his four classes to eight. Flannel is cloth woven from two crossed sets of threads, warp and weft. The work-stealing lineage runs from MIT's Cilk to Rust's rayon to Flynnel.
 
 ## Credits and influences
 
-Flynnel exists because three projects already proved most of the design space. The lineage:
+Flynnel's worker layout, its two-word `JobRef`, its four-state `CoreLatch` and its JEC sleep protocol come from rayon-core 1.13. rayon, by Niko Matsakis and maintained by Josh Stone and others, brought Cilk's fork-join model (Frigo, Leiserson and Randall, MIT) to Rust. [Comparison To Other Schedulers](https://wiki.variablyconstant.com/flynnel/explanation/Comparison-To-Other-Schedulers/) describes what Flynnel takes from each.
 
-- [Michael J. Flynn](https://en.wikipedia.org/wiki/Michael_J._Flynn) classified computer architectures in 1966 along the (instruction, data) cross product: SISD, SIMD, MISD, MIMD. Sixty years later the same two questions apply to every call a scheduler dispatches: how many instructions does this work execute, and over how many data lanes?
-- [Cilk](https://en.wikipedia.org/wiki/Cilk) (Frigo, Leiserson, Randall, MIT) introduced `spawn` / `sync`, the work-stealing pool, and the "child-stealing vs continuation-stealing" choice that the authors of every later fork-join scheduler have had to make. The two-word `JobRef` shape and the `Latch::set` self-invalidation pattern come from Cilk's runtime almost unchanged.
-- [rayon](https://github.com/rayon-rs/rayon) (originally by Niko Matsakis, long-term maintained by Josh Stone et al.) brought Cilk's fork-join model into Rust with the right idioms (`join`, `par_iter`, `scope`) and showed that Chase-Lev deques over `crossbeam` could compete with the C / C++ runtimes on raw throughput. Flynnel's worker layout is rayon-core 1.13 with the SMT-extension twist.
+<details>
+<summary><b>Research it draws on</b></summary>
 
-Architectural ideas were borrowed or inspired from below research:
+- [ARCAS](https://arxiv.org/abs/2503.11460): chiplet-aware scheduling; Flynnel detects the local cache-sharing cluster on AMD, Intel, aarch64 Linux and Apple Silicon.
+- [MoMA](https://arxiv.org/abs/2501.07535): multi-word modular codegen, the `k_join` driver's target.
+- [Libfork](https://arxiv.org/abs/2402.18480): continuation stealing; Flynnel ships child stealing.
+- Olivier-Prins: hierarchical, leader-driven cross-NUMA stealing.
+- [Adaptive Asynchronous Work-Stealing](https://arxiv.org/abs/2401.04494): the last-successful-victim-first order of the peer-steal loop.
+- [Helper Without Threads](https://arxiv.org/abs/2009.00202): prefetching a stolen job's captured state into L2 when a peer claims it.
+- SLAW (Guo, Zhao, Cavé and Sarkar, IPDPS 2010): refilling the split budget under steal pressure.
+- POSIX [`mmap` with `MAP_SHARED`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/mmap.html), wrapped by [memmap2](https://crates.io/crates/memmap2): the shared-memory backend's deque and latch arena.
+- [Ray](https://www.usenix.org/conference/osdi18/presentation/moritz) (Moritz et al., OSDI '18): sending a closure id, not closure code, between processes.
 
-- rayon-core 1.13: the two-word `JobRef` vtable, the 4-state `CoreLatch` with `Latch::set(*const Self)` self-invalidation, the Chase-Lev deque shape of `crossbeam::deque` (reimplemented in-house at [`src/sched/chase_lev_local.rs`](src/sched/chase_lev_local.rs)), and the JEC (Jobs Event Counter) sleep protocol at [`src/sched/jec_sleep.rs`](src/sched/jec_sleep.rs) (a verbatim port of `rayon-core-1.13.0::sleep::{counters,mod}`).
-  - The JEC tracks `awake_but_idle` and `sleeping` worker counts separately, so the producer skips the unpark syscall when enough workers are already spinning, then escalates idle workers through `yield -> sleepy -> sleeping` with a JEC rescue increment that pulls sleepy workers back into the search loop when new jobs arrive.
-  - Cilk-style separation between primary and SMT-extension workers is wired on top.
-  - The idle-spin window before parking is controllable off the crate root (`set_spin_window` / `set_spin_adaptive` / `spin_window` / `total_idle_yields`): the tuned 500-round default wins on throughput, and a bursty-idle workload opts in to a short or adaptive window to reclaim the idle `sched_yield` spin (see the Sched-Module-Reference "Idle-spin window control").
-- [ARCAS](https://arxiv.org/abs/2503.11460): chiplet-aware scheduling on multi-die CPUs. Flynnel detects local cache-sharing-cluster size across vendors: CPUID `0x8000_001D` on AMD Zen (CCX), CPUID `1Fh` Module domain on Intel Sapphire Rapids+ (tile), `/sys/devices/system/cpu/cpuN/topology/cluster_id` on aarch64 Linux (ARM DynamIQ Shared Unit), `sysctl hw.perflevel0.physicalcpu` on macOS Apple Silicon (P-cluster). See [`src/numa_topology.rs`](src/numa_topology.rs) `cluster_size_log2` field.
-- [MoMA](https://arxiv.org/abs/2501.07535): multi-word modular codegen pattern; the `k_join` driver target.
-- [Libfork](https://arxiv.org/abs/2402.18480): continuation-stealing reference (Flynnel ships child-stealing).
-- Olivier-Prins: hierarchical leader-driven cross-NUMA stealing.
-- [Adaptive Asynchronous Work-Stealing](https://arxiv.org/abs/2401.04494): adaptive victim selection for heterogeneous distributed work-stealing (Flynnel applies the "last-successful-victim-first" probe order to its intra-process arena's peer-steal loop)
-- [Helper Without Threads](https://arxiv.org/abs/2009.00202): inline software prefetching for delinquent irregular loads (Flynnel applies the technique to the steal path, prefetching the stolen job's captured state into L2 the moment a peer claims it)
-- SLAW ("Scalable Locality-aware Adaptive Work-stealing", Guo-Zhao-Cavé-Sarkar, IPDPS 2010, pp. 1-12): adaptive split-budget refill under observed steal pressure (the bisection budget mechanism). See [wiki/content/docs/explanation/Internals-Work-Stealing.md](wiki/content/docs/explanation/Internals-Work-Stealing.md).
-- POSIX [`mmap` with `MAP_SHARED`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/mmap.html) (IEEE Std 1003.1-2024): the OS primitive that lets multiple processes attach the same memory-mapped file and observe each other's atomic writes, because the atomic ops touch physical pages regardless of which page table maps them. The Windows equivalent is `CreateFileMapping` with `FILE_MAP_WRITE`; both are wrapped portably by the [memmap2](https://crates.io/crates/memmap2) crate that backs the [`MmfChaseLevDeque`](src/backend/shared_mem/chase_lev_mmf.rs) + [`MmfLatchArena`](src/backend/shared_mem/latch_mmf.rs) used by the shared-memory backend.
-- [Ray actor framework](https://www.usenix.org/conference/osdi18/presentation/moritz) (Moritz et al., OSDI '18, pp. 561-577) for the closure-id-not-closure-code pattern in [`pass_registry`](src/backend/shared_mem/pass_registry.rs). Rust closures cannot safely cross address spaces (function pointers are not position-stable; captured environment can contain non-portable types), so peers pre-register `closure_id -> handler` mappings at startup and send `(closure_id, args)` records between processes. The pattern recurs under different names across actor-style runtimes (Ray's remote functions, Akka's typed actors).
+</details>
 
 ## Citations
 
-If you're citing Flynnel in academic work, please also cite the foundational sources it builds on:
+If you cite Flynnel in academic work, please also cite the sources it builds on.
+
+<details>
+<summary><b>BibTeX</b></summary>
 
 ```bibtex
 @article{Flynn1966,
@@ -593,10 +257,11 @@ If you're citing Flynnel in academic work, please also cite the foundational sou
   howpublished = {IEEE Std 1003.1-2024 / The Open Group Base Specifications Issue 8},
   url          = {https://pubs.opengroup.org/onlinepubs/9799919799/functions/mmap.html}
 }
-
 ```
 
-ArXiv preprints (ARCAS, MoMA, Libfork, Adaptive Async WS, Helper Without Threads) and the SLAW reference are linked under [Credits](#credits-and-influences).
+</details>
+
+The arXiv preprints and the SLAW reference are linked under [Credits](#credits-and-influences).
 
 ## Use of AI Tools
 
@@ -604,13 +269,9 @@ The author used Claude (Anthropic) via the Claude Code CLI for code development 
 
 ## License
 
-MIT; see [LICENSE](LICENSE).
+MIT; see [LICENSE](https://github.com/Variably-Constant/Flynnel/blob/main/LICENSE).
 
-A handful of Flynnel source files contain code derived from third-party
-projects: the JEC sleep protocol, the `JobRef` vtable shape, and the
-`CoreLatch` state machine are all adapted from rayon-core 1.13.0. The
-upstream copyright notices and license texts those projects require are
-reproduced verbatim in [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).
+A handful of Flynnel source files contain code derived from third-party projects: the JEC sleep protocol, the `JobRef` vtable shape, and the `CoreLatch` state machine are all adapted from rayon-core 1.13.0. The upstream copyright notices and license texts those projects require are reproduced verbatim in [THIRD-PARTY-LICENSES.md](https://github.com/Variably-Constant/Flynnel/blob/main/THIRD-PARTY-LICENSES.md).
 
 ## Contributing
 

@@ -31,7 +31,7 @@ Criterion writes per-group HTML reports to `target/criterion/<group>/<bench>/rep
 
 ## Bench categories
 
-Flynnel's benches split into four categories with different purposes:
+Flynnel's benches split into five categories with different purposes:
 
 | Category | Bench files | What it measures |
 |---|---|---|
@@ -40,6 +40,18 @@ Flynnel's benches split into four categories with different purposes:
 | Cross-process backend | `chase_lev_mmf` | Per-op cost of the memory-mapped Chase-Lev deque that backs the `shared-memory-worker-reference` cross-process dispatch. |
 | Wait-strategy A/B | `parker_wait_strategy` | Parker wake latency on the kernel park, MONITORX and WAITPKG, beside the wait controller's adaptive arm. |
 | Cross-mode dispatch | `flynn_axes`, `mimt_coupled`, `simc_cooperative`, `simc_n12_bisect` | The SIMD / SIMC / MIMD / MIMT / MISD extended-Flynn-taxonomy path costs, including CPU+GPU hybrid dispatch (`join_hybrid`, `hybrid_pipeline`, `cooperative_join_n`, `race_variants`). |
+
+## Workload classes
+
+The data-parallel benches run five workload classes, each isolating one dispatch policy. The profiles' defaults are in [`DispatchProfile`](Foundation-Types-Reference.md#dispatchprofile).
+
+| Class | Op shape (per element) | Per-element cost | Dispatch policy exercised | Winning profile |
+|---|---|---|---|---|
+| Fine-Grain | 3-deep sqrt chain | ~20 ns | Inline collapse: total work below the dispatch crossover runs on the calling thread without paying the fork cost. | None: the inline path runs, with no parallel dispatch. |
+| Latency-Bound | 100-deep sqrt chain | ~600 ns | SMT activation on the FP dependency-chain stall pattern: each `sqrtsd` stalls and siblings fill the bubbles. | `LatencyBound`: SMT on, 4x oversubscription. |
+| Port-Bound | 50-deep u128 IMUL chain | ~12-15 ns | SMT deactivation on the port-saturating pattern: one IMUL port, so siblings contend and lower throughput. | `PortBound`: SMT off, 2x oversubscription. |
+| Memory-Bound | Cache-miss gather (SpMV, PageRank) | 500-2000 ns | Prefetch and oversubscription to interleave stalls. | `MemoryBound`: SMT on, cache-miss interleave. |
+| Streaming | Byte scan, image kernel, histogram | ~10-50 ns | Coarser leaves for bandwidth-bound work, with SMT parked because siblings on one core contend for the same L2 and L3 bandwidth. | `Streaming`: SMT off, 2x oversubscription. |
 
 ## Bench audit (per the hard rule)
 
@@ -116,6 +128,21 @@ The full extended-Flynn-taxonomy coverage:
 - SIMT: per-call H2D, persistent device buffer, warp-cooperative CUDA kernel
 - MIMT single-pair: `join_hybrid` for one CPU + one GPU stage
 - MIMT pipelined: `hybrid_pipeline` for iterated coupled CPU+GPU algorithms (MCMC / batched CG / MCTS-NN)
+
+### Accelerator speedups
+
+`cargo bench --bench flynn_axes --features cuda-reference` and `cargo bench --bench mimt_coupled --features cuda-reference` time the accelerator paths against the sequential CPU baseline. Two hosts: a Ryzen 7 2700 (16 threads) with an RTX 3070, and a Xeon Cascade Lake (12 threads) with an NVIDIA L4.
+
+| Axis | Workload | Ryzen 7 2700 + RTX 3070 | Xeon Cascade Lake + L4 |
+|---|---|---|---|
+| SIMT | Per-call H2D + kernel + D2H | 6.66x faster | 6.97x faster (3.67 ms vs 25.62 ms CPU) |
+| SIMT | Persistent device buffer | 255x faster | 602x faster (42.5 us vs 25.62 ms CPU) |
+| SIMT | Warp-cooperative (`shfl.sync.bfly`) | 313x faster | 1830x faster (14.0 us vs 25.62 ms CPU), 3.04x faster than the persistent buffer |
+| MIMT | Pipelined Metropolis MCMC | 1.96x faster | 1.52x faster (hybrid 321.8 ms vs sequential 487.9 ms) |
+| MIMT | Pipelined batched CG | 2.35x faster | 2.48x faster (hybrid 214.4 ms vs sequential 532.4 ms) |
+| MIMT | Pipelined AlphaZero-shape MCTS | 1.84x faster | 1.74x faster (hybrid 204.0 ms vs sequential 355.7 ms) |
+
+The RTX 3070's MIMT rows ran at `CYCLES_PER_SAMPLE = 64`. On a TPU host the device closure becomes a `TpuJaxBackend::dispatch_kernel` call and the rest of the pipeline is unchanged.
 
 ## Configuration overrides
 

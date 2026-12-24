@@ -476,6 +476,37 @@ It is also capped by the CPUs the process may use at that moment, from `sched::h
 
 It starts the arena if it is not already running, so it is not a free inspection on a process that has not yet used the pool.
 
+## Calling without a plan (`flynnel::flat`)
+
+```rust {listing="true"}
+pub fn join<A, B, RA, RB>(a: A, b: B) -> (RA, RB)
+where
+    A: FnOnce() -> RA + Send,
+    B: FnOnce() -> RB + Send,
+    RA: Send,
+    RB: Send,
+
+pub fn par_for_each_mut<T, F>(items: &mut [T], op: F)
+where
+    T: Send,
+    F: Fn(&mut T) + Sync,
+
+pub fn par_for_each_chunk_mut<T, F>(items: &mut [T], op: F)
+where
+    T: Send,
+    F: Fn(&mut [T]) + Sync,
+```
+
+`flynnel::flat` has three functions for a caller who builds no plan. Each builds a `JobPlan::new` plan for the call and runs the planned entry, so the classifier and the per-call-site measurement apply as they do to a plan of the caller's own:
+
+| Function | Plan it builds | What it runs |
+|---|---|---|
+| `flat::join(a, b)` | `JobPlan::new(0, 2)` | `sched::join`, returning both results in caller order. |
+| `flat::par_for_each_mut(&mut v, op)` | `JobPlan::new(0, v.len())` | `for_each_chunk`, calling `op` on each element of every leaf in order. |
+| `flat::par_for_each_chunk_mut(&mut v, op)` | `JobPlan::new(0, v.len())` | `for_each_chunk`, calling `op` once per leaf with its `&mut [T]`. |
+
+A call that needs any other setting builds its own `JobPlan` and calls the planned entry.
+
 ## Example
 
 A plan for a latency-bound op at a measured 2.5 us an item, with a stated per-chunk overhead for the Tiny-Tasks model. Python and PowerShell build the same plan; their resolution sizes the model against this host's resolved workers, so they print the fields that are the same on every host.
