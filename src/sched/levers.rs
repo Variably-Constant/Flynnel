@@ -562,7 +562,8 @@ pub fn describe() -> String {
         "oncore_spread={} batch_weight={} smt_window={} allowed_width={} \
          calibration_refusal={} latch_monitor={} backend_spin_monitor={} \
          kernel_phase_sites={} spin_monitor={} join_park={} join_park_oversubscribed={} \
-         slot_park_now={} spin_adaptive={} spin_window={} serve_policy={:?} occupancy_floor={}",
+         slot_park_now={} wasm_local_store={} spin_adaptive={} spin_window={} serve_policy={:?} \
+         occupancy_floor={}",
         oncore_spread(),
         batch_weight(),
         smt_from_window(),
@@ -575,6 +576,7 @@ pub fn describe() -> String {
         join_park(),
         join_park_oversubscribed(),
         slot_park_now(),
+        wasm_local_store(),
         crate::sched::spin_adaptive(),
         crate::sched::spin_window(),
         serve_policy(),
@@ -628,5 +630,38 @@ mod tests {
         assert!(!read("FLYNNEL_LEVER_DEFAULT_TEST"));
         assert!(!read_defaulting_on("FLYNNEL_LEVER_DEFAULT_TEST"));
         unsafe { std::env::remove_var("FLYNNEL_LEVER_DEFAULT_TEST") };
+    }
+
+    #[test]
+    fn the_levers_line_names_every_switch_once_in_order() {
+        // describe() reads every accessor, which fixes each one's value for
+        // the rest of this binary. No test in this binary sets a lever's
+        // variable, so each one reads its default either way; a test that
+        // needs a lever on runs in a process of its own.
+        let line = describe();
+        let keys: Vec<&str> = line
+            .split_whitespace()
+            .filter_map(|pair| pair.split_once('=').map(|(key, _value)| key))
+            .collect();
+        let every = [
+            "oncore_spread",
+            "batch_weight",
+            "smt_window",
+            "allowed_width",
+            "calibration_refusal",
+            "latch_monitor",
+            "backend_spin_monitor",
+            "kernel_phase_sites",
+            "spin_monitor",
+            "join_park",
+            "join_park_oversubscribed",
+            "slot_park_now",
+            "wasm_local_store",
+            "spin_adaptive",
+            "spin_window",
+            "serve_policy",
+            "occupancy_floor",
+        ];
+        assert_eq!(keys, every, "the levers line is {line:?}");
     }
 }
