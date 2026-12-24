@@ -7,9 +7,9 @@ A `DispatchBackend` that puts the work into a different OS process. The transpor
 
 Gated by the `shared-memory-worker-reference` Cargo feature.
 
-## When to reach for it
+## When to use it
 
-The in-process [CPU backend](../reference/Backend-System.md) is always the first choice. Its atomics-only dispatch costs about 17 ns on Zen+; nothing kernel-mediated will get close. Reach for the shared-memory backend only when crossing the process boundary is what you actually need.
+The in-process [CPU backend](../reference/Backend-System.md) is always the first choice. Its atomics-only dispatch costs about 17 ns on Zen+; nothing kernel-mediated will get close. Use the shared-memory backend only when crossing the process boundary is what you actually need.
 
 Three cases the in-process pool cannot serve:
 
@@ -58,43 +58,11 @@ First, **Chase-Lev wins in every tier vs `std::sync::mpsc`**. The shared-memory 
 
 Second, **the coherence tier the dispatcher + drainer land on matters**. SMT-siblings pinning (two threads on the same physical core, shared L1d) hits 342 ns because no cache-line bouncing happens. Intra-CCX pinning (different physical cores in the same CCX, shared L3) hits 424 ns. Cross-CCX pinning (different dies) hits 881 ns. The protocol's critical path is one `bottom` → `top` coherence bounce per round-trip; the bounce-latency floor at each tier sets the per-call number. The substrate atomics themselves are 16 ns same-thread.
 
-## Round-trip example
+## A round trip
 
-```rust
-use flynnel::backend::shared_mem::{
-    SharedMemoryChaseLevBackend, hash_name, register,
-};
-use flynnel::backend::{DispatchBackend, KernelArg};
+[How To Use The Shared-Memory Worker Backend](../how-to/How-To-Use-The-Shared-Memory-Worker-Backend.md) runs one as two processes: `worker.rs` opens the deque and the latch arena, registers its handler under `hash_name("demo.add")` and drains ten jobs, and `originator.rs` creates the two files, sends ten calls under the same id with `dispatch_marshal` and waits for each result with `wait_handle`. The handler's name is the one thing the two processes agree on.
 
-// Originator creates the deque + latch arena.
-let backend = SharedMemoryChaseLevBackend::create(
-    /* backend_id */ 0,
-    "/tmp/flynnel-deque.bin",
-    "/tmp/flynnel-latches.bin",
-    /* deque_capacity */ 64,
-    /* latch_capacity */ 128,
-)?;
-
-// Peer-side registration. In production this runs in the peer's own
-// binary at startup; shown here in one process for brevity.
-let id = hash_name("flynnel.demo.doubler");
-register(id, |args| {
-    // args is the encoded KernelArg slice: tag byte + LE bytes per scalar.
-    let mut buf = [0u8; 8];
-    buf.copy_from_slice(&args[1..9]);
-    let n = u64::from_le_bytes(buf);
-    Ok((n * 2).to_le_bytes().to_vec())
-});
-
-// Dispatch.
-let handle = backend.register_kernel("flynnel.demo.doubler", &[])?;
-backend.dispatch_kernel(handle, 1, &[KernelArg::U64(21)])?;
-
-// Peer side runs in a loop, stealing slots and publishing results.
-backend.drain_one()?;
-```
-
-A runnable cross-process example is at [`examples/chase_lev_mmf_steal.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/chase_lev_mmf_steal.rs). The originator spawns the same binary as a child process pointing at the same deque + arena files, dispatches 100 add-jobs, and verifies all 100 results round-trip bit-exact through cross-process Chase-Lev steal.
+A larger cross-process example is at [`examples/chase_lev_mmf_steal.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/chase_lev_mmf_steal.rs). The originator spawns the same binary as a child process pointing at the same deque + arena files, dispatches 100 add-jobs, and verifies all 100 results round-trip bit-exact through cross-process Chase-Lev steal.
 
 ## Crossing the process boundary
 
@@ -115,4 +83,4 @@ The one thing peers do have to coordinate is the `pass_registry::register(id, ha
 - Chase, David and Lev, Yossi. [Dynamic Circular Work-Stealing Deque](https://dl.acm.org/doi/10.1145/1073970.1073974). 17th Annual ACM Symposium on Parallelism in Algorithms and Architectures (SPAA '05), pp. 21-28. The asymmetric one-owner-many-thieves protocol the MMF deque ports to a cross-process memory map: owner push / pop is one Release-store on `bottom`; only thieves CAS `top`.
 - IEEE and The Open Group. [POSIX.1-2024: `mmap`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/mmap.html). IEEE Std 1003.1-2024 / The Open Group Base Specifications Issue 8. Defines `MAP_SHARED` semantics that make CPU atomic operations on the mapped region visible across processes sharing the same backing object.
 - Moritz, Philipp et al. [Ray: A Distributed Framework for Emerging AI Applications](https://www.usenix.org/conference/osdi18/presentation/moritz). 13th USENIX Symposium on Operating Systems Design and Implementation (OSDI '18), pp. 561-577. The actor-id wire pattern (closure registered locally, identifier travels over the wire) that `pass_registry` recreates for cross-process dispatch.
-- [memmap2 crate](https://crates.io/crates/memmap2) (v0.9.10). Pure-Rust portable wrapper over POSIX `mmap` and Windows `CreateFileMapping`; the dep that backs `MmfChaseLevDeque` and `MmfLatchArena`.
+- [memmap2 crate](https://crates.io/crates/memmap2) (0.9). Pure-Rust portable wrapper over POSIX `mmap` and Windows `CreateFileMapping`; the dep that backs `MmfChaseLevDeque` and `MmfLatchArena`.
