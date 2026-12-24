@@ -1439,22 +1439,24 @@ See [`WorkloadClass`](Foundation-Types-Reference.md#workloadclass) for the user-
 
 ### `ClassThresholds` and in-binary calibration
 
-```rust
+```rust,ignore {listing="true"}
 pub struct ClassThresholds {
-    pub fine_grain_ns: AtomicU64,          // default 50
-    pub port_heavy_ns: AtomicU64,          // default 500
-    pub memory_latency_ns: AtomicU64,      // default 2000
-    pub cv2_low_per_mille: AtomicU64,      // default 50
-    pub cv2_high_per_mille: AtomicU64,     // default 500
-    pub trivial_reduce_cycles: AtomicU64,  // default 30000
+    pub fine_grain_ns: AtomicU64,
+    pub port_heavy_ns: AtomicU64,
+    pub memory_latency_ns: AtomicU64,
+    pub cv2_low_per_mille: AtomicU64,
+    pub cv2_high_per_mille: AtomicU64,
+    pub trivial_reduce_cycles: AtomicU64,
 }
 
-pub fn class_thresholds() -> &'static ClassThresholds;
-pub fn calibrate_class_thresholds() -> ThresholdCalibration;
-pub fn calibrate_class_thresholds_into(target: &ClassThresholds) -> ThresholdCalibration;
-pub fn spawn_class_threshold_calibration();
-pub fn classify_observed(mean_ns: u64, cv2_per_mille: u64) -> WorkloadClass;
+pub fn class_thresholds() -> &'static ClassThresholds {
+pub fn calibrate_class_thresholds() -> ThresholdCalibration {
+pub fn calibrate_class_thresholds_into(target: &ClassThresholds) -> ThresholdCalibration {
+pub fn spawn_class_threshold_calibration() {
+pub fn classify_observed(mean_ns: u64, cv2_per_mille: u64) -> WorkloadClass {
 ```
+
+The defaults are 50 ns, 500 ns and 2000 ns for the three cost bands, 50 and 500 per mille for the two spread bounds, and 30,000 cycles for `trivial_reduce_cycles`.
 
 The classification boundaries used by `classify_observed` and the static hint branch are host-calibrated atomics, not hard-coded constants. `calibrate_class_thresholds()` measures the running binary on the running host: an empty-join round trip sets `fine_grain_ns` (median / 256, clamped 25..=200), a 256-element merge sets `trivial_reduce_cycles` (measured x8, clamped 5000..=200000), and a paired sqrt probe with and without SMT siblings nudges `memory_latency_ns` (+-250, clamped 1000..=4000). `spawn_class_threshold_calibration()` runs the same pass once on a background thread; the returned `ThresholdCalibration` report contains the raw measurements alongside the installed values.
 
@@ -1462,16 +1464,19 @@ The classification boundaries used by `classify_observed` and the static hint br
 
 Per-worker K_inner=3 deque-backing tag swap. Defined in [`src/sched/adaptive_worker.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/adaptive_worker.rs).
 
-```rust
-pub struct AdaptiveWorker { /* contains an AtomicU32 tag + two backings */ }
-pub struct AdaptiveStealer { /* mirrors AdaptiveWorker on the thief side */ }
-pub struct AdaptiveStash { /* per-thief K_inner=3 pop-stash */ }
+```rust,ignore {listing="true"}
+pub fn new_adaptive(
+    slot_capacity: usize,
+    initial_gating: KGating,
+) -> (AdaptiveWorker, AdaptiveStealer) {
 
-pub fn new_adaptive(slot_capacity: usize, initial: KGating) -> (AdaptiveWorker, AdaptiveStealer);
-pub fn steal_via_stash(stealer: &AdaptiveStealer, stash: &mut AdaptiveStash) -> AdaptiveSteal2<JobRef>;
+pub fn steal_via_stash(
+    stealer: &AdaptiveStealer,
+    stash: &mut AdaptiveStash,
+) -> AdaptiveSteal2<JobRef> {
 ```
 
-The `AdaptiveWorker` contains both a KHL (per-slot Vyukov) and an Fcl (counter-only Chase-Lev) backing internally. Per push / pop it reads its `AtomicU32` tag with one `Relaxed` load and branches to the active backing. Migration is one `AtomicU32::Release-store` per worker; `LocalArena::migrate_all_workers_k_gating(KGating::*)` walks every worker's tag in one pass.
+An `AdaptiveWorker` holds an `AtomicU32` tag and two backings, a KHL (per-slot Vyukov) and an Fcl (counter-only Chase-Lev); `AdaptiveStealer` is its thief side and `AdaptiveStash` a thief's pop stash. Per push and pop the worker reads its tag with one `Relaxed` load and branches to the active backing. A migration is a request: `LocalArena::migrate_all_workers_k_gating(KGating::*)` stores it, and each worker moves its own deques the next time it goes idle, and an external slot when a caller next claims it.
 
 See [`KGating`](Foundation-Types-Reference.md#kgating) for the user-facing enum.
 
@@ -1479,10 +1484,10 @@ See [`KGating`](Foundation-Types-Reference.md#kgating) for the user-facing enum.
 
 Process-global active-backend tag swap. Defined in [`src/sched/adaptive_backend.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/adaptive_backend.rs).
 
-```rust
-pub fn active_backend_id() -> Backend;
-pub fn migrate_backend(b: Backend);
-pub fn resolve_active_backend() -> (BackendRef, bool /* fell_back */);
+```rust,ignore {listing="true"}
+pub fn active_backend_id() -> Backend {
+pub fn migrate_backend(backend: Backend) {
+pub fn resolve_active_backend() -> (BackendRef, bool) {
 ```
 
 `ACTIVE_BACKEND_TAG: AtomicU32` stores the encoded `Backend` enum tag. `migrate_backend(Backend::Cuda { device_id: 0 })` re-points dispatch through a different registered backend in one `AtomicU32::Release-store`. `resolve_active_backend()` looks up the registered backend for the active tag and falls back to `cpu_backend()` when the requested backend is not registered, returning `(BackendRef, fell_back: bool)` so the caller knows which path landed.
