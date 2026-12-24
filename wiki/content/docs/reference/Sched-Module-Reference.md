@@ -40,12 +40,12 @@ Every primitive in the `flynnel::sched` module, organized by Flynn axis. The wor
 | Threshold calibration | `ClassThresholds`, `class_thresholds`, `calibrate_class_thresholds`, `spawn_class_threshold_calibration` | [adaptive_profile](#adaptive_profile) |
 | Runtime backing migration | `AdaptiveWorker`, `AdaptiveStealer`, `KGating` tag swap | [adaptive_worker](#adaptive_worker), [k_gating](#k_gating) |
 | Runtime backend migration | `active_backend_id`, `migrate_backend`, `resolve_active_backend` | [adaptive_backend](#adaptive_backend) |
-| In-house Chase-Lev | `Worker`, `Stealer`, `Steal`, `new_chase_lev` (replaces crossbeam) | [chase_lev_local](#chase_lev_local) |
+| In-house Chase-Lev | `Worker`, `Stealer`, `Steal`, `new_chase_lev` | [chase_lev_local](#chase_lev_local) |
 | In-house MPMC ring | `FlynnelRing`, `PushResult`, `PopResult` | [flynnel_ring](#flynnel_ring) |
 | In-house SPSC ring | `new_spsc`, `Producer`, `Consumer` (Lamport zero-CAS) | [flynnel_ring_spsc](#flynnel_ring_spsc) |
 | In-house MPSC ring | `new_mpsc`, `MpscProducer`, `Consumer` | [flynnel_ring_mpsc](#flynnel_ring_mpsc) |
 | Composed N-by-M grid | `ComposedMpsc`, `ComposedMpmc` (per-producer FIFO; 1.98x-2.15x over Vyukov) | [flynnel_ring_composed](#flynnel_ring_composed) |
-| Global injector | `Injector`, `InjectorSteal` (drop-in for crossbeam Injector) | [injector](#injector) |
+| Global injector | `Injector`, `InjectorSteal` | [injector](#injector) |
 | Blocking notify channel | `NotifyHub`, `NotifySender`, `NotifyReceiver`, `NotifyShutdownOnDrop` | [notify_ring](#notify_ring) |
 | Per-NUMA worker pool | `LocalArena`, `NumaArena` | [arena_local](#arena_local), [arena_numa](#arena_numa) |
 | Topology latency | `TopologyLatencyTable`, `topology_latency_table` | [numa_latency](#numa_latency) |
@@ -1193,7 +1193,7 @@ A job is idempotent when running it twice over the same range gives the same out
 
 ## `chase_lev_local`
 
-In-house Chase-Lev work-stealing deque. Defined in [`src/sched/chase_lev_local.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/chase_lev_local.rs). Replaces the prior dependency on `crossbeam::deque::{Worker, Stealer, Steal}`; same wait-free single-owner LIFO + thief-side FIFO steal per Vafeiadis et al. (arXiv:2309.03642), generic over the slot type `T`.
+In-house Chase-Lev work-stealing deque. Defined in [`src/sched/chase_lev_local.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/chase_lev_local.rs). A wait-free single-owner LIFO with thief-side FIFO steal, per Vafeiadis et al. (arXiv:2309.03642), generic over the slot type `T`.
 
 ### `new_chase_lev`
 
@@ -1213,7 +1213,7 @@ Owner half. Single-owner-writer: only one thread may hold a `Worker<T>` at a tim
 - `Worker::is_empty() -> bool`: approximate snapshot.
 - `Worker::len() -> usize`: approximate `bottom - top` snapshot.
 - `Worker::capacity() -> usize`: rounded-up capacity (always power of two).
-- `unsafe fn Worker::slot_ptr(idx) -> *const T`: raw slot pointer for prefetch wiring. The in-house implementation exposes this; the prior crossbeam Worker did not.
+- `unsafe fn Worker::slot_ptr(idx) -> *const T`: raw slot pointer for prefetch wiring.
 
 ### `Stealer<T>`
 
@@ -1221,7 +1221,7 @@ Thief handle. Clonable; any number of thieves can hold one. Concurrent `steal()`
 
 ### `Steal<T>` enum
 
-Three-arm outcome of `Worker::pop` and `Stealer::steal`: `Success(T)` / `Empty` / `Retry`. Mirrors the prior `crossbeam::deque::Steal` 1:1 so call sites swap with no semantic change.
+Three-arm outcome of `Worker::pop` and `Stealer::steal`: `Success(T)` / `Empty` / `Retry`.
 
 ## `flynnel_ring`
 
@@ -1246,7 +1246,7 @@ pub enum PopResult<T> {
 - `FlynnelRing::pop_blocking() -> T`: blocking pop; spins on empty.
 - `FlynnelRing::len() -> usize`, `is_empty() -> bool`, `capacity() -> usize`: snapshot helpers.
 
-Used as the per-worker mailbox in [`arena_local`](#arena_local) (replaced `crossbeam::queue::ArrayQueue`) and as the backing for [`injector::Injector`](#injector) and [`notify_ring::NotifyHub`](#notify_ring).
+Used as the per-worker mailbox in [`arena_local`](#arena_local) and as the backing for [`injector::Injector`](#injector) and [`notify_ring::NotifyHub`](#notify_ring).
 
 ## `flynnel_ring_spsc`
 
@@ -1338,26 +1338,29 @@ pub const DEFAULT_INJECTOR_CAPACITY: usize = 4096;
 - `Injector::steal() -> InjectorSteal<T>`: same three-arm Success / Empty / Retry shape as the local deque steal.
 - `Injector::len() -> usize`, `is_empty() -> bool`, `capacity() -> usize`: snapshot helpers.
 
-In-house implementation of the global injector. Same three-arm `Success` / `Empty` / `Retry` steal contract as the local Chase-Lev deque. Reduced wrapper overhead vs the prior `crossbeam::deque::Injector` dev-dependency; the `sched_overhead_isolation` bench measures this path on the `flynnel_1leaf_per_worker_w100/100000` cell.
+The global injector has the same three-arm `Success` / `Empty` / `Retry` steal contract as the local Chase-Lev deque. The `sched_overhead_isolation` bench measures this path on the `flynnel_1leaf_per_worker_w100/100000` cell.
 
 ## `notify_ring`
 
 Blocking notify-wrapper over `FlynnelRing` + per-consumer `Parker`. Gives the standard channel surface (`send` / `recv` / `close`) without depending on `crossbeam::channel` or `std::sync::mpsc`. Defined in [`src/sched/notify_ring.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/notify_ring.rs).
 
-```rust
-pub struct NotifyHub<T: Send> { /* opaque */ }
-pub struct NotifySender<T: Send> { /* opaque, Clone */ }
-pub struct NotifyReceiver<T: Send> { /* opaque, single-owner */ }
-pub struct NotifyShutdownOnDrop<T: Send> { /* RAII panic-safety guard */ }
+```rust,ignore {listing="true"}
+pub enum NotifySendResult<T> {
+    Ok,
+    Closed(T),
+}
 
-pub enum NotifySendResult<T>    { Ok, Closed(T) }
-pub enum NotifyTrySendResult<T> { Ok, Full(T), Closed(T) }
+pub enum NotifyTrySendResult<T> {
+    Ok,
+    Full(T),
+    Closed(T),
+}
 ```
 
 - `NotifyHub::new(capacity, n_consumers) -> Self`: allocates the ring + a fixed-size boxed slice of `n_consumers` set-once `Arc<Parker>` cells. The fixed-size pre-allocation means the wake path is Mutex-free.
 - `NotifyHub::sender() -> NotifySender`: clone a producer handle.
 - `NotifyHub::register_consumer() -> NotifyReceiver`: call from the consumer thread; allocates a `Parker` capturing `thread::current()`, claims the next parker slot, returns the receiver.
-- `NotifyHub::shutdown_on_drop() -> NotifyShutdownOnDrop`: RAII guard that calls `shutdown` on drop. Hold one inside each stage thread so panic-unwind triggers shutdown automatically (replaces the panic-safety crossbeam channels gave via `Sender::Drop`).
+- `NotifyHub::shutdown_on_drop() -> NotifyShutdownOnDrop`: RAII guard that calls `shutdown` on drop. Hold one inside each stage thread so a panic's unwind shuts the hub down.
 - `NotifySender::send(item) -> NotifySendResult`: spin-on-full push + wake one consumer (round-robin).
 - `NotifyReceiver::recv() -> Option<T>`: blocking pop; spins via `Parker::park_until` then enters the kernel park path. Returns `None` when the hub is shut down and drained.
 
