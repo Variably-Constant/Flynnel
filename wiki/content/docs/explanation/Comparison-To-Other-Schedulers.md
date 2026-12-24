@@ -27,15 +27,15 @@ The CPU arena's primitives are direct adaptations of rayon-core 1.13:
 - The 4-state `CoreLatch`: `UNSET / SLEEPY / SLEEPING / SET` with the two-phase sleep handshake. Verbatim state machine.
 - JEC-protected sleep: the Jobs Event Counter protocol at `src/sched/jec_sleep.rs` is a verbatim port of `rayon-core-1.13.0::sleep::{counters,mod}`; the SMT-sibling gate additionally rides a permit-based `std::thread::park` Parker.
 - Chase-Lev work-stealing deque: shape adapted from `crossbeam::deque::{Worker, Stealer}` but reimplemented in-house at [`src/sched/chase_lev_local.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/chase_lev_local.rs) so we can expose `slot_ptr` for prefetch wiring and back the deque with the K_inner=3 adaptive backings (KHL per-slot Vyukov / Fcl counter-only Chase-Lev). Same wait-free single-owner LIFO + thief-side FIFO steal protocol per Vafeiadis et al.
-- In-worker fast path for `join`: when `join` is called from inside a worker, push the right-half to that worker's own local deque (LIFO, ~5 ns) instead of the global injector (~5-30 us). This is rayon's central perf win; Flynnel inherits it.
+- In-worker fast path for `join`: when `join` is called from inside a worker, push the right-half to that worker's own local deque instead of the global injector. This is rayon's central perf win; Flynnel inherits it.
 - `join_context` migrated / stolen flag: drives the adaptive splitter the same way.
 
 ### What Flynnel adds on top
 
-- `JobPlan` and `pick_tier`. Every call site passes a `JobPlan` rather than relying on the iterator's implicit sizing. `pick_tier(plan, topo)` returns `Inline` / `Local` / `Hierarchical` / `Federated` before any scheduling work fires; small jobs pay zero scheduler overhead instead of paying it and discovering they were too small. rayon's `par_iter` always engages the pool.
+- `JobPlan` and `pick_tier`. Every call site passes a `JobPlan` rather than relying on the iterator's implicit sizing. `pick_tier(plan, topo)` returns `Inline` / `Local` / `Hierarchical` / `Federated` before any scheduling work fires, and a small job runs inline without entering the pool. rayon's `par_iter` always engages the pool.
 - K-axis classifications, adaptive by default. `JobPlan::new(K, batch)` is the adaptive entry point: it classifies the plan from `K` and `batch`, the dispatch entries refine that class from the call site's measurements after its first call, and `KGating::Auto` lets the scheduler set the K_inner=3 deque backing (KHL per-slot Vyukov or Fcl counter-only) per host.
 - An explicit override. `JobPlan::set_profile(K, batch, DispatchProfile::*)` is the explicit-override surface for call sites where the caller knows the profile better than calibration (pins SMT activation, per-element cost, oversubscription factor, mailbox routing, and deque tier hint for one call). rayon does not classify ops; the pool is one fixed size.
-- NUMA-aware arena composition. `NumaArena` runs one `LocalArena` per NUMA node with per-node CPU pinning and leader-driven cross-node steals. rayon's pool is single global; multi-NUMA distribution depends on OS scheduling.
+- NUMA-aware arena composition. `NumaArena` runs one `LocalArena` per NUMA node and sends work submitted from outside the pool to the plan's node, or to the calling thread's; pinning each node's workers to its CPUs is opt-in through `FLYNNEL_SCHED_PIN`. rayon's pool is single global; multi-NUMA distribution depends on OS scheduling.
 - Backend system. `flynnel::join_hybrid(plan, cpu_work, gpu_work)` routes one half to CPU and the other to a registered GPU / TPU backend. rayon has no GPU dispatch.
 - MISD variant racing. `flynnel::race_variants(plan, fast, faithful, correct)` is a first-class primitive. rayon has no shape that fits.
 - Cooperative cross-core vector. `cooperative_join_n` runs N closures as one mega-vector with a single sync boundary. rayon has nested `join` but no first-class N-way cooperative shape.
@@ -172,14 +172,14 @@ Cilk's key architectural ideas Flynnel inherits:
 Cilk research papers are still the canonical references for work-stealing analysis (greedy scheduling, span complexity, work-time bounds). Flynnel's design choices that depart from Cilk:
 
 - K-axis tier resolution. Cilk classes assume the work-stealing pool is always the right place for work once it has forked. Flynnel adds the "or just run it inline" tier.
-- NUMA awareness. Cilk on a single shared-memory multiprocessor predates the NUMA proliferation of the 2010s+. Flynnel's `NumaArena` composes per-node arenas with the cross-node steal pattern from [ARCAS (2025)](https://arxiv.org/abs/2503.11460) and Olivier-Prins (ROSS '11).
+- NUMA awareness. Cilk on a single shared-memory multiprocessor predates the NUMA proliferation of the 2010s+. Flynnel's `NumaArena` runs one arena per NUMA node; its workers steal only within their own node, and `NumaArena::try_run_one` is the one path that takes work from another node's injector.
 - Heterogeneous dispatch. Cilk targets CPU; Flynnel's `Backend` system extends the model to GPU / TPU / custom accelerators.
 
 ## Why Flynnel exists despite rayon
 
 Three reasons, depending on your workload:
 
-1. You're building a compute library where the K-axis matters. If you've designed your numerics around dispatch by log2(operand-size) (Karatsuba recursion, NTT, BigFloat, multi-precision arithmetic), the `JobPlan::set_profile(K, batch, DispatchProfile::*)` pattern fits naturally and `pick_tier` collapses sub-microsecond ops to zero overhead. rayon's `par_iter` always pays the pool-entry cost.
+1. You're building a compute library where the K-axis matters. If you've designed your numerics around dispatch by log2(operand-size) (Karatsuba recursion, NTT, BigFloat, multi-precision arithmetic), the `JobPlan::set_profile(K, batch, DispatchProfile::*)` pattern fits naturally and `pick_tier` runs small batches inline without entering the pool. rayon's `par_iter` always pays the pool-entry cost.
 2. You need uniform CPU + GPU + TPU dispatch. rayon is CPU-only. Flynnel's `join_hybrid` + `DispatchBackend` registry is the same call site whether the GPU half runs on a real CUDA backend, a stub backend in tests, or falls back to CPU on a host without a GPU.
 3. You have a workload that fits one of the extended-Flynn axes. Variant racing (MISD), cooperative cross-core mega-vector (SIMC), or hybrid CPU + accelerator (MIMT) are first-class primitives in Flynnel; getting them in rayon means rolling your own coordination over `rayon::scope`.
 

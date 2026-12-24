@@ -102,12 +102,12 @@ Defined in [`src/sched/arena_local.rs`](https://github.com/Variably-Constant/Fly
 
 Each returns an `Arc<LocalArena>`.
 
-`with_smt_extension` is the production constructor. It spawns `primary_count + smt_extension` worker threads:
+The global pool builds each node the way `with_smt_extension` builds an arena, with `primary_count + smt_extension` worker threads:
 
 - Workers `[0..primary_count)` are primaries: they run unconditionally and form the always-on pool.
 - Workers `[primary_count..primary_count + smt_extension)` are SMT siblings: they park whenever the arena's `smt_requests` counter is 0, and wake when it becomes positive (via `acquire_smt`).
 
-The total worker count is sized to the host's logical-thread count when the SMT extension is enabled; otherwise to the physical-core count.
+By default the global pool gives each node as many primaries as node 0 has logical CPUs and no SMT extension. Under `FLYNNEL_SCHED_PHYSICAL_ONLY=on` or `FLYNNEL_SCHED_SMT=off`, a node's primaries are its physical cores, and it gets one SMT sibling per primary for each further SMT thread.
 
 ### Worker loop
 
@@ -120,13 +120,13 @@ Each worker runs:
 5. Injector steal. From the arena's global MPMC injector.
 6. Held external slots. The deques of the external slots callers have claimed (one bit per claimed slot in `Sleep::claimed_slots`), across the tiers the steal discipline allows. A slot contains at most one caller's wrapped join, and this probe finds it within a round.
 7. Peer-steal probe. Adaptive probe of worker deques across the tiers the steal discipline allows; the external slots are not in the random population. Strategy: prefer the last-successful victim (warm L2 + recursive-split bursts), else a victim drawn at random by xorshift. Probe count is clamped (`PROBE_LARGE = 4` for pools larger than 8 workers; full walk for smaller pools).
-8. JEC sleep. The worker calls `sleep.no_work_found(idle_state, has_injected_jobs)` after the steal probes come up empty. Internally the call yields `ROUNDS_UNTIL_SLEEPY` (32) times while counted as `awake_but_idle`, then announces itself as `Sleepy` by incrementing JEC, yields a further spin-window's worth of rounds (default 500; producers have that window to bump JEC back and rescue it), then finally locks its mutex and waits on the condvar as `Sleeping`. Producer-side `new_internal_jobs` re-engages the worker through the same channel.
+8. JEC sleep. The worker calls `sleep.no_work_found(idle_state, has_reachable_work)` after the steal probes come up empty. Internally the call runs `ROUNDS_UNTIL_SLEEPY` (32) idle rounds, each a yield or a bounded monitor wait, while counted as `awake_but_idle`, then announces itself as `Sleepy` by incrementing JEC and runs a further spin window of rounds (default 500), the window producers have to bump JEC back and rescue it. Then it publishes `SLEEPING` in its own atomic state word and parks, and `wake_specific_thread` claims that word, stores `AWAKE` and unparks it. Producer-side `new_internal_jobs` re-engages the worker through the same channel.
 
 ### Key load-bearing constants
 
 | Constant | Value | Rationale |
 |----------|-------|-----------|
-| `LOCAL_SPIN_ROUNDS` | 64 | ~64 us hot window; covers most Criterion inter-iteration gaps so workers don't park-and-rewake every iteration. |
+| `LOCAL_SPIN_ROUNDS` | 64 | Yield rounds a parker spins before it parks, for the workers and for an external caller waiting on its slot: more rounds catch a wake sooner and take more CPU from working threads. |
 | `PROBE_FULL_CUTOFF` | 8 | At pool sizes <= 8 (Zen+ physical-core count), walk all peers per loop iteration. |
 | `PROBE_LARGE` | 4 | At pool sizes > 8, clamp probes to 4 per loop iteration so deque-head cache traffic stays bounded. |
 | `MIN_LEAF_ITEMS` | 256 (in par_iter) | SLAW bisect floor; below this a chunk runs serially. |
@@ -173,18 +173,18 @@ The background observer (`split_observer::spawn_observer`) samples these every i
 
 Defined in [`src/sched/arena_numa.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/arena_numa.rs).
 
-Composes one `LocalArena` per NUMA node. On single-NUMA hosts (most desktops) it collapses to a single underlying `LocalArena`; cross-node code paths are dead branches with zero overhead. On multi-NUMA hosts (Genoa, dual-socket Xeon / Threadripper) it routes work to the caller's current-thread node by default and rebalances via cross-node steal when one node is idle.
+Composes one `LocalArena` per NUMA node. On a host with one NUMA node it has a single sub-arena. Work submitted from outside the pool goes to the sub-arena of the plan's `numa_hint`, or of the calling thread's node. Workers steal only within their own node; `NumaArena::try_run_one` is the one path that takes work from another node's injector.
 
-Per-node worker count is sized from [`cpu_info()`](NUMA-And-Topology.md#cpuinfo) and per-node CPU mask (from `numa_topology().cpus_in_node(node)`). Each sub-arena's `with_smt_extension` constructor takes a CPU set restricted to its node's CPUs.
+Each node's primaries are `NumaArena::new`'s `workers_per_node`, or the node's physical cores (its logical CPUs over the SMT width from [`cpu_info()`](NUMA-And-Topology.md#cpuinfo)) when that is `None`; the global pool passes node 0's logical CPU count by default (see [NUMA and Topology](NUMA-And-Topology.md#how-they-compose) for the variables that change it). A sub-arena pins its workers to the node's CPUs, from `numa_topology().cpus_in_node(node)`, only when `FLYNNEL_SCHED_PIN` turns pinning on.
 
 ## Why this design
 
 The structure is borrowed largely from rayon-core 1.13; the design has been battle-hardened across a decade of edge cases. Flynnel reshapes it around two distinct extensions:
 
 1. K-axis tier picker at the entry point. `pick_tier` reads `JobPlan` and the cached NUMA topology to check whether the call needs the arena at all. This avoids paying scheduling overhead on micro-jobs where serial execution beats every parallel strategy.
-2. Per-NUMA arena composition. `NumaArena` collapses on single-node hosts and routes intelligently on multi-node hosts. The composition is built on top of the same `LocalArena` primitive so single-NUMA users pay nothing for the multi-NUMA code path.
+2. Per-NUMA arena composition. `NumaArena` has one sub-arena on a single-node host, and on a multi-node host sends work submitted from outside the pool to the plan's node or the calling thread's. Every sub-arena is the same `LocalArena`.
 
-Everything else (the worker loop, the latch, the deque, the JEC sleep protocol) is the rayon-core lineage with minor adjustments (env-var-driven pinning default off, SMT-sibling extension model that runs on the simpler `Parker` path on top of the JEC main loop, adaptive peer-probe with last-victim). [`src/sched/jec_sleep.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/jec_sleep.rs) is a verbatim port of `rayon-core-1.13.0::sleep::{counters,mod}`.
+Everything else (the worker loop, the latch, the deque, the JEC sleep protocol) is the rayon-core lineage with minor adjustments (env-var-driven pinning default off, SMT-sibling extension model that runs on the simpler `Parker` path on top of the JEC main loop, adaptive peer-probe with last-victim). [`src/sched/jec_sleep.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/jec_sleep.rs) is derived from `rayon-core-1.13.0::sleep::{counters,mod}`; where rayon-core blocks a sleeping worker on a mutex and condvar, it publishes the worker's sleep in an atomic state word and parks the thread.
 
 ## Reading order for contributors
 

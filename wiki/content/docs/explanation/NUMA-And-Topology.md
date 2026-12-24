@@ -99,7 +99,7 @@ A probe that produces a distance matrix of the wrong shape is replaced by that u
 
 ### Cluster-size detection
 
-Separately from the NUMA partitioning, the probe finds the size of the local cache-sharing cluster: how many logical processors share one L3 slice or its equivalent. That size drives chiplet-aware arena partitioning, after ARCAS ([arXiv:2503.11460](https://arxiv.org/abs/2503.11460)).
+Separately from the NUMA partitioning, the probe finds the size of the local cache-sharing cluster: how many logical processors share one L3 slice or its equivalent. The work-stealing deques group worker indices by that size to label a thief's distance from its victim: two workers whose indices differ only in the lowest bit as SMT siblings (`SmtLocal`), two in the same cluster-sized group as one cluster (`IntraCcx`), and any other pair as `Public`.
 
 | Vendor and architecture | Probe | Returns |
 |-------------------------|-------|---------|
@@ -125,7 +125,7 @@ The field stores the base-2 logarithm of the cluster size in logical processors,
 
 Defined in [`src/sched/numa_latency.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/numa_latency.rs); `flynnel::sched::topology_latency_table()` returns the cached `Option<&'static TopologyLatencyTable>`.
 
-The sync latency between each pair of cores, measured by ping-pong between pinned threads. The `K_unified` and `K_core` dispatch policies read it to check whether cooperation repays its sync cost on the host. It measures sync latency only, not transfer throughput, and never reads the SLIT, whose numbers are relative integers rather than nanoseconds.
+The sync latency between each pair of cores, measured by ping-pong between pinned threads. No dispatch path reads it; it reports the host's latencies for a caller to inspect. It measures sync latency only, not transfer throughput, and never reads the SLIT, whose numbers are relative integers rather than nanoseconds.
 
 | Member | Meaning |
 |--------|---------|
@@ -141,18 +141,16 @@ The table is symmetric, with zeros on the diagonal.
 | Function or constant | Meaning |
 |----------------------|---------|
 | `topology_latency_table()` | The cached table, measured on first use; `None` when `core_affinity::get_core_ids()` reports no core to pin to. |
-| `calibrate_table(iters)` | One explicit measurement at `iters` iterations a pair. |
-| `force_calibrate()` | A fresh measurement, whatever is cached. |
-| `CALIBRATION_BUDGET` | 500 ms, the time the sweep is sized to; the iteration count adjusts to fit it. |
+| `calibrate_table(iters)` | One measurement, not cached, at `iters` iterations a pair, clamped to 32 through 4096. |
+| `CALIBRATION_BUDGET` | 500 ms. No calibration applies it: the process-wide table's first calibration has no time limit and no fallback. |
 | `DEFAULT_PING_PONG_ITERS`, `MIN_PING_PONG_ITERS`, `MAX_PING_PONG_ITERS` | 200, 32 and 4096. |
 
 ## How they compose
 
 When a [`JobPlan`](JobPlan-Reference.md) is dispatched:
 
-1. [`pick_tier(plan, numa_topology())`](Foundation-Types-Reference.md#schedtier) returns the scheduler tier. It reads `is_multi_node()`, and on a single-node host `Hierarchical` work runs as `Local`.
-2. The arena reads `cpu_info()` to size each node's workers: as many primaries as physical cores in the node, and `primaries * (smt - 1)` SMT extension workers.
-3. NUMA-aware allocations (`NumaAlloc`, `bg_zero::prepare`) read `numa_topology()` to find the local node.
-4. Cooperative calls ([`cooperative_join_n`](Sched-Module-Reference.md#cooperative_join_n)) read `topology_latency_table()`, where it exists, to check whether the call's sync cost is worth the parallelism.
+1. [`pick_tier(plan, numa_topology())`](Foundation-Types-Reference.md#schedtier) returns the scheduler tier. It reads `is_multi_node()`: on a single-node host the `Hierarchical` band runs as `Local`, or as `Inline` when its batch is under 32 and nothing promotes it.
+2. The pool sizes each node's workers. By default each node gets as many primaries as node 0 has logical CPUs. `FLYNNEL_SCHED_WORKERS=N` sets N a node, and `FLYNNEL_SCHED_PHYSICAL_ONLY=on` or `FLYNNEL_SCHED_SMT=off` sets the node's physical cores, its logical CPUs over the SMT width from `cpu_info()`. Where the primaries leave some of a node's logical CPUs uncovered, the node also gets `primaries * (smt - 1)` SMT siblings, parked except during a dispatch with `use_smt`.
+3. `NumaAlloc` reads `numa_topology()` to resolve `NUMA_NODE_LOCAL` to the calling thread's node.
 
-The three probes are independent: a program that only dispatches on the CPU never builds the latency table, whose measurement runs only when the cooperative path first needs it.
+The three probes are independent. The latency table is measured on the first call to `topology_latency_table()`, so a program that never calls it never runs the sweep.
