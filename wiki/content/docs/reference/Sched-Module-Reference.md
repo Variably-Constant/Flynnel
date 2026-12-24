@@ -813,46 +813,65 @@ Successive halving. What if running every candidate to completion is too expensi
 
 ### `race_statistical`
 
-```rust
-pub struct StatOpts { pub value_range: f64, pub delta: f64, pub batch: usize, pub max_samples: usize, pub maximize: bool }
-pub struct StatOutcome { pub winner: usize, pub mean: f64, pub samples_each: usize, pub survivors: usize }
+```rust,ignore {listing="true"}
+pub struct StatOpts {
+    pub value_range: f64,
+    pub delta: f64,
+    pub batch: usize,
+    pub max_samples: usize,
+    pub maximize: bool,
+}
+
+pub struct StatOutcome {
+    pub winner: usize,
+    pub mean: f64,
+    pub samples_each: usize,
+    pub survivors: usize,
+}
 
 pub fn race_statistical<F>(plan: &JobPlan, n: usize, opts: StatOpts, sample: F) -> Option<StatOutcome>
-where F: Fn(usize) -> f64 + Sync,
+where
+    F: Fn(usize) -> f64 + Sync,
 ```
 
 The trials are noisy, so wall-clock and single-result selection both mislead: one lucky sample means nothing. Each candidate accumulates samples in rounds, and after each round a Hoeffding bound tests whether a candidate's optimistic estimate is already worse than the leader's pessimistic one. If so, that candidate is dropped. Use it to compare noisy estimators, such as a Monte Carlo variant, a stochastic policy or an A/B arm, without paying the full sample budget for every one. The radius is `value_range * sqrt(ln(2/delta) / (2 * n_samples))`; the race stops at one survivor or at `max_samples`.
 
 ### `CancelToken`
 
-```rust
-pub struct CancelToken { /* opaque */ }
+```rust,ignore {listing="true"}
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+}
 
 impl CancelToken {
-    pub fn new() -> Self;                // not canceled; Default is the same
-    pub fn is_canceled(&self) -> bool;   // cheap atomic load
-    pub fn cancel(&self);                // idempotent; every clone observes it
-}
+    pub fn new() -> Self {
+    pub fn is_canceled(&self) -> bool {
+    pub fn cancel(&self) {
 ```
 
-The races in this module pass each arm a token; `new` is for a race the caller composes itself on [`join`](#join) or the indexed walkers: clone the token into every arm, and the arm that settles calls `cancel`. A token that is never canceled is the honest argument for a path that takes one but has no peers. Re-exported at the crate root.
+`new` makes a token that is not canceled, as `Default` does. `is_canceled` is one atomic load. `cancel` can be called more than once, and every clone of the token sees it. The races in this module pass each arm a token; `new` is for a race the caller composes itself on [`join`](#join) or the indexed walkers: clone the token into every arm, and the arm that settles calls `cancel`. A token that is never canceled is the honest argument for a path that takes one but has no peers. Re-exported at the crate root.
 
 ### `par_map_in_place`
 
-```rust
+```rust,ignore {listing="true"}
 pub fn par_map_in_place<T, F>(plan: &JobPlan, items: &mut [T], op: F)
-where T: Send, F: Fn(&mut T) + Sync,
+where
+    T: Send,
+    F: Fn(&mut T) + Sync,
 ```
 
-Apply `op` to each element in parallel, with one dispatched task per element (leaf chunk size = 1). Use this when each element's `op` is large enough (~10 us+) to amortize per-task dispatch overhead. For small per-element work use [`for_each_chunk`](#for_each_chunk) instead, which groups multiple elements per leaf via the bisect splitter.
+Apply `op` to each element in parallel, with one dispatched task per element (leaf chunk size = 1). Use this when each element's `op` is large enough to pay for a dispatch of its own. For small per-element work use [`for_each_chunk`](#for_each_chunk) instead, which groups multiple elements per leaf via the bisect splitter.
 
 Examples of one-task-per-element work: per-block high-precision arithmetic, per-row matrix factorization, per-particle PDE step, per-image GPU dispatch coordinator. The common shape is "few large units" rather than "many small units".
 
 ### `par_zip_apply`
 
-```rust
+```rust,ignore {listing="true"}
 pub fn par_zip_apply<T, U, F>(plan: &JobPlan, lhs: &mut [T], rhs: &[U], op: F)
-where T: Send, U: Sync, F: Fn(&mut T, &U) + Sync,
+where
+    T: Send,
+    U: Sync,
+    F: Fn(&mut T, &U) + Sync,
 ```
 
 Parallel zip-apply: for each index `i`, call `op(&mut lhs[i], &rhs[i])`. Mutates `lhs` in place; `rhs` is read-only. Panics if `lhs.len() != rhs.len()`. One task per index by default (matches `par_map_in_place`'s granule).
@@ -865,7 +884,7 @@ Generic N-stage pipeline. Defined in [`src/sched/pipeline.rs`](https://github.co
 
 ### `PipelineStage` trait
 
-```rust
+```rust,ignore {listing="true"}
 pub trait PipelineStage<In, Out>: Send + Sync {
     fn process(&self, item: In) -> Out;
 }
@@ -875,51 +894,64 @@ Single transformation `In -> Out`. The trait takes `&self` so stages can store p
 
 ### `FnStage`
 
-```rust
-pub struct FnStage<F>;
-impl<F: Fn(In) -> Out + Send + Sync> PipelineStage<In, Out> for FnStage<F>
+```rust,ignore {listing="true"}
+pub struct FnStage<F> {
+    f: F,
+}
+
+impl<F> FnStage<F> {
+    pub fn new(f: F) -> Self {
+
+impl<F, In, Out> PipelineStage<In, Out> for FnStage<F>
 ```
 
 Lifts an `Fn(In) -> Out + Send + Sync` closure into a `PipelineStage`. Use `FnStage::new(|x| x + 1)` for ad-hoc stages without defining a struct.
 
 ### `run`
 
-```rust
+```rust,ignore {listing="true"}
 pub fn run<S, T>(stages: &[S], inputs: Vec<T>) -> Vec<T>
-where S: PipelineStage<T, T>, T: Send + 'static,
+where
+    S: PipelineStage<T, T>,
+    T: Send + 'static,
 ```
 
-Run a sequence of stages over a batch of inputs. Allocates one bounded SPSC crossbeam channel per inter-stage edge and one scoped thread per stage. Returns a `Vec<T>` in caller-supplied input order.
+Run a sequence of stages over a batch of inputs. The stages are joined by bounded single-producer, single-consumer `NotifyHub` channels, and each stage runs on a scoped thread of its own. Returns a `Vec<T>` in caller-supplied input order.
 
 Panics if `stages.is_empty()`. A zero-stage pipeline has no meaningful semantics.
 
 ### `run_dyn`
 
-```rust
-pub fn run_dyn<S>(
-    stages: &[S],
-    inputs: Vec<Box<dyn Any + Send>>,
-) -> Vec<Box<dyn Any + Send>>
+```rust,ignore {listing="true"}
+pub fn run_dyn<S>(stages: &[S], inputs: Vec<Box<dyn std::any::Any + Send>>) -> Vec<Box<dyn std::any::Any + Send>>
+where
+    S: PipelineStage<Box<dyn std::any::Any + Send>, Box<dyn std::any::Any + Send>>,
 ```
 
 Heterogeneous-type variant: every item moves through stages as `Box<dyn Any + Send>`, so each stage may produce a different type. Useful when stages 0..N change the underlying type but the dispatcher does not statically know the chain.
 
 ### `par_map_serial_reduce`
 
-```rust
+```rust,ignore {listing="true"}
 pub fn par_map_serial_reduce<T, U, R, FOp, FCombine>(
-    plan: &JobPlan,
+    plan: &crate::sched::JobPlan,
     lhs: &mut [T],
     rhs: &[U],
     initial: R,
     op: FOp,
     combine: FCombine,
 ) -> R
+where
+    T: Send + Sync,
+    U: Sync,
+    R: Send,
+    FOp: Fn(&mut T, &U) + Sync,
+    FCombine: Fn(R, &T) -> R + Send,
 ```
 
-Two-stage pipeline: parallel per-element op overlapped with serial in-order reduction. For each index `i`, the parallel stage runs `op(&mut lhs[i], &rhs[i])`; the serial combine stage threads an accumulator through `combine(acc, &lhs[i])` in index order. Wall-clock cost is `max(parallel_total, combine_total)` instead of the naive `parallel_total + combine_total` of a fork-then-fold layout.
+Two-stage pipeline: a parallel per-element op overlapped with a serial in-order reduction. For each index `i`, the parallel stage runs `op(&mut lhs[i], &rhs[i])`, and the serial combine stage threads an accumulator through `combine(acc, &lhs[i])` in index order, combining element `i` while later elements are still being computed.
 
-Use when the per-element op is independent and the combine is a sequential left-fold that can't itself parallelize (Two-Sum-chain, exact-integer-add-chain, sequential hash absorb, sequential running statistics). For associative combines use [`reduce_chunks`](#reduce_chunks) instead - that path is faster because no sequential dependency blocks the combine.
+Use when the per-element op is independent and the combine is a sequential left-fold that cannot itself run in parallel (a Two-Sum chain, an exact integer add chain, a sequential hash absorb, sequential running statistics). For associative combines use [`reduce_chunks`](#reduce_chunks) instead, which combines partial results in parallel.
 
 Panics if `lhs.len() != rhs.len()`.
 
@@ -929,7 +961,7 @@ Matrix-extension mode-region wrappers (Intel AMX, ARM SME, NVIDIA Tensor Cores).
 
 ### `MatrixModeBackend` trait
 
-```rust
+```rust,ignore {listing="true"}
 pub trait MatrixModeBackend {
     type Config;
     type Context;
@@ -942,9 +974,11 @@ Per-platform matrix-extension hooks. Implementors provide concrete `enter` / `ex
 
 ### `run_in_region`
 
-```rust
+```rust,ignore {listing="true"}
 pub fn run_in_region<B, F, R>(config: &B::Config, op: F) -> R
-where B: MatrixModeBackend, F: FnOnce(&mut B::Context) -> R,
+where
+    B: MatrixModeBackend,
+    F: FnOnce(&mut B::Context) -> R,
 ```
 
 Safe wrapper that enters the region, runs the closure, and exits via RAII (`Drop` runs even on panic). Callers stay in safe code; the unsafe enter/exit is encapsulated.
@@ -959,45 +993,43 @@ SMT-sibling thread pool for non-compute roles. Defined in [`src/sched/io_pool.rs
 
 ### `IoPool`
 
-```rust
-pub struct IoPool { /* ... */ }
+```rust,ignore {listing="true"}
 impl IoPool {
-    pub fn submit<F: FnOnce() + Send + 'static>(&self, task: F);
-    pub fn worker_count(&self) -> usize;
-}
+    pub fn submit<F: FnOnce() + Send + 'static>(&self, task: F) {
+    pub fn worker_count(&self) -> usize {
 ```
 
 Off by default. Set `FLYNNEL_SCHED_SMT_AS_IO=on|1|true` to enable. When enabled, parks one worker per physical core on the SMT sibling and uses it for non-compute roles (background calibration, BLAKE3 verification of stripe outputs, prefetch sweeps, GPU event polling, cross-node send/recv).
 
 ### `global_io_pool`
 
-```rust
-pub fn global_io_pool() -> Option<&'static Arc<IoPool>>
+```rust,ignore {listing="true"}
+pub fn global_io_pool() -> Option<&'static Arc<IoPool>> {
 ```
 
 Returns `Some(pool)` when `FLYNNEL_SCHED_SMT_AS_IO` is set; `None` otherwise. Callers should run their async work inline on the caller thread when this returns `None`.
 
 ### `submit_io_or_inline`
 
-```rust
-pub fn submit_io_or_inline<F: FnOnce() + Send + 'static>(task: F)
+```rust,ignore {listing="true"}
+pub fn submit_io_or_inline<F: FnOnce() + Send + 'static>(task: F) {
 ```
 
 Submit to the IO pool if enabled; run inline on the caller thread otherwise. Sound for tasks independent of the caller's subsequent work.
 
 ## Idle-spin window control
 
-An idle worker spins `yield_now` for a window before parking on its
-condvar. The default window (500 rounds, ~500us) is tuned to win on
-throughput: when the next dispatch lands inside the window the producer
-skips the unpark syscall and the worker finds the work on its own. But
-for a bursty-idle workload - a short burst, then a long idle - that
-spin is wasted CPU, the `sched_yield` a flamegraph flags.
+An idle worker spins `yield_now` for a window before it parks. The
+default window, 500 rounds, is tuned for throughput: when the next
+dispatch lands inside the window the producer skips the unpark syscall
+and the worker finds the work on its own. But for a bursty-idle
+workload (a short burst, then a long idle) that spin is wasted CPU,
+the `sched_yield` a flamegraph flags.
 
 So the window is controllable, off the crate root:
 
 - `set_spin_window(rounds)` forces a short window and stops the
-  controller - the explicit lever for a workload known to be
+  controller: the explicit lever for a workload known to be
   bursty-idle and latency-insensitive between bursts, so idle workers
   park promptly instead of spinning. This is the CPU analog of pausing
   the GPU poller.
@@ -1024,16 +1056,16 @@ Background per-host calibration on the IO pool. Defined in [`src/sched/bg_calibr
 
 ### `timed_avg_ns`
 
-```rust
-pub fn timed_avg_ns<F: FnMut()>(op: F, iters: u32) -> f64
+```rust,ignore {listing="true"}
+pub fn timed_avg_ns<F: FnMut()>(mut op: F, iters: u32) -> f64 {
 ```
 
 Run `op` 8 warmup + `iters` measured times; return average per-call wall time in nanoseconds.
 
 ### `spawn_calibration`
 
-```rust
-pub fn spawn_calibration(closures: Vec<Box<dyn FnOnce() + Send + 'static>>)
+```rust,ignore {listing="true"}
+pub fn spawn_calibration(closures: Vec<Box<dyn FnOnce() + Send + 'static>>) {
 ```
 
 Submit a list of calibration microbenches to the IO pool. No-op when the IO pool is disabled.
