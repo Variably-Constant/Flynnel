@@ -2,7 +2,8 @@
 #
 # A powershell block that names a file (```powershell {filename="plan.ps1"})
 # is a program. A page's PowerShell programs run in page order from one
-# fresh folder, with the temporary directory pointed at it as well, each
+# fresh folder, with the temporary directory pointed at it as well and a
+# calibration table of their own in a folder under it, each
 # as a process of the host running this suite, which imports the module
 # this build produced by its name. Each runs to its end before the next
 # starts unless it is marked alongside="true", and none runs longer than

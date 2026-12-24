@@ -242,7 +242,7 @@ The hybrid commands do not transform your data; `Invoke-FlynnelMap` does that, a
 ```powershell {filename="placement.ps1"}
 Import-Module Flynnel
 
-# The first call in a size bucket races both sides; nothing is measured yet.
+# The first call in a size bucket this host has not measured races both sides.
 "first call: $((Measure-FlynnelHybridPlacement -Count 65536 -Operation Sqrt).Placement)"
 ```
 
@@ -250,9 +250,11 @@ Import-Module Flynnel
 first call: Race
 ```
 
-The first call in a size bucket comes back `Race`: with nothing measured yet, both sides run and both are timed. Later calls in the same bucket run one side, and every thirty-second call races again so the model follows drift. Twenty calls grouped by placement, `1..20 | ForEach-Object { Measure-FlynnelHybridPlacement -Count 65536 -Operation Sqrt } | Group-Object Placement`, show how this host settles.
+The first call in a size bucket comes back `Race`: with nothing measured yet, both sides run and both are timed. Later calls in the same bucket run one side, and every thirty-second call races again so the model follows drift.
 
-On a host with no registered device the backend side is the CPU backend reached through a thread hand-off, so the model settles on `Cpu`. Every row includes `BackendIsCpu`, so a reading taken that way is never mistaken for a device measurement.
+The readings are stored in the host's calibration table, under `%LOCALAPPDATA%\flynnel\calibration` on Windows and `$XDG_CACHE_HOME/flynnel/calibration` or `~/.cache/flynnel/calibration` elsewhere, and a new process starts from what earlier ones measured. Once a bucket has raced twice on a host, its first call in a later process runs one side. `FLYNNEL_CALIBRATION_DIR` names another folder, and an empty one starts cold, as the output above does. Twenty calls grouped by placement, `1..20 | ForEach-Object { Measure-FlynnelHybridPlacement -Count 65536 -Operation Sqrt } | Group-Object Placement`, show how this host settles.
+
+On a host with no registered device the backend side is the CPU backend, called through a thread hand-off, so the model settles on `Cpu`. Every row includes `BackendIsCpu`, so a reading taken that way is never mistaken for a device measurement.
 
 ## Reading a number the module gives you
 

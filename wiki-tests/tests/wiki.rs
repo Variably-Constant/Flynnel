@@ -5,7 +5,8 @@
 //! (```` ```rust {filename="src/main.rs"} ````) is a program. This test
 //! runs the Rust and C ones, each as a process of its own: a page's
 //! programs for one surface run in page order from one fresh folder, which
-//! their temporary directory is pointed at as well, each to its end before
+//! their temporary directory is pointed at as well, with a calibration
+//! table of their own in a folder under it, each to its end before
 //! the next starts unless it is marked `alongside="true"`, and none for
 //! longer than [`DEADLINE`]. A program marked for one operating system
 //! (`os="linux"`) runs there only. A program passes when it exits
@@ -322,7 +323,8 @@ fn run_programs(programs: &[Program]) -> Vec<String> {
 }
 
 /// Start `program` as a process of its own, in `dir`, with its temporary
-/// directory pointed at `dir`.
+/// directory pointed at `dir` and its calibration table in a folder under
+/// it, so no program reads what another process on this host measured.
 fn start(exe: &Path, program: &Program, dir: &Path) -> Result<Started, String> {
     let mut command = Command::new(exe);
     command
@@ -330,6 +332,7 @@ fn start(exe: &Path, program: &Program, dir: &Path) -> Result<Started, String> {
         .env("TEMP", dir)
         .env("TMP", dir)
         .env("TMPDIR", dir)
+        .env("FLYNNEL_CALIBRATION_DIR", dir.join("calibration"))
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

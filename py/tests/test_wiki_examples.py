@@ -2,7 +2,8 @@
 
 A ```python block that names a file (```python {filename="plan.py"}) is a
 program. A page's Python programs run in page order from one fresh
-folder, with the temporary directory pointed at it as well, each as a
+folder, with the temporary directory pointed at it as well and a
+calibration table of their own in a folder under it, each as a
 process of its own under the interpreter running these tests, so they
 import the package built for this run. Each runs to its end before the
 next starts unless it is marked alongside="true", and none runs longer
@@ -186,7 +187,15 @@ def start(program, folder):
     target = folder / program["filename"]
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(program["source"], encoding="utf-8")
-    env = dict(os.environ, TEMP=str(folder), TMP=str(folder), TMPDIR=str(folder))
+    # The calibration table goes in a folder under the page's, so no program
+    # reads what another process on this host measured.
+    env = dict(
+        os.environ,
+        TEMP=str(folder),
+        TMP=str(folder),
+        TMPDIR=str(folder),
+        FLYNNEL_CALIBRATION_DIR=str(folder / "calibration"),
+    )
     if sys.platform != "win32":
         env["XDG_RUNTIME_DIR"] = str(folder)
     return subprocess.Popen(

@@ -179,9 +179,10 @@ function New-FWWikiFolder {
 }
 
 # Start $Program in $Folder as a process of $Exe, the host running the
-# suite, with the temporary directory pointed at $Folder and $ModuleRoot,
-# the folder that has the module's own folder in it, first on the module
-# path.
+# suite, with the temporary directory pointed at $Folder, the calibration
+# table in a folder under it so no program reads what another process on
+# this host measured, and $ModuleRoot, the folder that has the module's own
+# folder in it, first on the module path.
 function Start-FWWikiProgram {
     param($Program, [string] $Folder, [string] $Exe, [string] $ModuleRoot)
     $file = Join-Path $Folder $Program.Filename
@@ -199,6 +200,7 @@ function Start-FWWikiProgram {
     $psi.EnvironmentVariables['TEMP'] = $Folder
     $psi.EnvironmentVariables['TMP'] = $Folder
     $psi.EnvironmentVariables['TMPDIR'] = $Folder
+    $psi.EnvironmentVariables['FLYNNEL_CALIBRATION_DIR'] = Join-Path $Folder 'calibration'
     if ([System.IO.Path]::DirectorySeparatorChar -eq '/') { $psi.EnvironmentVariables['XDG_RUNTIME_DIR'] = $Folder }
     $psi.EnvironmentVariables['PSModulePath'] = $ModuleRoot + [System.IO.Path]::PathSeparator + $env:PSModulePath
     $process = [System.Diagnostics.Process]::Start($psi)
