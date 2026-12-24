@@ -1,0 +1,30 @@
+[package]
+name = "flynnel-wiki-tests"
+version = "0.7.1"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+repository = "https://github.com/Variably-Constant/Flynnel"
+authors = ["Mark Newton"]
+description = "Runs every Rust and C program Flynnel's wiki shows, each as a process of its own, and checks every other block the wiki shows against the crate."
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# The Rust programs depend on the crate with its default features, as
+# the wiki's install line tells a reader to. A path dependency on the
+# tree this crate is in, and not a workspace member, as the module's,
+# the Python and the C crates are not.
+flynnel = { path = ".." }
+# The C programs call the ABI; its rlib is linked beside the C objects.
+flynnel-capi = { path = "../capi" }
+
+[build-dependencies]
+cc = "1.15.0"
+
+[[test]]
+name = "wiki"
+path = "tests/wiki.rs"
+harness = false
