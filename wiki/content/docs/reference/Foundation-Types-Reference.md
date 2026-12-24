@@ -3,85 +3,99 @@ title: Foundation Types Reference
 weight: 2
 ---
 
-The vocabulary every Flynnel call site speaks. Nine small types: [`Variant`](#variant), [`SchedTier`](#schedtier), [`HwClass`](#hwclass), [`DispatchProfile`](#dispatchprofile), [`OpClass`](#opclass-trait), [`WorkloadClass`](#workloadclass), [`WorkloadShape`](#workloadshape), [`KGating`](#kgating), [`BisectVariant`](#bisectvariant). All are dependency-free, `Copy`, `Eq`, `Hash`.
+The vocabulary every Flynnel call site uses. Nine small types: [`Variant`](#variant), [`SchedTier`](#schedtier), [`HwClass`](#hwclass), [`DispatchProfile`](#dispatchprofile), [`OpClass`](#opclass-trait), [`WorkloadClass`](#workloadclass), [`WorkloadShape`](#workloadshape), [`KGating`](#kgating) and [`BisectVariant`](#bisectvariant). Each enum derives `Copy`, `Clone`, `Debug`, `PartialEq`, `Eq` and `Hash` and depends on nothing outside the crate.
 
 ## `Variant`
 
 Defined in [`src/foundation.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/foundation.rs).
 
-```rust
+```rust {listing="true"}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Variant {
-    Correct,    // default
+    #[default]
+    Correct,
     Faithful,
     Fast,
 }
+...
+pub const ALL: [Variant; 3] = [Variant::Correct, Variant::Faithful, Variant::Fast];
+...
+pub fn requires_bit_exact(self) -> bool {
 ```
 
-Three-tier precision discipline a primitive may offer.
+The precision contract a primitive offers. A primitive that can support several variants ships all three; one that cannot, such as an equality test, ships one and says which.
 
-| Variant | Meaning | When to pick |
-|---------|---------|--------------|
-| `Correct` | Bit-exact correctly-rounded result. The verification chain (BLAKE3 over per-stripe outputs xor Merkle-root agreement across replicas) requires this variant. | Reproducibility-critical workloads; CPU/GPU bit-parity checks; distributed-replica verification. |
-| `Faithful` | Within 1 ulp of the exact value but not necessarily correctly rounded. | Default for most workloads - pays ~2x throughput tax to upgrade to `Correct`. |
-| `Fast` | Best-effort result with bounded but unspecified error. | Inner-loop iterates of refinement schemes that recover precision externally (Newton-Raphson seeds, AGM start points). |
+| Variant | Meaning | Use for |
+|---------|---------|---------|
+| `Correct` | A bit-exact, correctly rounded result. The verification chain (BLAKE3 over per-stripe outputs, with Merkle-root agreement across replicas) uses this variant. | Reproducible results, CPU and GPU bit parity, and replica verification. |
+| `Faithful` | Within 1 ulp of the exact result, not necessarily correctly rounded, in exchange for about twice the throughput. | Work that tolerates a 1-ulp envelope. |
+| `Fast` | A best-effort result with a bounded but unspecified error. | Inner iterates of refinement schemes that recover precision elsewhere, such as Newton seeds and AGM start points. |
 
-API:
-
-- `Variant::ALL: [Variant; 3]` - ordered highest accuracy first.
-- `variant.requires_bit_exact() -> bool` - true only for `Correct`.
-- `Display` impl writes `"correct"` / `"faithful"` / `"fast"`.
-
-`Variant::default() == Variant::Correct` - the safest default. `JobPlan::new` overrides to `Faithful` because most production workloads can absorb the 1-ulp envelope.
+`Variant::ALL` lists the variants by accuracy, highest first. `requires_bit_exact` is true only for `Correct`. `Display` writes `correct`, `faithful` or `fast`. The enum's default is `Correct`; every `JobPlan` constructor sets `Faithful`.
 
 ## `SchedTier`
 
 Defined in [`src/foundation.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/foundation.rs).
 
-```rust
+```rust {listing="true"}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SchedTier {
-    Inline,        // default
+    #[default]
+    Inline,
     Local,
     Hierarchical,
     Federated,
 }
+...
+pub const ALL: [SchedTier; 4] = [
+    SchedTier::Inline,
+    SchedTier::Local,
+    SchedTier::Hierarchical,
+    SchedTier::Federated,
+];
+...
+pub fn spin_rounds(self) -> u32 {
 ```
 
-Which scheduler tier runs a given job. Picked per call by [`pick_tier`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/plan.rs), which reads `k_outer`, `batch_size`, the NUMA topology, `leaf_shape`, `hw_class`, `use_smt`, and `estimated_per_item_ns` when the caller stated it.
+Which scheduler tier runs a job. [`pick_tier`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/plan.rs) sets it per call: `kband_for(k_outer)` gives a band, and the batch size, the overrides below and the NUMA topology then move the job within it.
 
-Three of those override the K-band and batch-size bands in the table below:
+| Tier | Execution | Band |
+|------|-----------|------|
+| `Inline` | Serial in the caller, with no scheduler overhead. | `k_outer` 4 or under. A batch of 256 or more, or any override below, promotes it to `Local`. |
+| `Local` | Work-stealing in one arena inside one NUMA node: child stealing, randomized victims, a Chase-Lev deque. | `k_outer` 5 to 7. A batch under 32 with no override folds it to `Inline`. |
+| `Hierarchical` | One arena per NUMA node, with leader-driven steals across arenas. | `k_outer` 8 to 10. On a single-node host it is `Local`, with the same fold under 32. |
+| `Federated` | Per-NUMA arenas, tiered storage and per-NUMA constant replication, in a FLINT-style pull pool. | `k_outer` 11 or more. |
 
-- **`leaf_shape`** set to anything but `Unknown` is the caller asserting the work is parallel, and at `batch_size >= 8` it promotes out of `Inline` whatever `k_outer` says. This is the only unambiguous opt-in, because `bisect_variant` and `estimated_per_item_ns` are auto-populated by the classifier and reflect its defaults rather than the caller.
-- **A stated `estimated_per_item_ns`** whose product with `batch_size` clears the host's measured collapse threshold promotes out of `Inline` at any batch size. A classifier default does not qualify.
-- **A matrix-extension `hw_class`**, and `use_smt`, likewise promote a batch that would otherwise fold inline.
+The overrides:
 
-| Tier | Execution | When used |
-|------|-----------|-------------|
-| `Inline` | Serial in caller. No scheduler overhead. | `K_outer <= 4` and `batch_size < 256`. Sub-microsecond per op; scheduling overhead dominates the actual work at this size. |
-| `Local` | Single-arena work-stealing inside one NUMA node. Child-stealing, randomized victim selection, Chase-Lev deque. | `K_outer = 5..7` (or Inline-band promoted by large batch). Most production CPU work lands here. |
-| `Hierarchical` | Multi-arena (one per NUMA node) with leader-driven cross-arena steals. | `K_outer = 8..10` on multi-NUMA hosts. Collapses to `Local` on single-NUMA hosts. |
-| `Federated` | Multi-pool federation: per-NUMA arenas + tiered storage + per-NUMA constant replication. FLINT-style pull-pool. | `K_outer >= 11`. Massive operands where data-locality dominates dispatch cost. |
+- A `leaf_shape` other than `Unknown` is the caller stating the work is parallel, and at a batch of 8 or more it moves an `Inline`-band job to `Local` whatever `k_outer` is. It is the one unambiguous opt-in, because the classifier fills `bisect_variant` and `estimated_per_item_ns` with its own defaults.
+- A stated `estimated_per_item_ns` whose product with `batch_size` is at least the host's measured collapse threshold promotes at any batch size. A cost the classifier filled in does not.
+- A matrix-extension `hw_class` with more than one item and no stated cost promotes a batch that would otherwise run inline.
+- `use_smt` promotes in the same way.
 
-API:
-
-- `SchedTier::ALL: [SchedTier; 4]` - ascending parallelism cost.
-- `tier.spin_rounds() -> u32` - recommended `thread::yield_now()` count before parking on a condvar. `Inline=0`, `Local=8`, `Hierarchical=32`, `Federated=0`. Empirical from Zen+ and Skylake-X measurements.
-- `Display` impl: `"inline"` / `"local"` / `"hierarchical"` / `"federated"`.
-
-`SchedTier::default() == SchedTier::Inline` - the safest default (no dispatch).
+`SchedTier::ALL` lists the tiers by ascending parallelism cost. `spin_rounds` gives the `thread::yield_now()` rounds a worker runs before parking: 0 for `Inline`, 8 for `Local`, 32 for `Hierarchical` and 0 for `Federated`, chosen from observations on Zen+ and Skylake-X. `Display` writes `inline`, `local`, `hierarchical` or `federated`. The default is `Inline`.
 
 ## `HwClass`
 
 Defined in [`src/foundation.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/foundation.rs).
 
-```rust
+```rust {listing="true"}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum HwClass {
-    Scalar,    // default
+    #[default]
+    Scalar,
     Sse2,
     Avx2,
     Avx512f,
     Avx512Bf16,
     Avx512Vnni,
+    Avx512Vbmi2,
+    AvxVnniVex,
+    Gfni,
+    Avx512Fp16,
+    Avx10_2,
     Neon,
+    Sve2,
     Sme,
     AmxBf16,
     AmxInt8,
@@ -89,80 +103,90 @@ pub enum HwClass {
     TensorCoreHopper,
     TensorCoreBlackwell,
 }
+...
+pub fn is_matrix_extension(self) -> bool {
 ```
 
-Hardware class a primitive may target. Maps the K-axis hardware regime: vector SIMD at `K_R = 0..6` and matrix-extension regime at `K_R = 10..16`.
+The hardware class a primitive may target, which selects the kernel variant the scheduler dispatches to. It is orthogonal to `SchedTier`.
 
-**A matrix-extension class steers [`SchedTier`](#schedtier) as of 0.5.1.** Declaring `Sme`, `AmxBf16`, `AmxInt8`, `AmxFp16`, or either tensor-core class promotes the tier, so a tile batch too small to clear the inline fold dispatches instead of folding onto the caller. The smallest tile such a class can mean is a multiply-accumulate over a 16x16 block, orders above the dispatch cost the fold weighs against. The vector classes say nothing the batch size does not and steer nothing.
+| Class | Regime | Hardware | `Display` |
+|-------|--------|----------|-----------|
+| `Scalar` | Scalar | Always available. | `scalar` |
+| `Sse2` | Vector | Every x86-64. | `sse2` |
+| `Avx2` | Vector, with FMA | Haswell and later, Zen 2 and later. | `avx2` |
+| `Avx512f` | Vector | Skylake-X and later, Zen 4 and later. | `avx512f` |
+| `Avx512Bf16` | Vector, bf16 | Sapphire Rapids and later, a Zen 4 client subset. | `avx512bf16` |
+| `Avx512Vnni` | Vector, int8 dot | Cascade Lake and later, Zen 4 desktop. | `avx512vnni` |
+| `Avx512Vbmi2` | Vector, byte and word compress, expand and funnel shift | Ice Lake and later, Zen 4 and later. | `avx512vbmi2` |
+| `AvxVnniVex` | Vector, VEX-encoded int8 dot | Hybrid Intel clients whose E-cores have no AVX-512 (Alder Lake, Raptor Lake). | `avx-vnni` |
+| `Gfni` | Vector, per-byte bit permutation at 128 and 256 bits | The same hybrid parts. | `gfni` |
+| `Avx512Fp16` | Vector, full f16 arithmetic | Sapphire Rapids and later. | `avx512fp16` |
+| `Avx10_2` | Vector, the versioned converged ISA: 512 bits on every core, bf16 arithmetic, FP8 converts | Detected through CPUID leaf 0x24's version field. | `avx10.2` |
+| `Neon` | Vector | ARMv8. | `neon` |
+| `Sve2` | Vector, scalable | ARMv9. | `sve2` |
+| `Sme` | Matrix extension | ARMv9-A SME, Apple M4 and later. | `sme` |
+| `AmxBf16` | Matrix extension | Intel AMX BF16, Sapphire Rapids and later. | `amx-bf16` |
+| `AmxInt8` | Matrix extension | Intel AMX INT8, Sapphire Rapids and later. | `amx-int8` |
+| `AmxFp16` | Matrix extension | Intel AMX FP16, Granite Rapids and later. | `amx-fp16` |
+| `TensorCoreHopper` | Matrix extension | NVIDIA sm_90 with WGMMA and TMA. | `tc-hopper` |
+| `TensorCoreBlackwell` | Matrix extension | NVIDIA sm_100 with tcgen05, tensor memory and dual-SM 256x256 MMA. | `tc-blackwell` |
 
-The class asserts the regime, not that the host has the unit. It is a claim about the shape of the work: tile-based dispatch, entered as a mode region, entry costs amortized per region rather than per op. `ScalarFallback` exists so `run_in_region` code compiles and runs where the extension is absent, so declaring a matrix-extension class on vector silicon emulating tile ops is accurate rather than a lie that happens to help.
+`is_matrix_extension` is true for `Sme`, the three `Amx` classes and the two tensor-core classes. Those need mode-region batching (see [`mode_region::run_in_region`](Sched-Module-Reference.md#mode_region)), because a kernel's entry cost is paid per region rather than per op, and declaring one steers [`SchedTier`](#schedtier): a tile batch too small to clear the inline fold dispatches instead of running on the caller. The smallest tile such a class means is a multiply-accumulate over a 16x16 block. The vector classes steer nothing, since they say nothing the batch size does not.
 
-| Class | Regime | Typical silicon |
-|-------|--------|-----------------|
-| `Scalar` | scalar | always available |
-| `Sse2` | vector SIMD (K_R=1) | every x86_64 |
-| `Avx2` | vector SIMD + FMA (K_R=2) | Haswell+, Zen 2+ |
-| `Avx512f` | vector SIMD (K_R=3) | Skylake-X+, Zen 4+ |
-| `Avx512Bf16` | vector SIMD bf16 (K_R=5) | Sapphire Rapids+, Zen 4 client subset |
-| `Avx512Vnni` | vector SIMD int8 (K_R=6) | Cascade Lake+, Zen 4 desktop |
-| `Neon` | vector SIMD (K_R=2) | ARMv8 |
-| `Sme` | matrix extension (K_R=14) | ARMv9-A SME, Apple M4+ |
-| `AmxBf16` | matrix extension (K_R=13) | Intel AMX BF16 (Sapphire Rapids+) |
-| `AmxInt8` | matrix extension (K_R=14) | Intel AMX INT8 |
-| `AmxFp16` | matrix extension (K_R=13) | Intel AMX FP16 (Granite Rapids+) |
-| `TensorCoreHopper` | matrix extension (K_R=13) | NVIDIA sm_90 + WGMMA + TMA |
-| `TensorCoreBlackwell` | matrix extension (K_R=15) | NVIDIA sm_100 + tcgen05 + dual-SM 256x256 MMA |
-
-API:
-
-- `class.is_matrix_extension() -> bool` - true for `Sme`, `Amx*`, `TensorCore*`. Matrix-extension regimes require mode-region batching (see [`mode_region::run_in_region`](Sched-Module-Reference.md#mode_region)) because kernel-entry costs amortize per region, not per op.
-- `Display` impl: short lowercase names (`"avx512f"`, `"amx-bf16"`, `"tc-hopper"`, etc.).
-
-`HwClass::default() == HwClass::Scalar`.
+The class states the regime, not that the host has the unit. It describes the shape of the work: tile dispatch, entered as a mode region, with entry costs paid per region. `ScalarFallback` lets `run_in_region` code compile and run where the extension is absent, so a matrix-extension class on vector hardware emulating tile ops is accurate. The default is `Scalar`.
 
 ## `DispatchProfile`
 
 Defined in [`src/dispatch_profile.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/dispatch_profile.rs).
 
-```rust
+```rust {listing="true"}
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DispatchProfile {
     LatencyBound,
     PortBound,
     MemoryBound,
+    Streaming,
     Unspecified,
 }
+...
+pub fn default_ns_per_elem(self) -> Option<u32> {
+...
+pub fn default_oversubscription_log2(self) -> u8 {
+...
+pub fn is_latency_bound(self) -> bool {
+...
+pub fn use_mailbox_routing(self) -> bool {
+...
+pub fn deque_tier_hint(self) -> Option<crate::sched::deque_tier::DequeTier> {
 ```
 
-Scheduler-native classification of a dispatch. The scheduler needs two facts about a job to dispatch it well: (1) does SMT help (latency-bound, memory-bound) or hurt (port-bound), and (2) roughly how expensive is each element. `DispatchProfile` names both together so per-call tuning (leaf count, inline-collapse, SMT activation) has the inputs it needs without the caller knowing about the underlying knobs.
+The scheduler's own classification of a dispatch. It needs two facts about a job: whether SMT siblings help (latency-bound and memory-bound work) or hurt (port-bound and streaming work), and roughly what each element costs. A profile names both, so the per-call tuning (leaf count, inline collapse, SMT activation) has its inputs without the caller setting each knob.
 
-The defaults per variant:
+| Profile | SMT siblings | Cost per element | Oversubscription (`log2`) | Use for |
+|---------|--------------|------------------|---------------------------|---------|
+| `LatencyBound` | Active | 600 ns | 2, four leaves a worker | Long dependency chains: chained sqrt or division, Newton iteration, FMA chains with register dependencies, branchy adaptive integrators. |
+| `PortBound` | Parked | 12 ns | 1, two leaves a worker | A saturated issue port: chained integer multiply, throughput-bound packed SIMD with no dependency between elements. |
+| `MemoryBound` | Active | 50 ns | 1 | Independent loads at unpredictable addresses: sparse matvec, pointer chasing, gather and scatter, hash probes. |
+| `Streaming` | Parked | 50 ns | 1 | Sequential bandwidth-bound scans: byte scans, histograms, per-pixel image kernels, CSV parsing, where two siblings on one core share the same L2 and L3 bandwidth. |
+| `Unspecified` | Parked | None | 1 | No profile information; cost-derived oversubscription is off. |
 
-| Variant | `use_smt` | default `ns_per_elem` | `oversubscription_log2` (leaves per worker) | When to pick |
-|---------|-----------|----------------------|----------------------------------------------|--------------|
-| `LatencyBound` | `true` | 600 | 2 (4x) | Long dependency chains (chained sqrt / div, recursive Newton, FMA chains with reg deps, branchy adaptive integrators) |
-| `PortBound` | `false` | 12 | 1 (2x) | Saturated issue port (chained IMUL, throughput-bound packed SIMD with no inter-element dependency) |
-| `MemoryBound` | `true` | 50 | 1 (2x) | Cache-miss-bound (sparse matvec, large-stride memory walks, pointer-chasing, gather/scatter) |
-| `Unspecified` | `false` | None | 1 (2x) | Caller has no profile info; conservative defaults; cost-derived oversubscription stays off |
+`use_mailbox_routing` is false and `deque_tier_hint` is `None` for every profile: routing a bisection's right halves through the SMT-sibling mailbox, or pinning them to a narrower deque tier, concentrated the load on one SMT pair and regressed Compute/100k seven times and Heavy/100k six times on a Zen+ Ryzen 7 2700. `JobPlan::with_mailbox_routing(true)` and `JobPlan::with_deque_tier_hint` turn them on for a workload known to fit.
 
-`DispatchProfile` implements [`OpClass`](#opclass-trait) so it works directly with [`JobPlan::for_op_generic`](JobPlan-Reference.md#for_op_generic). The canonical constructor [`JobPlan::set_profile`](JobPlan-Reference.md#set_profile) sets all three knobs (use_smt, ns_per_elem, oversubscription_log2) in one call.
-
-Downstream crates that want richer op classification (a math crate with kernel-specific cost estimates, a graphics crate with shader categories) implement `OpClass` on their own enum and map each variant to a `DispatchProfile` to inherit the same per-call tuning behavior.
+`DispatchProfile` implements [`OpClass`](#opclass-trait), so it works with [`JobPlan::for_op_generic`](JobPlan-Reference.md#for_op_generic), and [`JobPlan::set_profile`](JobPlan-Reference.md#set_profile) sets all three knobs from it in one call. A crate with a richer classification of its own implements `OpClass` on its enum and maps each variant to a `DispatchProfile` to get the same tuning.
 
 ## `OpClass` trait
 
 Defined in [`src/op_class.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/op_class.rs).
 
-```rust
+```rust {listing="true"}
 pub trait OpClass: Copy + Clone + Eq + Hash + Debug + 'static {
     fn is_latency_bound(&self) -> bool;
 }
 ```
 
-Marker trait every domain-specific kernel-op enum implements. The trait surface is deliberately minimal: [`JobPlan::for_op_generic`](JobPlan-Reference.md#for_op_generic) consumes the op only to read this one boolean and store it on the plan. For the full profile defaults (cost estimate + oversubscription factor), have the domain enum map to a `DispatchProfile` and use `set_profile` instead.
+The trait a domain-specific op enum implements. [`JobPlan::for_op_generic`](JobPlan-Reference.md#for_op_generic) reads this one boolean and stores it as the plan's `use_smt`. For the full defaults (cost estimate and oversubscription), map the enum to a `DispatchProfile` and use `set_profile`.
 
-### Defining a custom op enum
-
-```rust
+```rust {filename="op_class.rs"}
 use flynnel::{JobPlan, OpClass};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -173,24 +197,34 @@ enum MyOp {
 }
 
 impl OpClass for MyOp {
+    /// A hash lookup chases pointers and stalls; the other two keep
+    /// their execution ports busy.
     fn is_latency_bound(&self) -> bool {
-        matches!(self, MyOp::HashLookup)   // pointer-chase = stall-heavy
+        matches!(self, MyOp::HashLookup)
     }
 }
 
-let plan = JobPlan::for_op_generic(8, 1024, MyOp::Encrypt);
-// plan.use_smt == false (Encrypt is FMA/AES-saturated)
-let plan2 = JobPlan::for_op_generic(8, 1024, MyOp::HashLookup);
-// plan2.use_smt == true (HashLookup is latency-bound)
+fn main() {
+    for op in [MyOp::Compress, MyOp::Encrypt, MyOp::HashLookup] {
+        let plan = JobPlan::for_op_generic(8, 1024, op);
+        println!("{op:?}: use_smt = {}", plan.use_smt);
+    }
+}
 ```
 
-The op value is consumed at plan construction; subsequent dispatch (`join`, `for_each_chunk`, `cooperative_join_n`) reads `plan.use_smt`, not the original op.
+```text {filename="Output"}
+Compress: use_smt = false
+Encrypt: use_smt = false
+HashLookup: use_smt = true
+```
+
+The op is read when the plan is built; a dispatch (`join`, `for_each_chunk`, `cooperative_join_n`) reads `plan.use_smt`, not the op.
 
 ## `WorkloadClass`
 
 Defined in [`src/sched/adaptive_profile.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/adaptive_profile.rs).
 
-```rust
+```rust {listing="true"}
 pub enum WorkloadClass {
     FineGrain,
     PortBound,
@@ -198,104 +232,127 @@ pub enum WorkloadClass {
     MemoryBound,
     Streaming,
 }
+...
+pub fn to_dispatch_profile(self) -> DispatchProfile {
+...
+pub fn migrate_workload_class(class: WorkloadClass) {
+...
+pub fn active_workload_class() -> WorkloadClass {
 ```
 
-User-facing classification that maps to a [`DispatchProfile`](#dispatchprofile). The application observes its workload (via measured per-item elapsed time or a-priori knowledge) and calls [`migrate_workload_class(class)`](Sched-Module-Reference.md#adaptive_profile) when the active class no longer matches.
+The classification an application states for its workload, which maps to a [`DispatchProfile`](#dispatchprofile). The application observes its workload, from measured per-item times or from what it knows, and calls [`migrate_workload_class`](Sched-Module-Reference.md#adaptive_profile) when the active class no longer fits.
 
-| Class | Maps to `DispatchProfile` | When to pick |
-|---|---|---|
-| `FineGrain` | `PortBound` | tiny per-item cost (~< 50 ns/item); dispatch overhead dominates and the inline-collapse tier picker should make the serial-vs-fork call |
-| `PortBound` | `PortBound` | medium per-item cost (~50-500 ns/item); port-saturated pipeline (typically integer multiply or FMA on a single execution port) |
-| `LatencyBound` | `LatencyBound` | large per-item cost (~> 500 ns/item); long FP dependency chains stall the pipeline; SMT siblings active to fill the stall bubbles |
-| `MemoryBound` | `MemoryBound` | memory-bandwidth-bound irregular access (sparse matvec, pointer chase, hash probes); SMT siblings active to interleave cache misses |
-| `Streaming` | `Streaming` | sequential bandwidth-bound scans (byte scan, image kernels, histogram); SMT siblings parked because both threads on a core contest the same L2/L3 bandwidth |
+| Class | Profile | Use for |
+|-------|---------|---------|
+| `FineGrain` | `PortBound` | A tiny per-item cost, under about 50 ns, where dispatch overhead dominates and the inline collapse sizes the call. |
+| `PortBound` | `PortBound` | About 50 to 500 ns an item on a saturated port, typically integer multiply or FMA. |
+| `LatencyBound` | `LatencyBound` | Over about 500 ns an item, with long floating-point dependency chains; SMT siblings fill the stalls. |
+| `MemoryBound` | `MemoryBound` | Irregular memory-bound access: sparse matvec, pointer chasing, hash probes; SMT siblings overlap the misses. |
+| `Streaming` | `Streaming` | Sequential bandwidth-bound scans: byte scans, image kernels, histograms; SMT siblings stay parked. |
 
-The mapping is intentional: `FineGrain` and `PortBound` both go through `DispatchProfile::PortBound` because `pick_tier`'s inline collapse handles the per-call sizing separately from SMT activation.
-
-API:
-
-- `class.to_dispatch_profile() -> DispatchProfile` - the deterministic mapping.
-- [`migrate_workload_class(class)`](Sched-Module-Reference.md#adaptive_profile) - flip the process-global active class via one `AtomicU8::Release-store`. Subsequent `JobPlan::new` calls anywhere in the process pick up the new class on their next construction.
-- [`active_workload_class()`](Sched-Module-Reference.md#adaptive_profile) - read the current class via one `AtomicU8::Acquire-load`.
-
-Cost: one atomic store per migration; one Acquire-load per plan construction; zero per-op cost on the dispatch hot path.
-
-Streaming-migration behavior (consultation at plan construction, per-call escape hatch, mid-stream propagation) is covered by the unit tests in [`src/sched/adaptive_profile.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/adaptive_profile.rs).
+`FineGrain` and `PortBound` share `DispatchProfile::PortBound` because the inline collapse sizes each call separately from SMT activation. `migrate_workload_class` changes the process-wide class with one release store, and every `JobPlan::new` after it uses the new class; `active_workload_class` reads it with one acquire load. A plan's construction pays the load, and a dispatch pays nothing.
 
 ## `WorkloadShape`
 
 Defined in [`src/sched/workload_shape.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/workload_shape.rs).
 
-```rust
+```rust {listing="true"}
 pub enum WorkloadShape {
     Streaming,
-    ProducerFast { burst: u32 },
-    WorkSteal { n_consumers: u32, batch_size: u32 },
-    Cooperative { n_cores: u32 },
-    VariantRace,
+    ProducerFast {
+        burst: u32,
+    },
+    WorkSteal {
+        n_consumers: u32,
+        batch_size: u32,
+    },
+    Cooperative {
+        n_cores: u32,
+    },
+    VariantRace {
+        n_variants: u32,
+    },
 }
+...
+pub const fn hints(self) -> WorkloadShapeHints {
+...
+pub struct WorkloadShapeHints {
+    pub use_mailbox_routing: bool,
+    pub oversubscription_log2: Option<u8>,
+    pub use_burst: bool,
 ```
 
-Declarative shape hint that the dispatcher maps to `(use_mailbox_routing, oversubscription_log2, use_burst)` at plan-construction time. The application names what the workload is rather than which knobs to turn; the scheduler maps shape to knobs once at `JobPlan::with_workload_shape(...)` time and the per-call dispatch path stays direct atomic ops.
+A statement of what the workload is, which [`JobPlan::with_workload_shape`](JobPlan-Reference.md#builder-methods) turns into three knobs once, when the plan is built, so the dispatch path stays plain atomic operations.
 
-`WorkloadShapeHints::k_gating` was removed in 0.6.0 along with the plan field it wrote, which no dispatch read. See [`KGating`](#kgating) below.
+| Shape | Flynn axis | Knobs, from `hints()` |
+|-------|------------|-----------------------|
+| `Streaming` | SISD | Nothing set; the plan uses its own oversubscription. |
+| `ProducerFast { burst }` | SIMC | Burst on; oversubscription 2 at a burst of 64 or more, else 1. |
+| `WorkSteal { n_consumers, batch_size }` | MIMD | Oversubscription 2 at 8 or more consumers, else 1. |
+| `Cooperative { n_cores }` | SIMC or MIMC | Burst on, and mailbox routing at 8 or more cores. |
+| `VariantRace { n_variants }` | MISD | Oversubscription 0, one leaf a racer. |
 
-| Shape | Flynn axis | Mapped knobs (per `WorkloadShape::hints()`) |
-|---|---|---|
-| `Streaming` | SISD | minimal hints; falls through to inline execution |
-| `ProducerFast { burst }` | SIMC | enables burst; oversubscription 2 at `burst >= 64`, else 1 |
-| `WorkSteal { n_consumers, batch_size }` | MIMD | oversubscription 2 at `n_consumers >= 8`, else 1; the splitter sizes leaves per the standard SLAW path |
-| `Cooperative { n_cores }` | SIMC / MIMC | enables burst, and mailbox routing once `n_cores >= 8` |
-| `VariantRace` | MISD | oversubscription 0, one leaf per racer |
-
-API:
-
-- [`JobPlan::with_workload_shape(shape)`](JobPlan-Reference.md#builder-methods) - consume the shape and overwrite the three knobs.
-
-Calls to other `with_*` builders that set the same knobs (`with_mailbox_routing`, `with_oversubscription_log2`) should come after `with_workload_shape` so they win.
+A builder that sets the same knobs (`with_mailbox_routing`, `with_oversubscription_log2`) wins when it comes after `with_workload_shape`.
 
 ## `KGating`
 
 Defined in [`src/sched/k_gating.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/k_gating.rs).
 
-```rust
+```rust {listing="true"}
 pub enum KGating {
-    Auto,         // default
-    CounterOnly,  // Fcl backing
-    PerSlot,      // KHL backing
+    CounterOnly,
+    PerSlot,
+    Auto,
 }
+...
+pub fn resolved(self) -> KGating {
+...
+pub fn calibrate_k_gating() -> KGating {
 ```
 
-Per-worker K_inner=3 deque-backing selector. Every `AdaptiveWorker` has an `AtomicU32` tag whose value selects between the Fcl (counter-only Chase-Lev) and KHL (per-slot Vyukov) backings; the swap is one `AtomicU32::Release-store` per worker per migration. Per push/pop the worker reads the tag with one `Relaxed` load (~1 ns) before branching to the active backing.
+Selects a worker's deque backing. Every `AdaptiveWorker` has an `AtomicU32` tag naming one of two backings, and a migration is one release store per worker; each push and pop reads the tag with one relaxed load before branching to the active backing.
 
-| Variant | Backing | Wins on |
-|---|---|---|
-| `Auto` | per-host startup calibration sets Fcl vs KHL | default; matches the empirical winner on the host |
-| `CounterOnly` | Fcl (single `bottom` counter for both ordering and publication; classic Chase-Lev family) | smaller-store-buffer cores (in-order ARM, embedded) where the counter pattern wins |
-| `PerSlot` | KHL (per-slot Vyukov sequence; publication contention spread across an array of `seq` atomics) | store-buffer-rich cores (Zen+, Sapphire Rapids); measured 3.0x faster than Chase-Lev K=1 on producer-fast K=64 |
+| Variant | Backing | Suits |
+|---------|---------|-------|
+| `CounterOnly` | Fcl: one `bottom` counter for both ordering and publication, the Chase-Lev family. | Cores with smaller store buffers, such as in-order ARM and embedded parts. |
+| `PerSlot` | KHL: a Vyukov sequence per slot, which spreads publication across an array of `seq` atomics. | Cores with large store buffers, such as Zen+ and Sapphire Rapids; on Zen+, KHL measured 1.74 to 1.99 times as fast as the baseline Chase-Lev deque, and Fcl 1.38 to 1.60. |
+| `Auto` | The host calibration's winner. | Any host; `resolved()` returns the winner, read from the host's calibration table where one is stored and measured otherwise. |
 
-API:
-
-- `migrate_all_workers_k_gating(KGating)` (on `LocalArena`) - request that every worker flip its tag at runtime. Each worker flips its own at its next idle and an external slot when a caller next claims it, so nothing is pushed to a backing that has gone dormant; a busy worker uses its current backing until then. This is the granularity K-gating has, and `AdaptiveDispatcher::migrate_k_gating` is the surface to reach it through.
-- `JobPlan::with_k_gating` and the `JobPlan::k_gating` field were **removed in 0.6.0**. A dispatch could not pin the backing: the tag is per worker, and a job pushed to the backing the tag does not name is reachable only while that worker's orphan-drain flag is set, which any pop or steal clears on finding the dormant backing empty.
-- [`calibrate_k_gating()`](Sched-Module-Reference.md#k_gating) - run the per-host calibration probe; cached in `CALIBRATED_GATING`.
+`LocalArena::migrate_all_workers_k_gating` asks every worker to switch its tag: each worker switches its own at its next idle, and an external slot switches when a caller next claims it, so nothing is pushed to a backing that has gone dormant, and a busy worker uses its current backing until then. `AdaptiveDispatcher::migrate_k_gating` calls it. A plan cannot set the backing for one dispatch, because the tag belongs to the worker. [`calibrate_k_gating`](Sched-Module-Reference.md#k_gating) runs the per-host probe.
 
 ## `BisectVariant`
 
 Defined in [`src/sched/plan.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/plan.rs).
 
-```rust
+```rust {listing="true"}
 pub enum BisectVariant {
     ProducerMaxLenWorkers,
     RayonStyleReplenish,
 }
+...
+pub fn with_bisect_variant(mut self, variant: BisectVariant) -> Self {
 ```
 
-Per-call selector for one of two production-validated bisect-policy variants. The default behavior (field `None`) uses the continuation-steal-lazy bisect: first level always splits to seed initial fanout (`workers` eager leaves), subsequent levels run serially inline unless real steal pressure is detected on the dispatching worker's deque.
+Selects one of two alternative bisect policies for a call. With none set (`bisect_variant` is `None`), a dispatch uses the continuation-steal lazy bisect: the first level always splits, seeding one leaf per worker, and later levels run inline unless the dispatching worker's deque shows real steal pressure.
 
-The two variants are auto-routed by [`adaptive_variant_routing`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/adaptive_variant_routing.rs) at `JobPlan::set_profile` construction time: AMD vendors with `DispatchProfile::PortBound` (the profile [`WorkloadClass::PortBound`](#workloadclass) and [`WorkloadClass::FineGrain`](#workloadclass) map to) get `ProducerMaxLenWorkers` for `batch_size >= 50_000` and `RayonStyleReplenish` for smaller batches; all other profiles + vendors get `None`. Per-call overrides via [`JobPlan::with_bisect_variant(v)`](JobPlan-Reference.md#builder-methods) win over the auto-routing.
+| Variant | What it changes | Measured |
+|---------|-----------------|----------|
+| `ProducerMaxLenWorkers` | Caps the upfront leaf count at one per worker, the count rayon's `LengthSplitter` starts with. | Zen 3 5700G, Compute/100k: 19.6 percent faster than the default. |
+| `RayonStyleReplenish` | Starts at one leaf a worker and, on an observed steal, replenishes to `max(workers, splits / 2)`, as rayon 1.12's `Splitter::try_split` does. | Zen 3 5700G, Compute/10k: 37.6 percent faster than the default. |
 
-| Variant | What it changes | Empirical win cell |
-|---|---|---|
-| `ProducerMaxLenWorkers` | clamp upfront leaf count to `workers * 1` (matches rayon's initial `LengthSplitter` count) | Zen 3 5700G Compute/100k: +19.6% over default |
-| `RayonStyleReplenish` | start with `leaves_per_worker = 1`; on observed steal, replenish to `max(workers, splits / 2)` (mirrors rayon-1.12's `Splitter::try_split`) | Zen 3 5700G Compute/10k: +37.6% over default |
+[`adaptive_variant_routing`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/adaptive_variant_routing.rs) sets the variant when a plan is built with `set_profile` or `JobPlan::new`, by a process-wide `VariantRouting`:
+
+```rust {listing="true"}
+pub enum VariantRouting {
+    #[default]
+    Auto,
+    Default,
+    ComputeBatchAdaptive,
+}
+...
+pub fn active_variant_routing() -> VariantRouting {
+...
+pub fn migrate_variant_routing(routing: VariantRouting) {
+```
+
+`Auto` resolves from CPUID: `ComputeBatchAdaptive` on AMD and `Default` on Intel and others. `Default` sets no variant. `ComputeBatchAdaptive` sets `ProducerMaxLenWorkers` for a `PortBound` profile at a batch of 50 000 or more (`COMPUTE_BATCH_LARGE_N`) and `RayonStyleReplenish` below it, and none for any other profile; `WorkloadClass::FineGrain` and `PortBound` both map to that profile. On a 12-thread Xeon Cascade Lake, a 44-thread EPYC 9B14 and a 16-thread Zen 3 5700G it won on AMD Compute and never slowed AMD Heavy, lost 5 to 9 percent on Intel Compute and Heavy/100k, and tied on Genoa, which is why only AMD defaults to it. `with_bisect_variant` on a plan takes precedence over the routing.
