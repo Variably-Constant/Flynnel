@@ -1323,13 +1323,17 @@ Measured on a 44-thread AMD EPYC Genoa machine in the Heavy/100k MPMC cell, the 
 
 Global MPMC fork queue. External submitters push jobs here; arena workers steal from it when their local deque is empty. Defined in [`src/sched/injector.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/injector.rs).
 
-```rust
-pub struct Injector<T: Send> { /* wraps FlynnelRing<T> */ }
-
-pub enum InjectorSteal<T> { Success(T), Empty, Retry }
-
+```rust,ignore {listing="true"}
 pub const DEFAULT_INJECTOR_CAPACITY: usize = 4096;
+
+pub enum InjectorSteal<T> {
+    Success(T),
+    Empty,
+    Retry,
+}
 ```
+
+`Injector<T>` is built on a `FlynnelRing<T>`.
 
 - `Injector::new() -> Self`: default 4096 slots.
 - `Injector::with_capacity(cap) -> Self`: explicit capacity (rounded up to pow2).
@@ -1370,19 +1374,29 @@ Used by the IO pool ([`io_pool`](#io_pool)), the hybrid pipeline ([`hybrid::hybr
 
 Per-call-site adaptive state. Defined in [`src/sched/call_site.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/call_site.rs).
 
-```rust
-pub struct CallSiteState { /* all-atomic, const-init */ }
-pub struct SiteRef(/* &'static CallSiteState with pointer-identity Eq/Hash */);
-pub enum PolicyArm { Default, Alternative }
-pub enum Placement { Cpu, Backend, Race }
+```rust,ignore {listing="true"}
+pub struct SiteRef(&'static CallSiteState);
 
-pub fn caller_site() -> SiteRef;  // #[track_caller]
-pub fn site_for_location(loc: &'static std::panic::Location<'static>) -> SiteRef;
+pub enum PolicyArm {
+    Default,
+    Alternative,
+}
+
+pub enum Placement {
+    Cpu,
+    Backend,
+    Race,
+}
+
+pub fn caller_site() -> SiteRef {
+pub fn site_for_location(loc: &'static std::panic::Location<'static>) -> SiteRef {
 ```
+
+`CallSiteState` holds only atomics and has a `const fn new`, so a site can be a `static`. `SiteRef` compares and hashes by the site's address, and `caller_site` is `#[track_caller]`.
 
 `CallSiteState` is the identity that makes the adaptive machinery per-workload instead of process-global. Every generic dispatch entry (`for_each_chunk` and family) is `#[track_caller]`. At entry it resolves `std::panic::Location::caller()`, the (file, line, column) of the user's call, and maps it to a `&'static CallSiteState` via `caller_site()` / `site_for_location()`.
 
-The registry is a read-mostly `RwLock<HashMap>` fronted by a per-thread one-slot cache keyed on the `Location` address, so a hot dispatch loop pays two thread-local loads per call after the first.
+The registry is a fixed table of 2048 atomic slots (`SITE_SLOTS`) holding leaked nodes, with no lock, fronted by a per-thread one-slot cache keyed on the `Location` address, so a hot dispatch loop pays two thread-local loads per call after the first.
 
 A `static` inside a generic function cannot provide this identity: Rust instantiates one shared static across all monomorphizations, which would merge every caller into a single measurement pool. The `track_caller` attribute chains through the delegating wrappers, so `for_each_chunk_indexed` and `reduce_chunks` resolve to the outermost user call site.
 
@@ -1402,14 +1416,22 @@ A site's first sample is a cold one, and seeded straight into an exponential ave
 
 Process-global `WorkloadClass` / `DispatchProfile` migration via a single `AtomicU8` tag, plus the calibrated classification thresholds. Defined in [`src/sched/adaptive_profile.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/adaptive_profile.rs).
 
-```rust
-pub enum WorkloadClass { FineGrain, PortBound, LatencyBound, MemoryBound, Streaming }
+```rust,ignore {listing="true"}
+pub enum WorkloadClass {
+    FineGrain,
+    PortBound,
+    LatencyBound,
+    MemoryBound,
+    Streaming,
+}
 
-pub fn active_dispatch_profile()   -> DispatchProfile;   // Acquire-load
-pub fn migrate_dispatch_profile(p: DispatchProfile);     // Release-store
-pub fn active_workload_class()     -> WorkloadClass;     // wraps above
-pub fn migrate_workload_class(c: WorkloadClass);         // Release-store
+pub fn active_dispatch_profile() -> DispatchProfile {
+pub fn migrate_dispatch_profile(profile: DispatchProfile) {
+pub fn active_workload_class() -> WorkloadClass {
+pub fn migrate_workload_class(class: WorkloadClass) {
 ```
+
+`active_dispatch_profile` is an Acquire load and both `migrate_` functions are Release stores; `active_workload_class` reads the same tag as the active profile.
 
 The global `ACTIVE_PROFILE_TAG: AtomicU8` is read by the `AdaptiveDispatcher`'s plan construction (~1 ns), zero per-op cost on the dispatch hot path. [`JobPlan::new`](JobPlan-Reference.md#new) routes from its own static classifier instead, so the global reflects dispatcher-surface policy rather than every plan. Applications observe their workload and call `migrate_workload_class(...)` when the active class no longer matches; the observer's `tick_auto_classify()` does the same automatically from measured leaf times.
 
