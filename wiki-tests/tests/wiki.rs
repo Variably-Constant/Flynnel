@@ -52,7 +52,6 @@ const UNCONVERTED: &[&str] = &[
     "docs/explanation/Internals-Work-Stealing.md",
     "docs/explanation/NUMA-And-Topology.md",
     "docs/explanation/Shared-Memory-Worker-Backend.md",
-    "docs/reference/Backend-System.md",
     "docs/reference/Environment-Variables.md",
     "docs/reference/Foundation-Types-Reference.md",
     "docs/reference/GPU-Peer-Reference.md",
