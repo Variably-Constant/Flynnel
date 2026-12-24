@@ -44,97 +44,234 @@ On Windows 11 Pro on an AMD Ryzen 9 7900X with an RTX 5070, 30 of 30 idle inits 
 
 ## API surface
 
-```rust
-pub struct GpuPeerConfig { region_path, lanes, slot_bytes, slots_per_lane,
-                           quantum_ns, barrier_deadline_ns, pause_cutoff_ns, idle_exit_ns,
-                           device_ordinal, vram_block_bytes, vram_blocks,
-                           compress_large_pool, blocks_per_lane, lane_teams,
-                           user_ops_cuda, user_ops_nvrtc_options, user_ops_ptx,
-                           user_ops_native }
-pub fn device_memory_in_use() -> Option<(u64, u64)>;
-pub struct GpuPeer;
-impl GpuPeer {
-    pub fn init(config: GpuPeerConfig) -> Result<Self, GpuPeerError>;
-    pub fn calibration(&self) -> PeerCalibration;
-    pub fn calibration_origin(&self) -> CalibrationOrigin;
-    pub fn geometry(&self) -> Geometry;
-    pub fn region(&self) -> &PeerRegion;
-    pub fn submit(&mut self, op: u32, payload: &[u8]) -> Result<Ticket, GpuPeerError>;
-    pub fn is_done(&self, ticket: Ticket) -> bool;
-    pub fn wait(&mut self, ticket: Ticket, timeout: Duration) -> Result<u32, GpuPeerError>;
-    pub fn wait_status(&mut self, ticket: Ticket, timeout: Duration) -> Result<u32, GpuPeerError>;
-    pub fn read_result(&self, ticket: Ticket, dst: &mut [u8]) -> Result<(), GpuPeerError>;
-    pub fn reap(&mut self, ticket: Ticket) -> Result<(), GpuPeerError>;
-    pub fn barrier_stalls(&self) -> (u32, u32);
-    pub fn barrier_wait_max_ns(&self) -> u32;
-    pub fn barrier_pauses(&self) -> u32;
-    pub fn team_size(&self) -> u32;
-    pub fn lane_team_size(&self, lane: u32) -> Option<u32>;
-    pub fn user_ops_compiles() -> u64;
-    pub fn displaced_foreign_context(&self) -> bool;
-    // Resident blocks and wide ops (detailed in the sections below):
-    pub fn pin(&mut self, data: &[u8]) -> Result<ResidentHandle, GpuPeerError>;
-    pub fn pin_bulk(&mut self, data: &[u8]) -> Result<ResidentHandle, GpuPeerError>;
-    pub fn pin_bulk_on_lane(&mut self, data: &[u8], lane: u32) -> Result<ResidentHandle, GpuPeerError>;
-    pub fn pin_shared(&mut self, data: &[u8]) -> Result<ResidentHandle, GpuPeerError>;
-    pub fn pin_bulk_shared(&mut self, data: &[u8]) -> Result<ResidentHandle, GpuPeerError>;
-    pub fn register_recipe<F>(&mut self, op: u32, host: F) -> Result<(), GpuPeerError>
-        where F: Fn(&[&[u8]], &[u8], &mut [u8]) + Send + Sync + 'static;
-    pub fn declare_recipe(&mut self, op: u32) -> Result<(), GpuPeerError>;
-    pub fn forget_recipe(&mut self, op: u32) -> bool;
-    pub fn pin_recipe(&mut self, op: u32, inputs: &[&ResidentHandle], params: &[u8], bytes: usize) -> Result<RecipePin, GpuPeerError>;
-    pub fn begin_recipe(&mut self, op: u32, inputs: &[&ResidentHandle], params: &[u8], bytes: usize) -> Result<RecipeStep, GpuPeerError>;
-    pub fn finish_recipe(&mut self, work: RecipeHostWork, output: &[u8]) -> Result<RecipePin, GpuPeerError>;
-    pub fn abandon_recipe(&mut self, work: RecipeHostWork) -> Result<Option<RecipePin>, GpuPeerError>;
-    pub fn recipe_residual(&self, op: u32) -> Option<u64>;
-    pub fn recipe_rates(&self, op: u32, bytes: usize) -> Option<RecipeRates>;
-    pub fn user_ops_composed(&self) -> bool;
-    pub fn pin_prefetch(&mut self, data: &[u8]) -> Result<(ResidentHandle, Ticket), GpuPeerError>;
-    pub fn write_resident(&mut self, handle: &ResidentHandle, data: &[u8]) -> Result<(), GpuPeerError>;
-    pub fn write_resident_bulk(&mut self, handle: &ResidentHandle, data: &[u8]) -> Result<(), GpuPeerError>;
-    pub fn write_resident_bulk_at(&mut self, handle: &ResidentHandle, offset: usize, data: &[u8]) -> Result<(), GpuPeerError>;
-    pub fn fetch(&mut self, handle: &ResidentHandle, out: &mut [u8]) -> Result<(), GpuPeerError>;
-    pub fn fetch_bulk(&mut self, handle: &ResidentHandle, out: &mut [u8]) -> Result<(), GpuPeerError>;
-    pub fn fetch_bulk_at(&mut self, handle: &ResidentHandle, offset: usize, out: &mut [u8]) -> Result<(), GpuPeerError>;
-    pub fn unpin(&mut self, handle: ResidentHandle) -> Result<(), GpuPeerError>;
-    pub fn pool_stats(&self) -> (usize, u32);
-    pub fn pool_compressed(&self) -> bool;
-    pub fn resident_ptr(&self, handle: &ResidentHandle) -> Result<(u64, usize), GpuPeerError>;
-    pub fn submit_resident(&mut self, op: u32, handle: &ResidentHandle) -> Result<Ticket, GpuPeerError>;
-    pub fn submit_user(&mut self, op: u32, handle: Option<&ResidentHandle>, args: &[u8]) -> Result<Ticket, GpuPeerError>;
-    pub fn submit_user_on_lane(&mut self, op: u32, handle: Option<&ResidentHandle>, args: &[u8], lane: u32) -> Result<Ticket, GpuPeerError>;
-    pub fn compile_wide_kernel(&self, src: &str, entry: &str) -> Result<WideKernel, GpuPeerError>;
-    pub fn load_wide_kernel_ptx(&self, ptx: &str, entry: &str) -> Result<WideKernel, GpuPeerError>;
-    pub fn launch_wide(&self, kernel: &WideKernel, grid_blocks: u32, block_threads: u32, ptrs: &[u64], scalars: &[u32]) -> Result<(), GpuPeerError>;
-    pub fn launch_wide_async(&self, ..same..) -> Result<(), GpuPeerError>;
-    pub fn sync_wide(&self) -> Result<(), GpuPeerError>;
-    pub fn pause_poller(&mut self) -> Result<(), GpuPeerError>;
-    pub fn resume_poller(&mut self);
-    pub fn poller_paused(&self) -> bool;
-    pub fn context(&self) -> &Arc<CudaContext>;
-    pub fn wide_stream(&self) -> &Arc<CudaStream>;
-    pub fn l2_capability(&self) -> Result<L2Capability, GpuPeerError>;
-    pub fn l2_benchmark(&self, hot_bytes: usize, pol_bytes: usize, iters: u32, runs: u32) -> Result<L2BenchReport, GpuPeerError>;
-    // Buffers and semaphores another API exported (see "Buffers and
-    // semaphores from other APIs" below):
-    pub fn import_external_buffer(&mut self, desc: ExternalBufferDesc<'_>) -> Result<ResidentHandle, GpuPeerError>;
-    pub fn submit_copy(&mut self, src: &ResidentHandle, dst: &ResidentHandle, offset: u64) -> Result<Ticket, GpuPeerError>;
-    pub fn import_external_semaphore(&self, handle: ExternalSemaphoreHandle<'_>) -> Result<ExternalSemaphore, GpuPeerError>;
-    pub fn signal_external(&self, semaphore: &ExternalSemaphore, value: u64) -> Result<(), GpuPeerError>;
-    pub fn device_luid(&self) -> Option<[u8; 8]>;
-    pub fn device_uuid(&self) -> Option<[u8; 16]>;
-    // Segmented waves (see "Segmented waves" below):
-    pub fn create_wave(&mut self, spec: &WaveSpec) -> Result<Wave, GpuPeerError>;
-    pub fn create_wave_on_lane(&mut self, spec: &WaveSpec, lane: u32) -> Result<Wave, GpuPeerError>;
-    pub fn submit_wave(&mut self, wave: &Wave, op: u32, args: &[u8]) -> Result<Ticket, GpuPeerError>;
-    pub fn wave_stats(&mut self, wave: &Wave) -> Result<WaveStats, GpuPeerError>;
-    pub fn wave_rows(&mut self, wave: &Wave) -> Result<Vec<RowState>, GpuPeerError>;
-    pub fn push_wave_segments(&mut self, wave: &Wave, children: &[(u32, u32)]) -> Result<(), GpuPeerError>;
-    pub fn report_wave_segments(&mut self, wave: &Wave, reports: &[(u32, SegmentReport)]) -> Result<(), GpuPeerError>;
-    pub fn wave_costs(&self) -> Option<WaveCosts>;
-    pub fn calibrate_waves(&mut self) -> Result<WaveCosts, GpuPeerError>;
-    pub fn release_wave(&mut self, wave: Wave) -> Result<(), GpuPeerError>;
+```rust,ignore {listing="true"}
+pub struct GpuPeerConfig {
+    pub region_path: Option<PathBuf>,
+    pub lanes: u32,
+    pub slot_bytes: u32,
+    pub slots_per_lane: u32,
+    pub quantum_ns: u64,
+    pub barrier_deadline_ns: u64,
+    pub pause_cutoff_ns: u64,
+    pub idle_exit_ns: u64,
+    pub device_ordinal: usize,
+    pub vram_block_bytes: u32,
+    pub vram_blocks: u32,
+    pub compress_large_pool: bool,
+    pub blocks_per_lane: u32,
+    pub lane_teams: Vec<u32>,
+    pub user_ops_cuda: Option<String>,
+    pub user_ops_nvrtc_options: Vec<String>,
+    pub user_ops_ptx: Vec<String>,
+    pub user_ops_native: Vec<Vec<u8>>,
 }
+
+pub fn device_memory_in_use() -> Option<(u64, u64)> {
+```
+
+The peer, its slots and its calibration:
+
+```rust,ignore {listing="true"}
+impl GpuPeer {
+    pub fn init(config: GpuPeerConfig) -> Result<Self, GpuPeerError> {
+    pub fn calibration(&self) -> PeerCalibration {
+    pub fn calibration_origin(&self) -> CalibrationOrigin {
+    pub fn geometry(&self) -> Geometry {
+    pub fn region(&self) -> &PeerRegion {
+    pub fn submit(&mut self, op: u32, payload: &[u8]) -> Result<Ticket, GpuPeerError> {
+    pub fn is_done(&self, ticket: Ticket) -> bool {
+    pub fn wait(&mut self, ticket: Ticket, timeout: Duration) -> Result<u32, GpuPeerError> {
+    pub fn wait_status(&mut self, ticket: Ticket, timeout: Duration) -> Result<u32, GpuPeerError> {
+    pub fn read_result(&self, ticket: Ticket, dst: &mut [u8]) -> Result<(), GpuPeerError> {
+    pub fn reap(&mut self, ticket: Ticket) -> Result<(), GpuPeerError> {
+    pub fn barrier_stalls(&self) -> (u32, u32) {
+    pub fn barrier_wait_max_ns(&self) -> u32 {
+    pub fn barrier_pauses(&self) -> u32 {
+    pub fn team_size(&self) -> u32 {
+    pub fn lane_team_size(&self, lane: u32) -> Option<u32> {
+    pub fn user_ops_compiles() -> u64 {
+    pub fn user_ops_composed(&self) -> bool {
+    pub fn displaced_foreign_context(&self) -> bool {
+```
+
+Resident blocks, detailed under [Device-resident blocks](#device-resident-blocks-the-pool-the-scheduler-owns-by-index):
+
+```rust,ignore {listing="true"}
+impl GpuPeer {
+    pub fn pin(&mut self, data: &[u8]) -> Result<ResidentHandle, GpuPeerError> {
+    pub fn pin_bulk(&mut self, data: &[u8]) -> Result<ResidentHandle, GpuPeerError> {
+    pub fn pin_bulk_on_lane(
+        &mut self,
+        data: &[u8],
+        lane: u32,
+    ) -> Result<ResidentHandle, GpuPeerError> {
+    pub fn pin_shared(&mut self, data: &[u8]) -> Result<ResidentHandle, GpuPeerError> {
+    pub fn pin_bulk_shared(&mut self, data: &[u8]) -> Result<ResidentHandle, GpuPeerError> {
+    pub fn pin_prefetch(
+        &mut self,
+        data: &[u8],
+    ) -> Result<(ResidentHandle, Ticket), GpuPeerError> {
+    pub fn write_resident(
+        &mut self,
+        handle: &ResidentHandle,
+        data: &[u8],
+    ) -> Result<(), GpuPeerError> {
+    pub fn write_resident_bulk(
+        &mut self,
+        handle: &ResidentHandle,
+        data: &[u8],
+    ) -> Result<(), GpuPeerError> {
+    pub fn write_resident_bulk_at(
+        &mut self,
+        handle: &ResidentHandle,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<(), GpuPeerError> {
+    pub fn fetch(
+        &mut self,
+        handle: &ResidentHandle,
+        out: &mut [u8],
+    ) -> Result<(), GpuPeerError> {
+    pub fn fetch_bulk(
+        &mut self,
+        handle: &ResidentHandle,
+        out: &mut [u8],
+    ) -> Result<(), GpuPeerError> {
+    pub fn fetch_bulk_at(
+        &mut self,
+        handle: &ResidentHandle,
+        offset: usize,
+        out: &mut [u8],
+    ) -> Result<(), GpuPeerError> {
+    pub fn unpin(&mut self, handle: ResidentHandle) -> Result<(), GpuPeerError> {
+    pub fn pool_stats(&self) -> (usize, u32) {
+    pub fn pool_compressed(&self) -> bool {
+    pub fn resident_ptr(&self, handle: &ResidentHandle) -> Result<(u64, usize), GpuPeerError> {
+    pub fn submit_resident(
+        &mut self,
+        op: u32,
+        handle: &ResidentHandle,
+    ) -> Result<Ticket, GpuPeerError> {
+    pub fn submit_user(
+        &mut self,
+        op: u32,
+        handle: Option<&ResidentHandle>,
+        args: &[u8],
+    ) -> Result<Ticket, GpuPeerError> {
+    pub fn submit_user_on_lane(
+        &mut self,
+        op: u32,
+        handle: Option<&ResidentHandle>,
+        args: &[u8],
+        lane: u32,
+    ) -> Result<Ticket, GpuPeerError> {
+```
+
+Recipes:
+
+```rust,ignore {listing="true"}
+impl GpuPeer {
+    pub fn register_recipe<F>(&mut self, op: u32, host: F) -> Result<(), GpuPeerError>
+    where
+        F: Fn(&[&[u8]], &[u8], &mut [u8]) + Send + Sync + 'static,
+    pub fn declare_recipe(&mut self, op: u32) -> Result<(), GpuPeerError> {
+    pub fn forget_recipe(&mut self, op: u32) -> bool {
+    pub fn pin_recipe(
+        &mut self,
+        op: u32,
+        inputs: &[&ResidentHandle],
+        params: &[u8],
+        bytes: usize,
+    ) -> Result<RecipePin, GpuPeerError> {
+    pub fn begin_recipe(
+        &mut self,
+        op: u32,
+        inputs: &[&ResidentHandle],
+        params: &[u8],
+        bytes: usize,
+    ) -> Result<RecipeStep, GpuPeerError> {
+    pub fn finish_recipe(&mut self, work: RecipeHostWork, output: &[u8]) -> Result<RecipePin, GpuPeerError> {
+    pub fn abandon_recipe(&mut self, work: RecipeHostWork) -> Result<Option<RecipePin>, GpuPeerError> {
+    pub fn recipe_residual(&self, op: u32) -> Option<u64> {
+    pub fn recipe_rates(&self, op: u32, bytes: usize) -> Option<RecipeRates> {
+```
+
+Wide ops, the poller and the L2 probe, detailed under [Two execution shapes](#two-execution-shapes-doorbell-ops-and-wide-ops); `launch_wide_async` takes the same parameters as `launch_wide`:
+
+```rust,ignore {listing="true"}
+impl GpuPeer {
+    pub fn compile_wide_kernel(&self, src: &str, entry: &str) -> Result<WideKernel, GpuPeerError> {
+    pub fn load_wide_kernel_ptx(&self, ptx: &str, entry: &str) -> Result<WideKernel, GpuPeerError> {
+    pub fn launch_wide(
+        &self,
+        kernel: &WideKernel,
+        grid_blocks: u32,
+        block_threads: u32,
+        ptrs: &[u64],
+        scalars: &[u32],
+    ) -> Result<(), GpuPeerError> {
+    pub fn launch_wide_async(
+    pub fn sync_wide(&self) -> Result<(), GpuPeerError> {
+    pub fn pause_poller(&mut self) -> Result<(), GpuPeerError> {
+    pub fn resume_poller(&mut self) {
+    pub fn poller_paused(&self) -> bool {
+    pub fn context(&self) -> &Arc<CudaContext> {
+    pub fn wide_stream(&self) -> &Arc<CudaStream> {
+    pub fn l2_capability(&self) -> Result<L2Capability, GpuPeerError> {
+    pub fn l2_benchmark(
+        &self,
+        hot_bytes: usize,
+        pol_bytes: usize,
+        iters: u32,
+        runs: u32,
+    ) -> Result<L2BenchReport, GpuPeerError> {
+```
+
+Buffers and semaphores another API exported, detailed under [Buffers and semaphores from other APIs](#buffers-and-semaphores-from-other-apis):
+
+```rust,ignore {listing="true"}
+impl GpuPeer {
+    pub fn import_external_buffer(
+        &mut self,
+        desc: ExternalBufferDesc<'_>,
+    ) -> Result<ResidentHandle, GpuPeerError> {
+    pub fn submit_copy(
+        &mut self,
+        src: &ResidentHandle,
+        dst: &ResidentHandle,
+        offset: u64,
+    ) -> Result<Ticket, GpuPeerError> {
+    pub fn import_external_semaphore(
+        &self,
+        handle: ExternalSemaphoreHandle<'_>,
+    ) -> Result<ExternalSemaphore, GpuPeerError> {
+    pub fn signal_external(
+        &self,
+        semaphore: &ExternalSemaphore,
+        value: u64,
+    ) -> Result<(), GpuPeerError> {
+    pub fn device_luid(&self) -> Option<[u8; 8]> {
+    pub fn device_uuid(&self) -> Option<[u8; 16]> {
+```
+
+Segmented waves:
+
+```rust,ignore {listing="true"}
+impl GpuPeer {
+    pub fn create_wave(&mut self, spec: &WaveSpec) -> Result<Wave, GpuPeerError> {
+    pub fn create_wave_on_lane(&mut self, spec: &WaveSpec, lane: u32) -> Result<Wave, GpuPeerError> {
+    pub fn submit_wave(&mut self, wave: &Wave, op: u32, args: &[u8]) -> Result<Ticket, GpuPeerError> {
+    pub fn wave_stats(&mut self, wave: &Wave) -> Result<WaveStats, GpuPeerError> {
+    pub fn wave_rows(&mut self, wave: &Wave) -> Result<Vec<RowState>, GpuPeerError> {
+    pub fn push_wave_segments(&mut self, wave: &Wave, children: &[(u32, u32)]) -> Result<(), GpuPeerError> {
+    pub fn report_wave_segments(
+        &mut self,
+        wave: &Wave,
+        reports: &[(u32, SegmentReport)],
+    ) -> Result<(), GpuPeerError> {
+    pub fn wave_costs(&self) -> Option<WaveCosts> {
+    pub fn calibrate_waves(&mut self) -> Result<WaveCosts, GpuPeerError> {
+    pub fn release_wave(&mut self, wave: Wave) -> Result<(), GpuPeerError> {
 ```
 
 Built-in opcodes: `OP_NOP`, `OP_ADD1_F32` (in-place +1.0 per f32),
