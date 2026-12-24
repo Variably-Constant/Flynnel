@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/Flynnel%20Logo%20Small.png" alt="Flynnel logo"/>
+<img src="https://github.com/Variably-Constant/Flynnel/raw/main/assets/Flynnel%20Logo%20Small.png" alt="Flynnel logo" width="260"/>
 
 # Flynnel
 
@@ -8,9 +8,10 @@
 
 [![crates.io](https://img.shields.io/crates/v/flynnel.svg?style=flat-square&color=fc8d62)](https://crates.io/crates/flynnel)
 [![docs.rs](https://img.shields.io/docsrs/flynnel?style=flat-square&color=66c2a5)](https://docs.rs/flynnel)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
-[![MSRV](https://img.shields.io/badge/MSRV-1.98-orange.svg?style=flat-square)](https://www.rust-lang.org)
-[![Edition](https://img.shields.io/badge/edition-2024-8da0cb.svg?style=flat-square)](https://doc.rust-lang.org/edition-guide/rust-2024/)
+[![PowerShell Gallery](https://img.shields.io/powershellgallery/v/Flynnel?style=flat-square&label=PowerShell%20Gallery&color=5391FE)](https://www.powershellgallery.com/packages/Flynnel)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](https://github.com/Variably-Constant/Flynnel/blob/main/LICENSE)
+
+**[Documentation](https://wiki.variablyconstant.com/flynnel/)** | [Quick start](#quick-start) | [Tutorial](https://wiki.variablyconstant.com/flynnel/tutorial/Getting-Started/) | [API reference](https://docs.rs/flynnel) | [PowerShell reference](https://wiki.variablyconstant.com/flynnel/reference/PowerShell-Module-Reference/) | [Changelog](https://github.com/Variably-Constant/Flynnel/blob/main/CHANGELOG.md)
 
 Parallel schedulers usually treat every job the same: fork it, join it, done. Flynnel asks one extra question per call - *what shape of parallel is this?* - and routes the work to the primitive that fits: independent fork-join, cooperative cross-core vector, hybrid CPU + accelerator pipeline (GPU, TPU, or any registered backend), or speculative variant race. One [`JobPlan`](#dispatch-profiles) carries the hint; the dispatcher handles the rest.
 
