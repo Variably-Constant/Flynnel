@@ -22,7 +22,7 @@ Three-tier precision discipline a primitive may offer.
 | Variant | Meaning | When to pick |
 |---------|---------|--------------|
 | `Correct` | Bit-exact correctly-rounded result. The verification chain (BLAKE3 over per-stripe outputs xor Merkle-root agreement across replicas) requires this variant. | Reproducibility-critical workloads; CPU/GPU bit-parity checks; distributed-replica verification. |
-| `Faithful` | Within 1 ulp of the exact answer but not necessarily correctly rounded. | Default for most workloads - pays ~2x throughput tax to upgrade to `Correct`. |
+| `Faithful` | Within 1 ulp of the exact value but not necessarily correctly rounded. | Default for most workloads - pays ~2x throughput tax to upgrade to `Correct`. |
 | `Fast` | Best-effort result with bounded but unspecified error. | Inner-loop iterates of refinement schemes that recover precision externally (Newton-Raphson seeds, AGM start points). |
 
 API:
@@ -54,7 +54,7 @@ Three of those override the K-band and batch-size bands in the table below:
 - **A stated `estimated_per_item_ns`** whose product with `batch_size` clears the host's measured collapse threshold promotes out of `Inline` at any batch size. A classifier default does not qualify.
 - **A matrix-extension `hw_class`**, and `use_smt`, likewise promote a batch that would otherwise fold inline.
 
-| Tier | Execution | When picked |
+| Tier | Execution | When used |
 |------|-----------|-------------|
 | `Inline` | Serial in caller. No scheduler overhead. | `K_outer <= 4` and `batch_size < 256`. Sub-microsecond per op; scheduling overhead dominates the actual work at this size. |
 | `Local` | Single-arena work-stealing inside one NUMA node. Child-stealing, randomized victim selection, Chase-Lev deque. | `K_outer = 5..7` (or Inline-band promoted by large batch). Most production CPU work lands here. |
@@ -95,7 +95,7 @@ Hardware class a primitive may target. Maps the K-axis hardware regime: vector S
 
 **A matrix-extension class steers [`SchedTier`](#schedtier) as of 0.5.1.** Declaring `Sme`, `AmxBf16`, `AmxInt8`, `AmxFp16`, or either tensor-core class promotes the tier, so a tile batch too small to clear the inline fold dispatches instead of folding onto the caller. The smallest tile such a class can mean is a multiply-accumulate over a 16x16 block, orders above the dispatch cost the fold weighs against. The vector classes say nothing the batch size does not and steer nothing.
 
-The class asserts the regime, not that the host carries the unit. It is a claim about the shape of the work: tile-based dispatch, entered as a mode region, entry costs amortized per region rather than per op. `ScalarFallback` exists so `run_in_region` code compiles and runs where the extension is absent, so declaring a matrix-extension class on vector silicon emulating tile ops is accurate rather than a lie that happens to help.
+The class asserts the regime, not that the host has the unit. It is a claim about the shape of the work: tile-based dispatch, entered as a mode region, entry costs amortized per region rather than per op. `ScalarFallback` exists so `run_in_region` code compiles and runs where the extension is absent, so declaring a matrix-extension class on vector silicon emulating tile ops is accurate rather than a lie that happens to help.
 
 | Class | Regime | Typical silicon |
 |-------|--------|-----------------|
@@ -210,7 +210,7 @@ User-facing classification that maps to a [`DispatchProfile`](#dispatchprofile).
 | `MemoryBound` | `MemoryBound` | memory-bandwidth-bound irregular access (sparse matvec, pointer chase, hash probes); SMT siblings active to interleave cache misses |
 | `Streaming` | `Streaming` | sequential bandwidth-bound scans (byte scan, image kernels, histogram); SMT siblings parked because both threads on a core contest the same L2/L3 bandwidth |
 
-The mapping is intentional: `FineGrain` and `PortBound` both go through `DispatchProfile::PortBound` because the inline-collapse tier picker handles the per-call sizing decision separately from the SMT-activation decision.
+The mapping is intentional: `FineGrain` and `PortBound` both go through `DispatchProfile::PortBound` because `pick_tier`'s inline collapse handles the per-call sizing separately from SMT activation.
 
 API:
 
@@ -244,7 +244,7 @@ Declarative shape hint that the dispatcher maps to `(use_mailbox_routing, oversu
 |---|---|---|
 | `Streaming` | SISD | minimal hints; falls through to inline execution |
 | `ProducerFast { burst }` | SIMC | enables burst; oversubscription 2 at `burst >= 64`, else 1 |
-| `WorkSteal { n_consumers, batch_size }` | MIMD | oversubscription 2 at `n_consumers >= 8`, else 1; the splitter picks leaves per the standard SLAW path |
+| `WorkSteal { n_consumers, batch_size }` | MIMD | oversubscription 2 at `n_consumers >= 8`, else 1; the splitter sizes leaves per the standard SLAW path |
 | `Cooperative { n_cores }` | SIMC / MIMC | enables burst, and mailbox routing once `n_cores >= 8` |
 | `VariantRace` | MISD | oversubscription 0, one leaf per racer |
 
@@ -252,7 +252,7 @@ API:
 
 - [`JobPlan::with_workload_shape(shape)`](JobPlan-Reference.md#builder-methods) - consume the shape and overwrite the three knobs.
 
-Calls to other `with_*` builders that touch the same knobs (`with_mailbox_routing`, `with_oversubscription_log2`) should come after `with_workload_shape` so they win.
+Calls to other `with_*` builders that set the same knobs (`with_mailbox_routing`, `with_oversubscription_log2`) should come after `with_workload_shape` so they win.
 
 ## `KGating`
 
@@ -266,18 +266,18 @@ pub enum KGating {
 }
 ```
 
-Per-worker K_inner=3 deque-backing selector. Every `AdaptiveWorker` holds an `AtomicU32` tag whose value selects between the Fcl (counter-only Chase-Lev) and KHL (per-slot Vyukov) backings; the swap is one `AtomicU32::Release-store` per worker per migration. Per push/pop the worker reads the tag with one `Relaxed` load (~1 ns) before branching to the active backing.
+Per-worker K_inner=3 deque-backing selector. Every `AdaptiveWorker` has an `AtomicU32` tag whose value selects between the Fcl (counter-only Chase-Lev) and KHL (per-slot Vyukov) backings; the swap is one `AtomicU32::Release-store` per worker per migration. Per push/pop the worker reads the tag with one `Relaxed` load (~1 ns) before branching to the active backing.
 
 | Variant | Backing | Wins on |
 |---|---|---|
-| `Auto` | per-host startup calibration picks Fcl vs KHL | default; matches the empirical winner on the host |
+| `Auto` | per-host startup calibration sets Fcl vs KHL | default; matches the empirical winner on the host |
 | `CounterOnly` | Fcl (single `bottom` counter for both ordering and publication; classic Chase-Lev family) | smaller-store-buffer cores (in-order ARM, embedded) where the counter pattern wins |
 | `PerSlot` | KHL (per-slot Vyukov sequence; publication contention spread across an array of `seq` atomics) | store-buffer-rich cores (Zen+, Sapphire Rapids); measured 3.0x faster than Chase-Lev K=1 on producer-fast K=64 |
 
 API:
 
-- `migrate_all_workers_k_gating(KGating)` (on `LocalArena`) - ask every worker to flip its tag at runtime. Each worker flips its own at its next idle and an external slot when a caller next claims it, so nothing is pushed to a backing that has gone dormant; a busy worker keeps its backing until then. This is the granularity K-gating has, and `AdaptiveDispatcher::migrate_k_gating` is the surface to reach it through.
-- `JobPlan::with_k_gating` and the `JobPlan::k_gating` field were **removed in 0.6.0**. A dispatch could not pin the choice: the tag is per worker, and a job pushed to the backing the tag does not name is reachable only while that worker's orphan-drain flag is set, which any pop or steal clears on finding the dormant backing empty.
+- `migrate_all_workers_k_gating(KGating)` (on `LocalArena`) - request that every worker flip its tag at runtime. Each worker flips its own at its next idle and an external slot when a caller next claims it, so nothing is pushed to a backing that has gone dormant; a busy worker uses its current backing until then. This is the granularity K-gating has, and `AdaptiveDispatcher::migrate_k_gating` is the surface to reach it through.
+- `JobPlan::with_k_gating` and the `JobPlan::k_gating` field were **removed in 0.6.0**. A dispatch could not pin the backing: the tag is per worker, and a job pushed to the backing the tag does not name is reachable only while that worker's orphan-drain flag is set, which any pop or steal clears on finding the dormant backing empty.
 - [`calibrate_k_gating()`](Sched-Module-Reference.md#k_gating) - run the per-host calibration probe; cached in `CALIBRATED_GATING`.
 
 ## `BisectVariant`

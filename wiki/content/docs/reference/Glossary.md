@@ -14,7 +14,7 @@ Terms specific to Flynnel and the broader extended-Flynn-taxonomy vocabulary.
 | MISD | Multiple Instruction, Single Data | Many instruction streams, one data element. Variant racing fits this shape. |
 | MIMD | Multiple Instruction, Multiple Data | Many instruction streams, many data elements. Classical multicore. |
 | SIMC | Single Instruction, Multiple Cores | One logical instruction across N cooperating cores. Cross-core mega-vector. |
-| MIMC | Multiple Instruction, Multiple Cores | Heterogeneous instruction streams across N cooperating cores. Same primitive as SIMC (`flynnel::cooperative_join_n`) but the N closures carry different function bodies, one per role. Canonical pattern: numerical linalg "one factors, N apply"; MCTS-style "one picks, N backprop"; Bayesian inference "one proposes, N evaluate". |
+| MIMC | Multiple Instruction, Multiple Cores | Heterogeneous instruction streams across N cooperating cores. Same primitive as SIMC (`flynnel::cooperative_join_n`) but the N closures have different function bodies, one per role. Canonical pattern: numerical linalg "one factors, N apply"; MCTS-style "one selects, N backprop"; Bayesian inference "one proposes, N evaluate". |
 | SIMT | Single Instruction, Multiple Threads | One kernel invocation, many GPU threads in lockstep. |
 | MIMT | Multiple Instruction, Multiple Threads | Hybrid CPU + accelerator dispatch with different instruction streams concurrently. |
 
@@ -35,15 +35,15 @@ Terms specific to Flynnel and the broader extended-Flynn-taxonomy vocabulary.
 | Term | Meaning |
 |------|---------|
 | Tier | One of `SchedTier::{Inline, Local, Hierarchical, Federated}`. Picked per call by `pick_tier`. |
-| Plan | A [`JobPlan`](JobPlan-Reference.md) struct. Carries `k_outer`, `batch_size`, `hw_class`, `variant`, `backend_hint`, and tuning hints. |
+| Plan | A [`JobPlan`](JobPlan-Reference.md) struct. Contains `k_outer`, `batch_size`, `hw_class`, `variant`, `backend_hint`, and tuning hints. |
 | Variant | One of `Variant::{Correct, Faithful, Fast}`. Precision contract a primitive offers. |
 | HwClass | Hardware class a primitive targets (`Scalar`, `Avx512f`, `AmxBf16`, `TensorCoreHopper`, etc.). |
 | Backend | One of `Backend::{Cpu, Cuda, Rocm, Metal, Tpu, Ane, Wasm, SharedMemoryWorker, Wgpu, Custom(u32)}`. Dispatch-target taxonomy. |
 | DispatchProfile | Scheduler-native work classification (`LatencyBound`, `PortBound`, `MemoryBound`, `Unspecified`). Drives SMT activation, per-element cost estimate, and leaf-count oversubscription together. |
-| OpClass | Trait every domain-specific op enum implements; carries `is_latency_bound()`. Map your enum to a `DispatchProfile` to inherit cost / oversubscription defaults via `JobPlan::set_profile`. |
+| OpClass | Trait every domain-specific op enum implements; declares `is_latency_bound()`. Map your enum to a `DispatchProfile` to inherit cost / oversubscription defaults via `JobPlan::set_profile`. |
 | WorkloadClass | User-facing classification (`FineGrain` / `PortBound` / `LatencyBound` / `MemoryBound`) that maps to a `DispatchProfile`. The process-global active class drives `JobPlan::new`'s defaults; flip at runtime via `migrate_workload_class`. |
 | WorkloadShape | Declarative shape hint (`Streaming` / `ProducerFast` / `WorkSteal` / `Cooperative` / `VariantRace`) the dispatcher maps to `(k_gating, mailbox, oversubscription)` knob triples at plan-construction time. |
-| KGating | Per-worker K_inner=3 deque-backing selector (`Auto` / `CounterOnly` / `PerSlot`). `Auto` lets the per-host calibration pick KHL vs Fcl; move every worker at runtime via `LocalArena::migrate_all_workers_k_gating`, each at its next idle. |
+| KGating | Per-worker K_inner=3 deque-backing selector (`Auto` / `CounterOnly` / `PerSlot`). `Auto` lets the per-host calibration set KHL vs Fcl; move every worker at runtime via `LocalArena::migrate_all_workers_k_gating`, each at its next idle. |
 | AdaptiveDispatcher | Unified user-facing dispatcher in [`flynnel::sched::dispatch`](Sched-Module-Reference.md#dispatch). Picks the Flynn-axis entry point (SISD / MIMD / SIMC / MIMC / MISD) from one `WorkloadShape` hint; exposes runtime migration for K_gating, WorkloadClass, DispatchProfile, and Backend. |
 | AdaptiveWorker | Per-worker K_inner=3 deque holder. AtomicU32 tag selects between the KHL and Fcl backings; per push / pop the worker reads the tag (~1 ns) and branches. Migration is one `AtomicU32::Release-store` per worker. |
 
@@ -54,12 +54,12 @@ Terms specific to Flynnel and the broader extended-Flynn-taxonomy vocabulary.
 | Vyukov ring | Bounded MPMC queue using per-slot sequence numbers (Dmitry Vyukov, 2010). The base of `FlynnelRing<T>` and `crossbeam::queue::ArrayQueue`. |
 | Lamport ring | Bounded SPSC queue with zero CAS (Leslie Lamport, 1983). Producer Release-stores `tail`; consumer Release-stores `head`; counters on separate cache lines. The base of `flynnel_ring_spsc`. |
 | FlynnelRing | In-house Vyukov MPMC ring (`flynnel::sched::flynnel_ring::FlynnelRing<T>`). Used as the per-worker mailbox and the backing for `Injector` + `NotifyHub`. |
-| Composed N-by-M ring | MPMC built from `N * M` per-pair Lamport SPSC rings instead of one shared Vyukov ring. Per-producer FIFO preserved; ~2x faster than Vyukov at 4P/4C buffer-normalized. Lives in `flynnel::sched::flynnel_ring_composed`. |
+| Composed N-by-M ring | MPMC built from `N * M` per-pair Lamport SPSC rings instead of one shared Vyukov ring. Per-producer FIFO preserved; ~2x faster than Vyukov at 4P/4C buffer-normalized. Defined in `flynnel::sched::flynnel_ring_composed`. |
 | Injector | Global MPMC fork queue at the arena level. External submitters push here; arena workers steal when their local deque is empty. `flynnel::sched::injector::Injector<T>` wraps `FlynnelRing<T>`; replaced the prior `crossbeam::deque::Injector` dep. |
 | NotifyHub | Blocking notify-wrapper over `FlynnelRing` + per-consumer `Parker`. Standard channel surface (`send` / `recv` / `close`) without depending on `crossbeam::channel` or `std::sync::mpsc`. |
 | KHL | K_inner=3 per-slot Vyukov backing of the in-house Chase-Lev deque (`flynnel::sched::khl_local`). Publication contention spread across an array of per-slot `seq` atomics; wins on store-buffer-rich cores. |
 | Fcl | K_inner=3 counter-only Chase-Lev backing (`flynnel::sched::fcl_local`). Single `bottom` counter for both ordering and publication; wins on smaller-store-buffer cores. |
-| K_inner = 3 | Per-slot batching factor on the in-house Chase-Lev family. Each slot holds up to 3 jobs, packing 3 jobs per cache-line transfer when a thief steals. |
+| K_inner = 3 | Per-slot batching factor on the in-house Chase-Lev family. Each slot stores up to 3 jobs, packing 3 jobs per cache-line transfer when a thief steals. |
 
 ## Implementation vocabulary
 

@@ -38,4 +38,4 @@ The notebook uses the authoritative JAX placement API: `jax.device_put` with `ja
 
 ## Why they are gated, not default
 
-Every one of these can backfire. L2 persistence starves a co-runner when the set-aside is too large. L3 reservation shrinks the pool the rest of the process draws on. VMEM staging competes with the fusion's own scratch. So the substrate measures each on the host it lands on and enables it only where it wins - residency is a decision the scheduler makes from evidence, not a switch left on.
+Every one of these can backfire. L2 persistence starves a co-runner when the set-aside is too large. L3 reservation shrinks the pool the rest of the process draws on. VMEM staging competes with the fusion's own scratch. So the substrate measures each on the host it lands on and enables it only where it wins - residency is set from measurements, not a switch left on.

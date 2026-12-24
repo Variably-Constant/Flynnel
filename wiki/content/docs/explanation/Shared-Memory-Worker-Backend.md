@@ -3,7 +3,7 @@ title: Shared-Memory Worker Backend
 weight: 6
 ---
 
-A `DispatchBackend` that puts the work into a different OS process. The transport is a memory-mapped Chase-Lev work-stealing deque paired with a memory-mapped latch arena; the wire format carries `(closure_id, args)`, not closure code. Per-call cost sits between 342 ns (pinned to SMT siblings) and 881 ns (pinned cross-CCX) on Zen+, roughly 25-60x faster than pipe IPC and faster than `std::sync::mpsc` in every measured pinning tier.
+A `DispatchBackend` that puts the work into a different OS process. The transport is a memory-mapped Chase-Lev work-stealing deque paired with a memory-mapped latch arena; the wire format contains `(closure_id, args)`, not closure code. Per-call cost is between 342 ns (pinned to SMT siblings) and 881 ns (pinned cross-CCX) on Zen+, roughly 25-60x faster than pipe IPC and faster than `std::sync::mpsc` in every measured pinning tier.
 
 Gated by the `shared-memory-worker-reference` Cargo feature.
 
@@ -15,17 +15,17 @@ Three cases the in-process pool cannot serve:
 
 1. **Sandboxed worker farms.** Each peer runs in its own address space, so a kernel that segfaults, leaks, or loops cannot corrupt the originator.
 2. **Cross-language interop.** Anything that can `mmap` a file (Python, Go, C, Zig, Node-via-FFI) can attach to the same deque + arena and serve registered handlers.
-3. **Process-isolated runtimes.** Kernels that depend on incompatible runtime state (allocator configs, signal handlers, license-isolated dynamic libraries) each live in their own process while still sharing one dispatch surface.
+3. **Process-isolated runtimes.** Kernels that depend on incompatible runtime state (allocator configs, signal handlers, license-isolated dynamic libraries) each run in their own process while still sharing one dispatch surface.
 
-What does NOT belong here: the in-process scheduler hot path. The MMF backend's per-call cost is one to two orders of magnitude above the work-stealing pool's own dispatch cost. Use this backend when cross-process is a hard requirement, not as a substitute.
+What does not belong here: the in-process scheduler hot path. The MMF backend's per-call cost is one to two orders of magnitude above the work-stealing pool's own dispatch cost. Use this backend when cross-process is a hard requirement, not as a substitute.
 
 ## How it works
 
 Three primitives compose:
 
 - **`shared_mem::chase_lev_mmf::MmfChaseLevDeque`** is a fixed-capacity Chase-Lev work-stealing deque over an mmap. The originator (the process that created the file) owner-pushes one end with a single Release-store on `bottom`; any number of thieves (in any process that has the MMF open) CAS the other end on `top` to claim a slot. One 64-byte cache-line slot per deque position. The same byte layout serves cross-thread, cross-process, and disk-persistent deployments unchanged because the OS page cache aliases the MMF onto the same physical pages across address spaces, and CPU atomic operations apply to the physical line regardless of which page table mapped it.
-- **`shared_mem::latch_mmf::MmfLatchArena`** is a bump-allocated arena of 64-byte latch cells. Each cell carries one `AtomicU8` state byte plus 56 bytes of inline result payload. The originator allocates a fresh cell, stamps its byte offset into the deque slot's `latch_offset` field, then polls the cell's `state` byte with `Acquire` ordering until the peer publishes; the peer Release-stores `SET` after copying its reply bytes into the cell.
-- **`shared_mem::pass_registry`** is a process-local `closure_id -> handler` table. Each peer calls `pass_registry::register(id, handler)` at startup. The wire format carries `Pass { closure_id, args }` because Rust closures cannot safely cross address spaces (function pointers are not position-stable, and captured environment can hold non-portable types). Identifiers are deterministic via `hash_name(name)` so peers agree on the wire id without coordination.
+- **`shared_mem::latch_mmf::MmfLatchArena`** is a bump-allocated arena of 64-byte latch cells. Each cell contains one `AtomicU8` state byte plus 56 bytes of inline result payload. The originator allocates a fresh cell, stamps its byte offset into the deque slot's `latch_offset` field, then polls the cell's `state` byte with `Acquire` ordering until the peer publishes; the peer Release-stores `SET` after copying its reply bytes into the cell.
+- **`shared_mem::pass_registry`** is a process-local `closure_id -> handler` table. Each peer calls `pass_registry::register(id, handler)` at startup. The wire format contains `Pass { closure_id, args }` because Rust closures cannot safely cross address spaces (function pointers are not position-stable, and captured environment can contain non-portable types). Identifiers are deterministic via `hash_name(name)` so peers agree on the wire id without coordination.
 - **`shared_mem::SharedMemoryChaseLevBackend`** wires the three together into the `DispatchBackend` impl. `register_kernel(name, _)` returns a handle whose `u64` is the deterministic `hash_name(name)`. `dispatch_kernel(handle, _, args)` encodes the args slice, allocates a latch cell, and pushes a `RemoteJobSlot { closure_id, args_inline, latch_offset }` onto the Chase-Lev deque. Peers drain via `drain_one()` (which calls `steal()` on the deque), execute the resolved handler, and publish the reply bytes into the slot's latch cell.
 
 The trait surface stays uniform:
@@ -54,7 +54,7 @@ Measured on Ryzen 7 2700 Zen+ (16 logical cores, 2 CCX of 8 logical each via the
 
 Two things to read out of that table.
 
-First, **Chase-Lev wins in every tier vs `std::sync::mpsc`**. The shared-memory path pays for `KernelArg`-blob encode/decode and a 48-byte payload memcpy through the mapped page on every call; the mpsc path moves a single `u64` and nothing else. The asymmetric Chase-Lev protocol still wins because the owner's hot path is one Release-store on `bottom` (no atomic, no contention) while `std::sync::mpsc` parks on a `Mutex<Condvar>`. Pipe IPC sits at roughly 20-50 us on the same host, so the shared-memory backend is 25-60x faster than pipes for the same per-call shape and 100-500x faster than the JSON-over-pipe transport the TPU JAX bridge uses.
+First, **Chase-Lev wins in every tier vs `std::sync::mpsc`**. The shared-memory path pays for `KernelArg`-blob encode/decode and a 48-byte payload memcpy through the mapped page on every call; the mpsc path moves a single `u64` and nothing else. The asymmetric Chase-Lev protocol still wins because the owner's hot path is one Release-store on `bottom` (no atomic, no contention) while `std::sync::mpsc` parks on a `Mutex<Condvar>`. Pipe IPC costs roughly 20-50 us on the same host, so the shared-memory backend is 25-60x faster than pipes for the same per-call shape and 100-500x faster than the JSON-over-pipe transport the TPU JAX bridge uses.
 
 Second, **the coherence tier the dispatcher + drainer land on matters**. SMT-siblings pinning (two threads on the same physical core, shared L1d) hits 342 ns because no cache-line bouncing happens. Intra-CCX pinning (different physical cores in the same CCX, shared L3) hits 424 ns. Cross-CCX pinning (different dies) hits 881 ns. The protocol's critical path is one `bottom` → `top` coherence bounce per round-trip; the bounce-latency floor at each tier sets the per-call number. The substrate atomics themselves are 16 ns same-thread.
 
@@ -100,9 +100,9 @@ A runnable cross-process example is at [`examples/chase_lev_mmf_steal.rs`](https
 
 Both processes call `SharedMemoryChaseLevBackend::create` (originator) or `::open` (peer) against the same two files. The OS page cache aliases the mappings onto the same physical memory, and the per-atomic ordering pairs synchronize as if both sides were threads of one process. The kernel is not in the path; the MMU just translates the same physical pages through each process's own page table.
 
-The one thing peers DO have to coordinate is the `pass_registry::register(id, handler)` calls at startup. The originator's `register_kernel(name, _)` only mints the handle; the peer is responsible for installing the actual handler under `hash_name(name)`. If they do not match, the peer's `drain_one()` writes a `PassError::UnknownClosureId(id)` diagnostic into the latch cell's `ERR` state. That is a clean named failure, not a deadlock.
+The one thing peers do have to coordinate is the `pass_registry::register(id, handler)` calls at startup. The originator's `register_kernel(name, _)` only mints the handle; the peer is responsible for installing the actual handler under `hash_name(name)`. If they do not match, the peer's `drain_one()` writes a `PassError::UnknownClosureId(id)` diagnostic into the latch cell's `ERR` state. That is a clean named failure, not a deadlock.
 
-## What this backend is NOT
+## What this backend is not
 
 **Not a network transport.** All peers must share a kernel page cache, which means same-host. Cross-host dispatch needs a different transport; the same `(closure_id, args)` wire shape ports cleanly to QUIC, but the backend module here is host-local.
 

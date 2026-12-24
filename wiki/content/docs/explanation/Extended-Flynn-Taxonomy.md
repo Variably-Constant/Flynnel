@@ -46,7 +46,7 @@ When `pick_tier(plan, topo)` returns `SchedTier::Inline`, the scheduler does not
 
 ### SIMD: vector lanes inside one kernel
 
-Flynnel does not produce SIMD instructions itself; the closure body you pass to `for_each_chunk` is what hits the SIMD lanes. The crate carries the `HwClass` enum (`Sse2`, `Avx2`, `Avx512f`, `Neon`, `Avx512Bf16`, `Avx512Vnni`) so consumers can communicate which lane width their kernel expects. The arena treats SIMD as opaque per-leaf work and never assumes anything about lane layout.
+Flynnel does not produce SIMD instructions itself; the closure body you pass to `for_each_chunk` is what hits the SIMD lanes. The crate defines the `HwClass` enum (`Sse2`, `Avx2`, `Avx512f`, `Neon`, `Avx512Bf16`, `Avx512Vnni`) so consumers can communicate which lane width their kernel expects. The arena treats SIMD as opaque per-leaf work and never assumes anything about lane layout.
 
 ### MISD: variant racing
 
@@ -73,10 +73,10 @@ Both ship as separate benchmark functions in the `simt_*` criterion group so the
 
 Flynnel ships two MIMT primitives covering distinct shapes:
 
-- [`join_hybrid(plan, cpu_work, gpu_work)`](Sched-Module-Reference.md#join_hybrid) runs ONE pair of distinct closures concurrently - CPU half on the calling thread, GPU half on whatever `JobPlan::pick_backend()` selects. Returns `(cpu_result, gpu_result)`. Use this when the two halves are independent and the caller only needs one round of overlap.
+- [`join_hybrid(plan, cpu_work, gpu_work)`](Sched-Module-Reference.md#join_hybrid) runs one pair of distinct closures concurrently - CPU half on the calling thread, GPU half on whatever `JobPlan::pick_backend()` selects. Returns `(cpu_result, gpu_result)`. Use this when the two halves are independent and the caller only needs one round of overlap.
 - [`hybrid_pipeline(plan, inputs, pre_cpu, gpu, post_cpu)`](Sched-Module-Reference.md#hybrid_pipeline) runs a streaming three-stage pipeline where each input flows through `pre_cpu → gpu → post_cpu` and stage[N+1] of an earlier pipeline position overlaps stage[N] of a later one. After pipeline fill, steady-state throughput is `1 / max(t_pre, t_gpu, t_post)` per input - the smaller stages hide entirely behind the largest.
 
-The pipeline primitive is the algorithmically meaningful MIMT shape: the GPU half consumes outputs the CPU produced AND feeds the next CPU stage. Coupled algorithms that fit this shape include:
+The pipeline primitive is the algorithmically meaningful MIMT shape: the GPU half consumes outputs the CPU produced and feeds the next CPU stage. Coupled algorithms that fit this shape include:
 
 - **Metropolis-Hastings MCMC**: CPU adaptive proposal → GPU log-likelihood evaluation → CPU accept/reject + step adaptation.
 - **Batched conjugate gradient** (CG with many RHS): CPU per-RHS init/check → GPU sparse matrix-vector product → CPU dot product + scalar update.
@@ -84,7 +84,7 @@ The pipeline primitive is the algorithmically meaningful MIMT shape: the GPU hal
 
 `join_hybrid` is the single-pair primitive; `hybrid_pipeline` is the streamed primitive. Use the single-pair one for one-shot overlap with no data feedback; use the pipeline one for any loop where successive iterations depend on each other through the CPU + GPU stages. See [Benchmarks](Benchmarks.md) for measured speedups on all three coupled-algorithm shapes.
 
-This is the highest-rank Flynn axis Flynnel exposes. Below it the taxonomy fans out into per-device specialization; above it lies cluster-scale dispatch (distributed orchestration), which is a different concern and a different crate.
+This is the highest-rank Flynn axis Flynnel exposes. Below it the taxonomy fans out into per-device specialization; above it is cluster-scale dispatch (distributed orchestration), which is a different concern and a different crate.
 
 ### SIMC: cooperative cross-core vector
 
@@ -94,7 +94,7 @@ N counts closures, not cores. It may exceed the pool width, and the execution sh
 
 ### MIMC: heterogeneous roles inside one cooperative call
 
-When the closures passed to `cooperative_join_n` are not identical, the call is MIMC (Multiple Instruction, Multiple Cores). The classic case: in a 4-way cooperative reduce, three closures compute partials and the fourth computes a calibration probe, and the result combines deterministically. All four are dispatched together and the call waits for all four, which is what makes the combination well defined; whether any two of them overlap in time is up to the shape the width selects and the peers available to steal. Flynnel's `K_class` axis names this pattern (`K_class = 2` for two distinct roles, etc.); the cooperative_join_n primitive carries the partition shape directly.
+When the closures passed to `cooperative_join_n` are not identical, the call is MIMC (Multiple Instruction, Multiple Cores). The classic case: in a 4-way cooperative reduce, three closures compute partials and the fourth computes a calibration probe, and the result combines deterministically. All four are dispatched together and the call waits for all four, which is what makes the combination well defined; whether any two of them overlap in time is up to the shape the width selects and the peers available to steal. Flynnel's `K_class` axis names this pattern (`K_class = 2` for two distinct roles, etc.); the cooperative_join_n primitive represents the partition shape directly.
 
 Two workload shapes ship as MIMC benchmark contenders in [`benches/flynn_axes.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/benches/flynn_axes.rs):
 
@@ -120,15 +120,15 @@ It also gives you a vocabulary for talking about your workload's dispatch shape 
 
 ## K-axes: the data-side companion
 
-The Flynn axes describe the *control* shape of a computation. Flynnel also carries a set of `K_*` axes that describe the *data* shape: `K_outer` (operand size), `K_inner` (sub-unit bits), `K_hardware` (lanes per instruction), `K_class` (distinct execution regimes per call), `K_core` (cores dispatched), `K_unified` (cores cooperating as one mega-vector).
+The Flynn axes describe the *control* shape of a computation. Flynnel also uses a set of `K_*` axes that describe the *data* shape: `K_outer` (operand size), `K_inner` (sub-unit bits), `K_hardware` (lanes per instruction), `K_class` (distinct execution regimes per call), `K_core` (cores dispatched), `K_unified` (cores cooperating as one mega-vector).
 
-The two systems are orthogonal. A job is positioned on one Flynn axis (the *kind* of parallelism) and several K-axes (the *amount* of data + compute). `JobPlan` carries both: `k_outer`, `batch_size`, `hw_class` (the data side); `use_smt`, `backend_hint` (the dispatch side).
+The two systems are orthogonal. A job is positioned on one Flynn axis (the *kind* of parallelism) and several K-axes (the *amount* of data + compute). `JobPlan` contains both: `k_outer`, `batch_size`, `hw_class` (the data side); `use_smt`, `backend_hint` (the dispatch side).
 
 See [JobPlan Reference](JobPlan-Reference.md) for the full field list.
 
 ## Using each axis through `AdaptiveDispatcher`
 
-[`AdaptiveDispatcher`](../reference/Sched-Module-Reference.md#dispatch) is the unified user-facing surface. Every Flynn axis Flynnel exposes is reachable through it via a matching `execute_*` method + a `WorkloadShape` hint. The hint routes the dispatch to the low-level primitive AND tunes the K-axis knobs (K_gating, mailbox routing, oversubscription) via [`WorkloadShape::hints()`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/workload_shape.rs).
+[`AdaptiveDispatcher`](../reference/Sched-Module-Reference.md#dispatch) is the unified user-facing surface. Every Flynn axis Flynnel exposes is reachable through it via a matching `execute_*` method + a `WorkloadShape` hint. The hint routes the dispatch to the low-level primitive and tunes the K-axis knobs (K_gating, mailbox routing, oversubscription) via [`WorkloadShape::hints()`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/workload_shape.rs).
 
 | Axis | Dispatcher call | `WorkloadShape` hint | Underlying primitive |
 |---|---|---|---|
@@ -138,9 +138,9 @@ See [JobPlan Reference](JobPlan-Reference.md) for the full field list.
 | SIMC (mailbox) | `.execute_cooperative_mailbox(closures)` | same as SIMC | `cooperative_join_n_flat_mailbox`, which takes owner-directed placement at or above 32 times the worker count and the deque shape below it |
 | MIMC | `.execute_cooperative(closures)` with heterogeneous closures | `WorkloadShape::Cooperative { n_cores }` | Same as SIMC; heterogeneity is intrinsic to the closures |
 | SIMT | `.execute_indexed(count, work)` | `WorkloadShape::WorkSteal { .. }` | [`DispatchBackend::dispatch_parallel_for`](../reference/Backend-System.md) via active backend (CPU / CUDA / TPU / Metal / ROCm) |
-| MIMT single-pair | Direct [`join_hybrid(plan, cpu, gpu)`](../reference/Sched-Module-Reference.md#join_hybrid) call | (dispatcher does not carry a MIMT execute_ method) | `join_hybrid` |
-| MIMT pipelined | Direct [`hybrid_pipeline(plan, ..)`](../reference/Sched-Module-Reference.md#hybrid_pipeline) call | (dispatcher does not carry a MIMT execute_ method) | `hybrid_pipeline` |
-| MISD | Direct [`race_variants(plan, ..)`](../reference/Sched-Module-Reference.md#race_variants) call OR `WorkloadShape::VariantRace { n_variants }` hint | `WorkloadShape::VariantRace` | `race_variants` |
+| MIMT single-pair | Direct [`join_hybrid(plan, cpu, gpu)`](../reference/Sched-Module-Reference.md#join_hybrid) call | (dispatcher has no MIMT execute_ method) | `join_hybrid` |
+| MIMT pipelined | Direct [`hybrid_pipeline(plan, ..)`](../reference/Sched-Module-Reference.md#hybrid_pipeline) call | (dispatcher has no MIMT execute_ method) | `hybrid_pipeline` |
+| MISD | Direct [`race_variants(plan, ..)`](../reference/Sched-Module-Reference.md#race_variants) call or `WorkloadShape::VariantRace { n_variants }` hint | `WorkloadShape::VariantRace` | `race_variants` |
 
 ### Manual walk-through: dispatcher for each axis
 
@@ -155,7 +155,7 @@ let sum: u64 = AdaptiveDispatcher::new()
     .execute_streaming(|| (0..1_000_000u64).sum());
 ```
 
-`execute_streaming` runs the closure directly on the caller's thread (no scheduler involvement). The `Streaming` shape hint carries the K-axis defaults suited to sequential work.
+`execute_streaming` runs the closure directly on the caller's thread (no scheduler involvement). The `Streaming` shape hint sets the K-axis defaults suited to sequential work.
 
 #### MIMD via dispatcher (data-parallel bulk work)
 
@@ -204,7 +204,7 @@ The `Cooperative` shape hint switches to the flat fan-out variant of `cooperativ
 
 #### MIMC via dispatcher (heterogeneous closures)
 
-MIMC is not a separate `execute_` method: pass CLOSURES OF DIFFERENT SHAPES to `execute_cooperative`. The dispatcher does not know or care whether the closures are identical; heterogeneity is intrinsic to the call.
+MIMC is not a separate `execute_` method: pass closures of different shapes to `execute_cooperative`. The dispatcher does not know or care whether the closures are identical; heterogeneity is intrinsic to the call.
 
 ```rust
 use flynnel::sched::dispatch::AdaptiveDispatcher;
@@ -248,11 +248,11 @@ let fell_back = dispatcher.execute_indexed(1024, |i: u32| {
 println!("Backend fell back to CPU: {}", fell_back);
 ```
 
-`execute_indexed` consults the process-global active backend via `resolve_active_backend()`. If the requested backend is not registered, the return value indicates the fallback. This is the same routing decision `hybrid_pipeline` makes for its `gpu` stage.
+`execute_indexed` consults the process-global active backend via `resolve_active_backend()`. If the requested backend is not registered, the return value indicates the fallback. `hybrid_pipeline` routes its `gpu` stage the same way.
 
 #### MISD via dispatcher (variant racing)
 
-MISD is best expressed as a direct [`race_variants`](../reference/Sched-Module-Reference.md#race_variants) call because the three-arm shape (`fast` / `faithful` / `correct`) has a specific type contract. The `WorkloadShape::VariantRace { n_variants }` hint on `AdaptiveDispatcher` sets the K-axis knobs for a racing dispatch, and callers hand the plan built via `dispatcher.build_plan(1)` to `race_variants` directly:
+MISD is best expressed as a direct [`race_variants`](../reference/Sched-Module-Reference.md#race_variants) call because the three-arm shape (`fast` / `faithful` / `correct`) has a specific type contract. The `WorkloadShape::VariantRace { n_variants }` hint on `AdaptiveDispatcher` sets the K-axis knobs for a racing dispatch, and callers pass the plan built via `dispatcher.build_plan(1)` to `race_variants` directly:
 
 ```rust
 use flynnel::{JobPlan, race_variants};
@@ -300,11 +300,11 @@ let outputs: Vec<f32> = hybrid_pipeline(
 |---|---|
 | `.migrate_workload_class(WorkloadClass)` | Set the global active class. Next `JobPlan::new` calls read the new class. |
 | `.migrate_dispatch_profile(DispatchProfile)` | Set the active profile directly (bypasses the class-to-profile map). |
-| `.migrate_k_gating(KGating)` | Ask every worker to move its per-tier deque backing (KHL PerSlot vs Fcl CounterOnly); each moves at its next idle. |
+| `.migrate_k_gating(KGating)` | Request that every worker move its per-tier deque backing (KHL PerSlot vs Fcl CounterOnly); each moves at its next idle. |
 | `.migrate_backend(Backend)` | Retarget the SIMT / MIMT accelerator dispatches. |
 | `.active_dispatch_profile()` / `.active_backend_id()` / `.resolve_active_backend()` | Observation methods for the currently-active state. |
 
-Each migration is a single atomic store, which for K_gating each worker acts on at its next idle; the per-op deque hot path is untouched. A full walk-through of all three (K_gating + WorkloadClass + Backend) lives at [`examples/adaptive_dispatcher_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/adaptive_dispatcher_demo.rs). A per-axis walk-through of every `execute_*` method above (SISD / MIMD / SIMC / SIMC-mailbox / MIMC / SIMT / migration surface) lives at [`examples/dispatcher_per_axis.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/dispatcher_per_axis.rs); run with `cargo run --example dispatcher_per_axis --release`.
+Each migration is a single atomic store, which for K_gating each worker acts on at its next idle; the per-op deque hot path is untouched. A full walk-through of all three (K_gating + WorkloadClass + Backend) is at [`examples/adaptive_dispatcher_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/adaptive_dispatcher_demo.rs). A per-axis walk-through of every `execute_*` method above (SISD / MIMD / SIMC / SIMC-mailbox / MIMC / SIMT / migration surface) is at [`examples/dispatcher_per_axis.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/dispatcher_per_axis.rs); run with `cargo run --example dispatcher_per_axis --release`.
 
 ## Reading the source
 

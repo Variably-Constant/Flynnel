@@ -16,7 +16,7 @@ Every primitive in the `flynnel::sched` module, organized by Flynn axis. The wor
 | MIMC | `cooperative_join_n` (heterogeneous closures, one role per closure) | [cooperative](#cooperative) |
 | MIMT single-pair | `join_hybrid` | [hybrid](#hybrid) |
 | MIMT pipelined | `hybrid_pipeline` | [hybrid](#hybrid) |
-| MIMT learned placement | `hybrid_auto`, `hybrid_auto_split`, `hybrid_auto_split_ranges`, `SplitReport`, `Placement` | [hybrid](#hybrid) |
+| MIMT measured placement | `hybrid_auto`, `hybrid_auto_split`, `hybrid_auto_split_ranges`, `SplitReport`, `Placement` | [hybrid](#hybrid) |
 | MISD | `race_variants` (first tolerable result wins, losers cancel) | [race](#race) |
 | MIMD explore + select | `explore_select` (all explorers finish, best-by-comparator wins) | [race](#race) |
 | Racing family | `race_any` (hedged), `race_quorum` (k-of-n), `race_refute` (duel), `race_agree` (consensus), `race_deadline` (anytime), `race_tournament` (successive halving), `race_statistical` (Hoeffding) | [race](#the-racing-family) |
@@ -105,9 +105,9 @@ pub fn global_local_arena() -> &'static Arc<NumaArena>
 
 Lazily-initialized process-global NUMA-aware arena. On single-NUMA hosts this is a single sub-arena; on multi-NUMA hosts (Genoa, dual-socket Xeon / Threadripper) it has one sub-arena per NUMA node, each pinned to its node's CPUs.
 
-No caller waits on the start. First callers that meet each build a pool, the first published stands and the others are dropped having started no thread, and the published pool's release spawns one worker per node, which starts the rest off the caller's thread. A dispatch that arrives before they are up queues in the pool and runs as they come, or, from a caller holding a slot, on that caller once its spin is spent.
+No caller waits on the start. First callers that meet each build a pool, the first published is the one used and the others are dropped having started no thread, and the published pool's release spawns one worker per node, which starts the rest off the caller's thread. A dispatch that arrives before they are up queues in the pool and runs as they come, or, from a caller holding a slot, on that caller once its spin is spent.
 
-`NumaArena::debug_snapshot() -> String` renders every node's pool state for hang reports: the sleep-coordinator counters, and per worker the unclaimed body count of each deque tier, the JEC block state, and the stat counters (pops, steals, stolen-from, push refusals), plus every external slot that is claimed or holds work. A watchdog that prints it twice a second apart tells a spinning worker (counters moving) from a blocked one.
+`NumaArena::debug_snapshot() -> String` renders every node's pool state for hang reports: the sleep-coordinator counters, and per worker the unclaimed body count of each deque tier, the JEC block state, and the stat counters (pops, steals, stolen-from, push refusals), plus every external slot that is claimed or contains work. A watchdog that prints it twice a second apart tells a spinning worker (counters moving) from a blocked one.
 
 ### `foreground_waiting`
 
@@ -117,7 +117,7 @@ pub fn foreground_waiting() -> bool
 
 Whether a foreground dispatch is running on the pool: one made from a thread outside the pool, with a plan not in the background ([`JobPlan::in_background`](JobPlan-Reference.md#background-bool)), that holds an external slot or went through the injector because every slot was held. A dispatch that runs on its calling thread alone takes no worker and is not counted, and neither is one made from inside a pool job, which is part of that job's own dispatch. The pool's start-up calibration of its dispatch cost dispatches from a thread of its own and counts while it runs.
 
-A foreground dispatch's slot claim is the mark, so its own path reads nothing it did not read before: the slot word carries each held slot's bit in its low half and, for a background dispatch's slot, the same bit in its high half, and this reads one word per node. The background dispatch entries read it between leaves and start no further leaf once it answers true; a leaf body with long work can read it too and return early. It does not start the pool, and answers false until the pool has started. Reachable as `flynnel::sched::foreground_waiting`.
+A foreground dispatch's slot claim is the mark, so its own path reads nothing it did not read before: the slot word stores each held slot's bit in its low half and, for a background dispatch's slot, the same bit in its high half, and this reads one word per node. The background dispatch entries read it between leaves and start no further leaf once it returns true; a leaf body with long work can read it too and return early. It does not start the pool, and returns false until the pool has started. Reachable as `flynnel::sched::foreground_waiting`.
 
 ## `par_iter`
 
@@ -168,11 +168,11 @@ Indexed-collect pattern: closure receives `(start_idx, &mut [T])` so the body ca
 
 **What `min_leaf` bounds.** It is a floor on the size of a leaf, not a granularity leaves are multiples of. The recursion stops at `min_leaf` items, so `items.len() / min_leaf` is a hard cap on how many leaves can ever exist, whatever the worker count. Tying it to a cache blocking width therefore caps the parallelism at `items.len() / width`, and a sweep of that width is also a sweep of the leaf count.
 
-**Tiny-Tasks sizing (0.5.1).** When the plan carries both `estimated_per_item_ns` and `task_overhead_ns`, the leaf width comes from [`JobPlan::optimal_chunk_count_for`](JobPlan-Reference.md#optimal_chunk_count_for) and `min_leaf` is the floor under it rather than the whole answer. A per-item cost the entry probe measured counts as carried, so supplying `task_overhead_ns` alone reaches the model on the host's own measurement. A plan carrying neither, or only the per-item cost, splits exactly as it did before. The model divides by [`resolved_workers`](JobPlan-Reference.md#resolved_workers), the workers that actually run, not the pool width that counts parked SMT siblings.
+**Tiny-Tasks sizing (0.5.1).** When the plan has both `estimated_per_item_ns` and `task_overhead_ns`, the leaf width comes from [`JobPlan::optimal_chunk_count_for`](JobPlan-Reference.md#optimal_chunk_count_for) and `min_leaf` is the floor under it rather than the leaf width itself. A per-item cost the entry probe measured counts as present, so supplying `task_overhead_ns` alone reaches the model on the host's own measurement. A plan with neither, or only the per-item cost, splits exactly as it did before. The model divides by [`resolved_workers`](JobPlan-Reference.md#resolved_workers), the workers that actually run, not the pool width that counts parked SMT siblings.
 
-`for_each_chunk_min_leaf` bounds from the opposite side: there the value caps what `adaptive_min_leaf` may pick, so the recursion stops at or below `min_leaf` and the same quotient is a lower bound on the leaf count. `for_each_chunk_ref` takes a chunk width rather than a bisect bound.
+`for_each_chunk_min_leaf` bounds from the opposite side: there the value caps what `adaptive_min_leaf` may return, so the recursion stops at or below `min_leaf` and the same quotient is a lower bound on the leaf count. `for_each_chunk_ref` takes a chunk width rather than a bisect bound.
 
-**Background plans.** With a plan [`in_background`](JobPlan-Reference.md#background-bool), `for_each_chunk_indexed_min_leaf` and the entries built on it (`for_each_chunk_indexed`, `for_each_indexed`, `for_each_chunk_ref`) read [`foreground_waiting`](#foreground_waiting) before each leaf, entry-probe unit and split. The first read that answers true stops the dispatch: no further leaf starts, the leaves already running finish, and the call returns once they have. `par_iter::last_background_stopped() -> bool` then answers true on the calling thread; it is false until the thread makes a background dispatch, and a dispatch not in the background leaves it as it was. The stopped call's skipped leaves and wall time are not recorded at its call site. `examples/background_lane.rs` times a foreground dispatch arriving while a background one holds every worker, against the same dispatch alone and with plain and flag-checked dispatches in the background's place.
+**Background plans.** With a plan [`in_background`](JobPlan-Reference.md#background-bool), `for_each_chunk_indexed_min_leaf` and the entries built on it (`for_each_chunk_indexed`, `for_each_indexed`, `for_each_chunk_ref`) read [`foreground_waiting`](#foreground_waiting) before each leaf, entry-probe unit and split. The first read that returns true stops the dispatch: no further leaf starts, the leaves already running finish, and the call returns once they have. `par_iter::last_background_stopped() -> bool` then returns true on the calling thread; it is false until the thread makes a background dispatch, and a dispatch not in the background leaves it as it was. The stopped call's skipped leaves and wall time are not recorded at its call site. `examples/background_lane.rs` times a foreground dispatch arriving while a background one occupies every worker, against the same dispatch alone and with plain and flag-checked dispatches in the background's place.
 
 ### `for_each_indexed` and `for_each_chunk_ref`
 
@@ -259,7 +259,7 @@ Under `Auto`, a fan-out narrower than the pool takes the tree shape: a balanced 
 - below 32 times the worker count, the **deque** fan-out, putting every closure onto the parent worker's own deque for random peer-steal to distribute;
 - at or above it, the **mailbox** fan-out, pushing each closure to one specific worker's mailbox.
 
-The 32x gate is measured rather than chosen. Mailbox mode leaves the parent and every untargeted worker idle for the wait, because peer-steal reads deques and cannot reach a closure sitting in a mailbox. On a 24-worker Zen 4 the deque shape is 2 to 22 percent faster at every width from the pool count to 640, and the mailbox shape wins from 768 upward, reaching 19 percent by 1024. The CHANGELOG carries the table.
+The 32x gate is measured rather than set by hand. Mailbox mode leaves the parent and every untargeted worker idle for the wait, because peer-steal reads deques and cannot reach a closure in a mailbox. On a 24-worker Zen 4 the deque shape is 2 to 22 percent faster at every width from the pool count to 640, and the mailbox shape wins from 768 upward, reaching 19 percent by 1024. The CHANGELOG has the table.
 
 Results are in caller-supplied order under every shape. The **result order** is deterministic given N; the **execution shape** is not, because it depends on the worker count of the node the call lands on, so the same N can take different shapes on different hosts.
 
@@ -268,7 +268,7 @@ Results are in caller-supplied order under every shape. The **result order** is 
 This single primitive covers two distinct Flynn axes depending on what the caller passes in:
 
 - **SIMC (Single Instruction, Multiple Cores)** - all N closures call the same function body over different inputs. Canonical reduction pattern; every closure produces the same kind of partial result that aggregates trivially.
-- **MIMC (Multiple Instruction, Multiple Cores)** - the N closures carry different function bodies, one per role. The "Multiple Instruction" axis of Flynn's taxonomy. Canonical pattern in numerical linear algebra ("one closure factors the pivot, N closures apply it"), in MCTS-style search ("one closure picks the leaf, N closures backprop value"), in Bayesian inference ("one closure proposes, N closures evaluate likelihood components in parallel").
+- **MIMC (Multiple Instruction, Multiple Cores)** - the N closures have different function bodies, one per role. The "Multiple Instruction" axis of Flynn's taxonomy. Canonical pattern in numerical linear algebra ("one closure factors the pivot, N closures apply it"), in MCTS-style search ("one closure selects the leaf, N closures backprop value"), in Bayesian inference ("one closure proposes, N closures evaluate likelihood components in parallel").
 
 The primitive does not distinguish the two; it accepts any `Vec<Box<dyn FnOnce() -> R + Send>>` and runs them as one cooperative call. The Flynn-axis label is determined by what the caller chose to put inside the boxes.
 
@@ -348,7 +348,7 @@ where
 
 Runs `cpu_work` on the calling thread and `gpu_work` on whichever backend [`JobPlan::pick_backend`](JobPlan-Reference.md#pick_backend) selects. Results return as `(cpu_result, gpu_result)` in caller-supplied order.
 
-Use this for ONE pair of independent CPU + GPU closures that should run concurrently. For iterated coupled workloads where the GPU half consumes outputs the CPU half produced AND feeds the next CPU stage, see [`hybrid_pipeline`](#hybrid_pipeline) instead.
+Use this for one pair of independent CPU + GPU closures that should run concurrently. For iterated coupled workloads where the GPU half consumes outputs the CPU half produced and feeds the next CPU stage, see [`hybrid_pipeline`](#hybrid_pipeline) instead.
 
 Panic propagation: either half panicking propagates through. A panic from the GPU half is captured on the spawned thread and re-raised on the calling thread after the CPU half completes.
 
@@ -389,11 +389,11 @@ where
 
 Streaming three-stage CPU - GPU - CPU pipeline. Each input flows through `pre_cpu` -> `gpu` -> `post_cpu`, and the three stages run on dedicated OS threads connected by depth-2 bounded channels so stage[N+1] of an earlier pipeline position overlaps stage[N] of a later one. After pipeline-fill the steady-state throughput is `1 / max(t_pre_cpu, t_gpu, t_post_cpu)` per input - the smaller stages hide entirely behind the largest.
 
-This is the algorithmically meaningful MIMT shape: the GPU half consumes outputs the prior CPU stage produced AND feeds the next CPU stage. Compare against [`join_hybrid`](#join_hybrid), which only handles one (cpu, gpu) pair and does not pipeline across iterations.
+This is the algorithmically meaningful MIMT shape: the GPU half consumes outputs the prior CPU stage produced and feeds the next CPU stage. Compare against [`join_hybrid`](#join_hybrid), which only handles one (cpu, gpu) pair and does not pipeline across iterations.
 
 Channel depth: each inter-stage channel is bounded at 2 (the "ping-pong" depth). The producer stays one item ahead of the consumer without unbounded buffering. Pipeline-fill cost is one stage time; steady-state throughput is bounded by the slowest stage.
 
-Backend hint: `plan.backend_hint` is informational only here - the `gpu` closure body decides which backend (and which CUDA stream) it actually invokes. Pass an `Arc<YourBackend>` into the closure via `move` capture.
+Backend hint: `plan.backend_hint` is informational only here - the `gpu` closure body determines which backend (and which CUDA stream) it actually invokes. Pass an `Arc<YourBackend>` into the closure via `move` capture.
 
 Panic propagation: a panic on any stage thread propagates to the calling thread when that stage's `join` is awaited. The other stages run to completion before the panic is re-raised so partial results up to the panic point are not lost in-flight.
 
@@ -403,11 +403,11 @@ The ceiling for a 3-stage pipeline with stages of cost `a, b, c` is `(a+b+c) / m
 
 #### When to use
 
-- WIN: the algorithm has a CPU -> GPU -> CPU dependency chain repeated per iteration (MCMC, batched CG, MCTS-with-NN-eval).
-- WIN: the three stages are within ~3x of each other in cost.
-- WIN: the number of iterations is large enough that pipeline-fill (one stage time) amortizes (~8+ iterations).
-- LOSS: when the GPU stage dominates by 10x or more, the pipelining win shrinks to ~10%.
-- LOSS: when iterations have intra-iter cross-stage dependencies (the CPU stage cannot start until the GPU returns AND the GPU cannot start until the CPU returns for the SAME iteration). Use [`join_hybrid`](#join_hybrid) for that one-pair shape.
+- Win: the algorithm has a CPU -> GPU -> CPU dependency chain repeated per iteration (MCMC, batched CG, MCTS-with-NN-eval).
+- Win: the three stages are within ~3x of each other in cost.
+- Win: the number of iterations is large enough that pipeline-fill (one stage time) amortizes (~8+ iterations).
+- Loss: when the GPU stage dominates by 10x or more, the pipelining win shrinks to ~10%.
+- Loss: when iterations have intra-iter cross-stage dependencies (the CPU stage cannot start until the GPU returns and the GPU cannot start until the CPU returns for the same iteration). Use [`join_hybrid`](#join_hybrid) for that one-pair shape.
 
 #### Example (Metropolis MCMC shape)
 
@@ -425,7 +425,7 @@ let pre_cpu = |seed: u64| -> Vec<f32> {
 };
 
 // GPU stage: capture backend handle here and dispatch a kernel.
-// Synthetic stand-in (real call would invoke CudaBackend).
+// A placeholder (a real call would invoke CudaBackend).
 let gpu = |proposal: Vec<f32>| -> (Vec<f32>, f32) {
     let loglik: f32 = proposal.iter().map(|x| -x * x).sum();
     (proposal, loglik)
@@ -453,13 +453,13 @@ where
     R: Send + 'static,
 ```
 
-Learned CPU-vs-backend placement for two implementations of the SAME computation. The decision keys on the caller-location-resolved `CallSiteState` (or the caller's `plan.site` attachment) bucketed by log2 of `batch_size`:
+Measured CPU-vs-backend placement for two implementations of the same computation. The placement keys on the caller-location-resolved `CallSiteState` (or the caller's `plan.site` attachment) bucketed by log2 of `batch_size`:
 
-- **Cold bucket**: races both sides via [`join_hybrid`](#join_hybrid), timing each end-to-end (queueing + launch + execution). Racing IS the calibration; the CPU result is returned, so the race costs one redundant computation rather than a stalled pipeline.
-- **Warm bucket**: routes to whichever side holds the lower EWMA and times just that side, keeping the model current.
+- **Cold bucket**: races both sides via [`join_hybrid`](#join_hybrid), timing each end-to-end (queueing + launch + execution). Racing is the calibration; the CPU result is returned, so the race costs one redundant computation rather than a stalled pipeline.
+- **Warm bucket**: routes to whichever side has the lower EWMA and times just that side, keeping the model current.
 - **Reprobe**: every 32nd call in a bucket re-races so a shifted workload or freed-up device gets re-measured.
 
-Returns `(result, Placement)` where [`Placement`](#call_site) reports `Cpu`, `Backend`, or `Race`. End-to-end wall time on the calling side is the ONLY signal; there is no data-residency model, so transfer cost is captured implicitly in the measured backend time. E2E walkthrough: [`examples/hybrid_auto_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/hybrid_auto_demo.rs).
+Returns `(result, Placement)` where [`Placement`](#call_site) reports `Cpu`, `Backend`, or `Race`. End-to-end wall time on the calling side is the only signal; there is no data-residency model, so transfer cost is captured implicitly in the measured backend time. E2E walkthrough: [`examples/hybrid_auto_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/hybrid_auto_demo.rs).
 
 ### `hybrid_auto_split`
 
@@ -484,7 +484,7 @@ pub struct SplitReport {
 }
 ```
 
-Data-parallel variant: splits `items` between the CPU and the backend at a LEARNED share (per-mille of items to the CPU, clamped to 50..=950; 500 when cold), runs both halves concurrently, and updates per-item throughput EWMAs from the measured halves so the next call's split tracks the observed speed ratio. Blocks until both halves finish (the backend half borrows from the same slice). The returned `SplitReport` carries the realized split and per-side timings.
+Data-parallel variant: splits `items` between the CPU and the backend at a measured share (per-mille of items to the CPU, clamped to 50..=950; 500 when cold), runs both halves concurrently, and updates per-item throughput EWMAs from the measured halves so the next call's split tracks the observed speed ratio. Blocks until both halves finish (the backend half borrows from the same slice). The returned `SplitReport` contains the realized split and per-side timings.
 
 ### `hybrid_auto_split_ranges`
 
@@ -500,7 +500,7 @@ where
     GF: FnOnce(Range<usize>) + Send + 'static,
 ```
 
-The same learned split over `n` divisible items addressed by index instead of by slice: `cpu_impl` receives `0..mid` and `backend_impl` receives `mid..n`. Neither side is handed data, so the backend side may launch on buffers already resident on the device and the CPU side may walk host data the caller owns; the caller merges results by index. The share is learned per call site AND per log2 bucket of `n` (`CallSiteState::split_cpu_share_per_mille_for` / `record_split_for`), falling back to the site-wide model while a bucket is cold, because per-item cost on each side moves with the batch size. Both halves run concurrently in the `join_hybrid` shape and the call blocks until both return. `gpu_peer::linalg::{gemm,syev,gesvd}_tandem_batched` are built on it.
+The same measured split over `n` divisible items addressed by index instead of by slice: `cpu_impl` receives `0..mid` and `backend_impl` receives `mid..n`. Neither side is passed data, so the backend side may launch on buffers already resident on the device and the CPU side may walk host data the caller owns; the caller merges results by index. The share is measured per call site and per log2 bucket of `n` (`CallSiteState::split_cpu_share_per_mille_for` / `record_split_for`), falling back to the site-wide model while a bucket is cold, because per-item cost on each side moves with the batch size. Both halves run concurrently in the `join_hybrid` shape and the call blocks until both return. `gpu_peer::linalg::{gemm,syev,gesvd}_tandem_batched` are built on it.
 
 ## `race`
 
@@ -547,16 +547,16 @@ where
     B: Fn(&R, &R) -> bool,
 ```
 
-The COMPLEMENT of [`race_variants`]. Where `race_variants` is first-past-the-post (fastest tolerable result cancels the losers - MISD speculation), `explore_select` runs EVERY explorer to completion (nothing cancels) and picks the winner by RESULT QUALITY. This is the correct contract for episode racing / population search: N independent explorers each run a full trajectory and the best-scoring one is kept - fewest actions, highest reward - regardless of which finished first. First-past-the-post would discard a better-but-slower explorer; `explore_select` keeps it.
+The complement of [`race_variants`]. Where `race_variants` is first-past-the-post (fastest tolerable result cancels the losers - MISD speculation), `explore_select` runs every explorer to completion (nothing cancels) and returns the winner by result quality. This is the correct contract for episode racing / population search: N independent explorers each run a full trajectory and the best-scoring one is selected - fewest actions, highest reward - regardless of which finished first. First-past-the-post would discard a better-but-slower explorer; `explore_select` does not.
 
 - `explore(i)` produces explorer `i`'s result for `i` in `0..n`; the index seeds per-explorer state (clone id, RNG stream).
-- `better(a, b)` returns `true` when `a` is STRICTLY better than `b`, fully defining "best" (argmin, argmax, lexicographic, tie-break) without float-`Ord` friction. Ties keep the earlier index, so the winner is deterministic given deterministic explorers.
+- `better(a, b)` returns `true` when `a` is strictly better than `b`, fully defining "best" (argmin, argmax, lexicographic, tie-break) without float-`Ord` friction. Ties go to the earlier index, so the winner is deterministic given deterministic explorers.
 
 Returns the winning `(index, result)`, or `None` when `n == 0`. Each explorer is one leaf (`min_leaf = 1`) so N heavy trajectories fan out fully even at small N. E2E walkthrough: [`examples/explore_select_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/explore_select_demo.rs).
 
 ### The racing family
 
-`race_variants` and `explore_select` are two answers to one question: launch several trials, then decide something from how they turn out. Racing has more answers than those two. Each primitive below fixes a different combination of three choices - when the ensemble stops, what it returns, and what the losers do - and each matches a distinct kind of work. The [`racing_zoo_demo`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/racing_zoo_demo.rs) runs all of them against known-correct answers.
+`race_variants` and `explore_select` are two ways to do one thing: launch several trials, then act on how they turn out. Racing has more ways than those two. Each primitive below fixes a different combination of three choices - when the ensemble stops, what it returns, and what the losers do - and each matches a distinct kind of work. The [`racing_zoo_demo`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/racing_zoo_demo.rs) runs all of them against known-correct results.
 
 ### `race_any`
 
@@ -565,7 +565,7 @@ pub fn race_any<P, F>(plan: &JobPlan, n: usize, attempt: F) -> Option<(usize, P)
 where P: Send + Sync + 'static, F: Fn(usize, &CancelToken) -> P + Sync,
 ```
 
-The tail-latency move: fire `n` interchangeable attempts and keep the first that finishes. When latency is variable - one of several replicas, mirrors, or routes - firing a few and taking whichever returns first trims the slow tail. There is no tolerability predicate and no safety net, which is what sets it apart from `race_variants`; speed is the only thing separating the attempts. Losers poll their [`CancelToken`](#canceltoken) and quit. Returns the winning `(index, result)`.
+The tail-latency move: fire `n` interchangeable attempts and take the first that finishes. When latency is variable - one of several replicas, mirrors, or routes - firing a few and taking whichever returns first trims the slow tail. There is no tolerability predicate and no safety net, which is what sets it apart from `race_variants`; speed is the only thing separating the attempts. Losers poll their [`CancelToken`](#canceltoken) and quit. Returns the winning `(index, result)`.
 
 ### `race_quorum`
 
@@ -574,7 +574,7 @@ pub fn race_quorum<P, F>(plan: &JobPlan, n: usize, k: usize, attempt: F) -> Vec<
 where P: Send + 'static, F: Fn(usize, &CancelToken) -> P + Sync,
 ```
 
-The quorum read: ask `n` replicas, act on the first `k` to answer, drop the stragglers (they see cancel and stop). `k` clamps to `n`. The `k` winners come back in COMPLETION order, not index order, so the caller learns which replicas were fast.
+The quorum read: start `n` replicas, act on the first `k` to finish, drop the stragglers (they see cancel and stop). `k` clamps to `n`. The `k` winners come back in completion order, not index order, so the caller sees which replicas were fast.
 
 ### `race_refute`
 
@@ -587,7 +587,7 @@ where P: Send + Sync + 'static, R: Send + Sync + 'static,
       FR: FnOnce(&CancelToken) -> Option<R> + Send,
 ```
 
-A duel: two sides chase opposite verdicts and the first to settle wins, canceling the other. A SAT portfolio is the clean case - one engine hunts a model, the other a proof of unsatisfiability, and whichever lands first ends it. The same shape drives a capability probe: certify a property absent versus witness it present. The two sides return different types (a model is not a refutation), so the verdict carries both; if both give up, it is `Unsettled`.
+A duel: two sides chase opposite verdicts and the first to settle wins, canceling the other. A SAT portfolio is the clean case - one engine hunts a model, the other a proof of unsatisfiability, and whichever lands first ends it. The same shape drives a capability probe: certify a property absent versus witness it present. The two sides return different types (a model is not a refutation), so the verdict type has a variant for each; if both give up, it is `Unsettled`.
 
 ### `race_agree`
 
@@ -601,7 +601,7 @@ pub fn race_agree<R, F>(plan: &JobPlan, n: usize, threshold: usize, explore: F) 
 where R: PartialEq + Send, F: Fn(usize) -> R + Sync,
 ```
 
-Trust by agreement. Compute a result several ways and believe it only when at least `threshold` of them concur. Where `race_variants` trusts the first tolerable answer, `race_agree` trusts nothing until the votes line up - and it reports when they do not, so a silent divergence between two supposedly-equivalent routines surfaces here instead of downstream. Every explorer runs to completion; you cannot count votes you did not collect. Equality drives the tally, so `R: PartialEq` suffices.
+Trust by agreement. Compute a result several ways and believe it only when at least `threshold` of them concur. Where `race_variants` trusts the first tolerable result, `race_agree` trusts nothing until the votes line up - and it reports when they do not, so a silent divergence between two supposedly-equivalent routines surfaces here instead of downstream. Every explorer runs to completion; you cannot count votes you did not collect. Equality drives the tally, so `R: PartialEq` suffices.
 
 ### `race_deadline`
 
@@ -612,7 +612,7 @@ pub fn race_deadline<R, F>(plan: &JobPlan, budget: Duration, n: usize, explore: 
 where R: Send, F: Fn(usize, &Anytime<R>) + Sync + Send,
 ```
 
-Time is the terminator, which is what sets this apart from every other race here. The explorers do not finish; they improve. Think tree search under a move budget or an iterative solver with a latency SLA: you spend the whole budget and take the best answer found within it. Each explorer loops - improve, [`Anytime::submit`], check [`Anytime::is_expired`] - until the clock flips, then returns. Returns the highest-scored published `(score, value)`. One worker parks on the timer for the budget, so the budget being the point is what makes that trade deliberate.
+Time is the terminator, which is what sets this apart from every other race here. The explorers do not finish; they improve. Think tree search under a move budget or an iterative solver with a latency SLA: you spend the whole budget and take the best result found within it. Each explorer loops - improve, [`Anytime::submit`], check [`Anytime::is_expired`] - until the clock flips, then returns. Returns the highest-scored published `(score, value)`. One worker parks on the timer for the budget, so the budget being the point is what makes that trade deliberate.
 
 ### `race_tournament`
 
@@ -633,7 +633,7 @@ pub fn race_statistical<F>(plan: &JobPlan, n: usize, opts: StatOpts, sample: F) 
 where F: Fn(usize) -> f64 + Sync,
 ```
 
-The trials are noisy, so wall-clock and single-result selection both lie - one lucky sample means nothing. Each candidate accumulates samples in rounds, and after each round a Hoeffding bound asks whether a candidate's optimistic estimate is already worse than the leader's pessimistic one. If so, cut it. This picks among noisy estimators - a Monte Carlo variant, a stochastic policy, an A/B arm - without paying the full sample budget for every one. The radius is `value_range * sqrt(ln(2/delta) / (2 * n_samples))`; the race stops at one survivor or when `max_samples` is reached.
+The trials are noisy, so wall-clock and single-result selection both mislead - one lucky sample means nothing. Each candidate accumulates samples in rounds, and after each round a Hoeffding bound tests whether a candidate's optimistic estimate is already worse than the leader's pessimistic one. If so, that candidate is dropped. Use it to compare noisy estimators - a Monte Carlo variant, a stochastic policy, an A/B arm - without paying the full sample budget for every one. The radius is `value_range * sqrt(ln(2/delta) / (2 * n_samples))`; the race stops at one survivor or when `max_samples` is reached.
 
 ### `CancelToken`
 
@@ -647,7 +647,7 @@ impl CancelToken {
 }
 ```
 
-The races in this module hand each arm a token; `new` is for a race the caller composes itself on [`join`](#join) or the indexed walkers: clone the token into every arm, and the arm that settles calls `cancel`. A token that is never canceled is the honest argument for a path that takes one but has no peers. Re-exported at the crate root.
+The races in this module pass each arm a token; `new` is for a race the caller composes itself on [`join`](#join) or the indexed walkers: clone the token into every arm, and the arm that settles calls `cancel`. A token that is never canceled is the honest argument for a path that takes one but has no peers. Re-exported at the crate root.
 
 ### `par_map_in_place`
 
@@ -683,7 +683,7 @@ pub trait PipelineStage<In, Out>: Send + Sync {
 }
 ```
 
-Single transformation `In -> Out`. The trait takes `&self` so stages can hold precomputed state without per-item allocation.
+Single transformation `In -> Out`. The trait takes `&self` so stages can store precomputed state without per-item allocation.
 
 ### `FnStage`
 
@@ -930,7 +930,7 @@ pub fn set_split_multiplier(value: u32)
 
 The multiplier the data-parallel entries use for the initial split budget (`workers * multiplier`). Defaults to 2. Higher means more aggressive subdivision (better steal granularity at the cost of dispatch overhead).
 
-It applies only where the caller expressed no opinion. A plan carrying a factor the caller set through [`JobPlan::with_oversubscription_log2`](JobPlan-Reference.md#builder-methods) resolves its budget from that factor and never reads this value, so a per-call override is not competing with the observer behind the caller's back.
+It applies only where the caller expressed no opinion. A plan with a factor the caller set through [`JobPlan::with_oversubscription_log2`](JobPlan-Reference.md#builder-methods) resolves its budget from that factor and never reads this value, so a per-call override is not competing with the observer behind the caller's back.
 
 ### `record_leaf_time_ns` / `snapshot_leaf_stats` / `reset_leaf_stats`
 
@@ -950,7 +950,7 @@ Spawn the background observer on the IO pool (no-op when IO pool disabled). The 
 pub struct LeafStats { /* count, summed time, summed squares, items, summed per-item squares */ }
 ```
 
-Aggregate leaf statistics produced by `snapshot_leaf_stats`. Beside the leaf-time counters it carries the items those leaves covered and the summed per-item squared time, which `observed_per_item_ns` and `per_item_cv_squared_per_mille` read. The per-item pair is what the classifier decides on: a leaf's time scales with the items in it, so leaf times alone move when the scheduler splits the same work more finely.
+Aggregate leaf statistics produced by `snapshot_leaf_stats`. Beside the leaf-time counters it contains the items those leaves covered and the summed per-item squared time, which `observed_per_item_ns` and `per_item_cv_squared_per_mille` read. The per-item pair is what the classifier uses: a leaf's time scales with the items in it, so leaf times alone move when the scheduler splits the same work more finely.
 
 ## `idempotent`
 
@@ -980,9 +980,9 @@ Construct a deque with `capacity` slots (rounded up to next power of two, minimu
 
 ### `Worker<T>`
 
-Owner half. Single-owner-writer: only ONE thread may hold a `Worker<T>` at a time.
+Owner half. Single-owner-writer: only one thread may hold a `Worker<T>` at a time.
 
-- `Worker::push(item) -> Result<(), T>` - LIFO push. Returns `Err(item)` on capacity overflow (the in-house deque is BOUNDED; the prior crossbeam Worker grew dynamically).
+- `Worker::push(item) -> Result<(), T>` - LIFO push. Returns `Err(item)` on capacity overflow (the in-house deque is bounded).
 - `Worker::pop() -> Steal<T>` - LIFO pop with the SeqCst-fence + CAS-on-top single-item race resolution.
 - `Worker::stealer() -> Stealer<T>` - clone a thief handle.
 - `Worker::is_empty() -> bool` - approximate snapshot.
@@ -1029,7 +1029,7 @@ pub enum SpscPushResult<T> { Ok, Full(T) }
 pub enum SpscPopResult<T>  { Ok(T), Empty }
 ```
 
-Producer Release-stores `tail`; consumer Release-stores `head`; counters live on separate cache lines. The Acquire/Release pair synchronizes the slot data write with the consumer's slot data read. Faster than `FlynnelRing` for SPSC because the MPMC ring's per-slot CAS is pure overhead when only one producer and one consumer race.
+Producer Release-stores `tail`; consumer Release-stores `head`; counters are on separate cache lines. The Acquire/Release pair synchronizes the slot data write with the consumer's slot data read. Faster than `FlynnelRing` for SPSC because the MPMC ring's per-slot CAS is pure overhead when only one producer and one consumer race.
 
 ## `flynnel_ring_mpsc`
 
@@ -1063,7 +1063,7 @@ pub struct ComposedMpmc<T: Send> {
 }
 ```
 
-The MPSC variant fits the per-worker mailbox shape (N producers -> 1 consumer); the MPMC grid fits the cross-process dispatch surface (N producers -> M consumers, each producer picks a target consumer round-robin).
+The MPSC variant fits the per-worker mailbox shape (N producers -> 1 consumer); the MPMC grid fits the cross-process dispatch surface (N producers -> M consumers, each producer sends to a target consumer round-robin).
 
 Headline measured win on 44T Genoa Heavy/100k MPMC: composed grid 21.08 M/s vs Vyukov 9.81 M/s = **2.15x faster**; buffer-normalized 19.44 M/s vs 9.81 M/s = **1.98x faster** (proves the architectural win, not buffer-disparity).
 
@@ -1107,7 +1107,7 @@ pub enum NotifyTrySendResult<T> { Ok, Full(T), Closed(T) }
 - `NotifyHub::register_consumer() -> NotifyReceiver` - call from the consumer thread; allocates a `Parker` capturing `thread::current()`, claims the next parker slot, returns the receiver.
 - `NotifyHub::shutdown_on_drop() -> NotifyShutdownOnDrop` - RAII guard that calls `shutdown` on drop. Hold one inside each stage thread so panic-unwind triggers shutdown automatically (replaces the panic-safety crossbeam channels gave via `Sender::Drop`).
 - `NotifySender::send(item) -> NotifySendResult` - spin-on-full push + wake one consumer (round-robin).
-- `NotifyReceiver::recv() -> Option<T>` - blocking pop; spins via `Parker::park_until` then enters the kernel park path. Returns `None` when the hub is shut down AND drained.
+- `NotifyReceiver::recv() -> Option<T>` - blocking pop; spins via `Parker::park_until` then enters the kernel park path. Returns `None` when the hub is shut down and drained.
 
 Used by the IO pool ([`io_pool`](#io_pool)), the hybrid pipeline ([`hybrid::hybrid_pipeline`](#hybrid_pipeline)), and the reference backends' per-worker dispatch ring (CUDA, WASM).
 
@@ -1125,15 +1125,15 @@ pub fn caller_site() -> SiteRef;  // #[track_caller]
 pub fn site_for_location(loc: &'static std::panic::Location<'static>) -> SiteRef;
 ```
 
-`CallSiteState` is the identity that makes the adaptive machinery PER-WORKLOAD instead of process-global. Every generic dispatch entry (`for_each_chunk` and family) is `#[track_caller]`; at entry it resolves `std::panic::Location::caller()` - the (file, line, column) of the USER's call - and maps it to a `&'static CallSiteState` via `caller_site()` / `site_for_location()`. The registry is a read-mostly `RwLock<HashMap>` fronted by a per-thread one-slot cache keyed on the `Location` address, so a hot dispatch loop pays two thread-local loads per call after the first. (A `static` inside a generic function CANNOT provide this identity: Rust instantiates ONE shared static across all monomorphizations, which would merge every caller into a single learning pool. The `track_caller` attribute chains through the delegating wrappers, so `for_each_chunk_indexed` and `reduce_chunks` resolve to the outermost user call site.)
+`CallSiteState` is the identity that makes the adaptive machinery per-workload instead of process-global. Every generic dispatch entry (`for_each_chunk` and family) is `#[track_caller]`; at entry it resolves `std::panic::Location::caller()` - the (file, line, column) of the user's call - and maps it to a `&'static CallSiteState` via `caller_site()` / `site_for_location()`. The registry is a read-mostly `RwLock<HashMap>` fronted by a per-thread one-slot cache keyed on the `Location` address, so a hot dispatch loop pays two thread-local loads per call after the first. (A `static` inside a generic function cannot provide this identity: Rust instantiates one shared static across all monomorphizations, which would merge every caller into a single measurement pool. The `track_caller` attribute chains through the delegating wrappers, so `for_each_chunk_indexed` and `reduce_chunks` resolve to the outermost user call site.)
 
-What each site learns, all atomically and lock-free:
+What each site records, all atomically and lock-free:
 
-- **Classifier**: a learned `WorkloadClass` tag with hysteresis (two consecutive agreeing quanta to switch) plus a fast-adapt path (bucket distance >= 2 with >= 64 samples switches immediately). Read via `learned_class()`; `JobPlan::apply_site_class` re-derives routing knobs from it when the caller pinned nothing.
-- **Leaf statistics**: cumulative and delta-window count / sum / sum-of-squares of leaf nanoseconds, exposing `cv2_per_mille()` (squared coefficient of variation) and `leaf_count()`. Leaf batches ALSO flow into the process-global stats, which stay the cold-start prior for site-less plans.
-- **Policy arms**: EWMA per arm (`Slaw` vs `Heartbeat`) with a trial cadence, so irregular workloads converge on the scheduling policy that measures faster at THAT site.
-- **Hybrid placement**: per-log2-size-bucket CPU vs backend EWMAs feeding [`hybrid_auto`](#hybrid_auto), plus learned per-item split throughputs, site-wide and per log2-size bucket, feeding [`hybrid_auto_split`](#hybrid_auto_split) and [`hybrid_auto_split_ranges`](#hybrid_auto_split_ranges).
-- **Averaging rule**: each of the arm, placement and split averages weights its first eight samples equally, then updates exponentially at 1/8. A site's first sample is a cold one, and seeded straight into an exponential average it would hold half the weight into the sixth sample. A placement or split side's first estimate is the cheaper of its first two samples, and a split side then holds a sample more than twice its estimate until the next sample is that dear too, so one stalled call does not move the share and a side that has become dearer moves it one call late.
+- **Classifier**: a measured `WorkloadClass` tag with hysteresis (two consecutive agreeing quanta to switch) plus a fast-adapt path (bucket distance >= 2 with >= 64 samples switches immediately). Read via `learned_class()`; `JobPlan::apply_site_class` re-derives routing knobs from it when the caller pinned nothing.
+- **Leaf statistics**: cumulative and delta-window count / sum / sum-of-squares of leaf nanoseconds, exposing `cv2_per_mille()` (squared coefficient of variation) and `leaf_count()`. Leaf batches also flow into the process-global stats, which stay the cold-start prior for site-less plans.
+- **Policy arms**: EWMA per arm (`Slaw` vs `Heartbeat`) with a trial cadence, so irregular workloads converge on the scheduling policy that measures faster at that site.
+- **Hybrid placement**: per-log2-size-bucket CPU vs backend EWMAs feeding [`hybrid_auto`](#hybrid_auto), plus measured per-item split throughputs, site-wide and per log2-size bucket, feeding [`hybrid_auto_split`](#hybrid_auto_split) and [`hybrid_auto_split_ranges`](#hybrid_auto_split_ranges).
+- **Averaging rule**: each of the arm, placement and split averages weights its first eight samples equally, then updates exponentially at 1/8. A site's first sample is a cold one, and seeded straight into an exponential average it would have half the weight until the sixth sample. A placement or split side's first estimate is the cheaper of its first two samples, and a split side then sets aside a sample more than twice its estimate until the next sample is that dear too, so one stalled call does not move the share and a side that has become dearer moves it one call late.
 
 `SiteRef::new(&STATIC_SITE)` wraps a caller-owned static for explicit attachment via [`JobPlan::with_site`](JobPlan-Reference.md#builder-methods); an outer attachment always wins over the entry's own location-resolved site. E2E walkthrough: [`examples/site_classifier_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/site_classifier_demo.rs).
 
@@ -1173,14 +1173,14 @@ pub fn spawn_class_threshold_calibration();
 pub fn classify_observed(mean_ns: u64, cv2_per_mille: u64) -> WorkloadClass;
 ```
 
-The classification boundaries used by `classify_observed` and the static hint branch are host-calibrated atomics, not hard-coded constants. `calibrate_class_thresholds()` measures the RUNNING binary on the RUNNING host: an empty-join round trip sets `fine_grain_ns` (median / 256, clamped 25..=200), a 256-element merge sets `trivial_reduce_cycles` (measured x8, clamped 5000..=200000), and a paired sqrt probe with and without SMT siblings nudges `memory_latency_ns` (+-250, clamped 1000..=4000). `spawn_class_threshold_calibration()` runs the same pass once on a background thread; the returned `ThresholdCalibration` report carries the raw measurements alongside the installed values.
+The classification boundaries used by `classify_observed` and the static hint branch are host-calibrated atomics, not hard-coded constants. `calibrate_class_thresholds()` measures the running binary on the running host: an empty-join round trip sets `fine_grain_ns` (median / 256, clamped 25..=200), a 256-element merge sets `trivial_reduce_cycles` (measured x8, clamped 5000..=200000), and a paired sqrt probe with and without SMT siblings nudges `memory_latency_ns` (+-250, clamped 1000..=4000). `spawn_class_threshold_calibration()` runs the same pass once on a background thread; the returned `ThresholdCalibration` report contains the raw measurements alongside the installed values.
 
 ## `adaptive_worker`
 
 Per-worker K_inner=3 deque-backing tag swap. Defined in [`src/sched/adaptive_worker.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/adaptive_worker.rs).
 
 ```rust
-pub struct AdaptiveWorker { /* holds an AtomicU32 tag + two backings */ }
+pub struct AdaptiveWorker { /* contains an AtomicU32 tag + two backings */ }
 pub struct AdaptiveStealer { /* mirrors AdaptiveWorker on the thief side */ }
 pub struct AdaptiveStash { /* per-thief K_inner=3 pop-stash */ }
 
@@ -1188,7 +1188,7 @@ pub fn new_adaptive(slot_capacity: usize, initial: KGating) -> (AdaptiveWorker, 
 pub fn steal_via_stash(stealer: &AdaptiveStealer, stash: &mut AdaptiveStash) -> AdaptiveSteal2<JobRef>;
 ```
 
-The `AdaptiveWorker` holds both a KHL (per-slot Vyukov) and an Fcl (counter-only Chase-Lev) backing internally. Per push / pop it reads its `AtomicU32` tag with one `Relaxed` load and branches to the active backing. Migration is one `AtomicU32::Release-store` per worker; `LocalArena::migrate_all_workers_k_gating(KGating::*)` walks every worker's tag in one pass.
+The `AdaptiveWorker` contains both a KHL (per-slot Vyukov) and an Fcl (counter-only Chase-Lev) backing internally. Per push / pop it reads its `AtomicU32` tag with one `Relaxed` load and branches to the active backing. Migration is one `AtomicU32::Release-store` per worker; `LocalArena::migrate_all_workers_k_gating(KGating::*)` walks every worker's tag in one pass.
 
 See [`KGating`](Foundation-Types-Reference.md#kgating) for the user-facing enum.
 
@@ -1202,7 +1202,7 @@ pub fn migrate_backend(b: Backend);
 pub fn resolve_active_backend() -> (BackendRef, bool /* fell_back */);
 ```
 
-`ACTIVE_BACKEND_TAG: AtomicU32` holds the encoded `Backend` enum tag. `migrate_backend(Backend::Cuda { device_id: 0 })` re-points dispatch through a different registered backend in one `AtomicU32::Release-store`. `resolve_active_backend()` looks up the registered backend for the active tag and falls back to `cpu_backend()` when the requested backend is not registered, returning `(BackendRef, fell_back: bool)` so the caller knows which path landed.
+`ACTIVE_BACKEND_TAG: AtomicU32` stores the encoded `Backend` enum tag. `migrate_backend(Backend::Cuda { device_id: 0 })` re-points dispatch through a different registered backend in one `AtomicU32::Release-store`. `resolve_active_backend()` looks up the registered backend for the active tag and falls back to `cpu_backend()` when the requested backend is not registered, returning `(BackendRef, fell_back: bool)` so the caller knows which path landed.
 
 Wired by [`AdaptiveDispatcher`](#dispatch) for `migrate_backend` / `active_backend_id` / `resolve_active_backend` exposure on the user-facing surface.
 
@@ -1242,7 +1242,7 @@ impl AdaptiveDispatcher {
 }
 ```
 
-End-to-end demo covering all four Flynn-axis dispatches + all four migration surfaces (K_gating, WorkloadClass, DispatchProfile, Backend) sits at [`examples/adaptive_dispatcher_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/adaptive_dispatcher_demo.rs):
+End-to-end demo covering all four Flynn-axis dispatches + all four migration surfaces (K_gating, WorkloadClass, DispatchProfile, Backend) is at [`examples/adaptive_dispatcher_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/adaptive_dispatcher_demo.rs):
 
 ```sh
 cargo run --release --example adaptive_dispatcher_demo
@@ -1251,7 +1251,7 @@ cargo run --release --features cuda-reference,wasm-reference --example adaptive_
 
 ## `workload_shape`
 
-Declarative shape API. Defined in [`src/sched/workload_shape.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/workload_shape.rs). The enum lives at the call site; the dispatcher maps shape -> `(k_gating, mailbox, oversubscription)` knob triples once at plan construction, and the per-call dispatch path stays direct atomic ops.
+Declarative shape API. Defined in [`src/sched/workload_shape.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/workload_shape.rs). The enum is written at the call site; the dispatcher maps shape -> `(k_gating, mailbox, oversubscription)` knob triples once at plan construction, and the per-call dispatch path stays direct atomic ops.
 
 ```rust
 pub enum WorkloadShape {
@@ -1285,7 +1285,7 @@ pub enum KGating { Auto, CounterOnly, PerSlot }
 pub fn calibrate_k_gating() -> KGating;
 ```
 
-`calibrate_k_gating()` runs a short probe (push/pop bursts against both backings) and picks the winner for this host. The first `KGating::Auto` a process resolves reads the winner stored in the host's calibration table, or runs the probe where none is stored, and keeps it, so later ones land on the winner without calibrating again. A dispatch profile the process stores carries the winner with it.
+`calibrate_k_gating()` runs a short probe (push/pop bursts against both backings) and returns the faster backing for this host. The first `KGating::Auto` a process resolves reads the winner stored in the host's calibration table, or runs the probe where none is stored, and caches it, so later ones land on the winner without calibrating again. A dispatch profile the process stores includes the winner.
 
 See [`KGating`](Foundation-Types-Reference.md#kgating) for the user-facing enum and per-variant trade-offs.
 
@@ -1310,7 +1310,7 @@ impl LocalArena {
 }
 ```
 
-Each worker holds an [`AdaptiveWorker`](#adaptive_worker) per-tier stack (4 tiers from `SmtLocal` to `Public`). The arena's `injector` is the in-house [`Injector<JobRef>`](#injector); per-worker mailboxes are [`FlynnelRing<JobRef>`](#flynnel_ring) (capacity 16, used by `push_to_mailbox` for cross-worker hand-offs).
+Each worker has an [`AdaptiveWorker`](#adaptive_worker) per-tier stack (4 tiers from `SmtLocal` to `Public`). The arena's `injector` is the in-house [`Injector<JobRef>`](#injector); per-worker mailboxes are [`FlynnelRing<JobRef>`](#flynnel_ring) (capacity 16, used by `push_to_mailbox` for cross-worker hand-offs).
 
 ## `arena_numa`
 
@@ -1331,4 +1331,4 @@ pub struct TopologyLatencyTable { /* opaque */ }
 pub fn topology_latency_table() -> &'static TopologyLatencyTable;
 ```
 
-Ping-pong measured at startup between pinned cores; lets the dispatcher pick peer-steal victims by coherence distance instead of random selection.
+Ping-pong measured at startup between pinned cores; lets the dispatcher order peer-steal victims by coherence distance instead of drawing them at random.

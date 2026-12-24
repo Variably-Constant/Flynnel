@@ -43,15 +43,15 @@ See [Extended Flynn Taxonomy](Extended-Flynn-Taxonomy.md) for the full mapping w
 
 ## What's adaptive at runtime
 
-Every `JobPlan::new` call runs a static classifier on `(K, batch)` that picks a `WorkloadClass` controlling SMT activation, per-element cost estimate, and oversubscription factor - correct routing on call 1 without any per-call user code. Later calls at the same call site refine from that site's learned class. The process-global active class drives the `AdaptiveDispatcher` surface; `flynnel::sched::adaptive_profile::migrate_workload_class(...)` flips it in one atomic store, and the closing-loop observer migrates it automatically from measured leaf times.
+Every `JobPlan::new` call runs a static classifier on `(K, batch)` that assigns a `WorkloadClass` controlling SMT activation, per-element cost estimate, and oversubscription factor - correct routing on call 1 without any per-call user code. Later calls at the same call site refine from that site's measured class. The process-global active class drives the `AdaptiveDispatcher` surface; `flynnel::sched::adaptive_profile::migrate_workload_class(...)` flips it in one atomic store, and the closing-loop observer migrates it automatically from measured leaf times.
 
 Three adaptive surfaces compose without user coordination:
 
-- **K_gating** - every worker's per-tier deque backing (KHL per-slot Vyukov vs Fcl counter-only Chase-Lev) swaps via `AtomicU32::Release-store`. Calibrated at startup by the host probe; at runtime `migrate_all_workers_k_gating` asks every worker to swap, which each does at its next idle.
+- **K_gating** - every worker's per-tier deque backing (KHL per-slot Vyukov vs Fcl counter-only Chase-Lev) swaps via `AtomicU32::Release-store`. Calibrated at startup by the host probe; at runtime `migrate_all_workers_k_gating` stores a request for every worker to swap, and each swaps at its next idle.
 - **WorkloadClass** - process-global atomic that drives the default `DispatchProfile` for `AdaptiveDispatcher` plans. `set_profile(...)` and `with_workload_class(...)` override it per-call.
 - **Backend** - `migrate_backend(Backend::Cuda { device_id: 0 })` re-points dispatch through a different registered backend; `resolve_active_backend()` falls back to CPU when the requested backend is not registered.
 
-A full end-to-end demo covering all three sits at [`examples/adaptive_dispatcher_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/adaptive_dispatcher_demo.rs); run with `cargo run --release --example adaptive_dispatcher_demo` (add `--features cuda-reference,wasm-reference` to engage real backends).
+A full end-to-end demo covering all three is at [`examples/adaptive_dispatcher_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/adaptive_dispatcher_demo.rs); run with `cargo run --release --example adaptive_dispatcher_demo` (add `--features cuda-reference,wasm-reference` to engage real backends).
 
 ## What Flynnel is not
 

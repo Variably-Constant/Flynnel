@@ -3,7 +3,7 @@ title: NUMA and Topology
 weight: 5
 ---
 
-Flynnel probes three orthogonal pieces of host hardware at startup. All three cache their results in process-level set-once cells. A probe runs once per process, or once per caller when first callers meet, and the first answer stored stands.
+Flynnel probes three orthogonal pieces of host hardware at startup. All three cache their results in process-level set-once cells. A probe runs once per process, or once per caller when first callers meet, and the first result stored is the one used.
 
 ## `CpuInfo`
 
@@ -28,7 +28,7 @@ pub struct CpuInfo {
 Notes:
 
 - HTT=1 only guarantees the silicon *can* do SMT; OS may have it disabled. The detection cross-checks against `logical_threads` to avoid over-reporting.
-- Intel hybrid CPUs (P-cores SMT-2 + E-cores SMT-1) get a coarse SMT-2 classification. The two scalars `cpu_info()` exposes are correct enough for the worker-sizing decisions Flynnel consumes them for; precise per-class detail lives in consumer crates.
+- Intel hybrid CPUs (P-cores SMT-2 + E-cores SMT-1) get a coarse SMT-2 classification. The two scalars `cpu_info()` exposes are correct enough for the worker sizing Flynnel uses them for; precise per-class detail is left to consumer crates.
 - POWER8 / POWER9-SMT8 hosts under-report. Construct a `CpuInfo` value directly to override.
 
 ## `NumaTopology`
@@ -74,7 +74,7 @@ pub enum ClusterSource {
 | Platform | Path |
 |----------|------|
 | Linux | Reads `/sys/devices/system/node/nodeN/cpulist` for per-CPU node membership and `/sys/devices/system/node/nodeN/distance` for the SLIT. |
-| Windows | Calls `GetLogicalProcessorInformationEx(RelationNumaNode)` for node membership. Win32 does NOT expose SLIT, so distances are filled uniformly: 10 for intra-node, 20 for inter-node. |
+| Windows | Calls `GetLogicalProcessorInformationEx(RelationNumaNode)` for node membership. Win32 does not expose SLIT, so distances are filled uniformly: 10 for intra-node, 20 for inter-node. |
 | macOS / other | Single-node fallback. Apple M-series is one NUMA domain. |
 
 ### Chiplet / cluster-size detection
@@ -105,7 +105,7 @@ The Intel Module-domain code is the analog of AMD's CCX code: same shape, differ
 
 Defined in [`src/sched/numa_latency.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/numa_latency.rs); accessed via `flynnel::sched::topology_latency_table() -> Option<&'static TopologyLatencyTable>`.
 
-Per-core sync-latency calibration table built by ping-pong measurements between pinned cores. The `K_unified` / `K_core` dispatch policy uses these numbers to decide whether cooperation amortizes its sync cost on the host.
+Per-core sync-latency calibration table built by ping-pong measurements between pinned cores. The `K_unified` / `K_core` dispatch policy uses these numbers to check whether cooperation amortizes its sync cost on the host.
 
 ```rust
 pub struct TopologyLatencyTable {
@@ -140,9 +140,9 @@ pub struct TopologyLatencyTable {
 
 When a [`JobPlan`](JobPlan-Reference.md) is dispatched:
 
-1. [`pick_tier(plan, numa_topology())`](Foundation-Types-Reference.md#schedtier) picks the scheduler tier. Reads `topo.is_multi_node()` to decide whether `Hierarchical` collapses to `Local`.
+1. [`pick_tier(plan, numa_topology())`](Foundation-Types-Reference.md#schedtier) returns the scheduler tier. Reads `topo.is_multi_node()` to check whether `Hierarchical` collapses to `Local`.
 2. The arena reads `cpu_info()` to size per-NUMA-node worker counts (primaries = physical cores in that node; SMT extension = primaries * (smt - 1)).
-3. NUMA-aware allocations (`NumaAlloc`, `bg_zero::prepare`) read `numa_topology()` to pick the local node.
-4. Cooperative-vector calls ([`cooperative_join_n`](Sched-Module-Reference.md#cooperative_join_n)) consult `topology_latency_table()` when present to decide whether the per-cooperative-call sync cost is worth the parallelism.
+3. NUMA-aware allocations (`NumaAlloc`, `bg_zero::prepare`) read `numa_topology()` to find the local node.
+4. Cooperative-vector calls ([`cooperative_join_n`](Sched-Module-Reference.md#cooperative_join_n)) consult `topology_latency_table()` when present to check whether the per-cooperative-call sync cost is worth the parallelism.
 
-All three probes are decoupled: a binary that only uses CPU dispatch never touches `TopologyLatencyTable`; the cached cell only runs its calibration when the cooperative path actually fires.
+All three probes are decoupled: a binary that only uses CPU dispatch never reads `TopologyLatencyTable`; the cached cell only runs its calibration when the cooperative path actually fires.

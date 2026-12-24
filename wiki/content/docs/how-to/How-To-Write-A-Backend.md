@@ -198,18 +198,18 @@ backend.dispatch_parallel_for(1024, &|i| { /* ... */ });
 
 This is the same contract the reference [`CudaBackend`](Reference-Backends-CUDA-And-TPU.md#cudabackend), [`TpuJaxBackend`](Reference-Backends-CUDA-And-TPU.md#tpujaxbackend), [`WasmBackend`](Reference-Backends-CUDA-And-TPU.md#wasmbackend), and [`SharedMemoryChaseLevBackend`](How-To-Use-The-Shared-Memory-Worker-Backend.md) honor.
 
-## What the trait does NOT require
+## What the trait does not require
 
 - **No async**. `DispatchBackend` methods are synchronous from the caller's perspective. If your runtime is async (e.g., wgpu submission queues), block on the completion future inside the trait method.
 - **No specific kernel ABI**. The `source` parameter to `register_kernel` is `&[u8]` - interpret it any way your runtime needs (PTX text, SPIR-V bytes, WGSL strings, Python source, a serialized JSON kernel descriptor).
-- **No allocation API in the trait**. Device memory allocation, free, host-to-device copies all live on your concrete backend type. The trait only knows about `DevicePtr(usize)` as an opaque pointer the kernel will receive.
+- **No allocation API in the trait**. Device memory allocation, free, host-to-device copies are all methods of your concrete backend type. The trait only knows about `DevicePtr(usize)` as an opaque pointer the kernel will receive.
 - **No completion barriers**. `dispatch_kernel` is "launch was queued"; users that need "launch completed" call your concrete type's sync primitive.
 
 ## Testing your backend
 
 Stub a backend that records calls into atomic counters. The existing [`backend_dispatch_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/backend_dispatch_demo.rs) shows the pattern: register the stub, route work, observe the counters tick. This is the recommended test scaffold for new backends.
 
-## Where the existing impls live
+## Where the existing impls are
 
 | Backend | Lines | File |
 |---------|-------|------|

@@ -112,7 +112,7 @@ for_each_chunk(&plan, &mut data, |chunk: &mut [f64]| {
 
 Fan out N closures across the worker pool with one sync boundary. Results are collected in the input order whatever runs where.
 
-Which worker runs which closure is not fixed, and depends on N. Below the pool count the fan-out is a balanced tree; from there to 32 times the pool it pushes onto the calling worker's own deque and random peer-steal distributes them; at or above that it pushes each closure to one specific worker's mailbox, which is the only shape where a closure has a worker chosen for it in advance. Do not write a closure that depends on landing anywhere in particular.
+Which worker runs which closure is not fixed, and depends on N. Below the pool count the fan-out is a balanced tree; from there to 32 times the pool it pushes onto the calling worker's own deque and random peer-steal distributes them; at or above that it pushes each closure to one specific worker's mailbox, which is the only shape where a closure has a worker assigned to it in advance. Do not write a closure that depends on landing anywhere in particular.
 
 ```rust
 use flynnel::{JobPlan, cooperative_join_n};
@@ -248,7 +248,7 @@ Every primitive on this page takes a `&JobPlan`. Available constructors + builde
 | `JobPlan::for_op_generic(k_outer, batch_size, op)` | Classify from an `OpClass` impl. Used by domain enums. |
 | `.with_estimated_per_item_ns(ns)` | Set the per-item cost hint. Marks it authoritative; disables the probe path. |
 | `.with_leaf_shape(LeafShape)` | Strongest static hint. Bypasses (ns, K, N) heuristics. |
-| `.with_bisect_variant(BisectVariant)` | Pin the bisect variant. Default: `None` (adaptive routing decides). |
+| `.with_bisect_variant(BisectVariant)` | Pin the bisect variant. Default: `None` (set by adaptive routing). |
 | `.with_backend(Backend)` | Route to a registered backend by id. Falls back to `CpuBackend` if unregistered. |
 | `.with_numa_hint(node_id)` | Constrain to a NUMA node. `NUMA_NODE_LOCAL` for the caller's node. |
 | `.with_hw_class(HwClass)` | Set the target hardware class. Default: `Scalar`. |

@@ -3,7 +3,7 @@ title: Benchmarks
 weight: 7
 ---
 
-Reference guide to Flynnel's bench harness. All benches live under `benches/` and use [criterion 0.8.2](https://crates.io/crates/criterion) unless the `[[bench]]` entry sets `harness = false` (in which case they are standalone binaries with `fn main()`).
+Reference guide to Flynnel's bench harness. All benches are under `benches/` and use [criterion 0.8.2](https://crates.io/crates/criterion) unless the `[[bench]]` entry sets `harness = false` (in which case they are standalone binaries with `fn main()`).
 
 ## Reproducing the numbers
 
@@ -49,17 +49,17 @@ Every bench in this tree was audited against three questions before publication:
 2. Does it impose surplus locks / allocs / indirection vs baseline? Example: using `Vec::new()` inside the measured body inflates times relative to a hoisted allocation.
 3. Is the primitive sized / configured for the workload? Example: a `MIN_LEAF_ITEMS=256` bench floor kills granularity for a 4-item workload, understating parallelism.
 
-Audit comments live inline in the bench source above each contender.
+Audit comments are inline in the bench source above each contender.
 
 ## Which `JobPlan` the published bench data uses
 
 Bench transparency: every flynnel cell in this tree measures the adaptive default (`JobPlan::new(K, batch)`) unless the row name says otherwise. Concretely:
 
-- Adaptive rows (headline cells): `JobPlan::new(K, n)` constructed inside `iter_batched_ref`. `JobPlan::new` consults the process-global `active_dispatch_profile()` via one `AtomicU8::Acquire-load` at construction; `KGating::Auto` lets the AdaptiveWorker pick KHL vs Fcl per worker.
+- Adaptive rows (headline cells): `JobPlan::new(K, n)` constructed inside `iter_batched_ref`. `JobPlan::new` consults the process-global `active_dispatch_profile()` via one `AtomicU8::Acquire-load` at construction; `KGating::Auto` lets the AdaptiveWorker set KHL vs Fcl per worker.
 - `flynnel_for_profile_*` rows (variant cells): `JobPlan::set_profile(K, n, DispatchProfile::*)` constructed inside `iter_batched_ref`. These pin the override for the row's named profile (`LatencyBound` activates SMT siblings; `PortBound` parks them; `MemoryBound` activates them with cache-miss interleaving defaults).
 - `flynnel_v_*` rows (per-variant cells): `JobPlan::new(K, n).with_bisect_variant(v)` for one of the two pinned [`BisectVariant`](Foundation-Types-Reference.md#bisectvariant) entries. On AMD + `PortBound` + the right batch size the adaptive routing resolves to the same variant automatically (see [`adaptive_variant_routing`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/adaptive_variant_routing.rs)).
 
-Adaptive-switching coverage. `JobPlan::new(K, batch)` runs the static classifier on its own arguments (the process-global class does NOT drive it; the global drives `AdaptiveDispatcher::build_plan` and the observer's auto-migration). The `migrate_workload_class()` propagation path is verified by `workload_class_migration_propagates` in [`src/sched/adaptive_profile.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/adaptive_profile.rs); end-to-end routing of the adaptive default across real consumer workload shapes (tier promotion, entry probes, site learning) is verified by [`tests/consumer_shapes_e2e.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/tests/consumer_shapes_e2e.rs).
+Adaptive-switching coverage. `JobPlan::new(K, batch)` runs the static classifier on its own arguments (the process-global class does not drive it; the global drives `AdaptiveDispatcher::build_plan` and the observer's auto-migration). The `migrate_workload_class()` propagation path is verified by `workload_class_migration_propagates` in [`src/sched/adaptive_profile.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/adaptive_profile.rs); end-to-end routing of the adaptive default across real consumer workload shapes (tier promotion, entry probes, per-site measurement) is verified by [`tests/consumer_shapes_e2e.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/tests/consumer_shapes_e2e.rs).
 
 ## Default thread count
 
@@ -104,7 +104,7 @@ Each cell reports median + p10 + p90 durations to stderr and appends one markdow
 
 ### `parker_wait_strategy` (criterion)
 
-Times the parker's wake, unpark to return, on each wait it can take: the kernel park, MONITORX where CPUID reports it, and WAITPKG where it runs, idle and against busy threads, and the wait controller's adaptive arm beside them. The controller in [`sched::sleep`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/sleep.rs) makes the same comparison at run time on the parks the pool takes anyway; the bench is how its verdicts are read.
+Times the parker's wake, unpark to return, on each wait it can take: the kernel park, MONITORX where CPUID reports it, and WAITPKG where it runs, idle and against busy threads, and the wait controller's adaptive arm beside them. The controller in [`sched::sleep`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/sleep.rs) makes the same comparison at run time each time the pool parks a worker; the bench is how its verdicts are read.
 
 ### Flynn-axes bench (`flynn_axes` + `simc_*` + `mimt_coupled`)
 
@@ -123,7 +123,7 @@ The full extended-Flynn-taxonomy coverage:
 |---|---|
 | `FLYNNEL_SCHED_PHYSICAL_ONLY=on` | Cap worker pool to physical cores (no SMT siblings). |
 | `FLYNNEL_SCHED_WORKERS=N` | Set worker count per NUMA node to `N`. |
-| `FLYNNEL_SCHED_STRATEGY=yield\|park\|waitpkg` | Force worker wait strategy. Default: auto-picked by [`WaitStrategy::pick`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/sleep.rs). |
+| `FLYNNEL_SCHED_STRATEGY=yield\|park\|waitpkg` | Force worker wait strategy. Default: set by [`WaitStrategy::pick`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/sleep.rs). |
 | `FLYNNEL_TRACE_DISPATCH=1` | Emit per-join dispatch trace to stderr (JOIN_CALL_COUNT / JOIN_A_BODY_NS / JOIN_WAIT_NS accumulators). |
 | `FLYNNEL_LOCKLATCH_DIAGNOSE=1` | Diagnostic wait/exit tracing on `LockLatch`. |
 

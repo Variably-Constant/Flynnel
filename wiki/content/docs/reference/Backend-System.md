@@ -66,7 +66,7 @@ pub enum Backend {
 - `backend.name() -> &'static str` returns a stable lowercase tag: `"cpu"`, `"cuda"`, `"rocm"`, `"metal"`, `"tpu"`, `"ane"`, `"wasm"`, `"shared-mem"`, `"wgpu"`, `"custom"`.
 - `backend.is_simt() -> bool` returns `true` for `Cuda` / `Rocm` / `Metal` / `Tpu` / `Wgpu`; `false` for `Cpu` / `Ane` / `Wasm` / `SharedMemoryWorker` / `Custom`.
 
-`Wgpu { device_id }` is the `wgpu-reference` backend, `backend::wgpu::WgpuBackend`: a GPU wgpu opens through Vulkan, Metal, Direct3D 12 or OpenGL ES, where `device_id` is the adapter's position in `backend::wgpu::adapters()`. Its kernels are WGSL text or SPIR-V, and a kernel's arguments are the buffers and immediate data its entry point uses. `dispatch_kernel` takes them by position: buffers in group, then binding order, and scalar arguments in the immediate data (`var<immediate>`), in order. `WgpuBackend::launch` takes a `Launch`, whose `bindings` name each binding's resource by variable name or `group:binding`: a whole buffer, a range of one, or host bytes copied for the launch. Its `size` is a workgroup count in x, y and z, invocations divided by the kernel's workgroup size, or counts the device reads from a buffer `alloc_indirect` made. `binding_info` lists what a kernel declares, and every buffer binds with an explicit size, so `arrayLength` counts what was given. `dispatch_kernel` and `launch` return once the work is on its way: they submit on the calling thread, or hand the work to a submission thread of the backend's when the submit `open` measured costs more than a cold thread hop, and launches reach the queue in the order they were made either way. `submit_mode` and `set_submit_mode` read and override that choice, and `measured_submit_ns` and `measured_hop_ns` give what it was made from. The submission thread looks for more work for 50 µs before it sleeps, and sleeps with no timeout. On a Ryzen 9 7900X with an RTX 5070 through Vulkan, `open` measured a 16.2 µs submit against a 9.4 µs hop and chose the thread: in `examples/wgpu_launch.rs` a stream of launches cost the caller a median of 10.6 to 11.3 µs a call against 19.9 to 20.1 µs inline, and took 25.1 to 25.4 µs a launch to its end against 25.7 to 26.1 µs. `dispatch_kernel_sync` and `launch_sync` submit on the calling thread and wait, with no timeout, for the work to finish; `launch_sync` with `timed` set also reports the nanoseconds the device spent in the pass, on a device with `TIMESTAMP_QUERY`. Registered, it joins placement learning as any backend does: `bind_accel_kernel` binds a kernel to an op, and `dispatch_accel` races it against the CPU side and keeps the faster. On that host, in `examples/wgpu_launch.rs`, 65,536 words of a 16-round hash took a median of 76 µs on the RTX 5070 through Vulkan against 464 µs on one CPU thread, and placement kept to the device; on WARP they took 24 ms, and it kept to the CPU. On OpenGL ES its buffers are GL buffers it makes itself, read with the driver's own `glMapBufferRange`, and a synchronous dispatch ends with `glFinish`: there wgpu's own wait can return before a compute dispatch finishes, and a read through wgpu's mapping waited about 170 ms whatever its size on a Mali-T820, against 0.1 ms through the driver's map.
+`Wgpu { device_id }` is the `wgpu-reference` backend, `backend::wgpu::WgpuBackend`: a GPU wgpu opens through Vulkan, Metal, Direct3D 12 or OpenGL ES, where `device_id` is the adapter's position in `backend::wgpu::adapters()`. Its kernels are WGSL text or SPIR-V, and a kernel's arguments are the buffers and immediate data its entry point uses. `dispatch_kernel` takes them by position: buffers in group, then binding order, and scalar arguments in the immediate data (`var<immediate>`), in order. `WgpuBackend::launch` takes a `Launch`, whose `bindings` name each binding's resource by variable name or `group:binding`: a whole buffer, a range of one, or host bytes copied for the launch. Its `size` is a workgroup count in x, y and z, invocations divided by the kernel's workgroup size, or counts the device reads from a buffer `alloc_indirect` made. `binding_info` lists what a kernel declares, and every buffer binds with an explicit size, so `arrayLength` counts what was given. `dispatch_kernel` and `launch` return once the work is on its way: they submit on the calling thread, or pass the work to a submission thread of the backend's when the submit `open` measured costs more than a cold thread hop, and launches reach the queue in the order they were made either way. `submit_mode` and `set_submit_mode` read and override that mode, and `measured_submit_ns` and `measured_hop_ns` give the measurements it was set from. The submission thread looks for more work for 50 µs before it sleeps, and sleeps with no timeout. On a Ryzen 9 7900X with an RTX 5070 through Vulkan, `open` measured a 16.2 µs submit against a 9.4 µs hop and used the thread: in `examples/wgpu_launch.rs` a stream of launches cost the caller a median of 10.6 to 11.3 µs a call against 19.9 to 20.1 µs inline, and took 25.1 to 25.4 µs a launch to its end against 25.7 to 26.1 µs. `dispatch_kernel_sync` and `launch_sync` submit on the calling thread and wait, with no timeout, for the work to finish; `launch_sync` with `timed` set also reports the nanoseconds the device spent in the pass, on a device with `TIMESTAMP_QUERY`. Registered, it takes part in measured placement as any backend does: `bind_accel_kernel` binds a kernel to an op, and `dispatch_accel` races it against the CPU side and uses the faster. On that host, in `examples/wgpu_launch.rs`, 65,536 words of a 16-round hash took a median of 76 µs on the RTX 5070 through Vulkan against 464 µs on one CPU thread, and placement stayed on the device; on WARP they took 24 ms, and it stayed on the CPU. On OpenGL ES its buffers are GL buffers it makes itself, read with the driver's own `glMapBufferRange`, and a synchronous dispatch ends with `glFinish`: there wgpu's own wait can return before a compute dispatch finishes, and a read through wgpu's mapping waited about 170 ms whatever its size on a Mali-T820, against 0.1 ms through the driver's map.
 
 Two backends with the same class and different `device_id` register as independent entries (a multi-GPU host registers one `CudaBackend` per device).
 
@@ -86,7 +86,7 @@ Reported by each backend so routing helpers can reason about cost (small jobs st
 | Field | Meaning |
 |-------|---------|
 | `simt_width` | Lanes that execute in lockstep within one launch. 1 for scalar CPU; 32 for NVIDIA warp; 64 for AMD wave; 128 for TPU MXU lane. |
-| `max_threads_in_flight` | Upper bound on threads (CPU) or work-items (GPU) the backend can hold in flight simultaneously. |
+| `max_threads_in_flight` | Upper bound on threads (CPU) or work-items (GPU) the backend can have in flight simultaneously. |
 | `launch_latency_ns` | Wall-clock cost of a single empty dispatch in nanoseconds. CPU ~100 ns; CUDA ~10 us; TPU JAX ~100 us. |
 | `h2d_bw_bytes_per_sec` | Host-to-device sustained throughput in bytes/second. Zero for the CPU backend (no copy required). |
 
@@ -210,7 +210,7 @@ Look up a backend by id. Returns `None` if no backend with that exact id (includ
 pub fn with_backend_by_id<R>(id: &Backend, f: impl FnOnce(&BackendRef) -> R) -> Option<R>
 ```
 
-Run `f` on the backend registered under `id`, lent for the call, so the call writes none of the backend's shared reference count. Returns `None` if no backend with that exact id is registered. A lookup `f` makes, itself or through the backend it calls, takes a hazard slot of its own. A backend unregistered or replaced while `f` runs is dropped when `f` returns, unless another holder keeps it. `dispatch_accel` reaches its target's backend this way; a caller that keeps the backend uses `backend_by_id`.
+Run `f` on the backend registered under `id`, lent for the call, so the call writes none of the backend's shared reference count. Returns `None` if no backend with that exact id is registered. A lookup `f` makes, itself or through the backend it calls, takes a hazard slot of its own. A backend unregistered or replaced while `f` runs is dropped when `f` returns, unless another holder still has a reference to it. `dispatch_accel` reaches its target's backend this way; a caller that retains the backend uses `backend_by_id`.
 
 ### `unregister_backend`
 
@@ -218,7 +218,7 @@ Run `f` on the backend registered under `id`, lent for the call, so the call wri
 pub fn unregister_backend(b: &BackendRef) -> bool
 ```
 
-Remove `b` from the registry if it is still the backend registered under its id. Returns whether it was removed: `false` when another backend has replaced it, when it was removed already, or when it is the CPU backend, which is never removed. The registry's reference is retired, so `b` is dropped once no lookup holds it and no other holder keeps it.
+Remove `b` from the registry if it is still the backend registered under its id. Returns whether it was removed: `false` when another backend has replaced it, when it was removed already, or when it is the CPU backend, which is never removed. The registry's reference is retired, so `b` is dropped once no lookup holds it and no other holder has a reference to it.
 
 ### `backends`
 
@@ -246,7 +246,7 @@ Forces the registry to initialize. Most callers do not need this since any regis
 
 ## Runtime backend migration (active-backend tag)
 
-Lives in [`src/sched/adaptive_backend.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/adaptive_backend.rs). Process-global `AtomicU32` tag selects the active backend for routing helpers that consult the global (e.g. `AdaptiveDispatcher::execute_indexed` and the dispatcher's `resolve_active_backend()` method). Distinct from `backend_hint` on a per-call `JobPlan`: the hint pins one call; the tag drives the default for every call that does not pin a backend.
+Defined in [`src/sched/adaptive_backend.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/adaptive_backend.rs). Process-global `AtomicU32` tag selects the active backend for routing helpers that consult the global (e.g. `AdaptiveDispatcher::execute_indexed` and the dispatcher's `resolve_active_backend()` method). Distinct from `backend_hint` on a per-call `JobPlan`: the hint pins one call; the tag drives the default for every call that does not pin a backend.
 
 ### `active_backend_id`
 
@@ -276,7 +276,7 @@ Wired through [`AdaptiveDispatcher`](Sched-Module-Reference.md#dispatch) as `dis
 
 ## Automatic CPU/accelerator routing (`accel_op`)
 
-Lives in [`src/backend/accel_op.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/backend/accel_op.rs). The layer that turns "a GPU is registered" into "eligible work runs on it" without a per-call-site placement decision. A Rust closure cannot execute on a GPU or TPU, so the surface is a registry of DECLARED equivalences, mirroring `pass_registry`'s closure-id pattern at the device boundary: code does not cross, an id and an argument list do.
+Defined in [`src/backend/accel_op.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/backend/accel_op.rs). The layer that turns "a GPU is registered" into "eligible work runs on it" without placement code at each call site. A Rust closure cannot execute on a GPU or TPU, so the surface is a registry of declared equivalences, mirroring `pass_registry`'s closure-id pattern at the device boundary: code does not cross, an id and an argument list do.
 
 ```rust
 pub fn register_accel_op(name, bytes_per_item, cpu_impl) -> AccelOpId
@@ -286,7 +286,7 @@ pub fn accel_target(plan, op) -> Option<(Backend, KernelHandle)>
 pub fn dispatch_accel(plan, op, count, cpu_args, kernel_args) -> AccelReport
 ```
 
-`AccelReport::fallback_error` carries the launch error whenever
+`AccelReport::fallback_error` contains the launch error whenever
 `fell_back` is set, so a dispatch that landed on the CPU because the
 kernel failed says why. Flynnel registers its own batched linear
 algebra this way: `gpu_peer::linalg::register_linalg_accel_ops()` +
@@ -295,15 +295,15 @@ Jacobi symmetric-eig and Jacobi SVD routable ops whose CPU side is
 the `linalg::cpu` reference and whose kernel side is the shipped PTX
 (see the [GPU-Peer reference](GPU-Peer-Reference.md#batched-linear-algebra-gpu_peerlinalg)).
 
-Per dispatch, three decisions in order:
+Per dispatch, three steps in order:
 
 1. **Target resolution**: `plan.backend_hint` when set and registered, else the active-backend tag when non-CPU and bound, else the first bound-and-registered backend. No target: the CPU implementation runs.
 2. **Static cost gate**: with an authoritative per-item cost on the plan, the accelerator is skipped when the estimated total cannot clear `LAUNCH_AMORTIZATION_FACTOR` (4) times the backend's `launch_latency_ns` plus the H2D time for `count * bytes_per_item` at its reported bandwidth. Classifier-default costs do not fire the gate.
-3. **Learned placement**: the per-call-site, per-log2-size-bucket EWMAs of `CallSiteState::choose_placement` pick the side - Race when the bucket is cold (both sides run, sequentially, and both samples record), exploit when warm, re-race to track drift on every 32nd call times the slower side's estimate over the faster side's, rounded up, so a re-probe costs about 1/32 of the bucket's own time.
+3. **Measured placement**: the per-call-site, per-log2-size-bucket EWMAs of `CallSiteState::choose_placement` set the side - Race when the bucket is cold (both sides run, sequentially, and both samples record), exploit when warm, re-race to track drift on every 32nd call times the slower side's estimate over the faster side's, rounded up, so a re-probe costs about 1/32 of the bucket's own time.
 
 `cpu_args` and `kernel_args` are separate views because the two sides address different memory (host vs device pointers); each side reads and writes only through its own view. The two implementations must compute the same result and tolerate both running for one dispatch (cold race, reprobe, kernel-failure fallback) - the same contract `hybrid_auto` imposes.
 
-The trait grows `DispatchBackend::dispatch_kernel_sync` (launch to COMPLETION, defaulted to `dispatch_kernel` for inherently synchronous backends; `CudaBackend` overrides with launch + stream synchronize), which is what the router times against.
+The trait grows `DispatchBackend::dispatch_kernel_sync` (launch to completion, defaulted to `dispatch_kernel` for inherently synchronous backends; `CudaBackend` overrides with launch + stream synchronize), which is what the router times against.
 
 Every failure lands on the CPU implementation: no binding, an unregistered backend, a failed launch. E2E on live devices: [`examples/accel_route_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/accel_route_demo.rs) - the gate keeps a 64-item batch on the CPU, the cold bucket races, and 9/9 warm rounds exploit the GPU on both bench hosts (262k-element Newton sqrt: AVX2 host + RTX 3070, CPU 7.4 ms vs GPU 174 us; AVX-512 host + RTX 5070, CPU 2.7 ms vs GPU 87 us).
 
@@ -319,22 +319,22 @@ Every failure lands on the CPU implementation: no binding, an unregistered backe
 | `tpu_available() -> bool` | Checks `TPU_NAME` env, then on Linux checks `/dev/accel0` / `/dev/apex_0` / `/dev/vfio/vfio`. |
 | `ane_available() -> bool` | Returns `cfg!(all(target_os = "macos", target_arch = "aarch64"))`. |
 | `wasm_available() -> bool` | Returns `cfg!(feature = "wasm-reference")`. wasmtime ships pure-Rust so the probe collapses to a build-feature check. |
-| `shared_memory_worker_available() -> bool` | Returns `cfg!(feature = "shared-memory-worker-reference")`. Same shape as the WASM probe: memmap2 ships pure-Rust so runtime presence is the build-feature check. Whether a peer is actually listening on a given deque is answered separately by attempting `SharedMemoryChaseLevBackend::open`. |
+| `shared_memory_worker_available() -> bool` | Returns `cfg!(feature = "shared-memory-worker-reference")`. Same shape as the WASM probe: memmap2 ships pure-Rust so runtime presence is the build-feature check. Whether a peer is actually listening on a given deque is checked separately by attempting `SharedMemoryChaseLevBackend::open`. |
 | `detect_all() -> Vec<Backend>` | Returns `[Cpu, ...]` plus every detected runtime in fixed order. |
 
 Each probe caches its result in a set-once flag so repeated calls are O(1).
 
 ## Device properties
 
-Availability is one question; how wide the device is, is another. `cuda_sm_count` answers the second for NVIDIA hardware.
+Availability is one question; how wide the device is, is another. `cuda_sm_count` reports the second for NVIDIA hardware.
 
 ```rust
 pub fn cuda_sm_count(device_ordinal: usize) -> Option<u32>
 ```
 
-Returns the streaming-multiprocessor count of the CUDA device at `device_ordinal`. `Some(n)` is always at least 1. `None` is the answer when the host has no loadable CUDA driver, when the ordinal names no device, when the driver refuses the query, or when the build has neither the `cuda-reference` nor the `gpu-peer` feature - the same graceful degradation the probes give, so a caller on a machine without a GPU gets nothing to size by instead of an error.
+Returns the streaming-multiprocessor count of the CUDA device at `device_ordinal`. `Some(n)` is always at least 1. It returns `None` when the host has no loadable CUDA driver, when the ordinal names no device, when the driver refuses the query, or when the build has neither the `cuda-reference` nor the `gpu-peer` feature - the same graceful degradation the probes give, so a caller on a machine without a GPU gets nothing to size by instead of an error.
 
-The read is a `cuDeviceGetAttribute` on `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`, gated behind `cuda_available()` so no driver symbol is touched on a host that cannot resolve one. It needs no CUDA context, so it can run before [`GpuPeer::init`](GPU-Peer-Reference.md) and produce the config that call consumes. Unlike the probes above the result is not cached: it is a single driver call, and a caller walking several ordinals wants each one answered.
+The read is a `cuDeviceGetAttribute` on `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`, gated behind `cuda_available()` so no driver symbol is called on a host that cannot resolve one. It needs no CUDA context, so it can run before [`GpuPeer::init`](GPU-Peer-Reference.md) and produce the config that call consumes. Unlike the probes above the result is not cached: it is a single driver call, and a caller walking several ordinals wants a fresh count for each one.
 
 The launch geometry that covers the device once is this count divided across the lanes in use - see [block teams per lane](GPU-Peer-Reference.md#block-teams-per-lane) for the worked sizing.
 
@@ -358,7 +358,7 @@ wasmtime-backed WebAssembly sandbox. Pure-Rust dep (cranelift + runtime); no sys
 
 ### `SharedMemoryChaseLevBackend` (feature `shared-memory-worker-reference`)
 
-Dispatch into one or more peer worker *processes* over a memory-mapped Chase-Lev work-stealing deque + memory-mapped latch arena. No SDK or runtime library; the dep is `memmap2`, which is pure Rust. The wire format is `RemoteJobSlot { closure_id, args_inline[48], latch_offset }`; each peer process pre-registers a `closure_id -> handler` mapping at startup via `pass_registry::register`, so the wire never carries closure code (which is unsound across address spaces). `register_kernel(name, _)` derives the wire id deterministically from `hash_name(name)` so peers agree without coordination. Per-call cost is 342-881 ns on Zen+ depending on the coherence tier; faster than `std::sync::mpsc` in every measured pinning tier and 25-60x faster than pipe-based IPC.
+Dispatch into one or more peer worker *processes* over a memory-mapped Chase-Lev work-stealing deque + memory-mapped latch arena. No SDK or runtime library; the dep is `memmap2`, which is pure Rust. The wire format is `RemoteJobSlot { closure_id, args_inline[48], latch_offset }`; each peer process pre-registers a `closure_id -> handler` mapping at startup via `pass_registry::register`, so the wire never contains closure code (which is unsound across address spaces). `register_kernel(name, _)` derives the wire id deterministically from `hash_name(name)` so peers agree without coordination. Per-call cost is 342-881 ns on Zen+ depending on the coherence tier; faster than `std::sync::mpsc` in every measured pinning tier and 25-60x faster than pipe-based IPC.
 
 `dispatch_one` panics on this backend because Rust closures cannot cross process boundaries; route through `register_kernel` + `dispatch_kernel`. `dispatch_parallel_for` is a no-op for the same reason; cross-process fan-out happens by attaching multiple peer processes to the same deque, not by issuing a single parallel-for. See [Shared-Memory Worker Backend](../explanation/Shared-Memory-Worker-Backend.md) for the architecture and the [how-to](../how-to/How-To-Use-The-Shared-Memory-Worker-Backend.md) for end-to-end setup.
 

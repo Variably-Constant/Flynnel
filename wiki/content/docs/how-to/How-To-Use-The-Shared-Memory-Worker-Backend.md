@@ -5,7 +5,7 @@ weight: 6
 
 End-to-end recipe for dispatching work from an originator process into one or more peer worker processes over a memory-mapped Chase-Lev work-stealing deque + memory-mapped latch arena. Per-call cost lands in the **342-881 ns** range on Zen+ R7 2700 depending on which coherence tier the dispatcher + drainer pair land on.
 
-This page is the setup-and-run guide; the architecture, protocol, and cost model live at [Shared-Memory Worker Backend](../explanation/Shared-Memory-Worker-Backend.md).
+This page is the setup-and-run guide; the architecture, protocol, and cost model are described in [Shared-Memory Worker Backend](../explanation/Shared-Memory-Worker-Backend.md).
 
 ## Prerequisites
 
@@ -20,7 +20,7 @@ flynnel = { version = "0.7", features = ["shared-memory-worker-reference"] }
 
 ## Step 1 - decide your handler protocol
 
-Each cross-process call carries `(closure_id: u32, args: [u8; 48])`. The peer resolves `closure_id` to a registered handler that takes the raw arg bytes and returns a raw reply blob.
+Each cross-process call sends `(closure_id: u32, args: [u8; 48])`. The peer resolves `closure_id` to a registered handler that takes the raw arg bytes and returns a raw reply blob.
 
 Pick stable string names for every handler. The `closure_id` derives deterministically via FNV-1a hash so peers do not need to coordinate numeric ids:
 
@@ -82,7 +82,7 @@ let backend = SharedMemoryChaseLevBackend::open(
 )?;
 ```
 
-Before the peer's drain loop starts, it MUST register every handler the originator will dispatch:
+Before the peer's drain loop starts, it must register every handler the originator will dispatch:
 
 ```rust
 register(hash_name("flynnel.demo.add"), |args| {
@@ -137,7 +137,7 @@ assert_eq!(sum, 7);
 - **Unregistered handler.** Peer drains a slot whose `closure_id` is not in its local `pass_registry`. The peer publishes a `PassError::UnknownClosureId(id)` diagnostic into the latch cell (state = `ERR`); the originator's `wait_handle` returns `Err(diagnostic)` instead of `Ok(bytes)`. No deadlock; the failure is named.
 - **Args don't fit.** The deque slot's inline-args payload is 48 bytes. Larger payloads need a separate transport (typed allocator + device pointer).
 - **Deque full.** The deque has fixed capacity. `dispatch_kernel` returns a `BackendError::Launch("chase-lev push failed: Full")` when the originator is faster than every peer combined. The originator can spin, back off, or drain locally via the owner-side pop.
-- **Peer dies.** The originator's `wait_handle` will spin forever on an unpublished latch cell. Production code wires a watchdog (the deque header carries an `epoch` field the owner advances on `close_owner()`); peers and originators can check it.
+- **Peer dies.** The originator's `wait_handle` will spin forever on an unpublished latch cell. Production code wires a watchdog (the deque header has an `epoch` field the owner advances on `close_owner()`); peers and originators can check it.
 
 ## Runnable example
 

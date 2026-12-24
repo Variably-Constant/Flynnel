@@ -5,7 +5,7 @@ weight: 3
 
 Flynnel as PowerShell commands and objects, bound straight to the Rust with [PWRS](https://crates.io/crates/PoWerRuSt). The cmdlets are the library: nothing here shells out, and no result is parsed from text.
 
-183 commands, 124 object types and 53 enumerations. Every command answers to a shorter name with the `Fly` prefix, so `Measure-FlyReduce` is `Measure-FlynnelReduce`.
+183 commands, 124 object types and 53 enumerations. Every command also has a shorter name with the `Fly` prefix, so `Measure-FlyReduce` is `Measure-FlynnelReduce`.
 
 Windows x64 and Linux x64 in one module, on PowerShell 7 and Windows PowerShell 5.1.
 
@@ -53,7 +53,7 @@ $sum = Measure-FlynnelReduce -InputObject $data -Operation Sum
 $sum = Measure-FlynnelReduce -InputObject @(1..200000) -Operation Sum
 ```
 
-A kernel's answer is also a typed array, so one kernel's output feeds the next without a conversion in between.
+A kernel's result is also a typed array, so one kernel's output feeds the next without a conversion in between.
 
 ## A first path through it
 
@@ -65,7 +65,7 @@ Get-FlynnelTopology
 Get-FlynnelCpuInfo
 
 # A plan is the unit every other family takes. Each With method
-# answers a fresh plan and leaves the one it was called on alone.
+# returns a fresh plan and leaves the one it was called on alone.
 $plan = New-FlynnelPlan -KOuter 8 -BatchSize 200000
 $resolved = Resolve-FlynnelPlan -Plan $plan
 $resolved.Workers
@@ -80,15 +80,15 @@ Start-FlynnelPool
 Invoke-FlynnelMap -InputObject $data -Operation Sqrt -Plan $plan
 ```
 
-`-Verbose` on any kernel reports the plan that ran it, the workers it resolved to and the leaves it asked for.
+`-Verbose` on any kernel reports the plan that ran it, the workers it resolved to and its leaves per worker.
 
 ## Rings, when work moves between stages
 
 The scheduler's own in-process queues are bound over a byte payload, because a script has no Rust type to offer.
 
-Two things decide how a script uses them.
+Two things determine how a script uses them.
 
-**A ring refuses; it does not park.** A full ring hands the item back and the caller retries, backs off or drops it. A push answers `Accepted`, and when it did not, carries the item it refused, so a full ring costs a retry and never costs data.
+**A ring refuses; it does not park.** A full ring returns the item and the caller retries, backs off or drops it. A push returns `Accepted`, and a refused push also returns the item it refused, so a full ring costs a retry and never costs data.
 
 ```powershell
 $ring = New-FlynnelRing -Capacity 1024
@@ -96,7 +96,7 @@ $outcomes = $ring.PushMany($batch)
 $retry = $outcomes | Where-Object { -not $_.Accepted } | ForEach-Object { $_.Item }
 ```
 
-**The blocking forms are not bound.** The crate carries `push_blocking`, `pop_blocking`, `NotifySender::send` and `NotifyReceiver::recv`; none reaches PowerShell. Each waits inside Rust with no way to see the pipeline's stopping flag, so calling one would hang a host that Ctrl-C cannot reach, and `push_blocking` on a ring nobody drains spins forever by construction. A script that wants to wait writes the loop, where its own `Start-Sleep` and Ctrl-C both work.
+**The blocking forms are not bound.** The crate has `push_blocking`, `pop_blocking`, `NotifySender::send` and `NotifyReceiver::recv`; none reaches PowerShell. Each waits inside Rust with no way to see the pipeline's stopping flag, so calling one would hang a host that Ctrl-C cannot reach, and `push_blocking` on a ring nobody drains spins forever by construction. A script that wants to wait writes the loop, where its own `Start-Sleep` and Ctrl-C both work.
 
 ```powershell
 $deadline = (Get-Date).AddSeconds(30)
@@ -113,7 +113,7 @@ The two ends of a single-producer single-consumer ring come back as two objects,
 $producer, $consumer = New-FlynnelSpscRing -Capacity 1024
 ```
 
-Every handle carries `Role` and `Index`, so a grid's output is split by role rather than by counting:
+Every handle has `Role` and `Index`, so a grid's output is split by role rather than by counting:
 
 ```powershell
 $all = New-FlynnelComposedMpmc -Capacity 256 -Producers 4 -Consumers 2
@@ -123,9 +123,9 @@ $consumers = $all | Where-Object Role -eq Consumer
 
 Disposing a handle frees its ring. `Dispose` is the generated one and the garbage collector reaches it too, so a `try`/`finally` is the ordinary idiom and a forgotten handle is not a permanent leak.
 
-## Asking what this machine can do, before asking it to
+## Checking what this machine can do before using it
 
-Five questions answer on any host, including one with no accelerator of any kind. Each is worth asking before the work rather than after it.
+Five checks work on any host, including one with no accelerator of any kind. Each is worth running before the work rather than after it.
 
 ```powershell
 # What the processor is, and whether a worker here can wait without a
@@ -146,20 +146,20 @@ if ($w.Applies) { "device work must finish inside $($w.DelaySeconds) s" }
 else            { "no watchdog: $($w.Basis)" }
 
 # Which cross-process deque a dispatch of this shape would use, and
-# whether a measurement or the fixed rule decided.
+# whether a measurement or the fixed rule set it.
 Get-FlynnelCrossProcessRoute -ArgsInlineBytes 8 -NDrainThreads 4 -ExpectedBurstSize 32 |
     Select-Object Variant, FromExplicitCell, HeuristicVariant, PayloadFits
 
-# How a wave should keep its frontier, from costs you measured.
+# Which frontier a wave should use, from costs you measured.
 Get-FlynnelWavePlan -Width 32 -BarrierNs 4000 -GenerationNs 90000 |
     Select-Object Frontier, RebalanceEvery, CostPerGenerationNs, GlobalCostNs
 ```
 
-Every one of these is a decision or a reading, never a launch. The watchdog reading loads NVML once and caches it, because neither the hardware nor the driver configuration can change under a running process; the other four touch nothing outside this process.
+Every one of these returns a plan or a reading and launches nothing. The watchdog reading loads NVML once and caches it, because neither the hardware nor the driver configuration can change under a running process; the other four access nothing outside this process.
 
-**A feature column says the instruction decodes, not that it is worth using.** `HasMonitorx` true means a worker can wait in-core rather than in a kernel park, and whether that is faster is a property of the part and the load. `HasWaitpkg` is what CPUID reports and `WaitpkgRuns` whether the three instructions ran once in this process without a fault, which a hypervisor that reports them without enabling them makes false. A park starts on the kernel park on every host, and the scheduler races the monitor wait the host has, WAITPKG where it runs and MONITORX otherwise, against it, keeping whichever wakes faster here. A wait whose monitor does not hold ends in the kernel park on its own; the next wait tries again.
+**A feature column says the instruction decodes, not that it is worth using.** `HasMonitorx` true means a worker can wait in-core rather than in a kernel park, and whether that is faster is a property of the part and the load. `HasWaitpkg` is what CPUID reports and `WaitpkgRuns` whether the three instructions ran once in this process without a fault, which a hypervisor that reports them without enabling them makes false. A park starts on the kernel park on every host, and the scheduler races the monitor wait the host has, WAITPKG where it runs and MONITORX otherwise, against it, and uses whichever wakes faster here. A wait whose monitor does not stay armed ends in the kernel park on its own; the next wait tries again.
 
-**A failed read is not an absent answer.** Where the watchdog's driver model or registry read fails, the documented delay is taken and `Basis` names which read failed. A watchdog that is present and treated as absent ends in a device reset; one treated as present only shortens slices.
+**A failed read does not mean absent.** Where the watchdog's driver model or registry read fails, the documented delay is taken and `Basis` names which read failed. A watchdog that is present and treated as absent ends in a device reset; one treated as present only shortens slices.
 
 ## Starting a GPU peer
 
@@ -181,31 +181,31 @@ try {
 }
 ```
 
-One peer per process: it owns the device context, the mapped region and the resident kernel, and a second start is refused rather than quietly contending. Teardown is a command and not a `Dispose`, because a handle the garbage collector releases would free a device context at a moment nothing chose.
+One peer per process: it owns the device context, the mapped region and the resident kernel, and a second start is refused rather than quietly contending. Teardown is a command and not a `Dispose`, because a handle the garbage collector releases would free a device context at a moment the script does not control.
 
 ## Measuring where work should run
 
 The hybrid commands do not transform your data; `Invoke-FlynnelMap` does that, and on a host with no device it is faster at it, because it puts the whole pool on the work while a hybrid shape splits one call two ways. What the hybrid commands produce is the placement reading.
 
 ```powershell
-# Which side this call site has learned to prefer at this size.
+# Which side this call site measured as faster at this size.
 1..20 | ForEach-Object { Measure-FlynnelHybridPlacement -Count 65536 -Operation Sqrt } |
     Group-Object Placement | Select-Object Name, Count
 ```
 
-The first call in a size bucket comes back `Race`: with nothing measured there is nothing to choose on, so both sides run and both are timed. Later calls in the same bucket run one side, and every thirty-second call races again so the model follows drift.
+The first call in a size bucket comes back `Race`: with nothing measured yet, both sides run and both are timed. Later calls in the same bucket run one side, and every thirty-second call races again so the model follows drift.
 
-On a host with no registered device the backend side is the CPU backend reached through a thread hand-off, so the model settles on `Cpu`. Every row carries `BackendIsCpu`, so a reading taken that way is never mistaken for a device measurement.
+On a host with no registered device the backend side is the CPU backend reached through a thread hand-off, so the model settles on `Cpu`. Every row includes `BackendIsCpu`, so a reading taken that way is never mistaken for a device measurement.
 
 ## Reading a number the module gives you
 
 Two conventions matter before quoting anything.
 
-**A counter that has measured nothing says so.** The pool's burst ratio starts at 0.5 with nothing pushed, which is not a measurement of a half-burst workload; `HasPushed` is what tells the two apart. A ring's stat row carries `DepthKnown`, because the SPSC, MPSC, composed and grid handles expose no reader for the ring behind them and a zero depth from one of those would otherwise read as an empty ring.
+**A counter that has measured nothing says so.** The pool's burst ratio starts at 0.5 with nothing pushed, which is not a measurement of a half-burst workload; `HasPushed` is what tells the two apart. A ring's stat row includes `DepthKnown`, because the SPSC, MPSC, composed and grid handles expose no reader for the ring behind them and a zero depth from one of those would otherwise read as an empty ring.
 
-**A trust verdict says what it is made of.** A stored CPU calibration's `IsTrustworthy` is `Samples` and `Confirmations` both above zero, not a spread test: reproducibility is a property of two draws, and no statistic over one draw's samples substitutes for a second draw agreeing. `OccupancyPerMille` sits beside them, because the spread says whether the samples agreed with each other and only occupancy says whether they agreed on the wrong number because a neighbor held half the machine.
+**A trust verdict says what it is made of.** A stored CPU calibration's `IsTrustworthy` is `Samples` and `Confirmations` both above zero, not a spread test: reproducibility is a property of two draws, and no statistic over one draw's samples substitutes for a second draw agreeing. `OccupancyPerMille` is next to them, because the spread says whether the samples agreed with each other and only occupancy says whether they agreed on the wrong number because a neighbor was using half the machine.
 
-`Get-FlynnelSpread` answers two statistics over a caller's samples rather than one. The spread reads the extremes and one stalled sample moves it; the interquartile range reads the middle half and does not. A run with a wide spread and a narrow range was steady with an interruption in it, which is a different finding from one that was not steady.
+`Get-FlynnelSpread` reports two statistics over a caller's samples rather than one. The spread reads the extremes and one stalled sample moves it; the interquartile range reads the middle half and does not. A run with a wide spread and a narrow range was steady with an interruption in it, which is a different finding from one that was not steady.
 
 ## What the module does not do
 
@@ -213,10 +213,10 @@ It never runs a PowerShell script block on a Flynnel worker.
 
 A script block runs only on the thread that owns the pipeline: the binding framework's pipeline token is `!Send`, and the managed side refuses a stream call reached from another thread. Work that runs on the pool is therefore work this module declares: the kernels over arrays, files and text, the accelerator ops, and the bodies the racing and hybrid commands take by name.
 
-The adjacent rule is a contract rather than something the compiler enforces. `PsObject` is `Send + Sync` and its `get` and `pin` call the managed vtable on `&self`, so a `Send + Sync` closure *can* capture one and call it, and one such call attaches that worker to the runtime for the life of the process, making it a GC root suspended at safepoints. So: resolve every managed value before the parallel section and hand the closure plain Rust data.
+The adjacent rule is a contract rather than something the compiler enforces. `PsObject` is `Send + Sync` and its `get` and `pin` call the managed vtable on `&self`, so a `Send + Sync` closure *can* capture one and call it, and one such call attaches that worker to the runtime for the life of the process, making it a GC root suspended at safepoints. So: resolve every managed value before the parallel section and pass the closure plain Rust data.
 
 ## Where to look next
 
 - [PowerShell Module Reference](../reference/PowerShell-Module-Reference/): every command by family, with its objects and enumerations.
-- [JobPlan Reference](../reference/JobPlan-Reference/): what a plan carries and how it resolves.
+- [JobPlan Reference](../reference/JobPlan-Reference/): what a plan contains and how it resolves.
 - [Environment Variables](../reference/Environment-Variables/): the switches the scheduler reads at startup, including `FLYNNEL_SCHED_SMT_AS_IO` and `FLYNNEL_TRACE`.

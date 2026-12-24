@@ -16,9 +16,9 @@ Flynnel is a layered work-stealing scheduler. This page walks the layers top-dow
                           '---------------+-----------------'
                                           |
                           .---------------v-----------------.
-  JobPlan + tier picker   |  flynnel::JobPlan               |
+  JobPlan + pick_tier     |  flynnel::JobPlan               |
   (adaptive by default;   |   - K_gating = Auto (KHL vs Fcl)|
-   overrides per-call)    |   - static classifier picks the |
+   overrides per-call)    |   - static classifier sets the  |
                           |     call-1 WorkloadClass        |
                           |   - set_profile / with_workload_|
                           |     shape pin a single call     |
@@ -75,12 +75,12 @@ Flynnel is a layered work-stealing scheduler. This page walks the layers top-dow
 
 1. **Top-level alias** resolves to `sched::arena::join` (one `pub use` indirection).
 2. `join` is a thin wrapper over `join_context` that drops the `injected` / `stolen` callback parameters.
-3. `join_context` calls [`pick_tier(plan, numa_topology())`](Foundation-Types-Reference.md#schedtier) to pick a [`SchedTier`](Foundation-Types-Reference.md#schedtier) from `plan.k_outer` + `plan.batch_size` + the cached NUMA topology.
+3. `join_context` calls [`pick_tier(plan, numa_topology())`](Foundation-Types-Reference.md#schedtier) to get a [`SchedTier`](Foundation-Types-Reference.md#schedtier) from `plan.k_outer` + `plan.batch_size` + the cached NUMA topology.
 4. For `SchedTier::Inline` the call resolves to `inline_join_context(a, b)`: closure `a` runs first on the calling thread, then closure `b`. Returns immediately.
 5. For `SchedTier::Local` (or `Hierarchical` / `Federated`, which collapse to local on single-NUMA hosts) the call dispatches into `local_join_context`. Two paths:
    - **In-worker fast path** (calling thread is a Flynnel worker, observable via `current_worker_ctx()`): push the right-half `StackJob` onto the worker's own Chase-Lev deque (LIFO, single-owner-writer, ~5 ns), run `a` inline, then pop the right-half back. If it's still there, run it inline with `stolen = false`. If a peer thief took it, drain the local deque and steal until the latch flips.
    - **External path** (calling thread is not a worker): push the right-half job to the `NumaArena`'s `Injector` (the in-house FlynnelRing-backed global MPMC queue), run `a` on the calling thread, then call `arena.try_run_one()` cooperatively until the latch flips.
-6. The right-half `StackJob` lives on the caller's stack; the worker that executes it writes the result into the embedded slot and then sets the `CoreLatch` with a `swap(SET, AcqRel)`. The caller waits on the latch before returning, so the stack-resident job is never freed while a worker is still reading it.
+6. The right-half `StackJob` is on the caller's stack; the worker that executes it writes the result into the embedded slot and then sets the `CoreLatch` with a `swap(SET, AcqRel)`. The caller waits on the latch before returning, so the stack-resident job is never freed while a worker is still reading it.
 7. The return tuple `(RA, RB)` is in caller-supplied order regardless of which thread executed which half. This is the determinism contract bit-exact reductions rely on.
 
 ## Walkthrough: `flynnel::for_each_chunk(&plan, &mut slice, op)`
@@ -99,7 +99,7 @@ The [`flynnel::backend`](Backend-System.md) module is an orthogonal layer for ro
 
 `JobPlan::pick_backend()` is the single resolution point:
 
-1. If `plan.backend_hint` is `Some(b)` AND a backend with id `b` is registered, return that backend.
+1. If `plan.backend_hint` is `Some(b)` and a backend with id `b` is registered, return that backend.
 2. Otherwise return `cpu_backend()` (the always-available default).
 
 `flynnel::join_hybrid(plan, cpu_work, gpu_work)` runs the CPU half on the calling thread and the GPU half on whatever `pick_backend()` returns. This is the MIMT entry point.
@@ -115,15 +115,15 @@ Four small modules probe the host. The first three read hardware at startup and 
 | [`numa_latency`](NUMA-And-Topology.md#topologylatencytable) | Ping-pong cache-line round-trip between pinned cores (calibrated) | `TopologyLatencyTable`, `topology_latency_table()` |
 | `sched::host_width` | the CPUs the process may use right now: `std::thread::available_parallelism` on Linux and FreeBSD, honoring the affinity mask and the cgroup quota, and `GetProcessAffinityMask` on Windows, where that function may overcount under a process-wide mask | `allowed_parallelism()` |
 
-`host_width` is the one that is not a startup fact. A container's CPU quota can be lowered while it runs and an operator can re-pin a running process, so a width read once describes the machine at that moment rather than the one the next dispatch will get, and the pool's threads outlive the change. It is re-read at most every 250 ms because the answer costs a syscall and, on Linux, a cgroup read; `JobPlan::resolved_workers` caps by it.
+`host_width` is the one that is not a startup fact. A container's CPU quota can be lowered while it runs and an operator can re-pin a running process, so a width read once describes the machine at that moment rather than the one the next dispatch will get, and the pool's threads outlive the change. It is re-read at most every 250 ms because reading it costs a syscall and, on Linux, a cgroup read; `JobPlan::resolved_workers` caps by it.
 
-This is deliberately a different quantity from *how busy* the machine is. A neighbor's load is continuous and contested, with no cutoff separating busy from quiet, and shaping a dispatch on it would make identical code behave differently run to run. An affinity mask is a fact: the process may use these CPUs and not those, it changed or it did not, and there is no threshold to choose. `sched::occupancy` measures the busy half and, by design, nothing routes on it.
+This is deliberately a different quantity from *how busy* the machine is. A neighbor's load is continuous and contested, with no cutoff separating busy from quiet, and shaping a dispatch on it would make identical code behave differently run to run. An affinity mask is a fact: the process may use these CPUs and not those, it changed or it did not, and there is no threshold to set. `sched::occupancy` measures the busy half and, by design, nothing routes on it.
 
 ## Why these layers exist
 
-- **Tier picker** separates "what work is this?" from "how should it run?". The same primitive code calls work at K=4 and K=12 without conditionalizing on size; the picker handles the per-call dispatch decision.
-- **Adaptive plan** separates "what shape is this workload right now?" from "what knobs does the scheduler turn?". `JobPlan::new` is adaptive: a static classifier on `(K, batch)` picks the `WorkloadClass` (FineGrain / PortBound / LatencyBound / MemoryBound / Streaming) for call-1 routing, K_gating (KHL vs Fcl K_inner=3 backing) is `Auto` and resolved per-host, and per-call-site learned classes refine unpinned plans on later calls. The process-global class drives the `AdaptiveDispatcher` surface; `migrate_workload_class()` flips it in one atomic store. `JobPlan::set_profile(K, batch, profile)` and `with_workload_shape(WorkloadShape::*)` are explicit per-call overrides for sites where the caller knows the profile better than calibration would.
-- **Worker arena** separates parallelism mechanics (deque, latch, sleep) from the scheduling policy. The arena exposes only `submit`, `try_run_one`, `acquire_smt`; the call sites above pick the policy.
+- **Tier resolution** separates "what work is this?" from "how should it run?". The same primitive code calls work at K=4 and K=12 without conditionalizing on size; `pick_tier` handles the per-call dispatch.
+- **Adaptive plan** separates "what shape is this workload right now?" from "what knobs does the scheduler turn?". `JobPlan::new` is adaptive: a static classifier on `(K, batch)` assigns the `WorkloadClass` (FineGrain / PortBound / LatencyBound / MemoryBound / Streaming) for call-1 routing, K_gating (KHL vs Fcl K_inner=3 backing) is `Auto` and resolved per-host, and per-call-site measured classes refine unpinned plans on later calls. The process-global class drives the `AdaptiveDispatcher` surface; `migrate_workload_class()` flips it in one atomic store. `JobPlan::set_profile(K, batch, profile)` and `with_workload_shape(WorkloadShape::*)` are explicit per-call overrides for sites where the caller knows the profile better than calibration would.
+- **Worker arena** separates parallelism mechanics (deque, latch, sleep) from the scheduling policy. The arena exposes only `submit`, `try_run_one`, `acquire_smt`; the call sites above set the policy.
 - **Backend system** separates "where does this run?" from "how does it run?". A CUDA backend reuses the same `JobPlan` plumbing; a Custom consumer backend slots in alongside.
 
 ## Where to look next

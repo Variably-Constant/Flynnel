@@ -16,7 +16,7 @@ A work-stealing pool is built from interlocking primitives. Flynnel's are all in
 | `flynnel_ring::FlynnelRing<JobRef>` | [`src/sched/flynnel_ring.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/flynnel_ring.rs) | Per-worker mailbox: bounded MPMC ring used by `push_to_mailbox` for cross-worker hand-offs in recursive splits. |
 | `CoreLatch` | [`src/sched/latch.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/latch.rs) | Per-job one-shot signal with a 4-state machine. |
 | `Sleep` (JEC) | [`src/sched/jec_sleep.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/jec_sleep.rs) | Per-arena Jobs Event Counter wake protocol; tracks `awake_but_idle` vs `sleeping` worker counts so producers can skip unpark syscalls when enough workers are already spinning. Port of `rayon-core-1.13.0::sleep::{counters,mod}`. |
-| `Parker` | [`src/sched/sleep.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/sleep.rs) | Per-worker yield-spin-then-park primitive. Wraps `std::thread::park` + `wake_counter: AtomicU64` for a permit-based race-free wake. Used for the SMT-sibling gate (siblings park whenever `smt_requests == 0`) AND for the `NotifyHub` per-consumer wake; the main-loop sleep path uses the JEC `Sleep` above. |
+| `Parker` | [`src/sched/sleep.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/sleep.rs) | Per-worker yield-spin-then-park primitive. Wraps `std::thread::park` + `wake_counter: AtomicU64` for a permit-based race-free wake. Used for the SMT-sibling gate (siblings park whenever `smt_requests == 0`) and for the `NotifyHub` per-consumer wake; the main-loop sleep path uses the JEC `Sleep` above. |
 | `notify_ring::NotifyHub<T>` | [`src/sched/notify_ring.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/notify_ring.rs) | Blocking send/recv wrapper over `FlynnelRing` + per-consumer `Parker`. Used by the IO pool, GPU/WASM backend workers, and the `hybrid_pipeline` stage hand-off. No Mutex on the hot wake path (the boxed slice of set-once `Arc<Parker>` cells is pre-allocated at hub construction). |
 
 Above them, [`LocalArena`](#localarena) in `src/sched/arena_local.rs` is the per-NUMA-node worker pool; [`NumaArena`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/arena_numa.rs) composes one `LocalArena` per node.
@@ -36,11 +36,11 @@ pub(crate) struct JobRef {
 }
 ```
 
-Two-word handle plus four tag bytes in the alignment slack. Direct adaptation of rayon-core's `JobRef`. The vtable indirection means thieves can classify a job (read tags) without dereferencing the captured-state pointer (avoiding the cache miss until they decide to take it).
+Two-word handle plus four tag bytes in the alignment slack. Direct adaptation of rayon-core's `JobRef`. The vtable indirection means thieves can classify a job (read tags) without dereferencing the captured-state pointer (avoiding the cache miss until they take it).
 
 `Send + Sync` because every `Job` impl guarantees the needed bounds at construction time. Concrete `Job` impls in the same file:
 
-- `StackJob` - stack-resident job for `join` (caller's stack frame holds the captured state; latch ensures the worker never reads after free). This is the only `Job` impl Flynnel ships - every entry point reaches the work-stealing pool through it.
+- `StackJob` - stack-resident job for `join` (caller's stack frame contains the captured state; latch ensures the worker never reads after free). This is the only `Job` impl Flynnel ships - every entry point reaches the work-stealing pool through it.
 
 ## `CoreLatch` state machine
 
@@ -64,7 +64,7 @@ If a publisher fires between steps 1 and 2, the owner sees its `fall_asleep` CAS
 
 ### The self-invalidation contract
 
-`Latch::set` takes `*const Self` rather than `&self` because the publishing CAS may wake a thread that immediately deallocates the latch (when a `StackJob` finishes and its parent frame returns). Implementations MUST read every field they need BEFORE the publishing store.
+`Latch::set` takes `*const Self` rather than `&self` because the publishing CAS may wake a thread that immediately deallocates the latch (when a `StackJob` finishes and its parent frame returns). Implementations must read every field they need before the publishing store.
 
 Flynnel ships three wake-capable wrappers that honor this discipline: `SpinLatch` (clones its `Arc<Parker>` before the publishing store; used by the external-dispatch slot pool), `CountLatch` (N-participant; the final decrementer clones the parker then publishes; used by the cooperative flat fan-out), and `LockLatch` (mutex-free cross-thread waiter for callers outside the pool).
 
@@ -78,7 +78,7 @@ The main worker loop uses the **JEC (Jobs Event Counter)** sleep protocol from [
 
 The four-phase consumer state machine (`Active -> Idle -> Sleepy -> Sleeping`) escalates only after `ROUNDS_UNTIL_SLEEPY` (32) yields of finding no work, then a further spin-window's worth of yields (default 500, tunable via `FLYNNEL_SPIN_WINDOW_ROUNDS` / `set_spin_window`) with the worker counted as `Sleepy` before it finally locks its mutex and waits on the condvar. The JEC rescue lets producers pull `Sleepy` workers back into the search loop without paying the park / unpark roundtrip.
 
-The `Parker` primitive in [`src/sched/sleep.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/sleep.rs) is wired to the SMT-sibling gate (siblings park whenever `smt_requests == 0` and unpark when it goes positive). That path is structurally separate from the main-loop wake decision and uses stdlib `park`/`unpark` because its permit-based race resolution is enough for an on/off SMT toggle.
+The `Parker` primitive in [`src/sched/sleep.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/sleep.rs) is wired to the SMT-sibling gate (siblings park whenever `smt_requests == 0` and unpark when it goes positive). That path is structurally separate from the main-loop wake path and uses stdlib `park`/`unpark` because its permit-based race resolution is enough for an on/off SMT toggle.
 
 ### Yield-spin floor
 
@@ -128,13 +128,13 @@ The total worker count is sized to the host's logical-thread count when the SMT 
 
 Each worker runs:
 
-1. **SMT-sibling gate**. If `is_primary == false` AND `smt_requests == 0`, park.
+1. **SMT-sibling gate**. If `is_primary == false` and `smt_requests == 0`, park.
 2. **Steal-stash drain**. K_inner=3 batch leftovers from a prior successful steal (locality-warm, coherence already paid).
 3. **Mailbox pop**. Owner-directed hand-offs from peers. (The wait-loop counterpart, `WorkerCtx::find_work`, additionally gates this pop on the process-global `MAILBOX_EVER_USED` flag.)
 4. **Local deque tier walk**. LIFO from this worker's own per-tier deques, SmtLocal through Public.
 5. **Injector steal**. From the arena's global MPMC injector.
-6. **Held external slots**. The deques of the external slots callers currently hold (one bit per held slot in `Sleep::claimed_slots`), across the tiers the steal discipline allows. A slot holds at most one caller's wrapped join, and this probe finds it within a round.
-7. **Peer-steal probe**. Adaptive probe of worker deques across the tiers the steal discipline allows; the external slots are not in the random population. Strategy: prefer the last-successful victim (warm L2 + recursive-split bursts), else xorshift-random pick. Probe count is clamped (`PROBE_LARGE = 4` for pools larger than 8 workers; full walk for smaller pools).
+6. **Held external slots**. The deques of the external slots callers currently hold (one bit per held slot in `Sleep::claimed_slots`), across the tiers the steal discipline allows. A slot contains at most one caller's wrapped join, and this probe finds it within a round.
+7. **Peer-steal probe**. Adaptive probe of worker deques across the tiers the steal discipline allows; the external slots are not in the random population. Strategy: prefer the last-successful victim (warm L2 + recursive-split bursts), else a victim drawn at random by xorshift. Probe count is clamped (`PROBE_LARGE = 4` for pools larger than 8 workers; full walk for smaller pools).
 8. **JEC sleep**. The worker calls `sleep.no_work_found(idle_state, has_injected_jobs)` after the steal probes come up empty. Internally the call yields `ROUNDS_UNTIL_SLEEPY` (32) times while counted as `awake_but_idle`, then announces itself as `Sleepy` by incrementing JEC, yields a further spin-window's worth of rounds (default 500; producers have that window to bump JEC back and rescue it), then finally locks its mutex and waits on the condvar as `Sleeping`. Producer-side `new_internal_jobs` re-engages the worker through the same channel.
 
 ### Key load-bearing constants
@@ -145,7 +145,7 @@ Each worker runs:
 | `PROBE_FULL_CUTOFF` | 8 | At pool sizes <= 8 (Zen+ physical-core count), walk all peers per loop iteration. |
 | `PROBE_LARGE` | 4 | At pool sizes > 8, clamp probes to 4 per loop iteration to keep deque-head cache traffic bounded. |
 | `MIN_LEAF_ITEMS` | 256 (in par_iter) | SLAW bisect floor; below this a chunk runs serially. |
-| `ADAPTIVE_SLOT_CAPACITY` | 256 slots per tier per worker | Ring size of each worker deque; a slot carries up to 3 jobs. |
+| `ADAPTIVE_SLOT_CAPACITY` | 256 slots per tier per worker | Ring size of each worker deque; a slot stores up to 3 jobs. |
 
 ### Owner pops newest, thieves take oldest
 
@@ -167,7 +167,7 @@ A worker deque is a fixed-size ring. The blocking push (`publish` in the KHL bac
 
 ### Stats observability
 
-`WorkerStats` lives at the arena level; one `Arc<WorkerStats>` per worker. Fields:
+`WorkerStats` is at the arena level; one `Arc<WorkerStats>` per worker. Fields:
 
 - `local_pops: AtomicU64` - local-deque LIFO pops.
 - `peer_steal_hits: AtomicU64` - successful peer steals.
@@ -190,7 +190,7 @@ Per-node worker count is sized from [`cpu_info()`](NUMA-And-Topology.md#cpuinfo)
 
 The structure is borrowed largely from rayon-core 1.13; the design has been battle-hardened across a decade of edge cases. Flynnel reshapes it around two distinct extensions:
 
-1. **K-axis tier picker** at the entry point. `pick_tier` reads `JobPlan` and the cached NUMA topology to decide whether to even touch the arena. This avoids paying scheduling overhead on micro-jobs where serial execution beats every parallel strategy.
+1. **K-axis tier picker** at the entry point. `pick_tier` reads `JobPlan` and the cached NUMA topology to check whether the call needs the arena at all. This avoids paying scheduling overhead on micro-jobs where serial execution beats every parallel strategy.
 2. **Per-NUMA arena composition**. `NumaArena` collapses on single-node hosts and routes intelligently on multi-node hosts. The composition is built on top of the same `LocalArena` primitive so single-NUMA users pay nothing for the multi-NUMA code path.
 
 Everything else (the worker loop, the latch, the deque, the JEC sleep protocol) is the rayon-core lineage with minor adjustments (env-var-driven pinning default off, SMT-sibling extension model that runs on the simpler `Parker` path on top of the JEC main loop, adaptive peer-probe with last-victim). [`src/sched/jec_sleep.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/jec_sleep.rs) is a verbatim port of `rayon-core-1.13.0::sleep::{counters,mod}`.

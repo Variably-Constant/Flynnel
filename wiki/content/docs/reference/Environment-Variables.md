@@ -25,7 +25,7 @@ Default: **off**. The default pool uses all logical threads, which gives the bes
 
 ### `FLYNNEL_SCHED_SMT=off|0|false`
 
-Back-compat alias for `FLYNNEL_SCHED_PHYSICAL_ONLY=on`. Set this to opt OUT of SMT-sibling usage.
+Back-compat alias for `FLYNNEL_SCHED_PHYSICAL_ONLY=on`. Set this to opt out of SMT-sibling usage.
 
 Default: SMT **on**. Older code that set `FLYNNEL_SCHED_SMT=on` is now a no-op (the new default already activates SMT). Set `FLYNNEL_SCHED_SMT=off` to get the previous conservative-default behavior.
 
@@ -50,7 +50,7 @@ When enabled, parks one worker per physical core on the SMT sibling and uses it 
 - Background memory zeroing ([`bg_zero::prepare`](Sched-Module-Reference.md#bg_zero))
 - Background steal-rate observer ([`spawn_observer`](Sched-Module-Reference.md#split_observer))
 
-Do NOT submit compute work to this pool: the IO workers sit on SMT siblings of the compute cores and contest the same IMUL/FMA execution units when both pools are busy.
+Do not submit compute work to this pool: the IO workers run on SMT siblings of the compute cores and contest the same IMUL/FMA execution units when both pools are busy.
 
 ### `FLYNNEL_SPIN_WINDOW_ROUNDS=N`
 
@@ -80,9 +80,9 @@ Default: off.
 
 ### `FLYNNEL_MODEL_REPORT=<any value>`
 
-Report to stderr when a chunked walk carried a `task_overhead_ns` and still could not reach the Tiny-Tasks model, so the overhead sized nothing and the split fell back to the caller's `min_leaf`. The model needs a per-item cost the caller stated or the entry probe measured; an overhead on its own is inert.
+Report to stderr when a chunked walk had a `task_overhead_ns` and still could not reach the Tiny-Tasks model, so the overhead sized nothing and the split fell back to the caller's `min_leaf`. The model needs a per-item cost the caller stated or the entry probe measured; an overhead on its own is inert.
 
-A per-item cost without an overhead is deliberately **not** reported. That cost steers the tier pick, the inline-collapse decision, the adaptive leaf floor and the seed depth by itself, so such a plan is not silently doing nothing.
+A per-item cost without an overhead is deliberately **not** reported. That cost alone sets the tier, the inline collapse, the adaptive leaf floor and the seed depth, so such a plan is not silently doing nothing.
 
 One line per distinct `(items, task_overhead_ns)` shape, so a size sweep prints once per size rather than once per dispatch. Read by [`src/sched/par_iter.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/par_iter.rs) via `model_reporting()`; the check is cached in a set-once flag.
 
@@ -136,7 +136,7 @@ External env var set by Google Cloud TPU VM images. Read by `detect::tpu_availab
 
 ## Detection probes
 
-The detection helpers in `flynnel::backend::detect` do not read env vars directly (they probe shared libraries and device files). The probes are cached in process-level set-once flags. A probe runs once per process, or once per caller when first callers meet, and the first answer stored stands.
+The detection helpers in `flynnel::backend::detect` do not read env vars directly (they probe shared libraries and device files). The probes are cached in process-level set-once flags. A probe runs once per process, or once per caller when first callers meet, and the first result stored is the one used.
 
 ## Quick reference
 

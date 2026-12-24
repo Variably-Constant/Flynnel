@@ -149,7 +149,7 @@ The feature pulls in `serde` + `serde_json` for the wire protocol. The host need
 
 ### Architecture
 
-Unlike CUDA, there is no equivalent of `libcuda.so` you can dlopen from Rust for TPU. Google's XLA / TPU runtime lives entirely inside the Python ecosystem; the canonical access shape is "spawn a Python child process and drive it over a wire protocol."
+Unlike CUDA, there is no equivalent of `libcuda.so` you can dlopen from Rust for TPU. Google's XLA / TPU runtime is entirely inside the Python ecosystem; the canonical access shape is "spawn a Python child process and drive it over a wire protocol."
 
 `TpuJaxBackend`:
 
@@ -275,7 +275,7 @@ Defined in [`src/backend/wasm.rs`](https://github.com/Variably-Constant/Flynnel/
 flynnel = { version = "0.7", features = ["wasm-reference"] }
 ```
 
-The feature pulls in [wasmtime](https://crates.io/crates/wasmtime) with the `cranelift` + `runtime` features and `default-features = false`. wasmtime ships as a pure-Rust crate, so the build needs no system shared library and the runtime needs no installed engine. The whole WebAssembly compiler and sandbox lives inside the Flynnel binary.
+The feature pulls in [wasmtime](https://crates.io/crates/wasmtime) with the `cranelift` + `runtime` features and `default-features = false`. wasmtime ships as a pure-Rust crate, so the build needs no system shared library and the runtime needs no installed engine. The whole WebAssembly compiler and sandbox is inside the Flynnel binary.
 
 ### Construction
 
@@ -290,7 +290,7 @@ let backend = WasmBackend::with_device(2)?;  // engine id 2 (informational only)
 register_backend(Arc::new(backend));
 ```
 
-`device_id` has no hardware meaning here (wasmtime exposes no device notion); it is kept on the constructor for symmetry with the GPU backends so `Backend::Wasm { device_id }` can carry through dispatcher routing if a consumer wants to register several engines.
+`device_id` has no hardware meaning here (wasmtime exposes no device notion); it is a constructor parameter for symmetry with the GPU backends so `Backend::Wasm { device_id }` can pass through dispatcher routing if a consumer wants to register several engines.
 
 ### Methods
 
@@ -308,8 +308,8 @@ register_backend(Arc::new(backend));
 | Variant | Wire shape into wasmtime |
 |---------|--------------------------|
 | `I32(v)` / `I64(v)` / `F32(v)` / `F64(v)` | Passed directly as the matching scalar `Val` variant. |
-| `U32(v)` / `U64(v)` | Passed as the bit-pattern-equivalent signed integer (`Val::I32` / `Val::I64`). WASM has no unsigned scalar type at the type system level; arithmetic is unsigned-or-signed by opcode choice. |
-| `DevicePtr(v)` | Passed as `Val::I32(v as i32)`, the offset into the instance's linear memory. The backend does NOT validate the offset; caller responsibility. |
+| `U32(v)` / `U64(v)` | Passed as the bit-pattern-equivalent signed integer (`Val::I32` / `Val::I64`). WASM has no unsigned scalar type at the type system level; arithmetic is unsigned or signed according to the opcode used. |
+| `DevicePtr(v)` | Passed as `Val::I32(v as i32)`, the offset into the instance's linear memory. The backend does not validate the offset; caller responsibility. |
 | `HostSlice(_)` | Returns `BackendError::NotSupported`. The reference impl keeps the surface minimal; consumers who need host-to-WASM byte transfer ship their own backend with a typed allocator API. |
 
 ### Worked example
@@ -340,7 +340,7 @@ The runnable version is at [`examples/wasm_dispatch_demo.rs`](https://github.com
 
 Use this backend when consumers want sandboxed portable kernels: user-supplied transformation closures, runtime-loaded plugins, or kernels that need to run inside browser / WASI environments without recompiling. The host pays a one-time module-compilation cost (cranelift JIT) at `register_kernel`; per-launch cost is comparable to a function call within the wasmtime sandbox (~5 us by the reported capabilities, dominated by sandbox entry and result marshaling).
 
-WASM is NOT the right backend for raw throughput: scalar single-threaded execution per call means a fan-out of host work is faster on the in-process CPU backend. The reach-for-it case is plugin / sandboxing semantics, not speed.
+WASM is not the right backend for raw throughput: scalar single-threaded execution per call means a fan-out of host work is faster on the in-process CPU backend. The reach-for-it case is plugin / sandboxing semantics, not speed.
 
 ## Side-by-side comparison
 
@@ -355,6 +355,6 @@ WASM is NOT the right backend for raw throughput: scalar single-threaded executi
 | In-flight throughput | High; saturate the GPU | Bridge-serialized (one request at a time) | One call per host thread |
 | Memory model | DevicePtr from cudarc | DevicePtr opaque to bridge | DevicePtr = offset into linear memory |
 
-Pick CUDA when the consumer can codegen PTX and wants per-kernel latency in the tens-of-microseconds range. Pick TPU when the consumer runs JAX-native compute and accepts the bridge's hundred-microsecond launch overhead. Pick WASM when sandboxing or portable plugin loading matters more than raw throughput. For cross-process dispatch (peer worker farms, language interop, license-isolated runtimes) the `SharedMemoryChaseLevBackend` lives at [its own how-to page](How-To-Use-The-Shared-Memory-Worker-Backend.md); per-call cost is 342-881 ns over an MMF Chase-Lev deque + latch arena depending on the coherence tier.
+Pick CUDA when the consumer can codegen PTX and wants per-kernel latency in the tens-of-microseconds range. Pick TPU when the consumer runs JAX-native compute and accepts the bridge's hundred-microsecond launch overhead. Pick WASM when sandboxing or portable plugin loading matters more than raw throughput. For cross-process dispatch (peer worker farms, language interop, license-isolated runtimes) the `SharedMemoryChaseLevBackend` is described on [its own how-to page](How-To-Use-The-Shared-Memory-Worker-Backend.md); per-call cost is 342-881 ns over an MMF Chase-Lev deque + latch arena depending on the coherence tier.
 
 All four are reference implementations. Consumers with richer needs (CUDA graphs, JAX `pmap` across device meshes, WASI sandboxes with imported host functions, peer pools that need transport-level features) ship their own `DispatchBackend` impl that registers alongside.

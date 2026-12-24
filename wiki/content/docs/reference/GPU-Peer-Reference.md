@@ -3,7 +3,7 @@ title: GPU-Peer Reference
 weight: 8
 ---
 
-The `gpu-peer` feature makes the GPU a shared-memory PEER of the
+The `gpu-peer` feature makes the GPU a shared-memory peer of the
 scheduler: one memory-mapped file is simultaneously a plain mapped
 region (this process and any process opening the same file) and
 device-visible memory (registered with the CUDA driver) that a
@@ -33,16 +33,16 @@ attaching processes inherit them (`PeerCalibration`):
 
 `doorbell_ok` records that the ping-pong completed. Every lane signals
 through the doorbell, so `GpuPeer::init` refuses a device whose
-doorbell did not answer, with `GpuPeerError::Unavailable`. No
+doorbell did not respond, with `GpuPeerError::Unavailable`. No
 compile-time platform assumptions exist anywhere in the module.
 
-With `persisted-calibration` on, the host's calibration store keeps one
+With `persisted-calibration` on, the host's calibration store has one
 record per device. An init that finds one probes first: one untimed
 launch, then 8 timed launches and a 32-round ping-pong. The record
 serves when the probe's launch median is within 27x of the record's
 and its round-trip median within 500 per mille; otherwise the full
-calibration runs, reusing the probe's launches, and the store keeps the
-cheaper record. `GpuPeer::calibration_origin` reports which happened and
+calibration runs, reusing the probe's launches, and the cheaper record
+is stored. `GpuPeer::calibration_origin` reports which happened and
 the figures compared. On Windows 11 Pro on an AMD Ryzen 9 7900X with an
 RTX 5070, 30 of 30 idle inits served; beside a process keeping the
 device busy, 24 of 30 served and 6 measured.
@@ -147,16 +147,16 @@ Built-in opcodes: `OP_NOP`, `OP_ADD1_F32` (in-place +1.0 per f32),
 only after `reap` (results are written in place); reaping is in-order
 per lane.
 
-`wait` returns `Err(Unavailable)` for a slot that completed carrying
+`wait` returns `Err(Unavailable)` for a slot that completed with
 a failed status, so a caller that tests only for an error cannot read
-an unfilled payload as an answer; `Err(Timeout)` still means the slot
+an unfilled payload as a result; `Err(Timeout)` still means the slot
 never completed at all. `wait_status` returns the raw status word for
 callers that want to inspect it themselves.
 
 `submit_user_on_lane` places a user op on a caller-chosen lane, for
 diagnostics that need a particular lane warm. Production code wants
-`submit_user`, which picks the lane and, for a resident handle, keeps
-same-handle ordering by riding that handle's lane. A handle's own
+`submit_user`, which assigns the lane and, for a resident handle, preserves
+same-handle ordering by using that handle's lane. A handle's own
 lane owns its resident block, so a task sent to a different lane
 reads that block through another lane's team.
 
@@ -173,10 +173,10 @@ stream queries: a lane may relaunch once its own counter has
 advanced by its team size, and stragglers from a superseded launch
 of that lane exit at their next poll.
 
-Both halves of that independence carry weight. A lane inside a long
-op holds up no other lane's relaunch, and a lane's launch never
-queues behind another lane's work. Within a lane the opposite holds
-deliberately: one team serves a lane at a time, which is what keeps
+Both halves of that independence matter. A lane inside a long
+op delays no other lane's relaunch, and a lane's launch never
+queues behind another lane's work. Within a lane the opposite is true,
+deliberately: one team serves a lane at a time, which is what prevents
 a second team from reading a slot the first has not retired, since
 the ring tail advances only at retirement. `GpuPeerConfig::lanes` is
 capped at `MAX_POLLER_LANES` (64), the lanes the per-lane header
@@ -185,19 +185,19 @@ words address.
 ## Device-resident blocks (the pool the scheduler owns by index)
 
 `GpuPeerConfig::vram_blocks x vram_block_bytes` of device memory back
-a block pool the CPU addresses by INDEX only - it never dereferences
+a block pool the CPU addresses by index only - it never dereferences
 device memory, exactly the discipline the host-side region already
 follows. `pin(data)` uploads once into a claimed block; every
 subsequent `submit_resident(OP_ADD1_F32_V | OP_SUM_U32_V, &handle)`
 moves only an 8-byte param header across the bus while the payload
 stays in VRAM; `fetch` downloads on demand; `unpin` returns the
-block. The pool never evicts silently - placement is the scheduler's
-decision.
+block. The pool never evicts silently - placement is set by the
+scheduler.
 
 **Shared pins.** `pin_shared` and `pin_bulk_shared` are `pin` and
 `pin_bulk` for bytes more than one holder pins, such as an operand a
 pipeline ships again every iteration. They take xxh3-128 over the bytes
-on the calling thread; when a live shared pin holds the same bytes (the
+on the calling thread; when a live shared pin contains the same bytes (the
 same length and hash, on the same path) its handle comes back with one
 more holder and nothing is uploaded, and otherwise the bytes are pinned
 as `pin` or `pin_bulk` pins them. Each holder calls `unpin` once, and the
@@ -214,21 +214,21 @@ host-to-device copy on the RTX 5070. `examples/gpu_shared_pins.rs` pins a conjug
 loop's operands every iteration, the 2048 by 2048 f64 matrix, its
 right-hand side and four fresh vectors over 40 iterations, holding every
 handle: shared pins for the matrix and right-hand side ship 36,192,256
-bytes against 1,345,454,080 (97.31 percent less), hold 202 MB of pool
+bytes against 1,345,454,080 (97.31 percent less), use 202 MB of pool
 against 1.55 GB, and take 0.815 of the loop's wall time (median of 6
 rounds), with every handle reading back the bytes pinned into it.
 
-**Precision ladders.** A quantity kept at several precisions needs only
+**Precision ladders.** A quantity stored at several precisions needs only
 its top precision resident: pin it once with `pin_bulk_shared`, read the
 byte range a lower precision needs with `fetch_bulk_at`, and round it to
 that precision in the caller, which owns the number format. Flynnel
 encodes no number format. For a BigFloat accuracy sweep (log 2,
 log 3, e, sqrt 2, sin 1 and cos 1 at 64 to 1024 limbs), rounding each
 1024-limb value half to even to 64, 128, 256 and 512 limbs reproduced the
-directly computed value in all 24 pairs, and the top precision alone holds
-24,576 bytes against the 47,616 every precision holds, 48.39 percent less.
+directly computed value in all 24 pairs, and the top precision alone takes
+24,576 bytes against the 47,616 every precision takes, 48.39 percent less.
 When both precisions are correctly rounded, re-rounding can differ from a
-direct computation only where the dropped bits sit exactly on a rounding
+direct computation only where the dropped bits are exactly on a rounding
 boundary, which none of the 24 did; a caller that finds one stores that
 precision outright.
 
@@ -268,20 +268,20 @@ Later calls route per op and per power of two of `bytes`, and
 `recipe_rates` reports what a size routes by. The first three calls of a
 size wait for the device and time it, from submit to done, and so does
 every 256th. The first call of a size also ships into its output twice,
-at most 64 MiB each time, to measure the bus. A device at that rate or
-better keeps the calls, because the host route ships the same bytes after
+at most 64 MiB each time, to measure the bus. Calls stay on a device at
+that rate or better, because the host route ships the same bytes after
 computing them. Below it, the third call also times the host route once:
 fetch the inputs, run the host implementation, ship the output. The
 faster route then takes the calls, each route's rate being the best of
 its newest three timed runs, and a call that takes the host route records
 its time. A call on the device that is not timed returns without waiting
 and its ticket is reaped in the lane's order; a call on the host returns
-with its bytes in place and no ticket. A caller already holding the bytes
+with its bytes in place and no ticket. A caller that already has the bytes
 ships them with `pin_bulk`.
 
 A caller whose host implementation cannot be a Rust closure drives the call
 in two steps. `declare_recipe(op)` makes the op a recipe with no closure, and
-`begin_recipe` returns either the pin or a `RecipeHostWork` holding the
+`begin_recipe` returns either the pin or a `RecipeHostWork` containing the
 inputs' bytes. The peer is free for other calls while the caller computes the
 output, and `finish_recipe(work, &output)` takes it; that time counts as the
 host route's. `abandon_recipe(work)` gives the call up when the computing
@@ -348,19 +348,19 @@ not correctness. Which one fits depends on a single question: is this
 one small op among many, or one large data-parallel op?
 
 The **doorbell op** (`submit_user`, `submit_resident`) rides a lane
-and runs on ONE block of the persistent poller - 256 threads, one SM.
+and runs on one block of the persistent poller - 256 threads, one SM.
 That is exactly right for many small ops: the doorbell dispatches in
 ~2.9 us and the poller consumes op after op without a launch. But a
 single large op - a 12k-pixel convolution, a full-image stencil -
-stays pinned to that one SM while the rest of the device sits idle.
+stays pinned to that one SM while the rest of the device is idle.
 
-The **wide op** (`launch_wide`) is the answer for that case: a
+The **wide op** (`launch_wide`) handles that case: a
 caller-authored `__global__` launched across a full grid over a
 resident block, so every SM works the op while the data stays
 resident. `compile_wide_kernel(src, entry)` NVRTC-compiles the
 kernel, and returns `GpuPeerError::Driver` on a host without NVRTC,
 where `load_wide_kernel_ptx` takes the kernel as PTX built ahead of
-time; `resident_ptr(&handle)` hands back the block's device
+time; `resident_ptr(&handle)` returns the block's device
 address; `launch_wide(kernel, grid, block, ptrs, scalars)` launches
 it (pointer arguments first, then u32 scalars, matching the kernel
 signature) and blocks until done. Measured on the RTX 3070 with a
@@ -378,7 +378,7 @@ resident measured 0.10 ms on the dedicated stream, where the shared
 stream would have made it wait the full 40 ms. So a workload can
 interleave doorbell ops and wide ops without one stalling the other.
 
-The same reasoning is why lanes hold separate streams from each
+The same reasoning is why lanes have separate streams from each
 other. Measured on an RTX 3070 with one lane held resident by a
 device-side spin and another timed after a 10 ms gap, a shared
 stream made the timed lane wait out the busy lane's whole op: 139.9
@@ -389,7 +389,7 @@ arm reads 0.140 ms and 0.122 ms against a control of 0.24 ms.
 
 ### Block teams per lane
 
-`GpuPeerConfig::blocks_per_lane` sits between the two shapes. At 1 a
+`GpuPeerConfig::blocks_per_lane` is between the two shapes. At 1 a
 lane is served by one poller block on one SM, which is the shape the
 doorbell op description above assumes. Above 1 a lane is worked by a
 team of consecutive blocks: rank 0 owns the ring and retires the slot
@@ -429,7 +429,7 @@ SM whatever the config says.
 `GpuPeer::init` clamps `blocks_per_lane` to the multiprocessor count
 whenever the driver reports one, says so on stderr, and `team_size()`
 returns the size each lane actually runs, which is the `team_size` the
-user op receives. A team wider than the device does not hold together at
+user op receives. A team wider than the device does not stay together at
 its barrier. On an RTX 5070 with 48 SMs, the barrier probe
 (`examples/gpu_peer_generation_barrier.rs`) measured:
 - 64-block teams: 2,496 and 704 expired generation barriers across its
@@ -487,14 +487,14 @@ cutoff of zero counts every gap, which makes the deadline wall time.
 Measured on Windows 11 Pro on an AMD Ryzen 9 7900X with an RTX 5070: a
 waiter's own steps between clock reads took 128 ns to 33 us and every
 pause 65 us or more, up to 0.70 ms with the GPU otherwise idle and
-4.94 ms beside a process holding every multiprocessor in 20 ms kernels.
+4.94 ms beside a process running 20 ms kernels on every multiprocessor.
 Beside that process, at a 1 ms team deadline, a run of 12,384 do-nothing
 ops across teams of 1 to 32 blocks retired 3 to 7 of them incomplete
 with a cutoff of zero, and none with the default, which left 5 to 8
 pauses out of the waits.
 
 The payload of such a slot has holes in it - the ranks that did not
-arrive wrote nothing - so it is not an answer, and the status is the
+arrive wrote nothing - so it is not a result, and the status is the
 only thing that says so.
 
 Two accessors report what the guard has seen since init:
@@ -533,9 +533,9 @@ lane's team. What the kernel requires of it:
   `__syncthreads` in one op. A thread that skips one leaves the rest of
   its block waiting at the next barrier.
 - **Return value.** Only thread 0 of rank 0's return is read. `0` retires
-  the slot `STATUS_DONE`, `USER_OP_YIELD` keeps it, and anything else
+  the slot `STATUS_DONE`, `USER_OP_YIELD` leaves it in the ring, and anything else
   retires it `STATUS_ERR`. A failure on another thread, or in another
-  block, must be carried to that thread through shared device memory.
+  block, must be passed to that thread through shared device memory.
 - **Reading arguments.** The payload is host memory. Every warp that
   loads a word of it makes its own round trip over the bus, and on an
   RTX 5070 those round trips queue one behind another across the device.
@@ -586,7 +586,7 @@ let peer = GpuPeer::init(GpuPeerConfig {
 - `user_ops_ptx` and `user_ops_cuda` are exclusive; init refuses both
   together.
 - The driver's linker compiles the poller and the ops under a cap of 80
-  registers a thread, so an SM holds three of the poller's 256-thread
+  registers a thread, so an SM fits three of the poller's 256-thread
   blocks, as it does for a poller composed from source at 72 to 80.
   Measured on an RTX 5070 with the CUDA 13.3 toolchain, over the user ops
   of Flynnel's tests and examples: an op that runs no wave links at 74
@@ -607,7 +607,7 @@ let peer = GpuPeer::init(GpuPeerConfig {
   `gpu_peer.ptx`, so such a host needs NVRTC; where it has none, init
   returns `GpuPeerError::Driver` with the driver's refusal. The caller's
   own PTX must still be one its driver reads.
-- The header carries the wave region's layout version, `FLW_VERSION`. A
+- The header defines the wave region's layout version, `FLW_VERSION`. A
   wave op built against a header whose version differs from the
   library's gets `wave::STATUS_BAD_SPAN` from `flw_slice_begin`, and its
   slices retire `STATUS_ERR`. Rebuild the PTX against each release's
@@ -687,7 +687,7 @@ A user op that returns `USER_OP_YIELD` leaves its slot in the ring:
 
 A wave runs a set of segments in generations on every block of a lane's
 team. A segment may push children into the next generation. The wave's
-state lives in one resident span: a header, a table with one entry per
+state is in one resident span: a header, a table with one entry per
 block, an id array, a staging array for rebalancing, and an arena for
 state created on the device.
 
@@ -736,7 +736,7 @@ return flw_slice_end(&s);
   - With an interval N, the blocks meet every N generations, and every
     block's pending ids are gathered through staging and dealt out
     evenly, which also reclaims each region.
-  - With `None` the blocks never meet, and each decides its own stop.
+  - With `None` the blocks never meet, and each block stops on its own.
 - **`Resume::Device`.** A slice that stops early returns `USER_OP_YIELD`
   and runs again without a host round trip.
 - **`Resume::Host`.** A slice that stops early retires `STATUS_DONE`
@@ -747,16 +747,16 @@ return flw_slice_end(&s);
   `FAIL_BUDGET` for the substrate's own.
 
 A slice stops when the time it has run, plus the longest generation
-measured times the generations to the next decision point, reaches the
+measured times the generations to the next stop check, reaches the
 budget. `SliceBudget::Detected` derives the budget from the device's
 watchdog delay less the poller quantum and the kernel barrier deadline,
 and gives no budget when no watchdog applies.
 
 A wave's barriers, block 0's wait for the other blocks and the slice
 end's wait count their deadlines in the waiter's running time the same
-way as a team's: the span carries the peer's `pause_cutoff_ns`, and
+way as a team's: the span stores the peer's `pause_cutoff_ns`, and
 `WaveStats::barrier_pauses` counts the gaps left out. Beside a process
-holding every multiprocessor in 20 ms kernels, at a 1 ms barrier
+running 20 ms kernels on every multiprocessor, at a 1 ms barrier
 deadline, runs of 200 waves of 500 generations on 16 blocks completed 20
 to 34 of them with a cutoff of zero and all 200 with the default, which
 left 8,583 to 9,056 pauses out; with the GPU otherwise idle, a cutoff of
@@ -774,12 +774,12 @@ covers:
 - a global frontier on one block and on a team;
 - a partition with and without rebalancing;
 - device yields and host continuation;
-- failure carry;
+- a segment failure reported in the slot status;
 - id and arena exhaustion.
 
 #### Reorder buffer
 
-A wave created with `rob: Some(RobSpec { capacity })` keeps a record for
+A wave created with `rob: Some(RobSpec { capacity })` stores a record for
 every segment id below `capacity` and a row for each root. Segment ids are
 dense below the capacity, and roots are distinct.
 
@@ -791,7 +791,7 @@ On the device:
 - `flw_rob_expanded(&s, id)` marks the segment's own step done. A leaf is
   expanded with no children.
 - `flw_rob_refuse(&s, id)` marks it refused. Its row commits nothing past
-  it in pre-order, and the row keeps its lowest refusing id.
+  it in pre-order, and the row records its lowest refusing id.
 - `flw_rob_retired(&s, id)` marks its value retired. For a root, the row's
   value is ready.
 - An id already linked can be pushed again with `flw_push`, for example to
@@ -828,7 +828,7 @@ own, and any `FAIL_*` code reported beside them wins.
 
 `tests/gpu_peer_wave_rob.rs` covers:
 - every row committing on each frontier;
-- a leaf never expanded holding its row;
+- a leaf never expanded blocking its row;
 - a refusal stopping only its row;
 - rows committing across device yields;
 - host-run segments joining their rows;
@@ -839,7 +839,7 @@ own, and any `FAIL_*` code reported beside them wins.
 `wave::plan::plan` prices three frontiers per generation:
 - **Global:** one barrier.
 - **Partition rebalancing every N:** a rebalance (its calibrated fixed
-  cost, which holds its two barriers, and a copy of every pending id)
+  cost, which includes its two barriers, and a copy of every pending id)
   spread over N, plus the capacity idled as block frontiers diverge.
 - **Partition that never rebalances:** the idling alone.
 
@@ -881,7 +881,7 @@ What the measurements show:
 #### Calibrating the costs
 
 `GpuPeer::calibrate_waves()` measures the planner's device costs at
-`team_size()` and keeps them. It runs Flynnel's calibration op
+`team_size()` and stores them. It runs Flynnel's calibration op
 (`layout::OP_WAVE_CALIBRATE`). The op walks a binary segment tree whose
 segments do nothing but push their children, from 64 roots to depths 2,
 4, 6 and 8. Each depth runs five times as each of three frontiers:
@@ -897,8 +897,8 @@ rebalances every generation. The medians are kept.
 | `generation_ns` | longest generation any run measured |
 
 Device time is the slice time block 0 sums in the span. A difference
-that comes out negative is kept as zero. The op is built with the wave
-helpers into the module that carries user ops, so calibration needs
+that comes out negative is recorded as zero. The op is built with the wave
+helpers into the module that contains user ops, so calibration needs
 `user_ops_cuda` or `user_ops_ptx` set, and it returns an error with
 neither.
 
@@ -916,21 +916,21 @@ from a program's last wave:
 ### Watchdog detection (`gpu_peer::watchdog`)
 
 `watchdog::detect(ordinal)` reports which watchdog can reset a device
-whose work runs too long, and what it read to decide. On Windows, TDR
+whose work runs too long, and what it read to reach that result. On Windows, TDR
 covers WDDM and MCDM devices, and its level and delay come from
 `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers`, with the
 documented defaults (level 3, 2 s) when a value is absent. The driver
 model comes from NVML, loaded at run time and matched to the CUDA
 ordinal by PCI bus id.
 
-How it decides:
+The rules:
 - **TCC devices:** outside TDR.
 - **Level 0:** disables detection.
 - **Unreadable TDR settings:** the documented delay is taken.
 - **Unreadable driver model:** treated as covered.
 
-Both fallbacks are named in the basis string. `watchdog::decide` holds
-the rules apart from the reads, so every case is tested without a
+Both fallbacks are named in the basis string. `watchdog::decide` contains
+the rules, separate from the reads, so every case is tested without a
 device.
 
 ### Batching wide ops and quiescing the poller
@@ -947,10 +947,10 @@ per-call 3.71 ms, async batch 2.16 ms, a 1.7x lift from paying one
 flush instead of 200.
 
 `pause_poller` / `resume_poller` quiesce the busy-polling doorbell
-poller. The poller spins its lanes while resident, holding SM
-occupancy; a co-running memory-bound wide op wants those SMs to keep
+poller. The poller spins its lanes while resident, occupying the SMs;
+a co-running memory-bound wide op wants those SMs to keep
 enough warps in flight to saturate memory bandwidth. Pause the poller
-around a heavy wide batch to hand it the whole device, then resume;
+around a heavy wide batch to give it the whole device, then resume;
 small doorbell ops submitted while paused simply queue and are
 consumed after resume. Measured on a 16 MiB streaming op: pausing
 reclaimed ~10% on this hardware, more where the co-runner is more
@@ -966,7 +966,7 @@ same way Flynnel ships its own, with no NVRTC at run time.
 stream: work a consumer enqueues on that stream (its own kernels,
 library calls) is FIFO-ordered with `launch_wide_async` launches and
 fenced by `sync_wide`. cudarc's `CudaContext::new` retains the
-device's PRIMARY context, so device pointers from the peer's resident
+device's primary context, so device pointers from the peer's resident
 pool are valid for any other cudarc user on the same device in the
 process (verified by the accel-route parity test, which launches on
 peer-pinned buffers through a separate `CudaBackend`).
@@ -980,7 +980,7 @@ covers the data, whatever order earlier blocks were released in, and
 Four op families as house-owned f64 kernels in
 `kernels/linalg_f64.ptx` (driver-JIT'd; NVRTC fallback from the
 embedded `.cu` when a driver rejects the PTX, and `GpuPeerError::Driver`
-carrying the refusal where the host has no NVRTC; no cuBLAS / cuSOLVER
+with the refusal where the host has no NVRTC; no cuBLAS / cuSOLVER
 at build or run time), over resident blocks:
 
 | Op | Kernel | Contract |
@@ -999,9 +999,9 @@ and on the batch: `blk` runs one 256-thread block per matrix with the
 matrix in 32 KB of static shared memory and applies `n / 2` disjoint
 rotations per tournament round; `thr` runs one thread per matrix in
 local memory (`n <= 16`) and needs enough matrices to fill the
-device. `jacobi_shape_for(n, batch)` picks `thr` when `n <= 16` and
+device. `jacobi_shape_for(n, batch)` returns `thr` when `n <= 16` and
 `batch >= JACOBI_THREAD_SHAPE_BATCH_PER_N * n` (256 per unit of `n`),
-`blk` otherwise. The constant is measured, not chosen:
+`blk` otherwise. The constant is measured, not set by hand:
 `benches/gpu_linalg.rs` on an RTX 3070 and an RTX 5070 puts the
 crossover at batch 1024 for n=4, 2048 for n=8 and 4096 for n=16, for
 syev and gesvd alike, with `blk` ahead by up to 3x below it (n=16,
@@ -1035,8 +1035,8 @@ pub struct LuResult { lu, piv, info }
 pub fn getrf_batched(peer, k, a, batch, n) -> LuResult
 pub fn getrs_batched(peer, k, lu, piv, b, batch, n, nrhs) / getri_batched(peer, k, lu, piv, batch, n)
 pub fn lu_det_batched(lu, piv, batch, n) -> Vec<f64>                     // host fold over the factors
-// Tandem: the batch split between the device and the CPU pool by the call site's learned share
-// (sched::hybrid_auto_split_ranges). The helpers are #[track_caller]: the share is learned per
+// Tandem: the batch split between the device and the CPU pool by the call site's measured share
+// (sched::hybrid_auto_split_ranges). The helpers are #[track_caller]: the share is measured per
 // calling source location and per log2 batch bucket, starting at 500 per mille, so call from one
 // place. The CPU share runs the cpu:: reference on the pool in runs of at most TANDEM_CPU_CHUNK = 64
 // matrices, two runs per worker. Eigenvalues come back ascending and singular values descending
@@ -1089,7 +1089,7 @@ The LU kernels are checked by `tests/gpu_lu_parity.rs`: factors,
 pivots and flags match `cpu::getrf_batched` bit for bit at n = 1, 2,
 3, 8, 16, 33 and 64, solves and inverses match `cpu::getrs_batched`
 and `cpu::getri_batched` bit for bit, residuals `A x - b` and `A
-inv(A) - I` hold at `1e-12` of the operand scale, determinants follow
+inv(A) - I` stay within `1e-12` of the operand scale, determinants follow
 the pivot signs, and a zero column sets the same flag on both sides.
 The Frobenius inner product `"ij,ij->"` is covered in
 `tests/gpu_linalg_parity.rs`, bit for bit against `cpu::einsum`.
@@ -1097,7 +1097,7 @@ The Frobenius inner product `"ij,ij->"` is covered in
 The tandem helpers are checked by `tests/gpu_tandem_parity.rs`: the
 GEMM result is bit-identical to the CPU reference whatever the
 split, both sides always receive items, the share stays within
-50..=950 per mille and after six calls sits on the side of the
+50..=950 per mille and after six calls is on the side of the
 measured per-item balance; eigenvalues and singular values match the
 sorted references to `1e-10` relative with `A v = lambda v` and the
 SVD reconstruction at `1e-9`, ascending and descending per item.
@@ -1105,8 +1105,8 @@ SVD reconstruction at `1e-9`, ascending and descending per item.
 The Ozaki GEMM is not bit-identical to `flynnel_gemm_batched_f64`:
 its summation order differs from the fma-ordered kernel, and
 elements far below their row or column maximum lose the bits that
-fall outside the eight slices. `tests/gpu_ozaki_parity.rs` holds it
-to the bound `error_bound` states, `2^-53 * k * max|A row| *
+fall outside the eight slices. `tests/gpu_ozaki_parity.rs` checks it
+against the bound `error_bound` states, `2^-53 * k * max|A row| *
 max|B column|` per element (plus the same allowance for the
 reference's own rounding), on uniform and ill-scaled operands, and
 to bit-identical results where the reference is exact (small
@@ -1132,16 +1132,16 @@ einsum), whose sub-millisecond cells were already at boost.
 #### Tandem: device alone, CPU pool alone, both
 
 `benches/gpu_linalg.rs` section `tandem`. Every column is a
-host-buffer helper end to end, so each carries its pin and fetch:
+host-buffer helper end to end, so each includes its pin and fetch:
 `gemm_batched` / `syev_auto_batched` / `gesvd_auto_batched` for the
 device alone, the CPU reference through `collect_indexed` with 64
 matrices per item for the pool alone, and the `*_tandem_batched`
-helper after twelve warm calls have taught the call site its share
+helper after twelve warm calls have set the call site's share
 (the model moves one eighth per call; medians of three further calls).
 Every call of a cell is made from the same source line: the helpers
-are `#[track_caller]` and learn the share per calling location, so a
+are `#[track_caller]` and measure the share per calling location, so a
 call from another line starts at 500 per mille. `share` is the CPU share in per
-mille the site had learned, `cpu-side` and `dev-side` the two halves'
+mille the site had measured, `cpu-side` and `dev-side` the two halves'
 own wall times on one more call. Eigen and SVD rows request vectors.
 Cells whose pins would exceed half the 1.5 GiB pool are skipped
 (n = 64 at batch 8192). RTX 3070 with the Ryzen 7 2700 (16 threads),
@@ -1442,10 +1442,10 @@ Same run, singular values only, square `m = n`.
 
 ## User opcodes (a programmable doorbell op)
 
-`GpuPeerConfig::user_ops_cuda` carries a caller-authored CUDA device
+`GpuPeerConfig::user_ops_cuda` contains a caller-authored CUDA device
 function - `flynnel_user_op(op, block, count, payload, team_rank,
 team_size)` - that NVRTC
-composes with the poller at init, and `user_ops_ptx` carries the same
+composes with the poller at init, and `user_ops_ptx` contains the same
 function as PTX, which the driver links with the poller (see
 [User ops as PTX](#user-ops-as-ptx)). Ops at or above `OP_USER_BASE`
 dispatch through it by doorbell, so the GPU is a programmable peer,
@@ -1534,7 +1534,7 @@ the ordinal of the device the exporter allocated on, for
 The import is a `ResidentHandle`, and it is reached the way a pinned
 span is:
 
-- `submit_user` hands a user op the buffer's device address as its
+- `submit_user` passes a user op the buffer's device address as its
   `block` and its length as its `count`, which is 32-bit, so a buffer a
   doorbell op reaches is at most `u32::MAX` bytes;
 - `resident_ptr` gives the address to a wide kernel;
@@ -1547,7 +1547,7 @@ imported handle, and so does a raw `submit` whose params would reach
 one. `unpin` releases the import: it is refused while a task submitted
 on the buffer has not finished, and otherwise drains the wide stream,
 clears the slot entries that named the buffer's address and destroys
-the import. Imports carry ids unique in the process, so a handle that
+the import. Imports have ids unique in the process, so a handle that
 was released, or that belongs to another peer, is refused.
 
 `import_external_semaphore` takes a shared D3D12 fence or a Vulkan
@@ -1558,7 +1558,7 @@ the signal is sent after `wait`. The values must rise past any the other
 API has already queued a signal of on the same fence: on an RTX 5070
 under Windows 11, with a D3D12 queue told to signal 11 on a fence, a
 signal of 10 on it was refused with `CUDA_ERROR_INVALID_VALUE`, and the
-queue's wait held until the test set the fence from the CPU. The tests
+queue's wait lasted until the test set the fence from the CPU. The tests
 have the other API report its own progress on a second fence.
 
 Run on an RTX 5070 under Windows 11 against a CUDA allocation exported
@@ -1568,7 +1568,7 @@ memory with a timeline semaphore (`tests/gpu_peer_external.rs`,
 `tests/gpu_peer_external_d3d12.rs`, `tests/gpu_peer_external_vulkan.rs`).
 In each test the D3D12 or Vulkan objects were made before the GPU peer.
 The other way round, a D3D12 device made on the peer's adapter in a
-process already holding a live peer returned in 10 of 10 fresh
+process that already had a live peer returned in 10 of 10 fresh
 processes, in 166 to 262 ms: with a user op yielding on the poller
 through the call, with the poller parked, after five peers had each
 imported, filled and released a CUDA allocation, and after the eight
@@ -1581,7 +1581,7 @@ compile on Linux and have not run on a device.
 
 ## Zero-synchronization prefetch
 
-`pin_prefetch(data)` uploads a block WITHOUT waiting and returns the
+`pin_prefetch(data)` uploads a block without waiting and returns the
 handle plus the upload ticket. Lane FIFO order is the dependency
 order, so any task submitted on that handle afterward is ordered
 after the upload with no fence, no event, no wait. The scheduler
@@ -1593,9 +1593,9 @@ upload ticket first among the lane's tickets.
 
 `PeerGroup::init(configs)` runs one peer per device under a single
 handle namespace, or the members are used individually - the same
-type does both. Each peer keeps its OWN region, calibration, and
+type does both. Each peer has its own region, calibration, and
 resident pool, so a group spanning a PCIe card and a coherent-link
-card carries both calibrations. `pin` places on the peer with the
+card has both calibrations. `pin` places on the peer with the
 most free blocks; `submit_resident` routes to the owning peer;
 `migrate(handle, to_peer)` moves a resident block between peers
 through the host bridge (fetch from the source, pin into the
@@ -1606,16 +1606,16 @@ Kaggle T4x2.
 ## One model for residence and execution
 
 `hybrid_auto_resident(plan, peer, mirror, op, cpu_impl)` routes a
-repeated step through the SAME per-call-site placement EWMAs the
-CPU/GPU hybrid uses, over a `MirrorBuf` whose bytes live on the host,
+repeated step through the same per-call-site placement EWMAs the
+CPU/GPU hybrid uses, over a `MirrorBuf` whose bytes are on the host,
 on the device, or both. Any transfer a placement flip needs runs
-INSIDE the timed section, so the one model prices data movement and
+inside the timed section, so the one model prices data movement and
 execution together and sticky residence emerges from measurement
 rather than from a residency planner. E2E:
 [`examples/gpu_peer_hybrid_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/gpu_peer_hybrid_demo.rs).
 
 A multi-step program prices whole runs instead: `ProgramSite::begin`
-chooses one placement for the run, `ProgramRun::step` runs each step
+sets one placement for the run, `ProgramRun::step` runs each step
 there (both sides on a race), and `ProgramRun::finish` records the run's
 totals, transfers included, as one sample of the site's model.
 
@@ -1659,8 +1659,8 @@ figure.
 [`examples/gpu_peer_converge.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/gpu_peer_converge.rs)
 solves a dense n x n system by Jacobi iteration until the largest change
 in a sweep is at most 1e-5: on the calling thread; as one doorbell op
-per sweep, the host reading each sweep's largest change and deciding
-whether to submit another; as one op holding the whole loop on a single
+per sweep, the host reading each sweep's largest change and submitting
+another while it is above that bound; as one op running the whole loop on a single
 block; and as a wave of one segment per row on a lane of one block and
 on a lane of four, whose next generation reads the reduced change and
 stops by pushing nothing. Every operation is rounded as the host rounds
@@ -1755,7 +1755,7 @@ dense block added, pairs won at no size and density measured.
   block, by density (see "Shipping a sparse block" above).
 - `examples/gpu_peer_tandem_demo.rs` - MIMT tandem: CPU
   `for_each_chunk` half + GPU peer half of one buffer, split share
-  learned from measured per-side throughput, full-buffer verification
+  set from measured per-side throughput, full-buffer verification
   every round.
 
 - `examples/gpu_peer_resident_demo.rs` - pin-once/task-many: four
