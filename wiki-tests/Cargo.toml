@@ -18,6 +18,8 @@ path = "src/lib.rs"
 # tree this crate is in, and not a workspace member, as the module's,
 # the Python and the C crates are not.
 flynnel = { path = ".." }
+# The comparison page's program runs Flynnel's pool under a tokio runtime.
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync"] }
 # The C programs call the ABI; its rlib is linked beside the C objects.
 flynnel-capi = { path = "../capi" }
 

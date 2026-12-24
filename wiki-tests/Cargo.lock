@@ -563,6 +563,7 @@ dependencies = [
  "cc",
  "flynnel",
  "flynnel-capi",
+ "tokio",
 ]
 
 [[package]]

@@ -63,37 +63,57 @@ Tokio and Flynnel solve different problems and compose:
 - **Tokio** runs the I/O reactor, async timers, and the futures executor for network services, file I/O, channel-based message passing.
 - **Flynnel** runs the parallel compute work the reactor passes on - image processing, matrix math, simulation steps, etc.
 
-A typical full-stack app:
+A program that uses both: a task stands in for a network server and sends jobs over a tokio channel, and each job's CPU work runs on Flynnel's pool from `spawn_blocking`, which keeps it off the runtime's async threads.
 
-```rust
-#[tokio::main]
-async fn main() {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Job>(1024);
+```rust {filename="tokio_bridge.rs"}
+use flynnel::{JobPlan, for_each_chunk};
 
-    // Spawn an HTTP server that pushes Jobs onto the channel.
-    tokio::spawn(http_server(tx));
+struct Job {
+    id: u32,
+    data: Vec<u64>,
+}
 
-    while let Some(job) = rx.recv().await {
-        // Send the job to Flynnel for parallel CPU work.
-        let result = tokio::task::spawn_blocking(move || {
-            flynnel::for_each_chunk(
-                &flynnel::JobPlan::new(8, job.data.len() as u32),
-                &mut job.data,
-                |chunk| { process(chunk); },
-            );
-            job
-        }).await.unwrap();
-
-        send_response(result).await;
-    }
+fn main() {
+    let runtime = tokio::runtime::Runtime::new().expect("a tokio runtime starts");
+    runtime.block_on(async {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Job>(16);
+        tokio::spawn(async move {
+            for id in 0..3 {
+                let data = (0..100_000u64).collect();
+                if tx.send(Job { id, data }).await.is_err() {
+                    return;
+                }
+            }
+        });
+        while let Some(mut job) = rx.recv().await {
+            let job = tokio::task::spawn_blocking(move || {
+                for_each_chunk(&JobPlan::new(8, job.data.len() as u32), &mut job.data, |chunk| {
+                    for x in chunk.iter_mut() {
+                        *x *= 2;
+                    }
+                });
+                job
+            })
+            .await
+            .expect("the blocking task ran to its end");
+            let sum: u64 = job.data.iter().sum();
+            println!("job {}: sum {sum}", job.id);
+        }
+    });
 }
 ```
 
-Flynnel does not compete with tokio's reactor; using Flynnel for async I/O is a category error (Flynnel has no `Future` runtime, no I/O selector, no async timer wheel). Conversely, tokio's `spawn_blocking` pool is sized for blocking syscalls (typically 512 threads idle); using it for CPU-bound parallel work wastes threads. The composition above passes work between the two cleanly.
+```text {filename="Output"}
+job 0: sum 9999900000
+job 1: sum 9999900000
+job 2: sum 9999900000
+```
+
+Flynnel does not compete with tokio's reactor; using Flynnel for async I/O is a category error (Flynnel has no `Future` runtime, no I/O selector, no async timer wheel). Conversely, tokio's `spawn_blocking` pool is sized for blocking syscalls (up to 512 threads by default); using it for CPU-bound parallel work wastes threads. In the program above it only hands each job to Flynnel's pool, which runs the work.
 
 ## crossbeam
 
-[crossbeam](https://docs.rs/crossbeam) is the canonical lock-free primitives crate for Rust. Flynnel's production code does not depend on it: `cargo tree -e normal` shows zero crossbeam nodes, so consumers never pull it transitively. It does appear in the dev-only graph (`cargo tree -e all`) through the `rayon` and `criterion` dev-dependencies that power the A/B benches. Flynnel ships in-house equivalents of every crossbeam primitive its own production code needs, listed in the table below.
+[crossbeam](https://docs.rs/crossbeam) is the canonical lock-free primitives crate for Rust. Flynnel's own code does not use it. The default build's `cargo tree -e normal` has one crossbeam node, `crossbeam-utils`, which wgpu brings in through `concurrent-queue` for the `wgpu-reference` backend; a build without that feature has none. It does appear in the dev-only graph (`cargo tree -e all`) through the `rayon` and `criterion` dev-dependencies that power the A/B benches. Flynnel ships in-house equivalents of every crossbeam primitive its own production code needs, listed in the table below.
 
 Flynnel ships its own equivalents of every crossbeam primitive its production code needs:
 
