@@ -75,7 +75,7 @@ Flynnel's out-of-the-box default uses all logical threads. Users with IMUL-satur
 
 ### `cold_workloads` (standalone binary)
 
-`benches/cold_workloads.rs` runs each workload shape 10 times with a mandatory 100 ms sleep between samples. The sleep forces the JEC sleep coordinator to park workers between calls, matching the real one-off dispatch latency that CLI tools / notebook cells / API handlers see, as opposed to criterion's iter-back-to-back pattern that keeps workers hot and hides the wake-on-push latency.
+`benches/cold_workloads.rs` runs each workload shape 10 times with a mandatory 100 ms sleep between samples. The sleep forces the JEC sleep coordinator to park workers between calls, matching the real one-off dispatch latency that CLI tools / notebook cells / API handlers see, as opposed to criterion's back-to-back iterations, which leave workers hot and hide the wake-on-push latency.
 
 Shapes covered:
 - `nmfd_5x100ms`: 5 items x 100ms each (small-N heavy-per-item)

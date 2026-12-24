@@ -201,7 +201,7 @@ The built-in backends follow the same contract: [the CUDA, TPU and Wasm backends
 
 - **No async.** The methods are synchronous for the caller. A backend whose runtime is asynchronous waits on its own completion inside the method.
 - **No kernel ABI.** `register_kernel`'s source is bytes your runtime reads as it needs.
-- **No allocation API.** Device memory, freeing it and copies between host and device are methods of your own backend type. The trait sees a device pointer only as the opaque `DevicePtr` a kernel argument carries.
+- **No allocation API.** Device memory, freeing it and copies between host and device are methods of your own backend type. The trait sees a device pointer only as the opaque `DevicePtr` inside a kernel argument.
 - **No completion barrier on `dispatch_kernel`.** It means the launch was queued; `dispatch_kernel_sync` and your own type's methods wait for completion.
 
 ## Testing your backend

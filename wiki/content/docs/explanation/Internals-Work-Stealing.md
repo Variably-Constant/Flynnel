@@ -146,18 +146,18 @@ noop cell across both runs.
 
 ### Full-deque refusal
 
-A worker deque is a fixed-size ring. The blocking push (`publish` in the KHL backing, `flush_slot` in the FCL backing) waits for a thief to release the oldest slot when the ring is full. `join_in_worker` never uses it: it pushes the right half through `WorkerCtx::try_push_tier`, which refuses instead of waiting, and on refusal runs both halves inline on the owner. The blocking form deadlocks under a circular wait - every worker's ring full, every worker blocked in its own publish, and no thief left to drain anyone - which is what a 65,536-item `collect_indexed` with `min_leaf = 1` produced on a 16-worker pool (all sixteen rings read 256 in `NumaArena::debug_snapshot`). Refusals are counted in `WorkerStats::push_refusals`; a non-zero count on a workload is the signal that its fan-out is outrunning the pool's ability to steal, not an error.
+A worker deque is a fixed-size ring. The blocking push (`publish` in the KHL backing, `flush_slot` in the FCL backing) waits for a thief to release the oldest slot when the ring is full. `join_in_worker` never uses it: it pushes the right half through `WorkerCtx::try_push_tier`, which refuses instead of waiting, and on refusal runs both halves inline on the owner. The blocking form deadlocks under a circular wait (every worker's ring full, every worker blocked in its own publish, and no thief left to drain anyone), which is what a 65,536-item `collect_indexed` with `min_leaf = 1` produced on a 16-worker pool (all sixteen rings read 256 in `NumaArena::debug_snapshot`). Refusals are counted in `WorkerStats::push_refusals`; a non-zero count on a workload is the signal that its fan-out is outrunning the pool's ability to steal, not an error.
 
-`NumaArena::debug_snapshot()` (reachable through `sched::arena::global_local_arena()`) prints the sleep-coordinator counters and, per worker, the unclaimed body count of each deque tier, the JEC block state, and the stat counters; the collect-scale tests print it from their watchdog on a timeout.
+`NumaArena::debug_snapshot()` (called through `sched::arena::global_local_arena()`) prints the sleep-coordinator counters and, per worker, the unclaimed body count of each deque tier, the JEC block state, and the stat counters; the collect-scale tests print it from their watchdog on a timeout.
 
 ### Stats observability
 
 `WorkerStats` is at the arena level; one `Arc<WorkerStats>` per worker. Fields:
 
-- `local_pops: AtomicU64` - local-deque LIFO pops.
-- `peer_steal_hits: AtomicU64` - successful peer steals.
-- `peer_steal_misses: AtomicU64` - peer-probe rounds that returned no work.
-- `push_refusals: AtomicU64` - pushes refused by a full deque and run inline instead.
+- `local_pops: AtomicU64`: local-deque LIFO pops.
+- `peer_steal_hits: AtomicU64`: successful peer steals.
+- `peer_steal_misses: AtomicU64`: peer-probe rounds that returned no work.
+- `push_refusals: AtomicU64`: pushes refused by a full deque and run inline instead.
 
 `#[repr(align(128))]` pads each `WorkerStats` to a 128-byte boundary so adjacent workers' counters never share a 128-byte block (Intel L1 hardware prefetcher fetches in pairs of 64-byte lines; 128 is the effective false-sharing unit on modern CPUs).
 
@@ -182,16 +182,16 @@ Everything else (the worker loop, the latch, the deque, the JEC sleep protocol) 
 
 ## Reading order for contributors
 
-1. `src/sched/job.rs` - `JobRef` + `StackJob` shape. The smallest piece.
-2. `src/sched/latch.rs` - `CoreLatch` 4-state machine + the SpinLatch / CountLatch / LockLatch wrappers.
-3. `src/sched/jec_sleep.rs` - the JEC `Sleep` and the four-phase consumer state machine. This is the main-loop sleep path.
-4. `src/sched/sleep.rs` - `Parker` yield-spin + park. The SMT-sibling gate and the NotifyHub consumer wake.
-5. `src/sched/chase_lev_local.rs` - in-house Chase-Lev `Worker`/`Stealer`/`Steal` with `slot_ptr` exposure.
-6. `src/sched/flynnel_ring.rs` + `src/sched/injector.rs` - in-house Vyukov MPMC ring + Injector facade.
-7. `src/sched/notify_ring.rs` - blocking notify-channel built on FlynnelRing + Parker.
-8. `src/sched/adaptive_worker.rs` - AtomicU32-tag dispatch between KHL (per-slot Vyukov) and Fcl (counter-only) K_inner=3 backings.
-9. `src/sched/deque.rs` - `steal_retry` helper wrapping `chase_lev_local`.
-10. `src/sched/arena_local.rs` - the worker loop and `LocalArena`.
-11. `src/sched/arena_numa.rs` - multi-NUMA composition.
-12. `src/sched/arena.rs` - `join` / `join_context` entry points.
-13. `src/sched/par_iter.rs` - bisect + SLAW + heartbeat / token-bucket / tiny-tasks splitters.
+1. `src/sched/job.rs`: `JobRef` + `StackJob` shape. The smallest piece.
+2. `src/sched/latch.rs`: `CoreLatch` 4-state machine + the SpinLatch / CountLatch / LockLatch wrappers.
+3. `src/sched/jec_sleep.rs`: the JEC `Sleep` and the four-phase consumer state machine. This is the main-loop sleep path.
+4. `src/sched/sleep.rs`: `Parker` yield-spin + park. The SMT-sibling gate and the NotifyHub consumer wake.
+5. `src/sched/chase_lev_local.rs`: in-house Chase-Lev `Worker`/`Stealer`/`Steal` with `slot_ptr` exposure.
+6. `src/sched/flynnel_ring.rs` + `src/sched/injector.rs`: in-house Vyukov MPMC ring + Injector facade.
+7. `src/sched/notify_ring.rs`: blocking notify-channel built on FlynnelRing + Parker.
+8. `src/sched/adaptive_worker.rs`: AtomicU32-tag dispatch between KHL (per-slot Vyukov) and Fcl (counter-only) K_inner=3 backings.
+9. `src/sched/deque.rs`: `steal_retry` helper wrapping `chase_lev_local`.
+10. `src/sched/arena_local.rs`: the worker loop and `LocalArena`.
+11. `src/sched/arena_numa.rs`: multi-NUMA composition.
+12. `src/sched/arena.rs`: `join` / `join_context` entry points.
+13. `src/sched/par_iter.rs`: bisect + SLAW + heartbeat / token-bucket / tiny-tasks splitters.

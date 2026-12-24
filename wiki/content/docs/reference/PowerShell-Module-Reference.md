@@ -9,7 +9,7 @@ Every command the Flynnel PowerShell module exports, by family, with the objects
 
 `Get-Help <command> -Full` shows the parameters, the examples and what each parameter means. This page is the map, not a substitute for it.
 
-## The host - 9 commands
+## The host (9 commands)
 
 What the scheduler reads before it sizes anything.
 
@@ -35,7 +35,7 @@ A host with no resctrl is not an error: `Get-FlynnelCacheAllocation` comes back 
 
 `Get-FlynnelConstant` reads the crate's format and tuning constants, such as the calibration file's layout version and the routing gate's launch amortization factor, and the linear-algebra kernel text it embeds, by their names in the crate. A number comes back in `Value` and a text in `Text`; `-Name` takes wildcards, and a name without one that matches no constant is refused.
 
-## Plans - 6 commands
+## Plans (6 commands)
 
 A plan is the unit every other family takes. Each `With` method returns a fresh plan and leaves the one it was called on alone, so a base plan can be varied without being consumed.
 
@@ -56,7 +56,7 @@ Enumerations: `Flynnel.DispatchProfile`, `Flynnel.SchedTier`, `Flynnel.Variant`,
 
 **A script can be background work.** `Invoke-FlynnelBackgroundScope { ... }` runs a script with the work its commands put on the pool from the calling thread in the background lane, as the crate's `in_background_scope` does for Rust. The first kernel dispatch that stops ends the script there: its output is discarded and the command writes `FlynnelBackgroundStopped` in its place, while a script that runs through writes its output. The racing, accelerator, hybrid and linear-algebra commands run every leaf of their dispatches in the lane, so a race still starts every attempt together; the native chunk runner runs every chunk as foreground work, as its v1 contract fixes; and a command run with `-AsJob` runs on a job's own thread, where its dispatches are foreground work. Scopes nest, and a stop ends the innermost. `-Until` takes a `Flynnel.StopFlag`, made with `[Flynnel.StopFlag]::new()` and set with `Raise()` and `Lower()`, whose raising stops the script's dispatches at their next boundary as a foreground dispatch on the pool would. It is for foreground work the pool cannot see, such as a script in another runspace that makes no dispatch, and a scope's flag applies to the scopes inside it.
 
-## The pool - 13 commands
+## The pool (13 commands)
 
 The arena a plan dispatches into, and the dials that change how it waits.
 
@@ -92,7 +92,7 @@ Objects: `Flynnel.Pool`, `Flynnel.WorkerStat`, `Flynnel.SpinState`, `Flynnel.Spl
 
 **No command in this module submits to an IO pool.** Every declared kernel dispatches on the main arena, the file ones that block included, so a pool made with `New-FlynnelIoPool` starts threads that stay idle. It is said here because the alternative is a script that creates a pool, sees the worker count it set, and concludes its file work is routed. The one thing that does use a pool is `Start-FlynnelSplitObserver`, and that is the process-wide pool rather than one this command makes.
 
-## Kernels - 18 commands
+## Kernels (18 commands)
 
 The work that actually runs on the pool. Each takes an optional `-Plan`, and `-Verbose` reports the plan that ran the work, the workers it resolved to and its leaves per worker.
 
@@ -144,7 +144,7 @@ The declared kernels cut their own blocks and run them through one chunk runner,
 
 `Get-FlynnelHistogram` takes `-AsArray` to write bare counts instead of one `Flynnel.HistogramBin` record per bin. At 50,000 bins the record shape is the pipeline's cost, not the kernel's.
 
-## Observation - 14 commands
+## Observation (14 commands)
 
 The dispatch counters, the trace ring, the pool's leaf statistics, occupancy, call sites, and which shape the last reduce took.
 
@@ -179,7 +179,7 @@ Enumerations: `Flynnel.NoReading`, `Flynnel.ReducePath`, `Flynnel.TraceEventKind
 
 `Get-FlynnelCallSite` is the per-location half: the scheduler stores a classifier per source location, so two callers of the same kernel with different workloads each get their own rather than averaging into one. `Reset-FlynnelCallSite` clears what they recorded, which is what lets two arms of a comparison run in the same process. It supports `-WhatIf` and prompts for confirmation first.
 
-## Calibration - 15 commands
+## Calibration (15 commands)
 
 What the scheduler measured about this host, the settings it derived from those measurements, and how to make it measure again.
 
@@ -211,7 +211,7 @@ The store is shared by every process on the host, so `Clear-FlynnelCalibrationSt
 
 A stored CPU record says what its trust verdict is made of. `IsTrustworthy` is `Samples` and `Confirmations` both above zero, not a spread test, because reproducibility is a property of two draws and no statistic over one draw's samples substitutes for a second draw agreeing. `OccupancyPerMille` is beside them: the spread says whether the samples agreed with each other, and only occupancy says whether they agreed on the wrong number because a neighbor was using half the machine.
 
-## Rings - 9 commands
+## Rings (9 commands)
 
 The scheduler's own in-process queues, each bound over a byte payload because a script has no Rust type to offer.
 
@@ -245,7 +245,7 @@ Methods on a push side: `Push`, `PushMany`, `Stat`. On a pop side: `Pop`, `PopMa
 
 An SPSC producer and consumer have a `Cell` cursor and no synchronization because the crate expects exactly one thread on each. Each ring object contains its handle and admits one call into it at a time, so a second runspace calling the same object waits for the first call to return, and the one-thread-at-a-time contract stays true however many runspaces share an object. A batch takes the object's lock for the whole batch. The two ends come back as two objects so a producer and a consumer can run on two threads at once.
 
-## Backends and accelerator ops - 12 commands
+## Backends and accelerator ops (12 commands)
 
 What devices this host has, where an operation would run, one dispatch of the crate's linear-algebra accelerator ops, and accelerator ops a script registers.
 
@@ -284,7 +284,7 @@ Objects: `Flynnel.Backend`, `Flynnel.BackendProbe`, `Flynnel.CudaDevice`, `Flynn
 
 **An accelerator op of a script's own.** `Register-FlynnelAccelOp` registers an op whose CPU side is a script block, and the op stays registered until its `Flynnel.UserAccelOp` is disposed or collected, or `Unregister-FlynnelAccelOp` takes it back. `Set-FlynnelAccelKernel` binds a kernel to it on one backend: source compiled on the backend registered under `-Kind` and `-DeviceId`, or a `Flynnel.WgpuKernel` whose device is the backend registered under its id. `Invoke-FlynnelUserAccelOp` dispatches it once. The script runs on the pipeline thread inside the dispatch, with the count and `-CpuArguments`; the kernel receives `-Arguments` by position, as `Invoke-FlynnelWgpuKernel -Count` passes them. A cold size bucket races, running the kernel and then the script, so the two must leave the same result and tolerate running one after the other. An error the script raises is raised after the `Flynnel.AccelDispatch` row is written.
 
-## The wgpu device - 11 commands
+## The wgpu device (11 commands)
 
 A GPU or a software device wgpu opens, through Vulkan, Metal, Direct3D 12 or OpenGL ES: its buffers, kernels compiled from WGSL or SPIR-V, and launches. `Get-FlynnelWgpuAdapter` lists what can be opened.
 
@@ -322,7 +322,7 @@ The size is `-Invocations`, rounded up to whole workgroups, `-Workgroups`, or `-
 
 **A kernel goes to the driver as written.** A kernel that faults or hangs the device can lose it, and a lost device refuses every later call on it. A kernel stays compiled until the device closes, and a device can have 1024 of them.
 
-## Hybrid - 4 commands
+## Hybrid (4 commands)
 
 The CPU half and the device half of one call, and what the scheduler records from running them.
 
@@ -345,7 +345,7 @@ Objects: `Flynnel.HybridJoin`, `Flynnel.HybridPlacement`, `Flynnel.HybridSplit`,
 
 **A cold size does not start even.** `Measure-FlynnelHybridSplit` reads the site's overall ratio at a size it has no data for, so an even first share means the site as a whole is even. The model records per-item cost as a whole number of nanoseconds, so at the default of one repetition both sides truncate to the same integer and no difference can be resolved; `-BackendRepetitions` makes the backend side dearer per item, which is how the model can be seen to respond on a host with no device. A call more than twice as dear per item as a side's figure counts only when the next call is that dear too, so a lone stalled call leaves the share where it was and a side that has become dearer moves it one call late.
 
-## The GPU peer - 7 commands
+## The GPU peer (7 commands)
 
 The GPU joins the scheduler as a shared-memory peer over a driver-registered mapped region.
 
@@ -377,7 +377,7 @@ Objects: `Flynnel.PeerWatchdog`, `Flynnel.WavePlan`, `Flynnel.LinalgChoice`, `Fl
 
 **The resident pool is compressible up to 256 MiB.** On a device that offers generic compression, a pool of at most 256 MiB is compressible memory, and a larger one is with `-CompressLargePool`. `PoolCompressed` says which.
 
-## The GPU device - 46 commands
+## The GPU device (46 commands)
 
 Work on the running peer: ops on its lanes, buffers resident on the device, buffers and semaphores another API exported, the poller, L2 persistence, device memory, waves, kernels launched across the whole device, a buffer mirrored between host and device, and batched linear algebra.
 
@@ -524,7 +524,7 @@ An op's first call runs the op, then the script, and compares every byte, so mak
 
 **Every linear-algebra command has `-OnCpu`.** It runs the crate's single-threaded reference with no device and no peer. GEMM, LU and einsum on the device match it bit for bit; eigenvalues and singular values match to rounding, and `-Sorted` orders them whatever kernel ran. Shapes are checked before anything is sent to the device. Ozaki needs M and N multiples of 32 and K a multiple of 32 up to 16,384, and `-ErrorBound` reports the error bound its result stays within.
 
-## Verification and the mode region - 4 commands
+## Verification and the mode region (4 commands)
 
 | Command | Alias | Description |
 |---|---|---|
@@ -545,7 +545,7 @@ Methods on a chain: `Add`, `AddMany`, `Root`.
 
 **`Get-FlynnelMatrixBackend` writes one row today, the scalar fallback.** The crate includes the CGRA substrate and no tile backend implements it yet, so a host with AMX or SME has nothing here to select. That is a row saying so rather than an empty listing, which would read as a family that failed to enumerate.
 
-## Levers - 5 commands
+## Levers (5 commands)
 
 The runtime switches, the width this process is allowed, and which stored calibration it will serve.
 
@@ -569,7 +569,7 @@ Objects: `Flynnel.Lever`, `Flynnel.AllowedWidth`, `Flynnel.ServePolicyState`. En
 
 **Agreement is not proof the lever is still unresolved.** Disagreement proves it resolved before the variable was last written; agreement is consistent with both. The column is named for what it measures.
 
-## Cross-process - 4 commands
+## Cross-process (4 commands)
 
 Work that crosses a process boundary, and how it is routed there.
 
@@ -582,7 +582,7 @@ Work that crosses a process boundary, and how it is routed there.
 
 Objects: `Flynnel.DequeVariantInfo`, `Flynnel.CrossProcessRoute`, `Flynnel.CrossProcessMeasurement`, `Flynnel.PassRegistry`. Enumeration: `Flynnel.DequeVariant`.
 
-**The wire sends an id, never code.** A cross-process job cannot contain a closure, because the peer cannot dereference a pointer into this process's heap. It contains `(closure_id, args)` and the peer looks the id up in its own pass registry. That is the same shape the accelerator ops use at the device boundary, and it is what makes the family reachable from a script at all: a script names a pass the peer already has.
+**The wire sends an id, never code.** A cross-process job cannot contain a closure, because the peer cannot dereference a pointer into this process's heap. It contains `(closure_id, args)` and the peer looks the id up in its own pass registry. That is the same shape the accelerator ops use at the device boundary, and it is what lets a script use the family at all: a script names a pass the peer already has.
 
 **All four work without a peer process existing.** The variant a dispatch of a given shape would use is determined from the shape and the host, which is what a script sizing a dispatch wants before starting one; the registry reading is a reading of this process.
 
@@ -590,7 +590,7 @@ Objects: `Flynnel.DequeVariantInfo`, `Flynnel.CrossProcessRoute`, `Flynnel.Cross
 
 **Submitting work to a peer is not bound.** Nor is the calibration that re-measures the routing table. Both need a second process.
 
-## Racing - 4 commands
+## Racing (4 commands)
 
 Several attempts at one piece of work, and what taking the first of them buys.
 
@@ -613,7 +613,7 @@ Objects: `Flynnel.RaceOutcome`, `Flynnel.RaceArm`, `Flynnel.PlanArm`.
 
 **Only two of the crate's nine racing entry points are bound.** The other seven need an arm that can decline a contract it failed, refute a peer, or disagree with one. Every body this module can offer is a declared deterministic kernel, so a cmdlet over `race_agree` would always report unanimous: a property of the binding rather than of the work.
 
-## The native entry - 2 commands
+## The native entry (2 commands)
 
 For a native library in this process that runs work on this module's worker pool rather than starting a pool of its own.
 

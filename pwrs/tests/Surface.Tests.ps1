@@ -548,7 +548,7 @@ Describe 'the wiki reference page' {
         $wrong = @()
         $sum = 0
         foreach ($section in ($script:Page -split '(?m)^(?=## )')) {
-            $h = [regex]::Match($section, '^## (.*) - (\d+) commands?\r?\n')
+            $h = [regex]::Match($section, '^## (.*) \((\d+) commands?\)\r?\n')
             if (-not $h.Success) { continue }
             $stated = [int]$h.Groups[2].Value
             $rows = [regex]::Matches($section, '(?m)^\| `[A-Z][a-z]+-Flynnel[A-Za-z0-9]*`').Count

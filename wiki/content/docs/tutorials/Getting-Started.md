@@ -190,7 +190,7 @@ $squared = Invoke-FlynnelMap -InputObject $numbers -Operation Square
 ## Say what the work is like
 
 A dispatch profile names the kind of work, and the plan sets its SMT
-request from it. `PortBound` is work that keeps the execution units busy,
+request from it. `PortBound` is work that saturates the execution units,
 which a second thread on the same core would compete with, so the plan
 does not request the SMT siblings.
 

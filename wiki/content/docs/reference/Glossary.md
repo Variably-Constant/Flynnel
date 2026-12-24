@@ -75,9 +75,9 @@ Terms specific to Flynnel and the broader extended-Flynn-taxonomy vocabulary.
 | NUMA | Non-Uniform Memory Access. A multi-socket / multi-CCD topology where some memory addresses are faster to access from some cores. |
 | CCX | Cache-Coherent Complex (AMD Zen terminology). A cluster of cores sharing one L3 slice. Detected by Flynnel via CPUID `0x8000_001D` sub-leaf 3 on `AuthenticAMD` parts. |
 | CCD | Core Complex Die. A physical Zen chiplet, typically containing one or two CCXs. |
-| Module / Tile / Die | Intel CPUID `1Fh` v2-extended-topology domain types (numeric 3 / 4 / 5 in `ECX[15:8]`). On Sapphire Rapids+ the Module domain size is the chiplet-tile size - cores sharing one L3 slice - and is the analog of AMD's CCX for Flynnel's cluster-detection probe. |
-| DSU | DynamIQ Shared Unit. ARMv8+ cluster construct - cores within a DSU share L2/L3 cache. Flynnel detects DSU size on aarch64 Linux via `/sys/devices/system/cpu/cpuN/topology/cluster_id`. |
-| perflevel | Apple Silicon performance-level grouping. `perflevel0` = P-cores, `perflevel1` = E-cores (on M-series). Queried via `sysctl hw.perflevel0.physicalcpu` for P-cluster size on macOS aarch64. |
+| Module / Tile / Die | Intel CPUID `1Fh` v2-extended-topology domain types (numeric 3 / 4 / 5 in `ECX[15:8]`). On Sapphire Rapids+ the Module domain size is the chiplet-tile size (cores sharing one L3 slice), and is the analog of AMD's CCX for Flynnel's cluster-detection probe. |
+| DSU | DynamIQ Shared Unit, an ARMv8+ cluster construct: cores within a DSU share L2/L3 cache. Flynnel detects DSU size on aarch64 Linux via `/sys/devices/system/cpu/cpuN/topology/cluster_id`. |
+| `perflevel` | Apple Silicon performance-level grouping. `perflevel0` = P-cores, `perflevel1` = E-cores (on M-series). Queried via `sysctl hw.perflevel0.physicalcpu` for P-cluster size on macOS aarch64. |
 | SLIT | System Locality Information Table. ACPI's per-pair NUMA distance matrix. |
 | MXU | Matrix Multiply Unit. The systolic array inside a Google TPU. |
 
@@ -90,7 +90,7 @@ Terms specific to Flynnel and the broader extended-Flynn-taxonomy vocabulary.
 | H2D | Host-to-Device memory transfer (CPU to GPU / TPU). |
 | Kernel handle | Opaque [`KernelHandle`](Backend-System.md#kernelhandle) returned by a backend after `register_kernel`. Per-backend; not portable. |
 | PTX | NVIDIA's intermediate kernel format. CUDA backend's `register_kernel` accepts PTX text. |
-| dlopen probe | Detection via runtime shared-library loading (`libloading::Library::new`). Lets Flynnel verify a runtime is present without linking it at build time. |
+| `dlopen` probe | Detection via runtime shared-library loading (`libloading::Library::new`). Lets Flynnel verify a runtime is present without linking it at build time. |
 
 ## Reductions vocabulary
 
