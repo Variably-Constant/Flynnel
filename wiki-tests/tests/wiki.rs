@@ -56,7 +56,6 @@ const UNCONVERTED: &[&str] = &[
     "docs/reference/Foundation-Types-Reference.md",
     "docs/reference/GPU-Peer-Reference.md",
     "docs/reference/JobPlan-Reference.md",
-    "docs/reference/PowerShell-Module-Reference.md",
     "docs/reference/Sched-Module-Reference.md",
 ];
 
