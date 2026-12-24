@@ -62,7 +62,6 @@ const UNCONVERTED: &[&str] = &[
     "docs/reference/JobPlan-Reference.md",
     "docs/reference/PowerShell-Module-Reference.md",
     "docs/reference/Sched-Module-Reference.md",
-    "docs/tutorials/All-Primitives-Tutorial.md",
 ];
 
 fn main() -> ExitCode {

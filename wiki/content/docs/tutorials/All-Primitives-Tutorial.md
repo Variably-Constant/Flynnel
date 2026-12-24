@@ -3,276 +3,391 @@ title: All Primitives Tutorial
 weight: 2
 ---
 
-A walk-through of every workhorse Flynnel primitive with runnable examples. Every code block in this tutorial matches a section of [`examples/tutorial_all_apis.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/tutorial_all_apis.rs); build and run it end-to-end with:
+This page runs each of Flynnel's scheduling primitives once. Each takes
+your own Rust closures, so each step has a Rust program. The Rust
+programs are binaries of one package that depends on `flynnel`, each in
+its `src/bin` folder, run by name with `cargo run --release --bin <name>`.
+[Getting Started](Getting-Started.md) covers installing and the steps
+that Python and PowerShell share.
 
-```bash
-cargo run --example tutorial_all_apis --release
-```
+## Two-way fork and join
 
-The example asserts every result. If the run finishes with "Tutorial done." you have verified the crate is installed correctly and every primitive works on your host.
+`join` runs two closures at once when the plan resolves to a parallel
+tier, and returns their results in the order the closures were given,
+whichever worker ran which. Reductions that must give the same bits on
+every run rely on that order.
 
-## 1. `join(plan, a, b)`: two-way fork-join
+{{< tabs >}}
 
-The simplest fork-join primitive. Runs `a` and `b` concurrently on the work-stealing arena and returns their results.
-
-```rust
+{{< tab name="Rust" >}}
+```rust {filename="src/bin/join.rs"}
 use flynnel::{JobPlan, join};
 
-let plan = JobPlan::new(8, 1024);
-let (a, b) = join(
-    &plan,
-    || (0..512u64).sum::<u64>(),
-    || (512..1024u64).sum::<u64>(),
-);
-assert_eq!(a + b, (0..1024u64).sum::<u64>());
+fn main() {
+    let plan = JobPlan::new(8, 1024);
+    let (low, high) = join(&plan, || (0..512u64).sum::<u64>(), || (512..1024u64).sum::<u64>());
+    assert_eq!(low + high, (0..1024u64).sum::<u64>());
+    println!("sum: {}", low + high);
+}
+```
+{{< /tab >}}
+
+{{< /tabs >}}
+
+```text {filename="Output"}
+sum: 523776
 ```
 
-The returned tuple is caller-supplied order regardless of which thread executed which half; that is the determinism contract bit-exact reductions rely on.
+## Fork and join with the steal flag
 
-## 2. `join_context(plan, a, b)`: stolen/injected flag exposed
+`join_context` is `join` with one more argument for each closure. The
+first closure's flag is true when the whole call was sent into the pool
+from outside it, and the second closure's flag is true when another
+worker took the second closure and ran it. An adaptive splitter uses the
+flag to split more finely while work is being stolen. The flags change
+from run to run, so this program prints only the sum.
 
-Same as `join` but each closure receives a `bool` telling it whether it was migrated across worker threads. The flag drives adaptive splitters that subdivide more aggressively when work is being stolen.
+{{< tabs >}}
 
-```rust
+{{< tab name="Rust" >}}
+```rust {filename="src/bin/join_context.rs"}
 use flynnel::JobPlan;
 use flynnel::sched::arena::join_context;
 
-let plan = JobPlan::new(8, 1024);
-let (a, b) = join_context(
-    &plan,
-    |injected: bool| {
-        println!("a's injected flag = {injected}");
-        (0..512u64).sum::<u64>()
-    },
-    |stolen: bool| {
-        println!("b's stolen flag = {stolen}");
-        (512..1024u64).sum::<u64>()
-    },
-);
+fn main() {
+    let plan = JobPlan::new(8, 1024);
+    let (low, high) = join_context(
+        &plan,
+        |_injected: bool| (0..512u64).sum::<u64>(),
+        |_stolen: bool| (512..1024u64).sum::<u64>(),
+    );
+    println!("sum: {}", low + high);
+}
+```
+{{< /tab >}}
+
+{{< /tabs >}}
+
+```text {filename="Output"}
+sum: 523776
 ```
 
-`injected` is true exactly when the entire `join_context` was cold-injected from outside the worker pool. `stolen` is true exactly when the right-half was dequeued and executed by a peer.
+## Fork and join without building a plan
 
-## 3. `join_default(k_outer, batch_size, a, b)`: convenience wrapper
+`join_default` builds `JobPlan::new(k_outer, batch_size)` itself, for a
+call that sets nothing else on the plan.
 
-Convenience for the common case where you do not need to customize `hw_class` / `variant` / `numa_hint`. Builds `JobPlan::new(k_outer, batch_size)` internally.
+{{< tabs >}}
 
-```rust
+{{< tab name="Rust" >}}
+```rust {filename="src/bin/join_default.rs"}
 use flynnel::join_default;
 
-let (a, b) = join_default(
-    8, 1024,
-    || (0..512u64).sum::<u64>(),
-    || (512..1024u64).sum::<u64>(),
-);
+fn main() {
+    let (low, high) = join_default(8, 1024, || (0..512u64).sum::<u64>(), || (512..1024u64).sum::<u64>());
+    println!("sum: {}", low + high);
+}
+```
+{{< /tab >}}
+
+{{< /tabs >}}
+
+```text {filename="Output"}
+sum: 523776
 ```
 
-## 4. `for_each_chunk(plan, &mut items, op)`: bulk data-parallel
+## Work over a slice
 
-The bisecting parallel-iterator for slice-shaped workloads. `op` is called from multiple workers concurrently, each with a disjoint sub-slice.
+`for_each_chunk` splits a slice into chunks and calls the closure on each
+chunk from a worker, every chunk a separate part of the slice, so the
+closure may run on several workers at once.
 
-```rust
+{{< tabs >}}
+
+{{< tab name="Rust" >}}
+```rust {filename="src/bin/chunks.rs"}
 use flynnel::{JobPlan, for_each_chunk};
 
-let mut data: Vec<u64> = (0..100_000).collect();
-let plan = JobPlan::new(8, data.len() as u32);
-for_each_chunk(&plan, &mut data, |chunk: &mut [u64]| {
-    for x in chunk {
-        *x = x.wrapping_mul(3);
-    }
-});
+fn main() {
+    let mut numbers: Vec<u64> = (0..100_000).collect();
+    let plan = JobPlan::new(8, 100_000);
+    for_each_chunk(&plan, &mut numbers, |chunk: &mut [u64]| {
+        for n in chunk {
+            *n *= 3;
+        }
+    });
+    println!("the last number tripled: {}", numbers[99_999]);
+}
+```
+{{< /tab >}}
+
+{{< /tabs >}}
+
+```text {filename="Output"}
+the last number tripled: 299997
 ```
 
-## 5. `for_each_chunk` with explicit per-item ns hint (production shape)
+## Tell the plan what an item costs
 
-For call sites where you have measured per-item cost, supply it via `with_estimated_per_item_ns`. The tier picker sizes the leaf floor from the hint, skipping the probe path that a hint-less call would run.
+A plan given a measured cost per item, with `with_estimated_per_item_ns`,
+sizes its chunks from that cost rather than measuring a first chunk to
+find it. A leaf shape, with `with_leaf_shape`, names the kind of work in
+each chunk, and the scheduler routes the first call by it rather than by
+a guess from the data size and batch. Its values are `PortCompute`,
+`LatencyCompute`, `Streaming`, `Gather` and `Unknown`.
 
-```rust
+{{< tabs >}}
+
+{{< tab name="Rust" >}}
+```rust {filename="src/bin/costed.rs"}
 use flynnel::{JobPlan, LeafShape, for_each_chunk};
 
-let mut data: Vec<f64> = (0..10_000).map(|i| i as f64).collect();
-let plan = JobPlan::new(6, data.len() as u32)
-    .with_estimated_per_item_ns(50)          // ~50 ns per element
-    .with_leaf_shape(LeafShape::PortCompute); // FMA-bound pipeline
-
-for_each_chunk(&plan, &mut data, |chunk: &mut [f64]| {
-    for x in chunk {
-        let mut acc = *x + 1.0;
-        for _ in 0..4 {
-            acc = (acc + 1.0).sqrt();
+fn main() {
+    let mut values: Vec<f64> = (0..10_000).map(f64::from).collect();
+    let plan = JobPlan::new(6, 10_000)
+        .with_estimated_per_item_ns(50)
+        .with_leaf_shape(LeafShape::PortCompute);
+    for_each_chunk(&plan, &mut values, |chunk: &mut [f64]| {
+        for v in chunk {
+            let mut acc = *v + 1.0;
+            for _ in 0..4 {
+                acc = (acc + 1.0).sqrt();
+            }
+            *v = acc;
         }
-        *x = acc;
-    }
-});
+    });
+    let every_one_changed = values.iter().all(|&v| v > 1.0);
+    println!("every value above 1: {every_one_changed}");
+}
+```
+{{< /tab >}}
+
+{{< /tabs >}}
+
+```text {filename="Output"}
+every value above 1: true
 ```
 
-`LeafShape` is the strongest static signal: when set it maps directly to a [`WorkloadClass`](../reference/Foundation-Types-Reference.md#workloadclass) and the (ns, K, N) heuristics are bypassed. Available values: `PortCompute`, `LatencyCompute`, `Streaming`, `Gather`, `Unknown`.
+## Fan out to many closures
 
-## 6. `cooperative_join_n(plan, closures)`: N-way SIMC dispatch
+`cooperative_join_n` runs a list of closures across the pool and waits
+for all of them once, returning their results in the list's order.
+Fewer than three closures, or fewer closures than the calling node has
+workers, run as a balanced tree of joins. A longer list is pushed onto
+the calling worker's own deque for other workers to steal, and a list of
+at least 32 closures per worker is pushed to the workers' mailboxes, one
+closure to one worker. Which worker runs a closure is not fixed by any of
+these, so a closure must not depend on it.
 
-Fan out N closures across the worker pool with one sync boundary. Results are collected in the input order whatever runs where.
+{{< tabs >}}
 
-Which worker runs which closure is not fixed, and depends on N. Below the pool count the fan-out is a balanced tree; from there to 32 times the pool it pushes onto the calling worker's own deque and random peer-steal distributes them; at or above that it pushes each closure to one specific worker's mailbox, which is the only shape where a closure has a worker assigned to it in advance. Do not write a closure that depends on landing anywhere in particular.
-
-```rust
+{{< tab name="Rust" >}}
+```rust {filename="src/bin/fan_out.rs"}
 use flynnel::{JobPlan, cooperative_join_n};
 
-let plan = JobPlan::new(6, 16);
-let closures: Vec<Box<dyn FnOnce() -> u64 + Send>> = (0..8u64)
-    .map(|i| {
-        let f: Box<dyn FnOnce() -> u64 + Send> = Box::new(move || {
-            let start = i * 100;
-            let end = start + 100;
-            (start..end).sum::<u64>()
-        });
-        f
-    })
-    .collect();
-let results = cooperative_join_n(&plan, closures);
+fn main() {
+    let plan = JobPlan::new(6, 16);
+    let closures: Vec<Box<dyn FnOnce() -> u64 + Send>> = (0..8u64)
+        .map(|i| Box::new(move || (i * 100..i * 100 + 100).sum::<u64>()) as Box<dyn FnOnce() -> u64 + Send>)
+        .collect();
+    let results = cooperative_join_n(&plan, closures);
+    let in_order = results.iter().enumerate().all(|(i, &r)| {
+        let i = i as u64;
+        r == (i * 100..i * 100 + 100).sum::<u64>()
+    });
+    println!("results in the list's order: {in_order}");
+    println!("total: {}", results.iter().sum::<u64>());
+}
+```
+{{< /tab >}}
+
+{{< /tabs >}}
+
+```text {filename="Output"}
+results in the list's order: true
+total: 319600
 ```
 
-For fewer than 3 closures, `cooperative_join_n` delegates to the tree variant which uses inline / 2-way fast paths.
+## Race three versions of one computation
 
-## 7. `race_variants(plan, fast, faithful, correct)`: MISD speculation
+`race_variants` starts a fast version, a faithful version and a correct
+version of the same work together, and returns whichever result comes
+back first: a fast or faithful version's that is `Some`, or the correct
+version's. The correct version always runs to its end, so the race
+always returns a result. Each version gets a cancel token it may check to stop early once
+another has won. Which version wins changes from run to run, so this
+program prints only the result, which all three agree on.
 
-Runs three algorithm variants in parallel; the first to return `Some(r)` wins. The `correct` variant always runs to completion and ignores cancellation, so a value is always returned.
+{{< tabs >}}
 
-```rust
+{{< tab name="Rust" >}}
+```rust {filename="src/bin/race.rs"}
 use flynnel::{JobPlan, race_variants};
 
-let plan = JobPlan::new(6, 1);
-let (result, winner) = race_variants(
-    &plan,
-    |_cancel| Some(fast_approximation()),         // fastest, may fail
-    |_cancel| Some(faithful_within_1_ulp()),      // intermediate, may fail
-    |_cancel| correct_ieee_rounded(),             // always returns
-);
+fn main() {
+    let plan = JobPlan::new(6, 1);
+    let (result, _winner) = race_variants(
+        &plan,
+        |_cancel| Some(100 * 101 / 2),
+        |_cancel| Some((1..=100u64).sum::<u64>()),
+        |_cancel| {
+            let mut total = 0u64;
+            for n in 1..=100u64 {
+                total += n;
+            }
+            total
+        },
+    );
+    println!("result: {result}");
+}
+```
+{{< /tab >}}
+
+{{< /tabs >}}
+
+```text {filename="Output"}
+result: 5050
 ```
 
-Use this when you have an algorithm with a fast approximation that occasionally needs to fall back to a slow safety net.
+## Fork and join with the data size fixed at compile time
 
-## 8. `k_join::<K, ...>(a, b)`: const-generic fork-join
+`k_join::<K, _, _, _, _>` takes the log2 of the data size as a constant.
+At `K` 4 or below both closures run on the calling thread with no plan
+built and nothing dispatched; above it the call goes to the pool.
+`k_join_with_plan` takes a plan as well, for a call that pins a profile
+or a bisect variant.
 
-Const-generic variant of `join` that resolves the `K <= 4` branch at compile time. Small-K joins skip the plan-construction and arena dispatch entirely; larger-K joins fall through to the arena.
+{{< tabs >}}
 
-```rust
-use flynnel::k_join;
+{{< tab name="Rust" >}}
+```rust {filename="src/bin/k_join.rs"}
+use flynnel::{BisectVariant, DispatchProfile, JobPlan, k_join, k_join_with_plan};
 
-// K=4 (const): compiler inlines both closures, zero scheduler cost.
-let (a4, b4) = k_join::<4, _, _, _, _>(
-    || (0..100u64).sum::<u64>(),
-    || (100..200u64).sum::<u64>(),
-);
+fn main() {
+    let (a, b) = k_join::<4, _, _, _, _>(|| (0..100u64).sum::<u64>(), || (100..200u64).sum::<u64>());
+    println!("K 4: {}", a + b);
 
-// K=8 (const): compiler emits an arena call.
-let (a8, b8) = k_join::<8, _, _, _, _>(
-    || (0..1000u64).sum::<u64>(),
-    || (1000..2000u64).sum::<u64>(),
-);
+    let (a, b) = k_join::<8, _, _, _, _>(|| (0..1000u64).sum::<u64>(), || (1000..2000u64).sum::<u64>());
+    println!("K 8: {}", a + b);
+
+    let plan = JobPlan::set_profile(8, 2048, DispatchProfile::PortBound)
+        .with_bisect_variant(BisectVariant::RayonStyleReplenish);
+    let (a, b) = k_join_with_plan::<8, _, _, _, _>(&plan, || (0..1024u64).sum::<u64>(), || (1024..2048u64).sum::<u64>());
+    println!("K 8 with a plan: {}", a + b);
+}
+```
+{{< /tab >}}
+
+{{< /tabs >}}
+
+```text {filename="Output"}
+K 4: 19900
+K 8: 1999000
+K 8 with a plan: 2096128
 ```
 
-## 9. `k_join_with_plan::<K, ...>(plan, a, b)`: const-generic + explicit plan
+## Work on the CPU and a device together
 
-Same as `k_join` but takes an explicit `JobPlan`. Use this when the const-generic dispatch matters but you also want to pin `hw_class` / `variant` / `numa_hint` / bisect variant.
+`join_hybrid` runs its first closure on the CPU and sends its second to
+the backend the plan names with `with_backend`, such as a CUDA device;
+with no backend named, or one that is not registered, the second closure
+runs on the CPU backend. The second closure is your own device code: a
+kernel launch through the backend's API, here a plain sum so the program
+runs on any host. `hybrid_pipeline` runs a list of iterations through
+three stages, a CPU stage, a device stage and a CPU stage, and overlaps
+consecutive iterations, so once the pipeline is full each iteration takes
+about as long as its slowest stage.
 
-```rust
-use flynnel::{BisectVariant, DispatchProfile, JobPlan, k_join_with_plan};
+{{< tabs >}}
 
-let plan = JobPlan::set_profile(8, 2048, DispatchProfile::PortBound)
-    .with_bisect_variant(BisectVariant::RayonStyleReplenish);
-let (a, b) = k_join_with_plan::<8, _, _, _, _>(
-    &plan,
-    || (0..1024u64).sum::<u64>(),
-    || (1024..2048u64).sum::<u64>(),
-);
+{{< tab name="Rust" >}}
+```rust {filename="src/bin/hybrid.rs"}
+use flynnel::{JobPlan, hybrid_pipeline, join_hybrid};
+
+fn main() {
+    let plan = JobPlan::new(8, 1024);
+    let (cpu, device) = join_hybrid(&plan, || (0..512u64).sum::<u64>(), || (512..1024u64).sum::<u64>());
+    println!("join_hybrid sum: {}", cpu + device);
+
+    let results: Vec<u64> = hybrid_pipeline(
+        &plan,
+        0..10u64,
+        |seed: u64| -> Vec<u64> { (0..16).map(|i| seed * 16 + i).collect() },
+        |batch: Vec<u64>| -> u64 { batch.iter().sum() },
+        |total: u64| -> u64 { total * 2 },
+    );
+    println!("pipeline iterations: {}", results.len());
+    println!("pipeline total: {}", results.iter().sum::<u64>());
+}
+```
+{{< /tab >}}
+
+{{< /tabs >}}
+
+```text {filename="Output"}
+join_hybrid sum: 523776
+pipeline iterations: 10
+pipeline total: 25440
 ```
 
-## Hybrid CPU + GPU (`join_hybrid`, `hybrid_pipeline`)
+The repository's examples drive real devices:
+[`examples/tpu_jax_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/tpu_jax_demo.rs)
+runs work on a TPU through JAX, and
+[`benches/mimt_coupled.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/benches/mimt_coupled.rs)
+runs Metropolis sampling, batched conjugate gradient and tree search on a
+CUDA device.
 
-The extended-Flynn MIMT axes are demonstrated with real GPU kernels in:
+## Change the scheduler's class for the whole process
 
-- [`examples/tpu_jax_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/tpu_jax_demo.rs): TPU JAX backend integration
-- [`benches/mimt_coupled.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/benches/mimt_coupled.rs): Metropolis MCMC, batched CG, MCTS with CUDA
+The process has one workload class that the adaptive dispatcher reads
+when it builds a plan. `migrate_workload_class` changes it in one atomic
+store. A plan from `JobPlan::new` is routed by its own classifier on the
+data size and batch, refined per call site, so the change steers the
+dispatcher without changing those plans.
 
-Build with the appropriate backend feature:
+{{< tabs >}}
 
-```bash
-# TPU backend:
-cargo run --example tpu_jax_demo --release --features tpu-jax-reference
-
-# CUDA backend (mimt_coupled bench):
-cargo bench --bench mimt_coupled --features cuda-reference
-```
-
-The shape of the API:
-
-```rust
-use flynnel::{JobPlan, join_hybrid};
-
-let plan = JobPlan::new(8, 1024)
-    .with_backend(flynnel::Backend::Cuda { device_id: 0 });
-
-let (cpu_result, gpu_result) = join_hybrid(
-    &plan,
-    || cpu_side_work(),
-    || gpu_side_work(),
-);
-```
-
-And for the iterated pipeline shape:
-
-```rust
-use flynnel::{JobPlan, hybrid_pipeline};
-
-let plan = JobPlan::new(8, 1024);
-let outputs: Vec<f32> = hybrid_pipeline(
-    &plan,
-    0..16u64,                          // iteration seeds
-    |seed| cpu_pre_stage(seed),        // CPU: prepare for GPU
-    |prepared| gpu_stage(prepared),    // GPU: kernel + sync
-    |gpu_out| cpu_post_stage(gpu_out), // CPU: consume GPU result
-);
-```
-
-After pipeline fill, throughput approaches `1 / max(t_pre, t_gpu, t_post)` per iteration: the smaller stages hide behind the largest.
-
-## `JobPlan` builders
-
-Every primitive on this page takes a `&JobPlan`. Available constructors + builders:
-
-| Method | Purpose |
-|---|---|
-| `JobPlan::new(k_outer, batch_size)` | Adaptive default. Reads `active_dispatch_profile()` at construction. |
-| `JobPlan::set_profile(k_outer, batch_size, DispatchProfile)` | Pins a specific profile (`LatencyBound` / `PortBound` / `MemoryBound` / `Streaming` / `Unspecified`). |
-| `JobPlan::bare(k_outer, batch_size)` | Profile-independent baseline: `use_smt=false`, `estimated_per_item_ns=None`, `oversubscription_log2=None`. |
-| `JobPlan::for_op_generic(k_outer, batch_size, op)` | Classify from an `OpClass` impl. Used by domain enums. |
-| `.with_estimated_per_item_ns(ns)` | Set the per-item cost hint. Marks it authoritative; disables the probe path. |
-| `.with_leaf_shape(LeafShape)` | Strongest static hint. Bypasses (ns, K, N) heuristics. |
-| `.with_bisect_variant(BisectVariant)` | Pin the bisect variant. Default: `None` (set by adaptive routing). |
-| `.with_backend(Backend)` | Route to a registered backend by id. Falls back to `CpuBackend` if unregistered. |
-| `.with_numa_hint(node_id)` | Constrain to a NUMA node. `NUMA_NODE_LOCAL` for the caller's node. |
-| `.with_hw_class(HwClass)` | Set the target hardware class. Default: `Scalar`. |
-| `.with_variant(Variant)` | Set the quality-of-result variant: `Approx` / `Faithful` / `Correct`. |
-
-Full field-level reference at [JobPlan Reference](../reference/JobPlan-Reference.md).
-
-## Runtime observation and migration
-
-The scheduler observes leaf execution times and can migrate the process-global classification atomically:
-
-```rust
+{{< tab name="Rust" >}}
+```rust {filename="src/bin/class.rs"}
 use flynnel::WorkloadClass;
-use flynnel::sched::adaptive_profile::migrate_workload_class;
+use flynnel::sched::adaptive_profile::{active_workload_class, migrate_workload_class};
 
-// Force the classification to LatencyBound for the next dispatches:
-migrate_workload_class(WorkloadClass::LatencyBound);
+fn main() {
+    migrate_workload_class(WorkloadClass::LatencyBound);
+    println!("class: {:?}", active_workload_class());
+}
+```
+{{< /tab >}}
+
+{{< /tabs >}}
+
+```text {filename="Output"}
+class: LatencyBound
 ```
 
-The migration is a single `AtomicU8::Release-store`; the `AdaptiveDispatcher` surface reads the new value on its next plan construction via a single `AtomicU8::Acquire-load`. Plain `JobPlan::new` routes from its own static classifier on `(K, batch)` and refines per call site, so a global flip steers the dispatcher surface without contaminating unrelated call sites.
+## The plan's builders
+
+Every primitive on this page takes a `&JobPlan`:
+
+| Method | What it sets |
+|---|---|
+| `JobPlan::new(k_outer, batch_size)` | The adaptive default, from the process's active dispatch profile. |
+| `JobPlan::set_profile(k_outer, batch_size, profile)` | One profile: `LatencyBound`, `PortBound`, `MemoryBound`, `Streaming` or `Unspecified`. |
+| `JobPlan::bare(k_outer, batch_size)` | None of the host's adaptive state: no SMT request, no cost estimate, no oversubscription. |
+| `JobPlan::for_op_generic(k_outer, batch_size, op)` | A plan classified from a type that implements `OpClass`. |
+| `.with_estimated_per_item_ns(ns)` | The cost of one item, which sizes the chunks without measuring a first one. |
+| `.with_leaf_shape(shape)` | The kind of work in each chunk, which routes the first call. |
+| `.with_bisect_variant(variant)` | How a dispatch splits its range. Without it the variant comes from the adaptive routing. |
+| `.with_backend(backend)` | The backend to dispatch on, falling back to the CPU backend when it is not registered. |
+| `.with_numa_hint(node)` | The NUMA node to prefer; `NUMA_NODE_LOCAL` names the caller's node. |
+| `.with_hw_class(class)` | The kernel target class. Without it the plan targets `Scalar`. |
+| `.with_variant(variant)` | The accuracy asked for: `Correct`, `Faithful` or `Fast`. |
+
+[JobPlan Reference](../reference/JobPlan-Reference.md) lists every setting.
 
 ## Where to go next
 
-- [JobPlan Reference](../reference/JobPlan-Reference.md): every field on the plan struct
-- [Sched Module Reference](../reference/Sched-Module-Reference.md): all `sched::*` primitives including specialized variants (`for_each_chunk_indexed`, `for_each_chunk_triple`, `par_map_serial_reduce`, `run_in_region`, etc.)
-- [Backend System](../reference/Backend-System.md): registering CPU / GPU / TPU / custom backends
-- [Architecture Overview](../explanation/Architecture-Overview.md): how the layers fit together
+- [JobPlan Reference](../reference/JobPlan-Reference.md): every setting a plan has.
+- [Sched Module Reference](../reference/Sched-Module-Reference.md): every `sched` primitive, `for_each_chunk_indexed`, `for_each_chunk_triple`, `par_map_serial_reduce` and `run_in_region` among them.
+- [Backend System](../reference/Backend-System.md): registering CPU, GPU, TPU and custom backends.
+- [Architecture Overview](../explanation/Architecture-Overview.md): how the layers fit together.
