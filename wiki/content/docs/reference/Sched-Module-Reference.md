@@ -56,7 +56,7 @@ The MIMD entry points. Defined in [`src/sched/arena.rs`](https://github.com/Vari
 
 ### `join`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn join<A, B, RA, RB>(plan: &JobPlan, a: A, b: B) -> (RA, RB)
 where
     A: FnOnce() -> RA + Send,
@@ -69,7 +69,7 @@ Two-way fork-join. When `pick_tier` places the plan at `Local` or above, `b` goe
 
 ### `join_context`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn join_context<A, B, RA, RB>(plan: &JobPlan, a: A, b: B) -> (RA, RB)
 where
     A: FnOnce(bool) -> RA + Send,
@@ -81,7 +81,7 @@ Variant of `join` that exposes the migrated / stolen flag to each closure. `a` i
 
 ### `join_default`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn join_default<A, B, RA, RB>(
     k_outer: u8,
     batch_size: u32,
@@ -99,7 +99,7 @@ Convenience: builds `JobPlan::new(k_outer, batch_size)` and calls `join`. Use th
 
 ### `global_local_arena`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn global_local_arena() -> &'static Arc<NumaArena> {
 ```
 
@@ -111,7 +111,7 @@ No caller waits on the start. First callers that meet each build a pool, the fir
 
 ### `foreground_waiting`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn foreground_waiting() -> bool {
 ```
 
@@ -133,7 +133,7 @@ The bisecting parallel-iterator family. Defined in [`src/sched/par_iter.rs`](htt
 
 ### `for_each_chunk`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn for_each_chunk<T, F>(plan: &JobPlan, items: &mut [T], op: F)
 where
     T: Send,
@@ -144,7 +144,7 @@ Recursively bisect `items` and apply `op` to each leaf chunk in parallel. The le
 
 ### `for_each_fixed_chunk`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn for_each_fixed_chunk<T, F>(
     plan: &JobPlan,
     items: &mut [T],
@@ -157,7 +157,7 @@ Variant with a fixed chunk size instead of the adaptive floor. Useful when the c
 
 ### `for_each_chunk_triple` and `for_each_chunk_triple_min_leaf`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn for_each_chunk_triple<T1, T2, T3, F>(
     plan: &JobPlan,
     out: &mut [T1],
@@ -173,7 +173,7 @@ Apply `op` to every chunk-triple of `(out, a, b)` in parallel. All three slices 
 
 ### `for_each_chunk_indexed` and `for_each_chunk_indexed_min_leaf`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn for_each_chunk_indexed<T, F>(plan: &JobPlan, items: &mut [T], op: F)
 ```
 
@@ -206,7 +206,7 @@ With a plan [`in_background`](JobPlan-Reference.md#background-bool), `for_each_c
 
 ### `for_each_indexed` and `for_each_chunk_ref`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn for_each_indexed<F>(plan: &JobPlan, n: usize, min_leaf: usize, f: F)
 where
     F: Fn(usize) + Sync,
@@ -225,7 +225,7 @@ Both are re-exported at the crate root.
 
 ### `collect_indexed` and variants
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn collect_indexed<R, F>(plan: &JobPlan, n: usize, min_leaf: usize, f: F) -> Vec<R>
 ```
 
@@ -237,7 +237,7 @@ Parallel `(0..n).map(f).collect()` with `MaybeUninit` backing. Variants:
 
 ### `reduce_chunks`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn reduce_chunks<T, A, F, R, I>(
     plan: &JobPlan,
     items: &[T],
@@ -251,7 +251,7 @@ Map-fold-reduce: each leaf chunk folds into an accumulator `A`; chunk-level accu
 
 ### Host dispatch profile
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub struct HostDispatchProfile {
     pub dispatch_cost_ns: u64,
     pub collapse_threshold_ns: u64,
@@ -345,7 +345,7 @@ Const-generic K-recursion driver. Defined in [`src/sched/k_join.rs`](https://git
 
 ### `k_join`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn k_join<const K: u32, A, B, RA, RB>(a: A, b: B) -> (RA, RB)
 where
 ...
@@ -355,7 +355,7 @@ At `K <= 4` the function monomorphizes to inline serial `(a(), b())`: no schedul
 
 ### `k_join_with_plan`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn k_join_with_plan<const K: u32, A, B, RA, RB>(
     plan: &JobPlan,
     a: A,
@@ -373,7 +373,7 @@ The SIMC and MIMC entry point. Defined in [`src/sched/cooperative.rs`](https://g
 
 ### `cooperative_join_n`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn cooperative_join_n<R>(
     plan: &JobPlan,
     closures: Vec<Box<dyn FnOnce() -> R + Send>>,

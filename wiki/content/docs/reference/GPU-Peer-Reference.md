@@ -1316,7 +1316,7 @@ above follows from these two tables.
 
 #### GEMM: native f64 kernel vs the Ozaki scheme
 
-Commit `03ed261`, both hosts idle on the GPU; kernel wall per call
+Measured on the RTX 3070 and the RTX 5070, each GPU otherwise idle; kernel wall per call
 after the same ramp, operands resident, the Ozaki workspace pinned
 once per shape.
 
@@ -1331,8 +1331,9 @@ once per shape.
 
 #### Symmetric eigenvalues: Jacobi (blk) vs tridiagonalization + bisection
 
-Commit `03ed261`, eigenvalues only. The 5070's CPU column is omitted:
-that host's CPU was saturated by other work during the run, so only
+Measured on the RTX 3070 and the RTX 5070, eigenvalues only. The 5070's
+CPU column is omitted: the CPU in that machine was saturated by other
+work during the run, so only
 its GPU-to-GPU ratio is reported.
 
 | n | Batch | 3070 Jacobi ms | 3070 bisection ms | 3070 CPU-par ms | 3070 Jacobi/bisection | 5070 Jacobi ms | 5070 bisection ms | 5070 Jacobi/bisection |

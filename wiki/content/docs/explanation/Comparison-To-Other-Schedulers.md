@@ -66,7 +66,7 @@ Tokio and Flynnel solve different problems and compose:
 
 A program that uses both: a task acts as a network server and sends jobs over a tokio channel, and each job's CPU work runs on Flynnel's pool from `spawn_blocking`, so it runs off the runtime's async threads.
 
-```rust {filename="tokio_bridge.rs"}
+```rust,ignore {filename="tokio_bridge.rs"}
 use flynnel::{JobPlan, for_each_chunk};
 
 struct Job {

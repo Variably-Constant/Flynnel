@@ -25,7 +25,7 @@ DispatchBackend (trait), implemented by:
 
 ## `Backend`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub enum Backend {
     Cpu,
     Cuda {
@@ -56,7 +56,7 @@ pub enum Backend {
 
 It derives `Copy`, `Clone`, `Debug`, `PartialEq`, `Eq` and `Hash`. `Custom` takes an id a consumer's ecosystem agrees on for a class the enum does not name. Two backends of one class with different ids register as separate entries, so a host with two NVIDIA GPUs registers one `CudaBackend` for each.
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn name(&self) -> &'static str {
 ...
 pub fn is_simt(&self) -> bool {
@@ -70,7 +70,7 @@ pub fn is_simt(&self) -> bool {
 
 ## `BackendCapabilities`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub struct BackendCapabilities {
     pub simt_width: u32,
     pub max_threads_in_flight: u32,
@@ -96,7 +96,7 @@ Each backend reports one, so routing can run small jobs on the CPU and send larg
 
 Defined in [`src/backend/mod.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/backend/mod.rs). It is object-safe, so `Arc<dyn DispatchBackend>` works, and every method takes `&self`, so one instance is shared across threads.
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub trait DispatchBackend: Send + Sync + 'static {
     fn id(&self) -> Backend;
     fn capabilities(&self) -> BackendCapabilities;
@@ -167,7 +167,7 @@ Launches a registered kernel and returns once it has finished, so its writes are
 
 ## `KernelHandle`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub struct KernelHandle(pub u64);
 ```
 
@@ -175,7 +175,7 @@ It derives `Copy`, `Clone`, `Debug`, `PartialEq`, `Eq` and `Hash`. A handle belo
 
 ## `KernelArg`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub enum KernelArg<'a> {
     I32(i32),
     I64(i64),
@@ -206,7 +206,7 @@ Each backend passes a variant by its own calling convention, and refuses one it 
 
 ## `BackendError`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub enum BackendError {
     NotSupported,
     DeviceUnavailable(Backend),
@@ -234,7 +234,7 @@ The process-wide registry maps each [`Backend`](#backend) id to one `Arc<dyn Dis
 
 ### `register_backend`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn register_backend(b: BackendRef) {
 ...
 ```
@@ -243,7 +243,7 @@ Registers `b` under its id. A backend already registered under that id is replac
 
 ### `backend_by_id`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn backend_by_id(id: &Backend) -> Option<BackendRef> {
 ...
 ```
@@ -252,7 +252,7 @@ The backend registered under exactly `id`, `device_id` included, or `None`.
 
 ### `with_backend_by_id`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn with_backend_by_id<R>(id: &Backend, f: impl FnOnce(&BackendRef) -> R) -> Option<R> {
 ...
 ```
@@ -261,7 +261,7 @@ Runs `f` on the backend registered under `id`, lent for the call, so the call wr
 
 ### `unregister_backend`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn unregister_backend(b: &BackendRef) -> bool {
 ...
 ```
@@ -270,7 +270,7 @@ Removes `b` if it is still the backend registered under its id, and returns whet
 
 ### `backends`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn backends() -> Vec<BackendRef> {
 ...
 ```
@@ -279,7 +279,7 @@ Every registered backend, in no meaningful order. A registration or removal made
 
 ### `cpu_backend`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn cpu_backend() -> BackendRef {
 ...
 ```
@@ -288,7 +288,7 @@ The CPU backend. It cannot fail: the CPU backend is registered on first access a
 
 ### `ensure_default_registered`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn ensure_default_registered() -> bool {
 ...
 ```
@@ -299,7 +299,7 @@ Initializes the registry and returns true once the CPU backend is present, which
 
 Defined in [`src/sched/adaptive_backend.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/adaptive_backend.rs). One process-wide atomic tag names the active backend for the routing that consults it, such as `AdaptiveDispatcher::execute_indexed` and `dispatch_accel`'s target resolution. It differs from a plan's `backend_hint`, which pins one call: the tag sets the default for every call that does not pin a backend.
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn active_backend_id() -> Backend {
 ...
 pub fn migrate_backend(backend: Backend) {
@@ -320,7 +320,7 @@ pub fn resolve_active_backend() -> (BackendRef, bool) {
 
 Defined in [`src/backend/accel_op.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/backend/accel_op.rs). A registered device does not run anything by being registered: a Rust closure cannot execute on a GPU or TPU. An accelerator operation declares an equivalence instead, a CPU implementation and kernels on one or more backends that compute the same result, and each dispatch runs whichever side the call site has measured as faster. Code does not cross the device boundary; an id and an argument list do, as with the shared-memory backend's `pass_registry`.
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn register_accel_op<F>(name: &str, bytes_per_item: u32, cpu: F) -> AccelOpId
 where
     F: Fn(u32, &[KernelArg<'_>]) + Send + Sync + 'static,
@@ -357,7 +357,7 @@ A bucket's readings are stored in the host's calibration table, so a later proce
 
 `cpu_args` and `kernel_args` are separate because the two sides address different memory; each side reads and writes only its own. The two implementations must compute the same result and tolerate both running for one dispatch, which a race, a re-race and a fallback after a failed launch all do, the same contract `hybrid_auto` sets. Every failure lands on the CPU implementation: no binding, an unregistered backend, or a failed launch, and `AccelReport::fallback_error` then gives the launch's error.
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub struct AccelReport {
     pub placement: Placement,
     pub backend: Option<Backend>,
@@ -435,7 +435,7 @@ Get-FlynnelCudaDevice | Format-Table DeviceId, Name, Multiprocessors
 
 Availability is one question; how wide the device is, is another. `cuda_sm_count` gives the second for NVIDIA hardware.
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn cuda_sm_count(device_ordinal: usize) -> Option<u32> {
 ...
 ```

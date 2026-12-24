@@ -9,7 +9,7 @@ The vocabulary every Flynnel call site uses. Nine small types: [`Variant`](#vari
 
 Defined in [`src/foundation.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/foundation.rs).
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Variant {
     #[default]
@@ -37,7 +37,7 @@ The precision contract a primitive offers. A primitive that can support several 
 
 Defined in [`src/foundation.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/foundation.rs).
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SchedTier {
     #[default]
@@ -79,7 +79,7 @@ The overrides:
 
 Defined in [`src/foundation.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/foundation.rs).
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum HwClass {
     #[default]
@@ -139,7 +139,7 @@ The class states the regime, not that the host has the unit. It describes the sh
 
 Defined in [`src/dispatch_profile.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/dispatch_profile.rs).
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DispatchProfile {
     LatencyBound,
@@ -178,7 +178,7 @@ The scheduler's own classification of a dispatch. It needs two facts about a job
 
 Defined in [`src/op_class.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/op_class.rs).
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub trait OpClass: Copy + Clone + Eq + Hash + Debug + 'static {
     fn is_latency_bound(&self) -> bool;
 }
@@ -224,7 +224,7 @@ The op is read when the plan is built; a dispatch (`join`, `for_each_chunk`, `co
 
 Defined in [`src/sched/adaptive_profile.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/adaptive_profile.rs).
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub enum WorkloadClass {
     FineGrain,
     PortBound,
@@ -256,7 +256,7 @@ The classification an application states for its workload, which maps to a [`Dis
 
 Defined in [`src/sched/workload_shape.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/workload_shape.rs).
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub enum WorkloadShape {
     Streaming,
     ProducerFast {
@@ -298,7 +298,7 @@ A builder that sets the same knobs (`with_mailbox_routing`, `with_oversubscripti
 
 Defined in [`src/sched/k_gating.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/k_gating.rs).
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub enum KGating {
     CounterOnly,
     PerSlot,
@@ -324,7 +324,7 @@ Selects a worker's deque backing. Every `AdaptiveWorker` has an `AtomicU32` tag 
 
 Defined in [`src/sched/plan.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/plan.rs).
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub enum BisectVariant {
     ProducerMaxLenWorkers,
     RayonStyleReplenish,
@@ -342,7 +342,7 @@ Selects one of two alternative bisect policies for a call. With none set (`bisec
 
 [`adaptive_variant_routing`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/adaptive_variant_routing.rs) sets the variant when a plan is built with `set_profile` or `JobPlan::new`, by a process-wide `VariantRouting`:
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub enum VariantRouting {
     #[default]
     Auto,

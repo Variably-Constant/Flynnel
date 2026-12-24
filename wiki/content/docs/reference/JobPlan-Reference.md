@@ -5,7 +5,7 @@ weight: 1
 
 The plan attached to every dispatch. Defined in [`src/sched/plan.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/plan.rs); re-exported as `flynnel::JobPlan`.
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct JobPlan {
     pub k_outer: u8,
@@ -270,7 +270,7 @@ Attach a caller-owned `static CallSiteState` with `with_site` to share one ident
 
 ### `new`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn new(k_outer: u8, batch_size: u32) -> Self {
 ```
 
@@ -282,7 +282,7 @@ For defaults that read no process-wide tag at all, use [`bare`](#bare). To pin a
 
 ### `bare`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn bare(k_outer: u8, batch_size: u32) -> Self {
 ```
 
@@ -298,7 +298,7 @@ Most production call sites want [`new`](#new) (adaptive default) or [`set_profil
 
 ### `set_profile`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn set_profile(k_outer: u8, batch_size: u32, profile: DispatchProfile) -> Self {
 ```
 
@@ -316,7 +316,7 @@ It is the constructor for a call site that knows its dispatch profile. The build
 
 ### `for_op_generic`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn for_op_generic<O>(k_outer: u8, batch_size: u32, op: O) -> Self
 where
     O: crate::op_class::OpClass,
@@ -360,7 +360,7 @@ All builders take `self` by value and return `Self`, so they chain: `JobPlan::ne
 
 ### `estimated_total_ns`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn estimated_total_ns(&self) -> Option<u64> {
 ```
 
@@ -368,7 +368,7 @@ pub fn estimated_total_ns(&self) -> Option<u64> {
 
 ### `effective_ns_per_elem`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn effective_ns_per_elem(&self) -> Option<u32> {
 ```
 
@@ -376,7 +376,7 @@ pub fn effective_ns_per_elem(&self) -> Option<u32> {
 
 ### `effective_oversubscription_log2`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn effective_oversubscription_log2(&self) -> u8 {
 ```
 
@@ -384,7 +384,7 @@ pub fn effective_oversubscription_log2(&self) -> u8 {
 
 ### `effective_leaves_per_worker`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn effective_leaves_per_worker(&self) -> usize {
 ```
 
@@ -392,7 +392,7 @@ Leaves per worker for this dispatch's split budget: `2^effective_oversubscriptio
 
 ### `effective_workers`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn effective_workers(&self, arena_workers: usize) -> usize {
 ```
 
@@ -400,7 +400,7 @@ The worker count this dispatch may spread over: `arena_workers`, capped by `work
 
 ### `effective_spin_before_yield_ns`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn effective_spin_before_yield_ns(&self) -> u64 {
 ```
 
@@ -408,7 +408,7 @@ The spin budget a waiter on this dispatch uses; [`spin_before_yield_ns`](#spin_b
 
 ### `effective_use_smt`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn effective_use_smt(&self) -> bool {
 ```
 
@@ -418,7 +418,7 @@ Which variance it reads: for a plan with a site, the site's lifetime figure (`Ca
 
 ### `k_inner_lanes`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn k_inner_lanes(&self) -> usize {
 ```
 
@@ -426,7 +426,7 @@ pub fn k_inner_lanes(&self) -> usize {
 
 ### `pick_backend`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn pick_backend(&self) -> BackendRef {
 ```
 
@@ -434,7 +434,7 @@ The backend this plan dispatches to: the registered backend whose id is `backend
 
 ### `optimal_chunk_count`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn optimal_chunk_count(&self, workers: usize) -> Option<u32> {
 ```
 
@@ -452,7 +452,7 @@ Derivation: the total time is `serial_work / C + (O + S) * C`. A chunk pays the 
 
 ### `optimal_chunk_count_for`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn optimal_chunk_count_for(&self, workers: usize, n: usize) -> Option<u32> {
 ```
 
@@ -462,7 +462,7 @@ The in-place chunked walks use it. [`for_each_chunk_indexed_min_leaf` and `for_e
 
 ### `resolved_workers`
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn resolved_workers(&self) -> usize {
 ```
 
@@ -478,7 +478,7 @@ It starts the arena if it is not already running, so it is not a free inspection
 
 ## Calling without a plan (`flynnel::flat`)
 
-```rust {listing="true"}
+```rust,ignore {listing="true"}
 pub fn join<A, B, RA, RB>(a: A, b: B) -> (RA, RB)
 where
     A: FnOnce() -> RA + Send,
