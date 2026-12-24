@@ -440,7 +440,6 @@ use std::sync::Arc;
 use flynnel::{JobPlan, cooperative_join_n};
 
 // Each role returns a different kind of value, so the results share one enum.
-#[derive(Debug)]
 enum Role {
     Sum(f64),
     Max(f64),
@@ -458,13 +457,22 @@ fn main() {
         // The calibration probe: whether every input is finite.
         Box::new(move || Role::Probe(d.iter().all(|x| x.is_finite()))),
     ];
-    let results = cooperative_join_n(&JobPlan::new(8, 1024), closures);
-    println!("{results:?}");
+    for role in cooperative_join_n(&JobPlan::new(8, 1024), closures) {
+        match role {
+            Role::Sum(s) => println!("sum {s}"),
+            Role::Max(m) => println!("max {m}"),
+            Role::Count(c) => println!("count {c}"),
+            Role::Probe(p) => println!("probe {p}"),
+        }
+    }
 }
 ```
 
 ```text {filename="Output"}
-[Sum(15.0), Max(5.0), Count(3), Probe(true)]
+sum 15
+max 5
+count 3
+probe true
 ```
 
 Four closures, four distinct roles, one cooperative sync boundary. MIMC.
@@ -655,7 +663,7 @@ The MISD entry point. Defined in [`src/sched/race.rs`](https://github.com/Variab
 
 ### `race_variants`
 
-```rust
+```rust,ignore {listing="true"}
 pub fn race_variants<R, Ff, Fa, Fc>(
     plan: &JobPlan,
     fast: Ff,
@@ -681,7 +689,7 @@ Returns `(R, Variant)` where the `Variant` tag identifies which tier produced th
 
 ### `explore_select`
 
-```rust
+```rust,ignore {listing="true"}
 pub fn explore_select<R, F, B>(
     plan: &JobPlan,
     n: usize,
@@ -694,7 +702,7 @@ where
     B: Fn(&R, &R) -> bool,
 ```
 
-The complement of [`race_variants`]. Where `race_variants` is first-past-the-post (fastest tolerable result cancels the losers - MISD speculation), `explore_select` runs every explorer to completion (nothing cancels) and returns the winner by result quality. This is the correct contract for episode racing / population search: N independent explorers each run a full trajectory and the best-scoring one is selected - fewest actions, highest reward - regardless of which finished first. First-past-the-post would discard a better-but-slower explorer; `explore_select` does not.
+The complement of [`race_variants`]. Where `race_variants` is first-past-the-post (the fastest tolerable result cancels the losers, which is MISD speculation), `explore_select` runs every explorer to completion (nothing cancels) and returns the winner by result quality. This is the contract for episode racing and population search: N independent explorers each run a full trajectory, and the best-scoring one (fewest actions, highest reward) is selected, whichever finished first. First-past-the-post would discard a better-but-slower explorer; `explore_select` does not.
 
 - `explore(i)` produces explorer `i`'s result for `i` in `0..n`; the index seeds per-explorer state (clone id, RNG stream).
 - `better(a, b)` returns `true` when `a` is strictly better than `b`, fully defining "best" (argmin, argmax, lexicographic, tie-break) without float-`Ord` friction. Ties go to the earlier index, so the winner is deterministic given deterministic explorers.
@@ -703,69 +711,102 @@ Returns the winning `(index, result)`, or `None` when `n == 0`. Each explorer is
 
 ### The racing family
 
-`race_variants` and `explore_select` are two ways to do one thing: launch several trials, then act on how they turn out. Racing has more ways than those two. Each primitive below fixes a different combination of three choices - when the ensemble stops, what it returns, and what the losers do - and each matches a distinct kind of work. The [`racing_zoo_demo`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/racing_zoo_demo.rs) runs all of them against known-correct results.
+`race_variants` and `explore_select` are two ways to do one thing: launch several trials, then act on how they turn out. Racing has more ways than those two. Each primitive below fixes a different combination of three choices (when the ensemble stops, what it returns, and what the losers do), and each matches a distinct kind of work. The [`racing_zoo_demo`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/racing_zoo_demo.rs) runs all of them against known-correct results.
 
 ### `race_any`
 
-```rust
+```rust,ignore {listing="true"}
 pub fn race_any<P, F>(plan: &JobPlan, n: usize, attempt: F) -> Option<(usize, P)>
-where P: Send + Sync + 'static, F: Fn(usize, &CancelToken) -> P + Sync,
+where
+    P: Send + Sync + 'static,
+    F: Fn(usize, &CancelToken) -> P + Sync,
 ```
 
-The tail-latency move: fire `n` interchangeable attempts and take the first that finishes. When latency is variable - one of several replicas, mirrors, or routes - firing a few and taking whichever returns first trims the slow tail. There is no tolerability predicate and no safety net, which is what sets it apart from `race_variants`; speed is the only thing separating the attempts. Losers poll their [`CancelToken`](#canceltoken) and quit. Returns the winning `(index, result)`.
+The tail-latency move: fire `n` interchangeable attempts and take the first that finishes. When latency varies (one of several replicas, mirrors or routes), firing a few and taking whichever returns first trims the slow tail. There is no tolerability predicate and no safety net, which is what sets it apart from `race_variants`; speed is the only thing separating the attempts. Losers poll their [`CancelToken`](#canceltoken) and quit. Returns the winning `(index, result)`.
 
 ### `race_quorum`
 
-```rust
+```rust,ignore {listing="true"}
 pub fn race_quorum<P, F>(plan: &JobPlan, n: usize, k: usize, attempt: F) -> Vec<(usize, P)>
-where P: Send + 'static, F: Fn(usize, &CancelToken) -> P + Sync,
+where
+    P: Send + 'static,
+    F: Fn(usize, &CancelToken) -> P + Sync,
 ```
 
 The quorum read: start `n` replicas, act on the first `k` to finish, drop the stragglers (they see cancel and stop). `k` clamps to `n`. The `k` winners come back in completion order, not index order, so the caller sees which replicas were fast.
 
 ### `race_refute`
 
-```rust
-pub enum Settled<P, R> { Proved(P), Refuted(R), Unsettled }
+```rust,ignore {listing="true"}
+pub enum Settled<P, R> {
+    Proved(P),
+    Refuted(R),
+    Unsettled,
+}
 
 pub fn race_refute<P, R, FP, FR>(plan: &JobPlan, prove: FP, refute: FR) -> Settled<P, R>
-where P: Send + Sync + 'static, R: Send + Sync + 'static,
-      FP: FnOnce(&CancelToken) -> Option<P> + Send,
-      FR: FnOnce(&CancelToken) -> Option<R> + Send,
+where
+    P: Send + Sync + 'static,
+    R: Send + Sync + 'static,
+    FP: FnOnce(&CancelToken) -> Option<P> + Send,
+    FR: FnOnce(&CancelToken) -> Option<R> + Send,
 ```
 
-A duel: two sides chase opposite verdicts and the first to settle wins, canceling the other. A SAT portfolio is the clean case - one engine hunts a model, the other a proof of unsatisfiability, and whichever lands first ends it. The same shape drives a capability probe: certify a property absent versus witness it present. The two sides return different types (a model is not a refutation), so the verdict type has a variant for each; if both give up, it is `Unsettled`.
+A duel: two sides chase opposite verdicts and the first to settle wins, canceling the other. A SAT portfolio is the clean case: one engine hunts a model, the other a proof of unsatisfiability, and whichever lands first ends it. The same shape drives a capability probe: certify a property absent versus witness it present. The two sides return different types (a model is not a refutation), so the verdict type has a variant for each; if both give up, it is `Unsettled`.
 
 ### `race_agree`
 
-```rust
+```rust,ignore {listing="true"}
 pub enum Agreement<R> {
-    Consensus { value: R, agree: usize, total: usize },
-    Split { plurality: usize, total: usize },
+    Consensus {
+        value: R,
+        agree: usize,
+        total: usize,
+    },
+    Split {
+        plurality: usize,
+        total: usize,
+    },
 }
 
 pub fn race_agree<R, F>(plan: &JobPlan, n: usize, threshold: usize, explore: F) -> Agreement<R>
-where R: PartialEq + Send, F: Fn(usize) -> R + Sync,
+where
+    R: PartialEq + Send,
+    F: Fn(usize) -> R + Sync,
 ```
 
-Trust by agreement. Compute a result several ways and believe it only when at least `threshold` of them concur. Where `race_variants` trusts the first tolerable result, `race_agree` trusts nothing until the votes line up - and it reports when they do not, so a silent divergence between two supposedly-equivalent routines surfaces here instead of downstream. Every explorer runs to completion; you cannot count votes you did not collect. Equality drives the tally, so `R: PartialEq` suffices.
+Trust by agreement. Compute a result several ways and believe it only when at least `threshold` of them concur. Where `race_variants` trusts the first tolerable result, `race_agree` trusts nothing until the votes line up, and it reports when they do not, so a silent divergence between two supposedly-equivalent routines surfaces here instead of downstream. Every explorer runs to completion; you cannot count votes you did not collect. Equality drives the tally, so `R: PartialEq` suffices.
 
 ### `race_deadline`
 
-```rust
-pub struct Anytime<R> { /* is_expired(), submit(score, value) */ }
+```rust,ignore {listing="true"}
+impl<R> Anytime<R> {
+    pub fn is_expired(&self) -> bool {
+    pub fn submit(&self, score: f64, value: R) {
 
 pub fn race_deadline<R, F>(plan: &JobPlan, budget: Duration, n: usize, explore: F) -> Option<(f64, R)>
-where R: Send, F: Fn(usize, &Anytime<R>) + Sync + Send,
+where
+    R: Send,
+    F: Fn(usize, &Anytime<R>) + Sync + Send,
 ```
 
-Time is the terminator, which is what sets this apart from every other race here. The explorers do not finish; they improve. Think tree search under a move budget or an iterative solver with a latency SLA: you spend the whole budget and take the best result found within it. Each explorer loops - improve, [`Anytime::submit`], check [`Anytime::is_expired`] - until the clock flips, then returns. Returns the highest-scored published `(score, value)`. One worker parks on the timer for the budget, so the budget being the point is what makes that trade deliberate.
+Time is the terminator, which is what sets this apart from every other race here. The explorers do not finish; they improve. Think tree search under a move budget or an iterative solver with a latency SLA: you spend the whole budget and take the best result found within it. Each explorer loops (improve, [`Anytime::submit`], check [`Anytime::is_expired`]) until the clock flips, then returns. Returns the highest-scored published `(score, value)`. One worker parks on the timer for the budget, so the budget being the point is what makes that trade deliberate.
 
 ### `race_tournament`
 
-```rust
-pub fn race_tournament<R, F, B>(plan: &JobPlan, n: usize, eta: usize, base_budget: u32, run: F, better: B) -> Option<(usize, R)>
-where R: Send, F: Fn(usize, u32) -> R + Sync, B: Fn(&R, &R) -> bool,
+```rust,ignore {listing="true"}
+pub fn race_tournament<R, F, B>(
+    plan: &JobPlan,
+    n: usize,
+    eta: usize,
+    base_budget: u32,
+    run: F,
+    better: B,
+) -> Option<(usize, R)>
+where
+    R: Send,
+    F: Fn(usize, u32) -> R + Sync,
+    B: Fn(&R, &R) -> bool,
 ```
 
 Successive halving. What if running every candidate to completion is too expensive, but the first to finish throws away quality? Spend a little on everyone, prune the losers by interim score, and pour the freed budget into the survivors. Each round keeps `ceil(survivors / eta)` candidates and multiplies the budget by `eta`, so work per round stays roughly flat while budget-per-survivor climbs. `run(id, budget)` runs a candidate fresh at the given budget (Hyperband-style); `better(a, b)` is `true` when `a` beats `b`. Returns the final survivor's `(id, result)`.
