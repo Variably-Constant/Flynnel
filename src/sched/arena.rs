@@ -289,10 +289,9 @@ fn pick_worker_count_per_node() -> Option<usize> {
 /// and the primary perf win of in-worker dispatch.
 ///
 /// **Slow (external) path.** The calling thread is not a worker
-/// (typical from Criterion main, application code, etc.). Push
-/// `job_b` to the NUMA arena's injector (~5-30 µs), run `a`,
-/// then cooperatively steal via `arena.try_run_one` until the
-/// latch is set.
+/// (typical from Criterion main, application code, etc.). The whole
+/// join becomes one job on an external slot the caller claims;
+/// `external_dispatch` describes how the caller waits on it.
 ///
 /// # Lifetime + panic safety
 ///

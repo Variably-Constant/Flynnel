@@ -1,4 +1,4 @@
-//! JEC (Jobs Event Counter) sleep protocol. Verbatim port of
+//! JEC (Jobs Event Counter) sleep protocol, derived from
 //! `rayon-core-1.13.0::sleep::{counters,mod}`. The MIT copyright
 //! notice carried by the upstream source is reproduced in
 //! [`THIRD-PARTY-LICENSES.md`](../../../THIRD-PARTY-LICENSES.md)
@@ -929,9 +929,10 @@ impl Sleep {
 
     /// Worker-side: called when one search round produced no
     /// work. Advances the idle state through yield -> sleepy ->
-    /// sleeping. `has_injected_jobs` is called inside the sleep
-    /// transition to recover from the race where a job was
-    /// injected between us going sleepy and locking the mutex.
+    /// sleeping. `has_reachable_work` is called inside the sleep
+    /// transition, before and after the worker publishes that it
+    /// is sleeping, so work that arrived after it went sleepy is
+    /// not slept on.
     pub(crate) fn no_work_found(
         &self,
         idle: &mut IdleState,

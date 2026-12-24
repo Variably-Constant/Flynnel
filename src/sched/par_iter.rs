@@ -1100,8 +1100,8 @@ pub struct HostDispatchProfile {
     /// Total work from which dispatching with the sleep-counter wake
     /// path finishes no later than dispatching with polling only:
     /// the crossover of the same sweep run under both scopes, or the
-    /// serial time at the largest count swept when the wake path
-    /// never catches up.
+    /// polling-scope dispatch time at the largest count swept when the
+    /// wake path never catches up.
     pub jec_wake_threshold_ns: u64,
 }
 
@@ -1494,27 +1494,30 @@ pub fn jec_wake_threshold_ns() -> u64 {
 /// an inline pass rather than a dispatch.
 ///
 /// A compute-bound body, eight dependent multiply-rotate steps per
-/// item, is timed serial against dispatched through the pool after
-/// sixteen discarded warm-up dispatches. Every timed point and every
-/// crossover sweep is the fastest of nine, not a median: interference
-/// only adds time to a measurement, so the fastest run is the closest
-/// reading of the cost itself.
+/// item, is timed after sixteen discarded warm-up dispatches. Three
+/// values come out.
 ///
-/// Three values come out. The dispatch cost is one join over two
-/// leaves minus the same body serial. The collapse threshold is the
-/// serial time at which the dispatched body first finishes no later
-/// than serial, found over doubling counts from four leaves and
+/// The dispatch cost is the median of 1024 directly timed joins whose
+/// two halves are one item each. The collapse threshold is the serial
+/// time at which the dispatched body first finishes no later than
+/// serial, found over doubling counts from four leaves and
 /// interpolated between the last two, floored at the dispatch cost.
 /// The wake threshold is the same sweep run under the polling scope
-/// against the wake scope.
+/// against the wake scope. Each threshold is the median of nine
+/// sweeps, and each timed point inside a sweep is the fastest of nine
+/// samples: interference only adds time to a measurement, so the
+/// fastest run is the closest reading of a point's cost.
 ///
-/// A sweep whose second side never catches up reports the serial time
-/// at the largest count swept, so a calibration taken on a loaded
-/// host collapses more work inline and wakes later, never the
-/// reverse.
+/// A sweep whose second side never catches up reports its first
+/// side's time at the largest count it times: the serial time for the
+/// collapse threshold, the polling-scope time for the wake threshold.
+/// So a calibration taken on a loaded host collapses more work inline
+/// and wakes later, never the reverse.
 ///
-/// Each call measures, whatever else is calibrating, and replaces what
-/// is installed.
+/// With `FLYNNEL_HOST_PROFILE_NS` set this installs the pinned figures
+/// and measures nothing; otherwise it installs a stored record the
+/// serve policy admits, and measures only when neither serves. What
+/// it installs replaces what was installed.
 ///
 /// # Installing is the side effect, not the return
 ///
@@ -2181,8 +2184,8 @@ fn measure_host_dispatch() -> (HostDispatchProfile, u32) {
     // scales with cores the way the work callers estimate does. A
     // streaming body would measure the memory system instead, and on
     // a 24-thread host the pool never beat a serial stream below the
-    // cap, which would have collapsed compute the pool runs eight
-    // times faster.
+    // largest count the sweep times, which would have collapsed
+    // compute the pool runs eight times faster.
     fn body(items: &mut [u64]) {
         for x in items.iter_mut() {
             let mut v = *x;
@@ -2580,7 +2583,8 @@ where
     // effective_ns_per_elem) is critical: JobPlan::new auto-populates
     // estimated_per_item_ns with the classifier default 12 / 50 /
     // 600 ns. For N=4 BigFloat-heavy items the classifier default
-    // (12 * 4 = 48ns < 50us) would falsely trigger inline-collapse
+    // (12 * 4 = 48 ns, below the measured collapse threshold) would
+    // falsely trigger inline-collapse
     // even though each item is 10ms of real compute. The probe path
     // downstream measures actual cost; let it run instead of
     // shortcutting here based on a guess.
@@ -2771,9 +2775,9 @@ where
         // first call rather than a heavy item: the first call at a
         // site pays one-time costs (code and site state faulting in)
         // that measured 30 us on a quiet 16-worker host and 79 us
-        // under a saturated one for a one-add item, against an 80 us
-        // dispatch floor there and a 40 us floor on 8 workers, so the
-        // allowance is four floors. Up to three further items are
+        // under a saturated one for a one-add item. The floor is the
+        // host's measured collapse threshold, and the allowance is
+        // four of them. Up to three further items are
         // timed one at a time and the minimum taken, since preemption
         // only ever inflates a reading (a Windows quantum runs to
         // milliseconds); the loop stops at the first reading that

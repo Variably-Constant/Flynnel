@@ -6,12 +6,14 @@
 //! three closures in parallel via [`crate::sched::join`]. Each
 //! polls a [`CancelToken`] at checkpoints to short-circuit when a
 //! peer has won. Fast and Faithful return `Option<R>` (None =
-//! contract not met); Correct returns `R` and always runs to
-//! completion, so the bit-exact contract holds. Latency is
-//! ~`t_fast` when Fast wins, ~`t_correct` when both others
-//! decline. The nested join waits for all three to return; the
-//! win comes from cancel-driven early exit, not early return. The
-//! returned [`Variant`] tag names the winning tier.
+//! contract not met); Correct returns `R`, the result used when
+//! neither faster tier meets its contract, so the bit-exact contract
+//! is always met. The nested join waits for all three to return, so
+//! the win comes from cancel-driven early exit: a call takes about
+//! `t_fast` when Fast wins only if the other two poll the token and
+//! return early, and a Correct that ignores it makes every call take
+//! about `t_correct`. The returned [`Variant`] tag names the winning
+//! tier.
 //!
 //! [`race_variants`] is first-past-the-post (right for Ziv-style
 //! speculation: any tolerable result, lowest latency).
@@ -108,10 +110,13 @@ impl Default for CancelToken {
 ///
 /// # Determinism
 ///
-/// The Correct closure always runs to completion (it ignores
-/// cancel). When multiple variants finish "simultaneously," the
-/// winner cell guarantees a single deterministic winner: whichever
-/// compare-and-swap fired first.
+/// Correct is passed the token like the others. It may return early
+/// with any value once a peer has won, since the call returns the
+/// winner's result and drops a later one; ignoring the token is
+/// correct too, at the cost of every call taking as long as Correct.
+/// When multiple variants finish "simultaneously," the winner cell
+/// guarantees a single winner: whichever compare-and-swap fired
+/// first.
 pub fn race_variants<R, Ff, Fa, Fc>(
     plan: &JobPlan,
     fast: Ff,

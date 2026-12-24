@@ -1,19 +1,20 @@
 //! Unified user-facing dispatch API across the Flynn taxonomy.
 //!
-//! The user describes their workload declaratively and the
-//! framework picks the right Flynn-axis entry point - SISD
-//! (inline) vs MIMD (work-steal) vs SIMC (cooperative fan-out) vs
-//! MISD (variant race) - based on a single
-//! [`crate::sched::workload_shape::WorkloadShape`] hint.
+//! Each `execute_*` method runs one Flynn-axis entry point: SISD
+//! (inline), MIMD (work-steal), SIMC (cooperative fan-out), or SIMC
+//! and MIMC with mailbox routing. A
+//! [`crate::sched::workload_shape::WorkloadShape`] hint sets the
+//! plan's mailbox routing and oversubscription factor; the method
+//! called selects the primitive.
 //!
 //! ## The Flynn-axis dispatch table
 //!
-//! | WorkloadShape             | Flynn axis | Underlying primitive                                   | Dispatch method                     |
-//! |---------------------------|------------|--------------------------------------------------------|-------------------------------------|
-//! | `Streaming`               | SISD       | inline execution (`op()`)                              | [`AdaptiveDispatcher::execute_streaming`]      |
-//! | `ProducerFast { burst }`  | SIMC       | [`crate::sched::cooperative_join_n_flat`]              | [`AdaptiveDispatcher::execute_cooperative`]    |
-//! | `WorkSteal { n, batch }`  | MIMD       | [`crate::sched::par_iter::for_each_chunk`]             | [`AdaptiveDispatcher::execute_for_each`]       |
-//! | `Cooperative { n_cores }` | SIMC/MIMC  | [`crate::sched::cooperative::cooperative_join_n_flat_mailbox`] | [`AdaptiveDispatcher::execute_cooperative_mailbox`] |
+//! | Dispatch method | Flynn axis | Underlying primitive |
+//! |---|---|---|
+//! | [`AdaptiveDispatcher::execute_streaming`] | SISD | Inline execution, `op()` |
+//! | [`AdaptiveDispatcher::execute_for_each`] | MIMD | [`crate::sched::par_iter::for_each_chunk`] |
+//! | [`AdaptiveDispatcher::execute_cooperative`] | SIMC | [`crate::sched::cooperative_join_n_flat`] |
+//! | [`AdaptiveDispatcher::execute_cooperative_mailbox`] | SIMC and MIMC | [`crate::sched::cooperative::cooperative_join_n_flat_mailbox`] |
 //!
 //! MISD variant racing has no `execute_*` shortcut here: call
 //! [`crate::sched::race::race_variants`] directly (three typed
@@ -94,10 +95,10 @@ impl AdaptiveDispatcher {
     }
 
     /// Builder: install a declarative workload-shape hint. The
-    /// shape selects which Flynn-axis primitive the framework
-    /// routes to and the low-level K-axis knobs (K_gating,
-    /// mailbox routing, oversubscription) via
-    /// [`WorkloadShape::hints`].
+    /// shape sets the plan's mailbox routing and, where it has one,
+    /// its oversubscription factor, through
+    /// [`WorkloadShape::hints`]; the `execute_*` method called
+    /// selects the primitive.
     #[inline]
     pub fn with_shape(mut self, shape: WorkloadShape) -> Self {
         self.shape = shape;
@@ -183,9 +184,9 @@ impl AdaptiveDispatcher {
     /// SIMC/MIMC dispatch with mailbox routing: variant of
     /// `execute_cooperative` that hands each closure directly to
     /// a specific worker's mailbox (URD-style owner-directed
-    /// distribution). Use when N >= n_workers and closures are
-    /// uniform-cost. Internally gated to demote to deque mode
-    /// when N < n_workers.
+    /// distribution), for uniform-cost closures. Mailbox mode starts
+    /// at 32 times the worker count; a narrower call runs in deque
+    /// mode.
     pub fn execute_cooperative_mailbox<R>(
         self,
         closures: Vec<Box<dyn FnOnce() -> R + Send>>,
@@ -240,8 +241,9 @@ impl AdaptiveDispatcher {
     /// to CPU gracefully when the active backend is not
     /// registered.
     ///
-    /// Returns `(fell_back_to_cpu, ())` so the caller can
-    /// observe the routing decision for telemetry.
+    /// Returns `true` when the active backend was not registered
+    /// and the work ran on the CPU, so the caller can record the
+    /// route for telemetry.
     pub fn execute_indexed<F>(self, count: u32, work: F) -> bool
     where
         F: Fn(u32) + Send + Sync,

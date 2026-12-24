@@ -303,17 +303,19 @@ pub trait DispatchBackend: Send + Sync + 'static {
     fn capabilities(&self) -> BackendCapabilities;
 
     /// SIMT-shaped parallel-for: invoke `work(i)` for `i` in
-    /// `0..count`. CPU backends translate to the existing par_iter
-    /// arena; GPU backends launch a kernel with `count` work-items
-    /// each running the closure (closure shape constrains to
-    /// CPU-runnable bodies; for GPU codegen consumers use the
-    /// [`Self::dispatch_kernel`] handle path instead).
+    /// `0..count`. The closure is host code, so no backend runs it on
+    /// a device: the CPU and Wasm backends run it on the work-stealing
+    /// pool, the CUDA, TPU and wgpu backends fan it out over host
+    /// threads, and the shared-memory backends run nothing, since a
+    /// closure cannot cross a process. Device work goes through
+    /// [`Self::dispatch_kernel`].
     fn dispatch_parallel_for(&self, count: u32, work: &(dyn Fn(u32) + Send + Sync));
 
-    /// Single-shot fire-and-forget closure. CPU backends dispatch
-    /// via the work-stealing pool; GPU backends typically wrap the
-    /// closure in a host-side thread (for backend bookkeeping work)
-    /// since GPU kernels cannot run arbitrary Rust closures.
+    /// Single-shot fire-and-forget closure, run on a host thread: the
+    /// CPU, TPU and wgpu backends spawn one per call, and the CUDA and
+    /// Wasm backends send the closure to a worker thread of their own.
+    /// The shared-memory backends panic, since a closure cannot cross
+    /// a process.
     fn dispatch_one(&self, work: Box<dyn FnOnce() + Send>);
 
     /// Register a pre-built kernel. `source` is backend-specific

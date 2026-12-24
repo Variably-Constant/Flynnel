@@ -129,9 +129,9 @@ pub struct JobPlan {
     /// `estimated_per_item_ns * batch_size` to predict the total
     /// compute cost and gate dispatch behavior accordingly:
     ///
-    /// - Total below the small-N gate (~50µs, the shared
-    ///   INLINE_COLLAPSE_THRESHOLD_NS): go fully serial, zero
-    ///   scheduling overhead.
+    /// - Total below the host's collapse threshold, measured per
+    ///   process ([`crate::sched::par_iter::inline_collapse_threshold_ns`]):
+    ///   go fully serial on the calling thread.
     /// - Total at or above the gate: SLAW-bisect with full
     ///   parallelism.
     ///
@@ -576,10 +576,11 @@ impl JobPlan {
         // Re-classify using the shape as the strongest signal.
         //
         // Only an estimate the caller supplied is offered to the
-        // classifier. `new` seeds this field from the process-active
-        // profile, and that default describes no particular call, so
-        // letting it reach the fine-grain corner would drop a shape the
-        // caller named in favor of a number the caller never wrote.
+        // classifier. `new` seeds this field from the class it infers
+        // from `(k_outer, batch_size)`, a default that describes no
+        // particular call, so letting it get to the fine-grain corner
+        // would drop a shape the caller named in favor of a number the
+        // caller never wrote.
         let caller_estimate = if self.estimated_per_item_ns_explicit {
             self.estimated_per_item_ns
         } else {
@@ -606,10 +607,10 @@ impl JobPlan {
 
     /// Construct a bare default plan (no profile consultation):
     /// scalar hw_class, faithful variant, no NUMA hint, no SMT
-    /// activation, no cost estimate, no oversubscription, K_gating
-    /// = Auto. Used by call sites that explicitly want
-    /// profile-independent defaults (most callers should use
-    /// [`Self::new`] which reads the active dispatch profile).
+    /// activation, no cost estimate, no oversubscription. Used by
+    /// call sites that explicitly want profile-independent defaults
+    /// (most callers should use [`Self::new`], which classifies the
+    /// plan from `k_outer` and `batch_size`).
     pub fn bare(k_outer: u8, batch_size: u32) -> Self {
         Self {
             k_outer,
@@ -906,9 +907,9 @@ impl JobPlan {
     ///
     /// Also re-runs the static initial classifier
     /// ([`crate::sched::adaptive_profile::infer_class_static`]) with
-    /// the new hint and updates the plan's `use_smt` /
-    /// `oversubscription_log2` / `bisect_variant` based on the
-    /// new classification. The caller's hint is authoritative -- it
+    /// the new hint and updates the plan's `use_smt`,
+    /// `oversubscription_log2`, `use_mailbox_routing` and
+    /// `deque_tier_hint` from the new classification. The caller's hint is authoritative -- it
     /// overrides the (k_outer, batch_size)-only guess that
     /// [`Self::new`] made before the hint was available.
     ///

@@ -336,10 +336,12 @@ where
 /// on its assigned core with zero shared-deque CAS contention.
 ///
 /// **Use when:** the workload is N uniform-cost independent
-/// closures (canonical SIMC pattern) and N >= 3. The mailbox path
+/// closures (canonical SIMC pattern). The mailbox path
 /// is the SIMC primitive's structural fit per the Flynn-axis
 /// taxonomy (`SIMC = cooperative_join_n + owner-directed
-/// distribution`).
+/// distribution`). It is taken only at 32 closures a worker or
+/// more (`mailbox_gate`); a narrower fan-out runs in deque mode,
+/// as [`cooperative_join_n_flat`] does.
 ///
 /// **Use the regular [`cooperative_join_n_flat`] instead when:**
 /// closures are heterogeneous (some take longer than others) - the
@@ -428,9 +430,10 @@ pub enum FanOutMode {
     ///
     /// Fallback: if a target mailbox is full (bounded at
     /// `MAILBOX_CAPACITY = 16`), the JobRef falls through to
-    /// `ctx.push_burst()` so peer-steal still catches it. With
-    /// MAILBOX_CAPACITY=16, N up to `n_workers * 16` per call
-    /// fits without spilling.
+    /// `ctx.push_burst()` so peer-steal still catches it. Mailbox
+    /// mode starts at 32 closures a worker, twice what the
+    /// mailboxes hold, so every mailbox fan-out spills more than
+    /// half its jobs this way.
     Mailbox,
 }
 

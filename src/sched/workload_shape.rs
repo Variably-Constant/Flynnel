@@ -1,15 +1,12 @@
 //! Declarative workload-shape API for `JobPlan`.
 //!
-//! The user describes their workload declaratively and the
-//! dispatcher picks the primitive + optimization mode. The
-//! benefit: user code stops naming `push_burst` /
-//! `with_mailbox_routing` directly; the framework maps the shape to
-//! those knobs.
+//! The user describes their workload declaratively and the plan
+//! takes its mailbox routing and oversubscription factor from the
+//! shape, so user code stops naming `with_mailbox_routing` and
+//! `with_oversubscription_log2` directly.
 //!
-//! Hint inference at build-time has zero per-op cost; the mapping
-//! shape to {burst, mailbox, oversubscription} runs once at plan
-//! construction and the per-call dispatch path stays direct atomic
-//! ops.
+//! The mapping runs once at plan construction and adds nothing to
+//! the per-call dispatch path.
 //!
 //! ## The shape taxonomy
 //!
@@ -28,7 +25,8 @@
 //!
 //! [`WorkloadShape`] is the high-level API. Internally it maps to
 //! the existing low-level hints already on `JobPlan`:
-//! - `use_mailbox_routing`: SIMC owner-directed hand-off
+//! - `use_mailbox_routing`: sends `join`'s right half to an idle SMT
+//!   sibling's mailbox
 //! - `oversubscription_log2`: leaf-count multiplier for splitting
 //!
 //! Power users keep direct access to the low-level hints; the
@@ -43,13 +41,13 @@
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum WorkloadShape {
     /// Single-producer streaming: SISD work that goes through the
-    /// scheduler only for orchestration. Maps to default K_gating
-    /// (Auto -> host-calibrated), no burst, no mailbox.
+    /// scheduler only for orchestration. Leaves mailbox routing off
+    /// and the plan's oversubscription factor as it is.
     Streaming,
     /// Producer-fast burst: SIMC pattern where the producer emits
     /// N jobs rapidly (cooperative_join_n_flat fan-out, parallel
-    /// loop chunking). Maps to PerSlot K_gating + burst push (3
-    /// jobs per cache-line slot, K_inner=3 amortization).
+    /// loop chunking). Sets an oversubscription factor of 2 at a
+    /// burst of 64 or more, and 1 below it.
     ProducerFast {
         /// Approximate burst size (number of jobs the producer
         /// emits between waits). Used to size the oversubscription
@@ -57,30 +55,31 @@ pub enum WorkloadShape {
         burst: u32,
     },
     /// Many-consumer work-stealing: MIMD pattern where independent
-    /// workers steal from each other's deques. Maps to host-
-    /// calibrated K_gating (PerSlot on store-buffer-rich silicon,
-    /// CounterOnly on smaller-buffer cores).
+    /// workers steal from each other's deques. Sets an
+    /// oversubscription factor of 2 at 8 consumers or more, and 1
+    /// below.
     WorkSteal {
         /// Number of cooperating consumers.
         n_consumers: u32,
-        /// Approximate per-consumer batch size.
+        /// Approximate per-consumer batch size; `hints` does not
+        /// read it.
         batch_size: u32,
     },
-    /// Cooperative cross-core work: SIMC/MIMC pattern with
-    /// owner-directed mailbox routing for intra-CCX work. Maps to
-    /// PerSlot + mailbox routing enabled + burst push.
+    /// Cooperative cross-core work: SIMC/MIMC pattern. Turns
+    /// mailbox routing on at 8 cores or more, and leaves the plan's
+    /// oversubscription factor as it is.
     Cooperative {
         /// Number of cores participating in the cooperative
-        /// dispatch. Driving the K_unified axis.
+        /// dispatch; 8 or more turns mailbox routing on.
         n_cores: u32,
     },
     /// Variant racing: MISD pattern where the same work runs in
     /// multiple variants (correct / faithful / fast) and the first
-    /// to finish wins. Maps to PerSlot K_gating (each variant gets
-    /// its own slot header carrying the variant tag), no burst
-    /// (each push is a distinct race entry).
+    /// to finish wins. Sets an oversubscription factor of 0, one
+    /// leaf a worker.
     VariantRace {
-        /// Number of variant racers (typically 2-3).
+        /// Number of variant racers (typically 2-3); `hints` does
+        /// not read it.
         n_variants: u32,
     },
 }
@@ -96,10 +95,9 @@ pub struct WorkloadShapeHints {
     /// Oversubscription factor `log2(leaves_per_worker)`. None
     /// means "use the plan's existing oversubscription_log2".
     pub oversubscription_log2: Option<u8>,
-    /// Whether the dispatch site should use the burst push path
-    /// (push_burst + flush_all) to unlock K_inner=3 amortization.
-    /// Read by [`crate::sched::cooperative::cooperative_join_n_flat`]
-    /// and similar fan-out call sites.
+    /// Whether the shape is a burst one. Nothing reads it: a
+    /// cooperative fan-out always pushes in bursts, and `join`
+    /// always pushes one job.
     pub use_burst: bool,
 }
 
@@ -131,19 +129,17 @@ impl WorkloadShape {
                 use_burst: false,
             },
             WorkloadShape::Cooperative { n_cores } => WorkloadShapeHints {
-                // Mailbox routing pays off when n_cores >= n_workers
-                // (the cooperative gate inside fan_out_in_worker
-                // demotes mailbox -> deque when N < n_workers).
-                // Enabling at the plan level lets the call site
-                // honor the gate without forcing it.
+                // The plan's flag routes `join`'s right half to an
+                // idle SMT sibling's mailbox. A cooperative fan-out
+                // takes its mailbox shape from the call made and
+                // `mailbox_gate` in cooperative.rs, not from this flag.
                 use_mailbox_routing: n_cores >= 8,
                 oversubscription_log2: None,
                 use_burst: true,
             },
             WorkloadShape::VariantRace { n_variants: _ } => WorkloadShapeHints {
                 use_mailbox_routing: false,
-                // Each variant racer is its own entry; oversubscription
-                // matches racer count.
+                // One leaf a worker, whatever the racer count.
                 oversubscription_log2: Some(0),
                 use_burst: false,
             },

@@ -6,13 +6,14 @@
 //! - MIMD (data-parallel): `par_iter_mut` vs `for_each_chunk`.
 //! - SIMC (cooperative fork, identical closures): `rayon::scope` +
 //!   `Mutex` vs `cooperative_join_n`.
-//! - MIMC (cooperative fork, heterogeneous closures - one role per
-//!   closure): two patterns benched:
-//!     * 4-way reduce: 3 partial-sum closures + 1 calibration-probe
-//!       closure (different work bodies, one cooperative sync).
-//!     * Pivoted-LU step: 1 pivot+scale closure + N trailing-row-apply
-//!       closures, the canonical numerical-linalg "one factors, N
-//!       apply" pattern.
+//! - MIMC (cooperative fork, heterogeneous closures, one role per
+//!   closure): the 4-way reduce, 3 partial-sum closures + 1
+//!   calibration-probe closure (different work bodies, one
+//!   cooperative sync).
+//! - The pivoted-LU step (group `mimc_pivoted_lu_step`): the pivot
+//!   selection and scale run serially, then 7 closures sharing one
+//!   body apply the pivot to disjoint trailing-row ranges, so the
+//!   cooperative call has the SIMC shape.
 //! - MISD (speculative race): `rayon::scope` + cancel atomic vs
 //!   `race_variants`.
 //! - SIMT (GPU dispatch): rayon `par_iter_mut` vs CUDA per-call H2D
@@ -262,17 +263,18 @@ fn bench_mimc_4way_heterogeneous(c: &mut Criterion) {
 }
 
 // ===========================================================================
-// MIMC pivoted-LU: cooperative_join_n vs rayon scope+Mutex
-// (one LU elimination step on a 256x256 matrix - 1 closure does
-// max-abs pivot selection + scale, N-1 closures apply the pivot to
-// disjoint trailing-row ranges. The pivot-selection closure has a
-// fundamentally different work shape from the trailing-update
-// closures: scalar scan vs vector SAXPY.)
+// Pivoted-LU step: cooperative_join_n vs rayon scope+Mutex
+// (one LU elimination step on a 256x256 matrix. The max-abs pivot
+// selection and scale run serially first; then 7 closures sharing one
+// body apply the pivot to disjoint trailing-row ranges, so the
+// cooperative call has the SIMC shape, whatever the group's name
+// suggests.)
 // ===========================================================================
 fn bench_mimc_pivoted_lu(c: &mut Criterion) {
     const DIM: usize = 256;
     const N_APPLY_LANES: usize = 7;
-    // Total closures = 1 (pivot+scale) + N_APPLY_LANES (apply); 8 total.
+    // The cooperative call runs N_APPLY_LANES closures; the pivot runs
+    // before it, on the calling thread.
 
     fn build_matrix() -> Vec<f64> {
         let mut m = Vec::with_capacity(DIM * DIM);

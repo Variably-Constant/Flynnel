@@ -1,38 +1,33 @@
 //! `NumaArena`: per-NUMA-node composition of [`LocalArena`].
 //!
-//! On single-NUMA hosts (most desktops) this collapses to a
-//! single underlying `LocalArena` and the cross-node code paths
-//! are dead branches with zero overhead.
+//! On a host with one NUMA node this is a single `LocalArena`, and
+//! [`NumaArena::try_run_one`] skips its cross-node walk.
 //!
-//! On multi-NUMA hosts (Colab Genoa, dual-socket Xeon /
-//! Threadripper) it creates one sub-arena per NUMA node and
-//! routes work to the caller's current-thread node by default.
-//! Per ARCAS (arXiv:2503.11460, March 2025) and Olivier-Prins
-//! (ROSS '11), this bounds cross-socket cache-coherence traffic
-//! to `O(num_nodes)` rather than `O(num_threads)` while letting
-//! the scheduler still rebalance via cross-node steal when one
-//! node is idle and another is overloaded.
-//!
+//! On a multi-NUMA host it creates one sub-arena per NUMA node and
+//! sends work to the plan's node, or to the calling thread's. The
+//! per-node composition follows ARCAS (arXiv:2503.11460, March 2025)
+//! and Olivier-Prins (ROSS '11). Workers steal only within their own
+//! node; the one cross-node work path is `try_run_one`'s walk of the
+//! other nodes' injectors.
 //!
 //! ## Per-node sizing
 //!
-//! Workers per node = `physical_cores_per_node` from the cached
-//! `NumaTopology` + `CpuTopology` (computed as
-//! `cpus_in_node(n).len() / smt_threads`). The caller-supplied
-//! `cpu_set` per sub-arena restricts pinning to the node's own
-//! CPUs.
+//! Each node's primaries are `workers_per_node`, or the node's
+//! physical cores (`cpus_in_node(n).len() / smt_threads`) when that
+//! is `None`, plus one parked SMT sibling per primary for each
+//! further SMT thread where the primaries leave some of the node's
+//! logical CPUs uncovered. With pinning on (`FLYNNEL_SCHED_PIN`),
+//! each sub-arena's CPU set is its node's own CPUs; otherwise it has
+//! none.
 //!
 //! ## Submit + try_run_one routing
 //!
-//! - `submit(job)`: pushes to caller's current-node injector and
-//!   burst-wakes that node's workers. Single-NUMA: just the one
-//!   node.
-//! - `try_run_one(rng)`: tries caller's local node first
+//! - `submit(job, hint)`: pushes to the injector of the hinted node,
+//!   or of the calling thread's node when the hint is `None`,
+//!   `NUMA_NODE_LOCAL` or past the last node.
+//! - `try_run_one(rng)`: tries the calling thread's node first
 //!   (injector + peer-steal); if empty, walks other nodes'
 //!   injectors as fallback. Single-NUMA: just the local node.
-//!
-//! Cross-node stealing is unconditional: any idle worker may
-//! probe other nodes.
 
 use core::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -110,8 +105,8 @@ impl NumaArena {
 impl NumaArena {
     /// Build a NumaArena sized for the current host. Reads
     /// `NumaTopology` + `CpuTopology`, builds one `LocalArena`
-    /// per visible NUMA node with workers pinned to that node's
-    /// CPUs.
+    /// per visible NUMA node, pinning its workers to that node's
+    /// CPUs only when `FLYNNEL_SCHED_PIN` turns pinning on.
     ///
     /// `workers_per_node` overrides the per-node worker count;
     /// pass `None` for the default (physical cores in the node).
@@ -176,10 +171,10 @@ impl NumaArena {
         self.nodes.len()
     }
 
-    /// Migrate the active K_gating across every worker in every
-    /// sub-arena. Single Release-store pass per worker per tier
-    /// (~30 ns total on a 16-worker arena with 4 tiers). Per-op
-    /// cost on subsequent pushes is unchanged.
+    /// Request a K_gating migration in every sub-arena: one store per
+    /// sub-arena, which each worker applies to its own deques the next
+    /// time it goes idle (see [`LocalArena::migrate_all_workers_k_gating`]).
+    /// Per-op cost on pushes, pops and steals is unchanged.
     pub fn migrate_all_workers_k_gating(&self, gating: super::k_gating::KGating) {
         for arena in &self.nodes {
             arena.migrate_all_workers_k_gating(gating);
@@ -379,16 +374,18 @@ impl NumaArena {
     }
 
     /// Resolve a `numa_hint` (or the caller's local node) to the
-    /// matching `Arc<LocalArena>`. Always returns a valid Arc;
-    /// clamps to node 0 on out-of-range hints. Used by
-    /// external_dispatch fallback on multi-NUMA hosts.
+    /// matching `Arc<LocalArena>`. Always returns a valid Arc: a hint
+    /// of `None`, `NUMA_NODE_LOCAL` or past the last node resolves to
+    /// the calling thread's node. Used by external_dispatch on
+    /// multi-NUMA hosts.
     #[inline]
     pub fn node_arc(&self, node_hint: Option<u32>) -> Arc<super::arena_local::LocalArena> {
         Arc::clone(&self.nodes[self.resolve_node_idx(node_hint)])
     }
 
     /// Resolve a node id (or [`NUMA_NODE_LOCAL`]) to a sub-arena
-    /// index. Out-of-range / unknown ids clamp to node 0.
+    /// index. `NUMA_NODE_LOCAL`, `None` and an id past the last node
+    /// resolve to the calling thread's node.
     fn resolve_node_idx(&self, node_hint: Option<u32>) -> usize {
         match node_hint {
             Some(n) if n != NUMA_NODE_LOCAL && (n as usize) < self.nodes.len() => n as usize,
@@ -397,8 +394,8 @@ impl NumaArena {
     }
 
     /// Submit a [`JobRef`] to the caller's current-node sub-arena.
-    /// If `node_hint` is set, routes to that node instead (or
-    /// node 0 if out of range).
+    /// If `node_hint` is set, routes to that node instead, or to the
+    /// calling thread's node when the hint is past the last one.
     ///
     /// # Safety
     ///

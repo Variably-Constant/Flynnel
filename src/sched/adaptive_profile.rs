@@ -21,8 +21,9 @@
 //! - Per-op cost on the deque hot path: **zero** (profile is
 //!   consulted at plan-construction time, never per push/pop)
 //! - Migration cost: **one AtomicU8 Release-store** (~1 ns)
-//! - Subsequent dispatch reads the new profile via one AtomicU8
-//!   Acquire-load at `JobPlan::set_profile` time (~1 ns)
+//! - An `AdaptiveDispatcher` with no explicit workload class reads
+//!   the new profile through one AtomicU8 Acquire-load when it
+//!   builds its plan; `JobPlan::new` does not read it
 //!
 //! Applications observe per-call elapsed-vs-expected ratio and
 //! call [`migrate_workload_class`] when the observed pattern
@@ -162,12 +163,11 @@ const TAG_MEMORY_BOUND: u8 = 2;
 const TAG_UNSPECIFIED: u8 = 3;
 const TAG_STREAMING: u8 = 4;
 
-/// Global active-profile tag. Read by the scheduler when
-/// constructing default JobPlans via [`active_dispatch_profile`];
-/// flipped by [`migrate_dispatch_profile`] /
-/// [`migrate_workload_class`]. Initial value: PortBound (the
-/// flynnel calibration default for Zen+ R7 2700 - see the
-/// realistic_bench results in the WorkerCtx swap commit).
+/// Global active-profile tag, read through [`active_dispatch_profile`]
+/// and flipped by [`migrate_dispatch_profile`] /
+/// [`migrate_workload_class`]. An `AdaptiveDispatcher` with no
+/// explicit workload class reads it when it builds a plan;
+/// `JobPlan::new` does not read it. Initial value: PortBound.
 static ACTIVE_PROFILE_TAG: AtomicU8 = AtomicU8::new(ACTIVE_PROFILE_TAG_DEFAULT);
 
 /// The tag [`ACTIVE_PROFILE_TAG`] holds before anything migrates it.
@@ -208,8 +208,8 @@ const fn tag_of_profile(profile: DispatchProfile) -> u8 {
 }
 
 /// Read the active DispatchProfile via one AtomicU8 Acquire-load.
-/// Used by the scheduler to pick default plan knobs when the
-/// caller doesn't specify a profile explicitly.
+/// An `AdaptiveDispatcher` reads it to set a plan's knobs when the
+/// caller gives no workload class; `JobPlan::new` does not read it.
 #[inline]
 pub fn active_dispatch_profile() -> DispatchProfile {
     profile_of_tag(ACTIVE_PROFILE_TAG.load(Ordering::Acquire))

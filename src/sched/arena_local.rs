@@ -1160,13 +1160,14 @@ impl std::fmt::Debug for LocalArena {
 }
 
 impl LocalArena {
-    /// Spawn an arena with `n_workers` worker threads pinned to
-    /// distinct logical CPUs from `core_affinity::get_core_ids()`.
-    /// `n_workers` is clamped to >= 1.
+    /// Spawn an arena with `n_workers` worker threads, clamped to at
+    /// least 1.
     ///
-    /// Pinning: each worker calls `core_affinity::set_for_current`
-    /// to bind to `core_ids[idx % core_ids.len()]`. Set
-    /// `FLYNNEL_SCHED_PIN=off` to disable.
+    /// Pinning is off by default. With `FLYNNEL_SCHED_PIN` set to
+    /// `on`, `1` or `true`, each worker binds to
+    /// `core_ids[idx % core_ids.len()]` of
+    /// `core_affinity::get_core_ids()` through
+    /// `core_affinity::set_for_current`.
     pub fn new(n_workers: usize) -> Arc<Self> {
         let core_ids: Option<Vec<core_affinity::CoreId>> = if pin_disabled_env() {
             None
@@ -1199,11 +1200,11 @@ impl LocalArena {
     /// workers; `JobPlan::with_smt()` raises the counter and the
     /// 8 SMT siblings join.
     ///
-    /// `cpu_set` covers both primaries and siblings. With pinning
-    /// enabled, the first `primary_count` CoreIds pin primaries
-    /// to physical cores and the remaining CoreIds pin siblings
-    /// to SMT siblings. With pinning disabled (the default), the
-    /// OS scheduler distributes both groups.
+    /// `cpu_set` covers both primaries and siblings: worker `idx`
+    /// binds to `cpu_set[idx % cpu_set.len()]`, primaries first, so a
+    /// set listing physical cores before their siblings pins each
+    /// group to its own. `None` skips pinning and the OS scheduler
+    /// places both groups.
     pub fn with_smt_extension(
         primary_count: usize,
         smt_extension: usize,
