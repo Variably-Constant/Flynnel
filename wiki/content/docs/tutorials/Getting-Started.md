@@ -262,8 +262,8 @@ sum: 523776
 
 ## Where to go next
 
-- [JobPlan Reference](../reference/JobPlan-Reference.md): every setting a plan has.
+- [JobPlan Reference](JobPlan-Reference.md): every setting a plan has.
 - [All Primitives Tutorial](All-Primitives-Tutorial.md): every scheduling primitive in one page.
-- [Sched Module Reference](../reference/Sched-Module-Reference.md): `race`, `cooperative_join_n`, `join_hybrid`, `hybrid_pipeline` and the rest.
-- [PowerShell Module Reference](../reference/PowerShell-Module-Reference.md): every cmdlet.
-- [Backend System](../reference/Backend-System.md): running work on a GPU, a TPU or another registered backend.
+- [Sched Module Reference](Sched-Module-Reference.md): `race`, `cooperative_join_n`, `join_hybrid`, `hybrid_pipeline` and the rest.
+- [PowerShell Module Reference](PowerShell-Module-Reference.md): every cmdlet.
+- [Backend System](Backend-System.md): running work on a GPU, a TPU or another registered backend.

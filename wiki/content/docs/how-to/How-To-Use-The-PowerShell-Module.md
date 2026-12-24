@@ -276,6 +276,6 @@ The adjacent rule is a contract rather than something the compiler enforces. `Ps
 
 ## Where to look next
 
-- [PowerShell Module Reference](../reference/PowerShell-Module-Reference.md): every command by family, with its objects and enumerations.
-- [JobPlan Reference](../reference/JobPlan-Reference.md): what a plan contains and how it resolves.
-- [Environment Variables](../reference/Environment-Variables.md): the switches the scheduler reads at startup, including `FLYNNEL_SCHED_SMT_AS_IO` and `FLYNNEL_TRACE`.
+- [PowerShell Module Reference](PowerShell-Module-Reference.md): every command by family, with its objects and enumerations.
+- [JobPlan Reference](JobPlan-Reference.md): what a plan contains and how it resolves.
+- [Environment Variables](Environment-Variables.md): the switches the scheduler reads at startup, including `FLYNNEL_SCHED_SMT_AS_IO` and `FLYNNEL_TRACE`.

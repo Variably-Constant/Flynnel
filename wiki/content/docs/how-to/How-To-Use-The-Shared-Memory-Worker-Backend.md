@@ -3,7 +3,7 @@ title: How To Use The Shared-Memory Worker Backend
 weight: 6
 ---
 
-This page sends work from one process, the originator, to another, a worker, through two memory-mapped files on the same host: a Chase-Lev work-stealing deque the originator pushes onto and workers steal from, and a latch arena where each worker publishes its reply. Per call, the measured cost is 342 to 881 ns on a Ryzen 7 2700, depending on the coherence tier the originator and the worker are on. [Shared-Memory Worker Backend](../explanation/Shared-Memory-Worker-Backend.md) describes the architecture, the protocol and the cost model.
+This page sends work from one process, the originator, to another, a worker, through two memory-mapped files on the same host: a Chase-Lev work-stealing deque the originator pushes onto and workers steal from, and a latch arena where each worker publishes its reply. Per call, the measured cost is 342 to 881 ns on a Ryzen 7 2700, depending on the coherence tier the originator and the worker are on. [Shared-Memory Worker Backend](Shared-Memory-Worker-Backend.md) describes the architecture, the protocol and the cost model.
 
 The backend is in the crate's default features. The originator and every worker must be built from the same crate version, because they share the files' byte layout, and must run on the same host, whose page cache maps both files onto the same physical pages in every process.
 
@@ -101,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 originator: the ten sums add to 1045
 ```
 
-The backend also implements the `DispatchBackend` trait, so `register_kernel` and `dispatch_kernel` dispatch to the same workers through the trait the scheduler routes by; see [Backend System](../reference/Backend-System.md).
+The backend also implements the `DispatchBackend` trait, so `register_kernel` and `dispatch_kernel` dispatch to the same workers through the trait the scheduler routes by; see [Backend System](Backend-System.md).
 
 ## What can go wrong
 
@@ -120,5 +120,5 @@ cargo run --release --example chase_lev_mmf_steal
 
 ## See also
 
-- [Shared-Memory Worker Backend](../explanation/Shared-Memory-Worker-Backend.md): the architecture, the per-tier latency matrix and the protocol.
-- [Backend System](../reference/Backend-System.md): the `DispatchBackend` trait the backend implements.
+- [Shared-Memory Worker Backend](Shared-Memory-Worker-Backend.md): the architecture, the per-tier latency matrix and the protocol.
+- [Backend System](Backend-System.md): the `DispatchBackend` trait the backend implements.

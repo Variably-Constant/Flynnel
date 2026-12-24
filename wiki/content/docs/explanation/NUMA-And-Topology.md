@@ -68,7 +68,7 @@ Defined in [`src/cpu_info.rs`](https://github.com/Variably-Constant/Flynnel/blob
 | `vendor` | `Intel`, `Amd` or `Other`, from CPUID leaf 0's vendor string; `Other` off x86-64. |
 | `family`, `model`, `stepping` | CPUID leaf 1's EAX, with the extended family and model added as Intel's SDM and AMD's APM define them; 0 off x86-64. |
 
-The HTT bit says the package can run more than one logical processor, not that a core runs two, and the probe does not compare it with the thread count. So on an x86-64 host with SMT turned off, or with cores that have none, `smt_threads_per_core` is still 2 and `physical_cores` is half the real count. Intel hybrid parts (two-thread P-cores beside one-thread E-cores) read as two threads a core. On other architectures the probe reports one thread a core, which under-reports a POWER8 or POWER9 host running eight; a caller can construct a `CpuInfo` with the right values. The `vendor` field sets the bisect-variant routing (see [`BisectVariant`](../reference/Foundation-Types-Reference.md#bisectvariant)).
+The HTT bit says the package can run more than one logical processor, not that a core runs two, and the probe does not compare it with the thread count. So on an x86-64 host with SMT turned off, or with cores that have none, `smt_threads_per_core` is still 2 and `physical_cores` is half the real count. Intel hybrid parts (two-thread P-cores beside one-thread E-cores) read as two threads a core. On other architectures the probe reports one thread a core, which under-reports a POWER8 or POWER9 host running eight; a caller can construct a `CpuInfo` with the right values. The `vendor` field sets the bisect-variant routing (see [`BisectVariant`](Foundation-Types-Reference.md#bisectvariant)).
 
 ## `NumaTopology`
 
@@ -144,11 +144,11 @@ The table is symmetric, with zeros on the diagonal.
 
 ## How they compose
 
-When a [`JobPlan`](../reference/JobPlan-Reference.md) is dispatched:
+When a [`JobPlan`](JobPlan-Reference.md) is dispatched:
 
-1. [`pick_tier(plan, numa_topology())`](../reference/Foundation-Types-Reference.md#schedtier) returns the scheduler tier, reading `is_multi_node()` to decide whether `Hierarchical` work runs as `Local`.
+1. [`pick_tier(plan, numa_topology())`](Foundation-Types-Reference.md#schedtier) returns the scheduler tier, reading `is_multi_node()` to decide whether `Hierarchical` work runs as `Local`.
 2. The arena reads `cpu_info()` to size each node's workers: as many primaries as physical cores in the node, and `primaries * (smt - 1)` SMT extension workers.
 3. NUMA-aware allocations (`NumaAlloc`, `bg_zero::prepare`) read `numa_topology()` to find the local node.
-4. Cooperative calls ([`cooperative_join_n`](../reference/Sched-Module-Reference.md#cooperative_join_n)) read `topology_latency_table()`, where it exists, to check whether the call's sync cost is worth the parallelism.
+4. Cooperative calls ([`cooperative_join_n`](Sched-Module-Reference.md#cooperative_join_n)) read `topology_latency_table()`, where it exists, to check whether the call's sync cost is worth the parallelism.
 
 The three probes are independent: a program that only dispatches on the CPU never builds the latency table, whose measurement runs only when the cooperative path first needs it.

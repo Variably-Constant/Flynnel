@@ -3,7 +3,7 @@ title: PowerShell Module Reference
 weight: 10
 ---
 
-Every command the Flynnel PowerShell module exports, by family, with the objects and enumerations each one deals in. For the task-oriented introduction see [How To Use The PowerShell Module](../how-to/How-To-Use-The-PowerShell-Module.md).
+Every command the Flynnel PowerShell module exports, by family, with the objects and enumerations each one deals in. For the task-oriented introduction see [How To Use The PowerShell Module](How-To-Use-The-PowerShell-Module.md).
 
 183 commands, 124 object types, 53 enumerations. Every command also has a shorter name with the `Fly` prefix; the alias is listed beside each.
 
@@ -682,7 +682,7 @@ Flynnel:\
 
 ## See also
 
-- [How To Use The PowerShell Module](../how-to/How-To-Use-The-PowerShell-Module.md).
+- [How To Use The PowerShell Module](How-To-Use-The-PowerShell-Module.md).
 - [JobPlan Reference](JobPlan-Reference.md).
 - [Sched Module Reference](Sched-Module-Reference.md).
 - [Environment Variables](Environment-Variables.md).

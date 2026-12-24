@@ -202,7 +202,7 @@ Each backend passes a variant by its own calling convention, and refuses one it 
 | `HostSlice(&[u8])` | Host bytes the backend copies for the launch. The CUDA backend copies them to device memory of their own and frees it after the launch; the TPU and WebAssembly backends refuse them. |
 | `Buffer(&dyn DeviceArg)` | Device memory a backend allocated, passed by reference: a CUDA `DeviceBuffer` or `MappedBuffer`, or a wgpu buffer. A backend given memory another backend allocated refuses it. |
 
-[Reference Backends](../how-to/Reference-Backends-CUDA-And-TPU.md) has each reference backend's own table.
+[Reference Backends](Reference-Backends-CUDA-And-TPU.md) has each reference backend's own table.
 
 ## `BackendError`
 
@@ -447,15 +447,15 @@ Registered in every process. `dispatch_parallel_for` runs through [`for_each_chu
 
 ### `CudaBackend` (feature `cuda-reference`)
 
-The cudarc reference backend for NVIDIA GPUs. It loads the driver library at run time, loads PTX through the driver's own JIT, and launches through cudarc's `launch_builder`. It allocates device memory (`alloc_zeroed`, `upload`), copies it (`copy_in`, `copy_out`, `copy_out_range`), maps host memory for the device (`map_host`), and launches on a second stream for overlapped work. See [Reference Backends](../how-to/Reference-Backends-CUDA-And-TPU.md#cudabackend).
+The cudarc reference backend for NVIDIA GPUs. It loads the driver library at run time, loads PTX through the driver's own JIT, and launches through cudarc's `launch_builder`. It allocates device memory (`alloc_zeroed`, `upload`), copies it (`copy_in`, `copy_out`, `copy_out_range`), maps host memory for the device (`map_host`), and launches on a second stream for overlapped work. See [Reference Backends](Reference-Backends-CUDA-And-TPU.md#cudabackend).
 
 ### `TpuJaxBackend` (feature `tpu-jax-reference`)
 
-A bridge to JAX in a Python child process, over one line of JSON per request on the child's standard input and output. `register_kernel` takes Python source and the bridge compiles the function with `jax.jit`; a dispatch returns once JAX has computed the result, which the bridge discards. See [Reference Backends](../how-to/Reference-Backends-CUDA-And-TPU.md#tpujaxbackend).
+A bridge to JAX in a Python child process, over one line of JSON per request on the child's standard input and output. `register_kernel` takes Python source and the bridge compiles the function with `jax.jit`; a dispatch returns once JAX has computed the result, which the bridge discards. See [Reference Backends](Reference-Backends-CUDA-And-TPU.md#tpujaxbackend).
 
 ### `WasmBackend` (feature `wasm-reference`)
 
-A wasmtime sandbox compiled into the binary, with Cranelift; the host needs no runtime installed. `register_kernel` compiles a `.wasm` module and instantiates it with no imports; `dispatch_kernel` checks the scalar arguments against the export's signature and calls it, ignoring `count`, since a WebAssembly function runs as one scalar call. It takes scalars only, drops the export's results and exposes no linear memory. See [Reference Backends](../how-to/Reference-Backends-CUDA-And-TPU.md#wasmbackend).
+A wasmtime sandbox compiled into the binary, with Cranelift; the host needs no runtime installed. `register_kernel` compiles a `.wasm` module and instantiates it with no imports; `dispatch_kernel` checks the scalar arguments against the export's signature and calls it, ignoring `count`, since a WebAssembly function runs as one scalar call. It takes scalars only, drops the export's results and exposes no linear memory. See [Reference Backends](Reference-Backends-CUDA-And-TPU.md#wasmbackend).
 
 ### `WgpuBackend` (feature `wgpu-reference`)
 
@@ -469,8 +469,8 @@ Registered, it takes part in measured placement as any backend does: `bind_accel
 
 Dispatch into one or more peer worker processes over a memory-mapped Chase-Lev work-stealing deque and a memory-mapped latch arena. Its one dependency is `memmap2`, which is Rust. The wire format is `RemoteJobSlot { closure_id, args_inline[48], latch_offset }`; each peer process registers `closure_id -> handler` at startup through `pass_registry::register`, so no closure code crosses between address spaces. `register_kernel(name, _)` derives the wire id from `hash_name(name)`, so every peer computes the same one. A call costs 342 to 881 ns on Zen+ depending on the coherence tier, faster than `std::sync::mpsc` in every measured pinning tier and 25 to 60 times faster than pipe-based IPC.
 
-`dispatch_one` panics on this backend, because a Rust closure cannot cross a process boundary; route through `register_kernel` and `dispatch_kernel`. `dispatch_parallel_for` runs nothing for the same reason: fan-out across processes comes from attaching several peers to one deque. See [Shared-Memory Worker Backend](../explanation/Shared-Memory-Worker-Backend.md) for the design and the [how-to](../how-to/How-To-Use-The-Shared-Memory-Worker-Backend.md) for a worker and an originator.
+`dispatch_one` panics on this backend, because a Rust closure cannot cross a process boundary; route through `register_kernel` and `dispatch_kernel`. `dispatch_parallel_for` runs nothing for the same reason: fan-out across processes comes from attaching several peers to one deque. See [Shared-Memory Worker Backend](Shared-Memory-Worker-Backend.md) for the design and the [how-to](How-To-Use-The-Shared-Memory-Worker-Backend.md) for a worker and an originator.
 
 ## Writing a backend
 
-[How To Write A Backend](../how-to/How-To-Write-A-Backend.md) builds a backend of its own, registers it, routes a plan to it, adds kernel support, and falls back to the CPU when the device is missing.
+[How To Write A Backend](How-To-Write-A-Backend.md) builds a backend of its own, registers it, routes a plan to it, adds kernel support, and falls back to the CPU when the device is missing.

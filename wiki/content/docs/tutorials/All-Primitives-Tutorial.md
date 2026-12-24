@@ -383,11 +383,11 @@ Every primitive on this page takes a `&JobPlan`:
 | `.with_hw_class(class)` | The kernel target class. Without it the plan targets `Scalar`. |
 | `.with_variant(variant)` | The accuracy asked for: `Correct`, `Faithful` or `Fast`. |
 
-[JobPlan Reference](../reference/JobPlan-Reference.md) lists every setting.
+[JobPlan Reference](JobPlan-Reference.md) lists every setting.
 
 ## Where to go next
 
-- [JobPlan Reference](../reference/JobPlan-Reference.md): every setting a plan has.
-- [Sched Module Reference](../reference/Sched-Module-Reference.md): every `sched` primitive, `for_each_chunk_indexed`, `for_each_chunk_triple`, `par_map_serial_reduce` and `run_in_region` among them.
-- [Backend System](../reference/Backend-System.md): registering CPU, GPU, TPU and custom backends.
-- [Architecture Overview](../explanation/Architecture-Overview.md): how the layers fit together.
+- [JobPlan Reference](JobPlan-Reference.md): every setting a plan has.
+- [Sched Module Reference](Sched-Module-Reference.md): every `sched` primitive, `for_each_chunk_indexed`, `for_each_chunk_triple`, `par_map_serial_reduce` and `run_in_region` among them.
+- [Backend System](Backend-System.md): registering CPU, GPU, TPU and custom backends.
+- [Architecture Overview](Architecture-Overview.md): how the layers fit together.

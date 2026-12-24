@@ -9,7 +9,7 @@ Gated by the `shared-memory-worker-reference` Cargo feature.
 
 ## When to use it
 
-The in-process [CPU backend](../reference/Backend-System.md) is always the first choice. Its atomics-only dispatch costs about 17 ns on Zen+; nothing kernel-mediated will get close. Use the shared-memory backend only when crossing the process boundary is what you actually need.
+The in-process [CPU backend](Backend-System.md) is always the first choice. Its atomics-only dispatch costs about 17 ns on Zen+; nothing kernel-mediated will get close. Use the shared-memory backend only when crossing the process boundary is what you actually need.
 
 Three cases the in-process pool cannot serve:
 
@@ -60,7 +60,7 @@ Second, **the coherence tier the dispatcher + drainer land on matters**. SMT-sib
 
 ## A round trip
 
-[How To Use The Shared-Memory Worker Backend](../how-to/How-To-Use-The-Shared-Memory-Worker-Backend.md) runs one as two processes: `worker.rs` opens the deque and the latch arena, registers its handler under `hash_name("demo.add")` and drains ten jobs, and `originator.rs` creates the two files, sends ten calls under the same id with `dispatch_marshal` and waits for each result with `wait_handle`. The handler's name is the one thing the two processes agree on.
+[How To Use The Shared-Memory Worker Backend](How-To-Use-The-Shared-Memory-Worker-Backend.md) runs one as two processes: `worker.rs` opens the deque and the latch arena, registers its handler under `hash_name("demo.add")` and drains ten jobs, and `originator.rs` creates the two files, sends ten calls under the same id with `dispatch_marshal` and waits for each result with `wait_handle`. The handler's name is the one thing the two processes agree on.
 
 A larger cross-process example is at [`examples/chase_lev_mmf_steal.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/chase_lev_mmf_steal.rs). The originator spawns the same binary as a child process pointing at the same deque + arena files, dispatches 100 add-jobs, and verifies all 100 results round-trip bit-exact through cross-process Chase-Lev steal.
 

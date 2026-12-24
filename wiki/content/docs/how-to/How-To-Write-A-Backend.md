@@ -3,7 +3,7 @@ title: How To Write A Backend
 weight: 1
 ---
 
-A walkthrough for implementing your own [`DispatchBackend`](../reference/Backend-System.md) and registering it with Flynnel's registry. The programs on this page are binaries of one package that depends on `flynnel`, each in its `src/bin` folder, run by name with `cargo run --release --bin <name>`.
+A walkthrough for implementing your own [`DispatchBackend`](Backend-System.md) and registering it with Flynnel's registry. The programs on this page are binaries of one package that depends on `flynnel`, each in its `src/bin` folder, run by name with `cargo run --release --bin <name>`.
 
 ## When to write a backend
 
