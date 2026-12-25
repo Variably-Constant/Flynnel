@@ -20,3 +20,9 @@ Every entry the Flynnel C library exports. The entries are the library's own bou
 | `flynnel_background_scope_enter` | Opens a background scope on the calling thread with a stop flag, or with none for `FLYNNEL_HANDLE_NONE`, open until the matching `flynnel_background_scope_leave` on that thread. |
 | `flynnel_background_scope_leave` | Closes the innermost background scope open on the calling thread, and returns `FLYNNEL_E_NO_SCOPE_OPEN` when none is. |
 | `flynnel_background_scope_depth` | Writes how many background scopes are open on the calling thread. |
+
+## See also
+
+- [Python Package Reference](Python-Package-Reference.md).
+- [PowerShell Module Reference](PowerShell-Module-Reference.md).
+- [JobPlan Reference](JobPlan-Reference.md).

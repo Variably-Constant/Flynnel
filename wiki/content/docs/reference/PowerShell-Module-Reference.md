@@ -771,6 +771,8 @@ Every command's help links here, so `Get-Help <command> -Online` opens this page
 ## See also
 
 - [How To Use The PowerShell Module](How-To-Use-The-PowerShell-Module.md).
+- [Python Package Reference](Python-Package-Reference.md).
+- [C Library Reference](C-Library-Reference.md).
 - [JobPlan Reference](JobPlan-Reference.md).
 - [Sched Module Reference](Sched-Module-Reference.md).
 - [Environment Variables](Environment-Variables.md).

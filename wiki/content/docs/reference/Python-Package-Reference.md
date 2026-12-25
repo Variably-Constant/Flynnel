@@ -246,3 +246,11 @@ Every name the Flynnel Python package exports, dotted from the package root as P
 | Python name | Rust items |
 |---|---|
 | `sched.workload_shape.WorkloadShape` | `flynnel::sched::workload_shape::WorkloadShape` |
+
+## See also
+
+- [PowerShell Module Reference](PowerShell-Module-Reference.md).
+- [C Library Reference](C-Library-Reference.md).
+- [JobPlan Reference](JobPlan-Reference.md).
+- [Sched Module Reference](Sched-Module-Reference.md).
+- [Foundation Types Reference](Foundation-Types-Reference.md).
