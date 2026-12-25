@@ -18,4 +18,6 @@ Information-oriented technical descriptions. Look up a type, a primitive, an env
   {{< card link="GPU-Peer-Reference/" title="GPU-Peer Reference" subtitle="The `gpu-peer` feature makes the GPU a shared-memory peer: a resident kernel reads work from lanes in one mapped file, with no kernel launch per message." >}}
   {{< card link="Cache-Residency-Reference/" title="Cache-Residency Reference" subtitle="Keep a hot working set in fast on-chip memory: L2 persistence on the GPU, L3 way reservation on the CPU and VMEM staging on the TPU, each used only where the running host supports it and it measures a gain." >}}
   {{< card link="PowerShell-Module-Reference/" title="PowerShell Module Reference" subtitle="183 commands, 124 object types and 53 enumerations, by family. The host, plans, the pool, kernels, observation, calibration and the rings, with what each family's objects contain." >}}
+  {{< card link="Python-Package-Reference/" title="Python Package Reference" subtitle="Every name the Python package exports, by module, with the Rust items each one binds." >}}
+  {{< card link="C-Library-Reference/" title="C Library Reference" subtitle="Every entry the C library exports, with what each one does." >}}
 {{< /cards >}}

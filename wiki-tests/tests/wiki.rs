@@ -24,6 +24,14 @@
 //! that is none of these fails, and so does a fence that names no
 //! language, except on a page in [`UNCONVERTED`].
 //!
+//! Each binding's reference page gives a row to every name the binding
+//! exports, and to nothing else: a row is a line of a table whose first
+//! column is headed `Python name`, `Entry` or `Command`, with the name as
+//! code in its first cell. The Python package's names are the ones
+//! `py/src/binds.rs` lists, the C library's are its binds tables' entries,
+//! and the PowerShell module's are the commands its `#[cmdlet]` attributes
+//! declare.
+//!
 //! `FLYNNEL_WIKI_PAGE=<text>` limits a run to the pages whose path
 //! contains the text.
 
@@ -208,6 +216,20 @@ fn check(root: &Path, filter: Option<&str>) -> Result<(), Vec<String>> {
             failures.push(format!("{listed}: on UNCONVERTED, and no such page"));
         }
     }
+    let mut rows = 0usize;
+    match references(root) {
+        Ok(references) => {
+            for reference in &references {
+                if filter.is_some_and(|f| !reference.page.contains(f)) {
+                    continue;
+                }
+                let (count, bad) = check_rows(&content, reference);
+                rows += count;
+                failures.extend(bad);
+            }
+        }
+        Err(e) => failures.push(e),
+    }
     let scope = match filter {
         Some(f) => format!(" whose path contains {f:?}"),
         None => String::new(),
@@ -218,7 +240,7 @@ fn check(root: &Path, filter: Option<&str>) -> Result<(), Vec<String>> {
     );
     println!(
         "{} pages not yet converted, with {unconverted_blocks} blocks; {listings} listings checked; \
-         {claims} package names and versions checked",
+         {claims} package names and versions checked; {rows} reference page rows checked",
         UNCONVERTED.len()
     );
     failures.extend(run_programs(&programs));
@@ -638,4 +660,144 @@ fn rust_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// `line` with its runs of whitespace made one space and its ends trimmed.
 fn collapsed(line: &str) -> String {
     line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A binding's reference page, the binding as a failure names it, the
+/// heading of the first column of the page's tables that list its names,
+/// and the names the binding exports.
+struct Reference {
+    page: &'static str,
+    binding: &'static str,
+    column: &'static str,
+    names: Vec<String>,
+}
+
+/// The Python package's, the C library's and the PowerShell module's
+/// reference pages, each with the names its binding exports.
+fn references(root: &Path) -> Result<Vec<Reference>, String> {
+    let python = python_names(&read(&root.join("py").join("src").join("binds.rs"))?)?;
+    let c = flynnel_capi::binds::BINDS
+        .iter()
+        .map(|(name, _)| (*name).to_string())
+        .chain(flynnel_capi::binds::BOUNDARY.iter().map(|name| (*name).to_string()))
+        .collect();
+    let powershell = cmdlet_names(&root.join("pwrs").join("src"))?;
+    Ok(vec![
+        Reference {
+            page: "docs/reference/Python-Package-Reference.md",
+            binding: "the Python package",
+            column: "Python name",
+            names: python,
+        },
+        Reference { page: "docs/reference/C-Library-Reference.md", binding: "the C library", column: "Entry", names: c },
+        Reference {
+            page: "docs/reference/PowerShell-Module-Reference.md",
+            binding: "the PowerShell module",
+            column: "Command",
+            names: powershell,
+        },
+    ])
+}
+
+/// How many rows the page's tables headed `reference.column` have, with
+/// each name the binding exports that no such row names, each such row
+/// that names nothing it exports, and each name a second row gives. A row
+/// names what its first cell shows as code.
+fn check_rows(content: &Path, reference: &Reference) -> (usize, Vec<String>) {
+    let Reference { page, binding, column, names } = reference;
+    let text = match read(&content.join(page)) {
+        Ok(text) => text,
+        Err(e) => return (0, vec![e]),
+    };
+    let mut rows: Vec<&str> = Vec::new();
+    let mut listing: Option<bool> = None;
+    for line in text.lines() {
+        let Some(cells) = line.strip_prefix('|') else {
+            listing = None;
+            continue;
+        };
+        let first = match cells.split_once('|') {
+            Some((first, _)) => first.trim(),
+            None => cells.trim(),
+        };
+        match listing {
+            None => listing = Some(first == *column),
+            Some(true) => {
+                if let Some(name) = first.strip_prefix('`').and_then(|f| f.strip_suffix('`')) {
+                    rows.push(name);
+                }
+            }
+            Some(false) => {}
+        }
+    }
+    let mut bad = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for row in &rows {
+        if !seen.insert(*row) {
+            bad.push(format!("{page}: a second row names `{row}`"));
+        }
+        if !names.iter().any(|name| name.as_str() == *row) {
+            bad.push(format!("{page}: a row names `{row}`, which {binding} does not export"));
+        }
+    }
+    for name in names {
+        if !seen.contains(name.as_str()) {
+            bad.push(format!("{page}: no row names `{name}`, which {binding} exports"));
+        }
+    }
+    (rows.len(), bad)
+}
+
+/// The names in `py/src/binds.rs`'s `BINDS` table: the first string in each
+/// of its entries.
+fn python_names(binds: &str) -> Result<Vec<String>, String> {
+    let table = binds
+        .split_once("pub const BINDS")
+        .and_then(|(_, rest)| rest.split_once("\n];"))
+        .map(|(table, _)| table)
+        .ok_or("py/src/binds.rs has no BINDS table")?;
+    let mut names = Vec::new();
+    let mut rest = table;
+    while let Some((_, after)) = rest.split_once('(') {
+        rest = after.trim_start();
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let (name, tail) = quoted.split_once('"').ok_or("py/src/binds.rs's BINDS table has an unclosed string")?;
+            names.push(name.to_string());
+            rest = tail;
+        }
+    }
+    if names.is_empty() {
+        return Err("py/src/binds.rs's BINDS table names nothing".to_string());
+    }
+    Ok(names)
+}
+
+/// The command each `#[cmdlet(...)]` attribute under `src` declares, as
+/// `<verb>-<noun>`.
+fn cmdlet_names(src: &Path) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for file in rust_files(src)? {
+        let text = read(&file)?;
+        let at = file.display();
+        let mut rest = text.as_str();
+        while let Some((_, after)) = rest.split_once("#[cmdlet(") {
+            let (args, tail) = after.split_once(")]").ok_or_else(|| format!("{at}: a #[cmdlet] attribute with no end"))?;
+            let verb = attr_value(args, "verb").ok_or_else(|| format!("{at}: a #[cmdlet] attribute with no verb"))?;
+            let noun = attr_value(args, "noun").ok_or_else(|| format!("{at}: a #[cmdlet] attribute with no noun"))?;
+            names.push(format!("{verb}-{noun}"));
+            rest = tail;
+        }
+    }
+    if names.is_empty() {
+        return Err(format!("no #[cmdlet] attribute under {}", src.display()));
+    }
+    Ok(names)
+}
+
+/// The string `key = "..."` sets among an attribute's arguments.
+fn attr_value<'a>(args: &'a str, key: &str) -> Option<&'a str> {
+    args.split(',').find_map(|arg| {
+        let (k, v) = arg.split_once('=')?;
+        if k.trim() == key { v.trim().strip_prefix('"')?.strip_suffix('"') } else { None }
+    })
 }
