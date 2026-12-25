@@ -47,9 +47,7 @@ const PLAY: &str = "FLYNNEL_WIKI_PROGRAM";
 /// one of them that is none of the kinds above is counted rather than
 /// failed. The list only shrinks: a page on it with no such block fails
 /// until it is taken off.
-const UNCONVERTED: &[&str] = &[
-    "docs/reference/GPU-Peer-Reference.md",
-];
+const UNCONVERTED: &[&str] = &[];
 
 fn main() -> ExitCode {
     if let Some(which) = std::env::var_os(PLAY) {

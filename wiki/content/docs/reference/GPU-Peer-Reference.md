@@ -492,19 +492,22 @@ divided by the lane count.
 returns that count, and returns it without a CUDA context, so the
 config is sized to the host before `GpuPeer::init` reads it:
 
-```rust
+```rust {filename="peer_config.rs"}
 use flynnel::backend::detect::cuda_sm_count;
 use flynnel::gpu_peer::GpuPeerConfig;
 
-let lanes = 4;
-let config = GpuPeerConfig {
-    lanes,
-    blocks_per_lane: match cuda_sm_count(0) {
-        Some(sm) => (sm / lanes).max(1),
-        None => 1,
-    },
-    ..Default::default()
-};
+fn main() {
+    let lanes = 4;
+    let config = GpuPeerConfig {
+        lanes,
+        blocks_per_lane: match cuda_sm_count(0) {
+            Some(sm) => (sm / lanes).max(1),
+            None => 1,
+        },
+        ..Default::default()
+    };
+    println!("{} lanes of {} blocks each", config.lanes, config.blocks_per_lane);
+}
 ```
 
 The RTX 3070 reports 46 multiprocessors, so four lanes take 11 blocks
@@ -571,12 +574,7 @@ Beside that process, at a 1 ms team deadline, a run of 12,384 do-nothing ops acr
 
 The payload of such a slot has holes in it, since the ranks that did not arrive wrote nothing. It is not a result, and only the status shows that.
 
-Two accessors report what the guard has seen since init:
-
-```rust
-let (expiries, worst_depth) = peer.barrier_stalls();
-let worst_healthy_wait_ns = peer.barrier_wait_max_ns();
-```
+Two accessors report what the guard has seen since init. `barrier_stalls()` returns `(expiries, worst_depth)`, and `barrier_wait_max_ns()` the longest time rank 0 spent at the barrier on a slot the whole team arrived at, in nanoseconds, which is zero when `blocks_per_lane` is 1.
 
 `worst_depth` is the ring depth at the deepest expiry, which separates
 a boundary landing on a lightly fed lane (one or two) from a lane
@@ -646,16 +644,11 @@ runs a segmented wave includes `kernels/flynnel_wave.cuh`, which brings
 `gtimer()`, `FLYNNEL_USER_YIELD` and the `flw_` helpers into the op's
 own module, where they inline as they do for `user_ops_cuda`:
 
-```
+```sh
 nvcc -ptx -rdc=true -arch=compute_75 -I <flynnel>/kernels my_ops.cu -o my_ops.ptx
 ```
 
-```rust
-let peer = GpuPeer::init(GpuPeerConfig {
-    user_ops_ptx: vec![std::fs::read_to_string("my_ops.ptx")?],
-    ..GpuPeerConfig::default()
-})?;
-```
+The config passed to `GpuPeer::init` then takes the texts, for example `user_ops_ptx: vec![std::fs::read_to_string("my_ops.ptx")?]` beside `..GpuPeerConfig::default()`.
 
 - `user_ops_ptx` and `user_ops_cuda` are exclusive; init refuses both
   together.
@@ -699,18 +692,13 @@ contract above. The driver's linker takes from a fatbinary the cubin for
 the device's architecture and links it with `kernels/gpu_peer_linked.ptx`.
 A wave op includes `kernels/flynnel_wave.cuh`, as for PTX:
 
-```
+```sh
 nvcc -fatbin -rdc=true -maxrregcount=80 -I <flynnel>/kernels \
      -gencode arch=compute_75,code=sm_75 -gencode arch=compute_120,code=sm_120 \
      my_ops.cu -o my_ops.fatbin
 ```
 
-```rust
-let peer = GpuPeer::init(GpuPeerConfig {
-    user_ops_native: vec![std::fs::read("my_ops.fatbin")?],
-    ..GpuPeerConfig::default()
-})?;
-```
+The config passed to `GpuPeer::init` then takes the objects, for example `user_ops_native: vec![std::fs::read("my_ops.fatbin")?]` beside `..GpuPeerConfig::default()`.
 
 - `user_ops_native`, `user_ops_ptx` and `user_ops_cuda` are exclusive;
   init refuses any two together.
@@ -766,29 +754,52 @@ state is in one resident span: a header, a table with one entry per
 block, an id array, a staging array for rebalancing, and an arena for
 state created on the device.
 
-```rust
-use flynnel::gpu_peer::wave::{Frontier, Resume, SliceBudget, WaveSpec};
+```rust,ignore {listing="true"}
+pub enum Frontier {
+    Global,
+    Partition {
+        rebalance_every: Option<NonZeroU32>,
+    },
+}
 
-let wave = peer.create_wave(&WaveSpec {
-    roots,                                   // first generation's segment ids
-    id_capacity: 1 << 20,                    // ids over the whole run, roots included
-    arena_bytes: 1 << 20,                    // device-born segment state
-    frontier: Frontier::Global,              // or Partition { rebalance_every }
-    resume: Resume::Device,                  // or Host
-    slice_budget: SliceBudget::Detected,     // from the watchdog, or Unbounded / Fixed
-    barrier_deadline: Duration::from_millis(50),
-    done_deadline: Some(Duration::from_millis(500)),
-    longest_generation_seed: Duration::ZERO,
-    rob: None,                               // or Some(RobSpec { capacity }): see Reorder buffer
-})?;
-let t = peer.submit_wave(&wave, MY_WAVE_OP, &args)?;
-let status = peer.wait_status(t, Duration::from_secs(60))?;
-let stats = peer.wave_stats(&wave)?;         // slice state, failure, barrier figures, per block
+pub enum Resume {
+    Device,
+    Host,
+}
+
+pub enum SliceBudget {
+    Detected,
+    Unbounded,
+    Fixed(Duration),
+}
+
+pub struct RobSpec {
+    pub capacity: u32,
+}
+
+pub struct WaveSpec {
+    pub roots: Vec<u32>,
+    pub id_capacity: u32,
+    pub arena_bytes: u32,
+    pub frontier: Frontier,
+    pub resume: Resume,
+    pub slice_budget: SliceBudget,
+    pub barrier_deadline: Duration,
+    pub done_deadline: Option<Duration>,
+    pub longest_generation_seed: Duration,
+    pub rob: Option<RobSpec>,
+}
 ```
+
+`roots` are the first generation's segment ids, `id_capacity` the ids the wave can take over its whole run, roots included, and `arena_bytes` the size of the arena for segment state created on the device.
+
+`Resume::Device` yields a stopped slice's slot so the poller runs the next slice with no host round trip; `Resume::Host` retires it so the host submits the next one. `SliceBudget::Detected` takes the budget from the watchdog detected on the device, less the poller quantum and the kernel's barrier deadline; `Unbounded` runs a slice until the wave finishes or fails, and `Fixed` is a budget the caller sets. `rob` is `None` or a reorder buffer of `capacity` records.
+
+A caller creates the wave with `create_wave(&spec)`, runs its op with `submit_wave(&wave, op, &args)` and `wait_status`, and reads the slice state, the failure, the barrier figures and the per-block figures with `wave_stats(&wave)`.
 
 The op runs this loop on every thread of every block:
 
-```c
+```cuda
 flw_slice s;
 u32 bad = flw_slice_begin(&s, block, count, team_rank, team_size);
 if (bad != 0u) return bad;
@@ -1074,59 +1085,107 @@ Two Jacobi kernel shapes exist because the best one depends on `n` and on the ba
 
 The constant comes from a measurement: `benches/gpu_linalg.rs` on an RTX 3070 and an RTX 5070 puts the crossover at batch 1024 for n=4, 2048 for n=8 and 4096 for n=16, for syev and gesvd alike, with `blk` ahead by up to 3x below it (n=16, batch 1024) and `thr` ahead by up to 24x above it (n=4, batch 65536). The measured tables are at the end of this section.
 
-Three surfaces over the same kernels:
+Three surfaces over the same kernels. The first queues work on the wide stream over device addresses:
 
-```rust
-pub struct LinalgKernels { einsum, gemm, syev_blk, syev_thr, gesvd_blk, gesvd_thr, syev_bisect, gesvd_bisect, getrf, getrs }
-impl LinalgKernels { pub fn load(peer: &GpuPeer) -> Result<Self, GpuPeerError> }
-pub struct EinsumSpec;               // EinsumSpec::parse("ij,jk->ik", &a_shape, Some(&b_shape))
-// Async, over device addresses; queue a step, then peer.sync_wide() once:
-pub fn launch_einsum(peer, k, spec, tables_dev, a, b, out, batch)
-pub fn launch_gemm(peer, k, a, b, c, batch, m, n, kdim)
-pub fn launch_syev(peer, k, a, w, v: Option<u64>, batch, n, max_sweeps, shape)
-pub fn launch_gesvd(peer, k, a, sigma, v: Option<u64>, batch, m, n, max_sweeps, shape)
-pub fn launch_syev_bisect(peer, k, a, w, v: Option<u64>, scratch, batch, n)        // eigenvalues ascending
-pub fn launch_gesvd_bisect(peer, k, a, sigma, v: Option<u64>, scratch, batch, m, n) // singular values descending
-pub fn syev_bisect_scratch_bytes(batch, n) / gesvd_bisect_scratch_bytes(batch, m, n) // workspace sizes
-// Synchronous over host buffers (pin, launch, sync, fetch, unpin):
-pub fn einsum_batched(..) / gemm_batched(..) / syev_batched(..) / gesvd_batched(..)
-pub fn syev_bisect_batched(peer, k, a, batch, n, want_v) / gesvd_bisect_batched(peer, k, a, batch, m, n, want_v)
-// The measured routing: bisection from SYEV_BISECT_MIN_N = 32 (eigen) and GESVD_BISECT_MIN_N = 64 (SVD), Jacobi below
-pub fn syev_method_for(n) / gesvd_method_for(n) -> LinalgMethod
-pub fn syev_auto_batched(peer, k, a, batch, n, want_v) / gesvd_auto_batched(peer, k, a, batch, m, n, want_v)
-// LU (linalg_lu_f64.ptx), async over device addresses and synchronous over host buffers:
-pub fn launch_getrf(peer, k, a, piv, info, batch, n)                      // in place; piv and info are i32
-pub fn launch_getrs(peer, k, lu, piv, b, batch, n, nrhs, identity_rhs)    // solves in place, or the inverse
-pub struct LuResult { lu, piv, info }
-pub fn getrf_batched(peer, k, a, batch, n) -> LuResult
-pub fn getrs_batched(peer, k, lu, piv, b, batch, n, nrhs) / getri_batched(peer, k, lu, piv, batch, n)
-pub fn lu_det_batched(lu, piv, batch, n) -> Vec<f64>                     // host fold over the factors
-// Tandem: the batch split between the device and the CPU pool by the call site's measured share
-// (sched::hybrid_auto_split_ranges). The helpers are #[track_caller]: the share is measured per
-// calling source location and per log2 batch bucket, starting at 500 per mille, so call from one
-// place. The CPU share runs the cpu:: reference on the pool in runs of at most TANDEM_CPU_CHUNK = 64
-// matrices, two runs per worker. Eigenvalues come back ascending and singular values descending
-// for every item whichever side computed it.
-pub fn gemm_tandem_batched(peer, k, plan, a, b, batch, m, n, kdim) -> (Vec<f64>, SplitReport)
-pub fn syev_tandem_batched(peer, k, plan, a, batch, n, want_v) -> ((w, Option<v>), SplitReport)
-pub fn gesvd_tandem_batched(peer, k, plan, a, batch, m, n, want_v) -> (GesvdResult, SplitReport)
-pub fn sort_eigenpairs_ascending(w, v: Option<&mut [f64]>, n) / sort_singular_descending(u, sigma, v, m, n)
-// Ragged inputs: one uniform batch per shape (every kernel takes one shape per call)
-pub fn group_by_shape<S: Ord + Copy>(shapes: &[S]) -> Vec<(S, Vec<usize>)>   // ascending shape, each index once
-pub fn gather_items(src, offsets, item_len, indices) -> Vec<f64> / scatter_items(batch, offsets, item_len, indices, dst)
-// gpu_peer::ozaki - the tensor-core GEMM, with its workspace pinned in the resident pool:
-pub struct OzakiKernels;  impl OzakiKernels { pub fn load(peer) -> Result<Self, GpuPeerError> }
-pub struct OzakiWorkspace; // OzakiWorkspace::new(peer, batch, m, n, k), ::bytes(..), ::release(peer)
-pub fn launch_ozaki_gemm(peer, kern, ws, a, b, c)                        // async, device addresses
-pub fn ozaki_gemm_batched(peer, kern, a, b, batch, m, n, k) -> Vec<f64>
-pub fn error_bound(a_row, b_col) -> f64                                  // 2^-53 * k * max|row| * max|col|
-// The Ozaki path is explicit: gemm_batched and the accel route stay on the native f64 kernel.
-// CPU references with the kernels' semantics:
-pub mod cpu { einsum, gemm_batched, syev_jacobi[_batched], gesvd_jacobi[_batched], getrf_batched, getrs_batched, getri_batched }
-// accel_op registrations (see Backend System): CPU side = cpu::*, kernel side = the blk kernels
-pub fn register_linalg_accel_ops() -> LinalgAccelOps
-pub fn bind_linalg_kernels(&ops, backend) -> Result<(), BackendError>
-pub fn gemm_accel(..) / syev_accel(..) / gesvd_accel(..) -> AccelReport
+```rust,ignore {listing="true"}
+impl LinalgKernels {
+    pub fn load(peer: &GpuPeer) -> Result<Self, GpuPeerError> {
+
+impl EinsumSpec {
+    pub fn parse(
+
+pub fn jacobi_shape_for(n: usize, batch: usize) -> JacobiShape {
+pub fn launch_einsum(
+pub fn launch_gemm(
+pub fn launch_syev(
+pub fn launch_gesvd(
+pub fn launch_syev_bisect(
+pub fn launch_gesvd_bisect(
+pub fn syev_bisect_scratch_bytes(batch: u32, n: u32) -> usize {
+pub fn gesvd_bisect_scratch_bytes(batch: u32, m: u32, n: u32) -> usize {
+pub fn launch_getrf(
+pub fn launch_getrs(
+```
+
+Queue a step, then call `peer.sync_wide()` once. The bisection launches return eigenvalues ascending and singular values descending, and the `*_scratch_bytes` functions size their workspaces. `launch_getrf` factors in place with `i32` pivots and info; `launch_getrs` writes the solutions over `b`, or with `identity_rhs` the inverse.
+
+The second runs synchronously over host buffers (pin, launch, sync, fetch, unpin):
+
+```rust,ignore {listing="true"}
+pub fn einsum_batched(
+pub fn gemm_batched(
+pub fn syev_batched(
+pub fn gesvd_batched(
+pub fn syev_bisect_batched(
+pub fn gesvd_bisect_batched(
+pub const SYEV_BISECT_MIN_N: usize = 32;
+pub const GESVD_BISECT_MIN_N: usize = 64;
+pub fn syev_method_for(n: usize) -> LinalgMethod {
+pub fn gesvd_method_for(n: usize) -> LinalgMethod {
+pub fn syev_auto_batched(
+pub fn gesvd_auto_batched(
+pub struct LuResult {
+pub fn getrf_batched(
+pub fn getrs_batched(
+pub fn getri_batched(
+pub fn lu_det_batched(lu: &[f64], piv: &[i32], batch: usize, n: usize) -> Vec<f64> {
+```
+
+The `_auto_` pair routes by size: bisection from `SYEV_BISECT_MIN_N` for eigenvalues and `GESVD_BISECT_MIN_N` for singular values, Jacobi below, as `syev_method_for` and `gesvd_method_for` return. `lu_det_batched` folds the factors on the host.
+
+The third splits the batch between the device and the CPU pool by the call site's measured share (`sched::hybrid_auto_split_ranges`):
+
+```rust,ignore {listing="true"}
+pub const TANDEM_CPU_CHUNK: usize = 64;
+pub fn gemm_tandem_batched(
+pub fn syev_tandem_batched(
+pub fn gesvd_tandem_batched(
+pub fn sort_eigenpairs_ascending(w: &mut [f64], v: Option<&mut [f64]>, n: usize) {
+pub fn sort_singular_descending(u: &mut [f64], sigma: &mut [f64], v: Option<&mut [f64]>, m: usize, n: usize) {
+pub fn group_by_shape<S: Ord + Copy>(shapes: &[S]) -> Vec<(S, Vec<usize>)> {
+pub fn gather_items(src: &[f64], offsets: &[usize], item_len: usize, indices: &[usize]) -> Vec<f64> {
+pub fn scatter_items(batch: &[f64], offsets: &[usize], item_len: usize, indices: &[usize], dst: &mut [f64]) {
+```
+
+The tandem helpers are `#[track_caller]`: the share is measured per calling source location and per log2 batch bucket, starting at 500 per mille, so call each from one place. The CPU share runs the `cpu::` reference on the pool in runs sized to give two runs per worker, at most `TANDEM_CPU_CHUNK` matrices each. Eigenvalues come back ascending and singular values descending for every item, whichever side computed it. Every kernel takes one shape per call, so for ragged inputs `group_by_shape` groups the indices into one uniform batch per shape, and `gather_items` and `scatter_items` move the items.
+
+`gpu_peer::ozaki` is the tensor-core GEMM, with its workspace pinned in the resident pool:
+
+```rust,ignore {listing="true"}
+impl OzakiKernels {
+    pub fn load(peer: &GpuPeer) -> Result<Self, GpuPeerError> {
+
+impl OzakiWorkspace {
+    pub fn new(peer: &mut GpuPeer, batch: u32, m: u32, n: u32, k: u32) -> Result<Self, GpuPeerError> {
+    pub fn bytes(batch: u32, m: u32, n: u32, k: u32) -> usize {
+    pub fn release(self, peer: &mut GpuPeer) -> Result<(), GpuPeerError> {
+
+pub fn launch_ozaki_gemm(
+pub fn ozaki_gemm_batched(
+pub fn error_bound(a_row: &[f64], b_col: &[f64]) -> f64 {
+```
+
+`launch_ozaki_gemm` queues it over device addresses and `ozaki_gemm_batched` runs it over host buffers. `error_bound` is the per-element bound the parity tests check against, `2^-53 * k * max|A row| * max|B column|`.
+
+CPU references with the kernels' semantics, and the accel-op registrations (see [Backend System](Backend-System.md)):
+
+```rust,ignore {listing="true"}
+pub mod cpu {
+    pub fn einsum(spec: &EinsumSpec, a: &[f64], b: Option<&[f64]>, batch: usize) -> Vec<f64> {
+    pub fn gemm_batched(a: &[f64], b: &[f64], batch: usize, m: usize, n: usize, k: usize) -> Vec<f64> {
+    pub fn syev_jacobi(a: &[f64], n: usize, max_sweeps: u32, want_v: bool) -> (Vec<f64>, Option<Vec<f64>>) {
+    pub fn syev_jacobi_batched(
+    pub fn gesvd_jacobi(
+    pub fn gesvd_jacobi_batched(
+    pub fn getrf_batched(a: &[f64], batch: usize, n: usize) -> (Vec<f64>, Vec<i32>, Vec<i32>) {
+    pub fn getrs_batched(lu: &[f64], piv: &[i32], b: &[f64], batch: usize, n: usize, nrhs: usize) -> Vec<f64> {
+    pub fn getri_batched(lu: &[f64], piv: &[i32], batch: usize, n: usize) -> Vec<f64> {
+
+pub fn register_linalg_accel_ops() -> LinalgAccelOps {
+pub fn bind_linalg_kernels(ops: &LinalgAccelOps, backend: Backend) -> Result<(), BackendError> {
+pub fn gemm_accel(
+pub fn syev_accel(
+pub fn gesvd_accel(
 ```
 
 Parity contract, verified on the device by `tests/gpu_linalg_parity.rs` (RTX 3070 and RTX 5070):
@@ -1513,9 +1572,17 @@ version skew.
 
 Pin both sides at compile time:
 
-```rust
+```rust {filename="pin_opcode.rs"}
 const OP_KNN: u32 = flynnel::gpu_peer::layout::OP_USER_BASE;
 const _: () = assert!(OP_KNN == 100, "OP_USER_BASE moved; update the literal in the device source");
+
+fn main() {
+    println!("OP_KNN = {OP_KNN}");
+}
+```
+
+```text {filename="Output"}
+OP_KNN = 100
 ```
 
 Write the device hook so an opcode it does not handle returns non-zero
@@ -1537,21 +1604,7 @@ by eight, and the values it finds there are its own inputs shifted -
 which looks like a kernel that computed something slightly wrong
 rather than a buffer read at the wrong place.
 
-```rust
-const HEADER: usize = 20;                   // this op's own args header
-const RESIDENT_PREFIX: usize = 8;           // what a read prepends
-
-let mut args = vec![0u8; HEADER + n * 8];   // header, inputs, outputs
-args[..4].copy_from_slice(&(n as u32).to_le_bytes());
-// ... fill the input plane at args[HEADER..]
-
-let t = peer.submit_user(OP_FIELD, None, &args)?;
-peer.wait_status(t, timeout)?;
-
-let mut res = vec![0u8; RESIDENT_PREFIX + args.len()];
-peer.read_result(t, &mut res)?;
-let outputs = &res[RESIDENT_PREFIX + HEADER + n * 4..];
-```
+For an op whose args are a 20-byte header of its own, then `n` four-byte inputs, then `n` four-byte outputs, the caller builds `args` of `HEADER + n * 8` bytes with `HEADER = 20`, submits it with `submit_user(OP_FIELD, None, &args)` and waits with `wait_status`. It then reads `RESIDENT_PREFIX + args.len()` bytes into `res` with `read_result`, with `RESIDENT_PREFIX = 8`, and finds the outputs at `res[RESIDENT_PREFIX + HEADER + n * 4..]`.
 
 Size `dst` to `RESIDENT_PREFIX + args.len()` as above, not to
 `args.len()`: a buffer that omits the prefix stops eight bytes short
@@ -1655,6 +1708,7 @@ schoolbook multiplication over K `u32` words, for 1000 steps, three
 ways: on the calling thread; as one doorbell user op on a single block,
 whose 256 threads share each step's column sums while thread 0 propagates the carries;
 and as a segmented wave of one segment per step, resumed on the device.
+
 Both device figures come from the device's global timer around the
 whole chain, so no round trip is in them, and every device result is
 checked against the CPU's before its time is used.
