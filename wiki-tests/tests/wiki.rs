@@ -27,10 +27,13 @@
 //! Each binding's reference page gives a row to every name the binding
 //! exports, and to nothing else: a row is a line of a table whose first
 //! column is headed `Python name`, `Entry` or `Command`, with the name as
-//! code in its first cell. The Python package's names are the ones
-//! `py/src/binds.rs` lists, the C library's are its binds tables' entries,
-//! and the PowerShell module's are the commands its `#[cmdlet]` attributes
-//! declare.
+//! code in its first cell. A Python name's row shows the crate items it
+//! binds in its second cell, and a command's row its alias. The PowerShell
+//! page names every class the module declares on an `Objects:` line and
+//! every enumeration on an `Enumerations:` line, and nothing else there.
+//! The names come from `py/src/binds.rs`, the C library's binds tables,
+//! and the `#[cmdlet]`, `#[psclass]` and `#[psenum]` attributes under
+//! `pwrs/src`.
 //!
 //! `FLYNNEL_WIKI_PAGE=<text>` limits a run to the pages whose path
 //! contains the text.
@@ -217,14 +220,16 @@ fn check(root: &Path, filter: Option<&str>) -> Result<(), Vec<String>> {
         }
     }
     let mut rows = 0usize;
+    let mut listed = 0usize;
     match references(root) {
         Ok(references) => {
             for reference in &references {
                 if filter.is_some_and(|f| !reference.page.contains(f)) {
                     continue;
                 }
-                let (count, bad) = check_rows(&content, reference);
-                rows += count;
+                let (row_count, listed_count, bad) = check_rows(&content, reference);
+                rows += row_count;
+                listed += listed_count;
                 failures.extend(bad);
             }
         }
@@ -240,7 +245,8 @@ fn check(root: &Path, filter: Option<&str>) -> Result<(), Vec<String>> {
     );
     println!(
         "{} pages not yet converted, with {unconverted_blocks} blocks; {listings} listings checked; \
-         {claims} package names and versions checked; {rows} reference page rows checked",
+         {claims} package names and versions checked; {rows} reference page rows and {listed} listed type \
+         names checked",
         UNCONVERTED.len()
     );
     failures.extend(run_programs(&programs));
@@ -662,69 +668,143 @@ fn collapsed(line: &str) -> String {
     line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// A binding's reference page, the binding as a failure names it, the
-/// heading of the first column of the page's tables that list its names,
-/// and the names the binding exports.
+/// A binding's reference page and what the binding exports.
 struct Reference {
+    /// The page, under the content folder.
     page: &'static str,
+    /// The binding as a failure names it.
     binding: &'static str,
+    /// The heading of the first column of the tables that list the names.
     column: &'static str,
+    /// Every name the binding exports.
     names: Vec<String>,
+    /// The second cell of a name's row, for each name whose second cell
+    /// the binding determines.
+    beside: BTreeMap<String, String>,
+    /// The names the page lists on labelled lines.
+    lists: Vec<Listed>,
+}
+
+/// One kind of name a page lists on lines that start with a label rather
+/// than in rows.
+struct Listed {
+    /// The labels such a line starts with.
+    labels: [&'static str; 2],
+    /// The line as a failure names it.
+    line: &'static str,
+    /// The kind, with its article, as a failure names it.
+    kind: &'static str,
+    /// Every name of the kind the binding declares.
+    names: Vec<String>,
+}
+
+/// What the PowerShell module declares: each command as `<verb>-<noun>`
+/// with its aliases as its row shows them, and the names of its classes
+/// and enumerations.
+struct Module {
+    commands: Vec<(String, String)>,
+    classes: Vec<String>,
+    enums: Vec<String>,
 }
 
 /// The Python package's, the C library's and the PowerShell module's
 /// reference pages, each with the names its binding exports.
 fn references(root: &Path) -> Result<Vec<Reference>, String> {
-    let python = python_names(&read(&root.join("py").join("src").join("binds.rs"))?)?;
+    let python = python_binds(&read(&root.join("py").join("src").join("binds.rs"))?)?;
     let c = flynnel_capi::binds::BINDS
         .iter()
         .map(|(name, _)| (*name).to_string())
         .chain(flynnel_capi::binds::BOUNDARY.iter().map(|name| (*name).to_string()))
         .collect();
-    let powershell = cmdlet_names(&root.join("pwrs").join("src"))?;
+    let module = module_names(&root.join("pwrs").join("src"))?;
     Ok(vec![
         Reference {
             page: "docs/reference/Python-Package-Reference.md",
             binding: "the Python package",
             column: "Python name",
-            names: python,
+            names: python.iter().map(|(name, _)| name.clone()).collect(),
+            beside: python
+                .into_iter()
+                .map(|(name, paths)| {
+                    let cell = paths
+                        .iter()
+                        .map(|path| format!("`{}`", path.replacen("crate::", "flynnel::", 1)))
+                        .collect::<Vec<_>>()
+                        .join("<br>");
+                    (name, cell)
+                })
+                .collect(),
+            lists: Vec::new(),
         },
-        Reference { page: "docs/reference/C-Library-Reference.md", binding: "the C library", column: "Entry", names: c },
+        Reference {
+            page: "docs/reference/C-Library-Reference.md",
+            binding: "the C library",
+            column: "Entry",
+            names: c,
+            beside: BTreeMap::new(),
+            lists: Vec::new(),
+        },
         Reference {
             page: "docs/reference/PowerShell-Module-Reference.md",
             binding: "the PowerShell module",
             column: "Command",
-            names: powershell,
+            names: module.commands.iter().map(|(name, _)| name.clone()).collect(),
+            beside: module.commands.into_iter().collect(),
+            lists: vec![
+                Listed {
+                    labels: ["Objects: ", "Object: "],
+                    line: "Objects",
+                    kind: "an object type",
+                    names: module.classes,
+                },
+                Listed {
+                    labels: ["Enumerations: ", "Enumeration: "],
+                    line: "Enumerations",
+                    kind: "an enumeration",
+                    names: module.enums,
+                },
+            ],
         },
     ])
 }
 
-/// How many rows the page's tables headed `reference.column` have, with
-/// each name the binding exports that no such row names, each such row
-/// that names nothing it exports, and each name a second row gives. A row
-/// names what its first cell shows as code.
-fn check_rows(content: &Path, reference: &Reference) -> (usize, Vec<String>) {
-    let Reference { page, binding, column, names } = reference;
+/// How many rows the page's tables headed `reference.column` have and how
+/// many names its labelled lines list, with each disagreement with the
+/// binding: a name no row gives, a row naming nothing the binding exports,
+/// a name a second row gives, a second cell other than the one the binding
+/// determines, and a labelled line missing a name, or naming one of
+/// another kind or one the binding does not declare. A row names what its
+/// first cell shows as code.
+fn check_rows(content: &Path, reference: &Reference) -> (usize, usize, Vec<String>) {
+    let Reference { page, binding, column, names, beside, lists } = reference;
     let text = match read(&content.join(page)) {
         Ok(text) => text,
-        Err(e) => return (0, vec![e]),
+        Err(e) => return (0, 0, vec![e]),
     };
-    let mut rows: Vec<&str> = Vec::new();
+    let mut rows: Vec<(&str, &str)> = Vec::new();
+    let mut listed: Vec<Vec<&str>> = vec![Vec::new(); lists.len()];
     let mut listing: Option<bool> = None;
     for line in text.lines() {
+        if let Some(k) = lists.iter().position(|list| list.labels.iter().any(|label| line.starts_with(*label))) {
+            listed[k].extend(line.split('`').skip(1).step_by(2));
+        }
         let Some(cells) = line.strip_prefix('|') else {
             listing = None;
             continue;
         };
-        let first = match cells.split_once('|') {
-            Some((first, _)) => first.trim(),
-            None => cells.trim(),
+        let (first, rest) = match cells.split_once('|') {
+            Some((first, rest)) => (first.trim(), rest),
+            None => (cells.trim(), ""),
         };
         match listing {
             None => listing = Some(first == *column),
             Some(true) => {
                 if let Some(name) = first.strip_prefix('`').and_then(|f| f.strip_suffix('`')) {
-                    rows.push(name);
+                    let second = match rest.split_once('|') {
+                        Some((second, _)) => second.trim(),
+                        None => rest.trim(),
+                    };
+                    rows.push((name, second));
                 }
             }
             Some(false) => {}
@@ -732,12 +812,16 @@ fn check_rows(content: &Path, reference: &Reference) -> (usize, Vec<String>) {
     }
     let mut bad = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
-    for row in &rows {
-        if !seen.insert(*row) {
-            bad.push(format!("{page}: a second row names `{row}`"));
+    for (name, second) in &rows {
+        if !seen.insert(*name) {
+            bad.push(format!("{page}: a second row names `{name}`"));
         }
-        if !names.iter().any(|name| name.as_str() == *row) {
-            bad.push(format!("{page}: a row names `{row}`, which {binding} does not export"));
+        if !names.iter().any(|n| n.as_str() == *name) {
+            bad.push(format!("{page}: a row names `{name}`, which {binding} does not export"));
+        } else if let Some(want) = beside.get(*name)
+            && want.as_str() != *second
+        {
+            bad.push(format!("{page}: the row for `{name}` shows {second} where {binding} gives {want}"));
         }
     }
     for name in names {
@@ -745,59 +829,138 @@ fn check_rows(content: &Path, reference: &Reference) -> (usize, Vec<String>) {
             bad.push(format!("{page}: no row names `{name}`, which {binding} exports"));
         }
     }
-    (rows.len(), bad)
+    for (list, found) in lists.iter().zip(&listed) {
+        for name in &list.names {
+            if !found.contains(&name.as_str()) {
+                bad.push(format!("{page}: no {} line names `{name}`, {} {binding} declares", list.line, list.kind));
+            }
+        }
+        for name in found {
+            if list.names.iter().any(|n| n.as_str() == *name) {
+                continue;
+            }
+            match lists.iter().find(|other| other.names.iter().any(|n| n.as_str() == *name)) {
+                Some(other) => bad.push(format!("{page}: an {} line names `{name}`, {}", list.line, other.kind)),
+                None => bad.push(format!("{page}: an {} line names `{name}`, which {binding} does not declare", list.line)),
+            }
+        }
+    }
+    (rows.len(), listed.iter().map(Vec::len).sum(), bad)
 }
 
-/// The names in `py/src/binds.rs`'s `BINDS` table: the first string in each
-/// of its entries.
-fn python_names(binds: &str) -> Result<Vec<String>, String> {
+/// Each entry of `py/src/binds.rs`'s `BINDS` table: the name, the first
+/// string of the entry, and the crate paths in its list.
+fn python_binds(binds: &str) -> Result<Vec<(String, Vec<String>)>, String> {
     let table = binds
         .split_once("pub const BINDS")
         .and_then(|(_, rest)| rest.split_once("\n];"))
         .map(|(table, _)| table)
         .ok_or("py/src/binds.rs has no BINDS table")?;
-    let mut names = Vec::new();
+    let mut entries = Vec::new();
     let mut rest = table;
     while let Some((_, after)) = rest.split_once('(') {
         rest = after.trim_start();
-        if let Some(quoted) = rest.strip_prefix('"') {
-            let (name, tail) = quoted.split_once('"').ok_or("py/src/binds.rs's BINDS table has an unclosed string")?;
-            names.push(name.to_string());
-            rest = tail;
+        let Some(quoted) = rest.strip_prefix('"') else {
+            continue;
+        };
+        let (name, tail) = quoted.split_once('"').ok_or("py/src/binds.rs's BINDS table has an unclosed string")?;
+        let (list, tail) = tail
+            .split_once('[')
+            .and_then(|(_, after)| after.split_once(']'))
+            .ok_or_else(|| format!("py/src/binds.rs's BINDS entry {name} has no list of crate paths"))?;
+        let paths: Vec<String> = list.split('"').skip(1).step_by(2).map(str::to_string).collect();
+        if paths.is_empty() {
+            return Err(format!("py/src/binds.rs's BINDS entry {name} binds no crate path"));
         }
+        entries.push((name.to_string(), paths));
+        rest = tail;
     }
-    if names.is_empty() {
+    if entries.is_empty() {
         return Err("py/src/binds.rs's BINDS table names nothing".to_string());
     }
-    Ok(names)
+    Ok(entries)
 }
 
-/// The command each `#[cmdlet(...)]` attribute under `src` declares, as
-/// `<verb>-<noun>`.
-fn cmdlet_names(src: &Path) -> Result<Vec<String>, String> {
-    let mut names = Vec::new();
+/// What the `#[cmdlet]`, `#[psclass]` and `#[psenum]` attributes under
+/// `src` declare.
+fn module_names(src: &Path) -> Result<Module, String> {
+    let mut module = Module { commands: Vec::new(), classes: Vec::new(), enums: Vec::new() };
     for file in rust_files(src)? {
         let text = read(&file)?;
         let at = file.display();
-        let mut rest = text.as_str();
-        while let Some((_, after)) = rest.split_once("#[cmdlet(") {
-            let (args, tail) = after.split_once(")]").ok_or_else(|| format!("{at}: a #[cmdlet] attribute with no end"))?;
-            let verb = attr_value(args, "verb").ok_or_else(|| format!("{at}: a #[cmdlet] attribute with no verb"))?;
-            let noun = attr_value(args, "noun").ok_or_else(|| format!("{at}: a #[cmdlet] attribute with no noun"))?;
-            names.push(format!("{verb}-{noun}"));
-            rest = tail;
+        let named = |args: &str, key: &str, attr: &str| match attr_strings(args, key).as_deref() {
+            Some([value]) => Ok((*value).to_string()),
+            Some(_) | None => Err(format!("{at}: a #[{attr}] attribute without one {key}")),
+        };
+        for args in attribute_args(&text, "cmdlet").map_err(|e| format!("{at}: {e}"))? {
+            let name = format!("{}-{}", named(args, "verb", "cmdlet")?, named(args, "noun", "cmdlet")?);
+            let aliases = match attr_strings(args, "alias") {
+                Some(aliases) if !aliases.is_empty() => {
+                    aliases.iter().map(|alias| format!("`{alias}`")).collect::<Vec<_>>().join(", ")
+                }
+                Some(_) | None => return Err(format!("{at}: the #[cmdlet] attribute of {name} names no alias")),
+            };
+            module.commands.push((name, aliases));
+        }
+        for args in attribute_args(&text, "psclass").map_err(|e| format!("{at}: {e}"))? {
+            module.classes.push(named(args, "name", "psclass")?);
+        }
+        for args in attribute_args(&text, "psenum").map_err(|e| format!("{at}: {e}"))? {
+            module.enums.push(named(args, "name", "psenum")?);
         }
     }
-    if names.is_empty() {
+    if module.commands.is_empty() {
         return Err(format!("no #[cmdlet] attribute under {}", src.display()));
     }
-    Ok(names)
+    Ok(module)
 }
 
-/// The string `key = "..."` sets among an attribute's arguments.
-fn attr_value<'a>(args: &'a str, key: &str) -> Option<&'a str> {
-    args.split(',').find_map(|arg| {
+/// The arguments of every `#[<attr>(...)]` attribute in `text`.
+fn attribute_args<'a>(text: &'a str, attr: &str) -> Result<Vec<&'a str>, String> {
+    let open = format!("#[{attr}(");
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some((_, after)) = rest.split_once(open.as_str()) {
+        let (args, tail) = after.split_once(")]").ok_or_else(|| format!("a #[{attr}] attribute with no end"))?;
+        found.push(args);
+        rest = tail;
+    }
+    Ok(found)
+}
+
+/// The strings `key = "..."` or `key = ["...", ...]` sets among an
+/// attribute's arguments.
+fn attr_strings<'a>(args: &'a str, key: &str) -> Option<Vec<&'a str>> {
+    attr_args(args).into_iter().find_map(|arg| {
         let (k, v) = arg.split_once('=')?;
-        if k.trim() == key { v.trim().strip_prefix('"')?.strip_suffix('"') } else { None }
+        let v = v.trim();
+        if k.trim() == key && (v.starts_with('"') || v.starts_with('[')) {
+            Some(v.split('"').skip(1).step_by(2).collect())
+        } else {
+            None
+        }
     })
+}
+
+/// An attribute's arguments, split at each comma outside a string and
+/// outside brackets.
+fn attr_args(args: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut start = 0usize;
+    for (i, ch) in args.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            '[' | '(' if !quoted => depth += 1,
+            ']' | ')' if !quoted => depth = depth.saturating_sub(1),
+            ',' if !quoted && depth == 0 => {
+                parts.push(&args[start..i]);
+                start = i + 1;
+            }
+            _other => {}
+        }
+    }
+    parts.push(&args[start..]);
+    parts
 }
