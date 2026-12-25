@@ -149,13 +149,64 @@ function Get-FWWikiPrograms {
     Write-Output -NoEnumerate $programs.ToArray()
 }
 
+# The PowerShell sessions of one page: every powershell block with no file
+# name whose first line that is not blank starts with "PS> ". Each prompt
+# line is a command a reader types, and every other line is what the
+# session shows it printing.
+function Get-FWWikiSessions {
+    param([Parameter(Mandatory)][string] $Page, [AllowEmptyCollection()][object[]] $Blocks)
+    $sessions = [System.Collections.Generic.List[object]]::new()
+    foreach ($block in $Blocks) {
+        if ($block.Lang -cne 'powershell' -or $block.Attrs.ContainsKey('filename')) { continue }
+        $lines = $block.Body -split "`n"
+        $first = @($lines | Where-Object { $_.Trim() -ne '' }) | Select-Object -First 1
+        if ($null -eq $first -or -not $first.StartsWith('PS> ')) { continue }
+        $commands = [System.Collections.Generic.List[string]]::new()
+        $shown = [System.Collections.Generic.List[string]]::new()
+        foreach ($line in $lines) {
+            if ($line.StartsWith('PS> ')) { $commands.Add($line.Substring(4)) } else { $shown.Add($line) }
+        }
+        $sessions.Add([pscustomobject]@{
+                Page     = $Page
+                Line     = $block.Line
+                Commands = $commands.ToArray()
+                Shown    = $shown -join "`n"
+            })
+    }
+    Write-Output -NoEnumerate $sessions.ToArray()
+}
+
+# A session as a program Start-FWWikiProgram runs: its commands as one
+# script, with Install-Module Flynnel read as Import-Module Flynnel, which
+# finds the module this build produced first on the module path, and what
+# the session shows as the Output it is compared with.
+function ConvertTo-FWWikiSessionProgram {
+    param([Parameter(Mandatory)] $Session)
+    $script = foreach ($command in $Session.Commands) {
+        if ($command.Trim() -ceq 'Install-Module Flynnel') { 'Import-Module Flynnel' } else { $command }
+    }
+    [pscustomobject]@{
+        Page     = $Session.Page
+        Line     = $Session.Line
+        Filename = "session-$($Session.Line).ps1"
+        Source   = ($script -join "`n") + "`n"
+        Output   = [pscustomobject]@{ Line = $Session.Line; Text = $Session.Shown }
+    }
+}
+
 # Every page of the wiki as its path under the content folder, with '/'
-# between the parts, and its programs; sorted by that path.
+# between the parts, its programs and its PowerShell sessions; sorted by
+# that path.
 function Get-FWWikiPages {
     $root = $script:FWWikiContent
     $found = foreach ($file in Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*.md') {
         $page = $file.FullName.Substring($root.Length + 1).Replace('\', '/')
-        [pscustomobject]@{ Page = $page; Programs = (Get-FWWikiPrograms -Page $page -Blocks (Get-FWWikiBlocks -Path $file.FullName)) }
+        $blocks = Get-FWWikiBlocks -Path $file.FullName
+        [pscustomobject]@{
+            Page     = $page
+            Programs = (Get-FWWikiPrograms -Page $page -Blocks $blocks)
+            Sessions = (Get-FWWikiSessions -Page $page -Blocks $blocks)
+        }
     }
     $found | Sort-Object -Property Page -CaseSensitive
 }

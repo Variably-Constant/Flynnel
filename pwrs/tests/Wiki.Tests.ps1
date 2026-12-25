@@ -11,12 +11,30 @@
 # 60 seconds. A program marked for one operating system (os="linux") runs
 # there only. A program passes when it exits successfully and prints what
 # the Output block after it shows.
+#
+# A powershell block with no file name whose first line starts with "PS> "
+# is a session. A page's sessions run in page order from one fresh folder
+# that holds the page's PowerShell programs, each as one script of its
+# prompt lines run by the host running this suite, with Install-Module
+# Flynnel read as Import-Module Flynnel. A session passes when it exits
+# successfully and prints the lines the block shows after its prompts.
 
 BeforeDiscovery {
     . (Join-Path $PSScriptRoot 'Wiki.ps1')
-    $wikiPages = @(foreach ($found in Get-FWWikiPages) {
+    $pages = @(Get-FWWikiPages)
+    $wikiPages = @(foreach ($found in $pages) {
             $programs = @($found.Programs | Where-Object Surface -CEQ 'PowerShell')
             if ($programs.Count -gt 0) { @{ Page = $found.Page; Programs = $programs } }
+        })
+    $sessionPages = @(foreach ($found in $pages) {
+            $sessions = @($found.Sessions)
+            if ($sessions.Count -gt 0) {
+                @{
+                    Page     = $found.Page
+                    Sessions = $sessions
+                    Programs = @($found.Programs | Where-Object Surface -CEQ 'PowerShell')
+                }
+            }
         })
 }
 
@@ -54,6 +72,34 @@ Describe 'The wiki''s PowerShell programs' {
                 if ($null -ne $failure) { $failures.Add($failure) }
             }
             foreach ($started in $alongside) {
+                $failure = Test-FWWikiProgram -Started $started -DeadlineSeconds 60
+                if ($null -ne $failure) { $failures.Add($failure) }
+            }
+        } finally {
+            Remove-FWWikiFolder $folder
+        }
+        $failures -join "`n`n" | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'The wiki''s PowerShell sessions' {
+    It 'finds PowerShell sessions in the wiki' {
+        @(Get-FWWikiPages | ForEach-Object { $_.Sessions }).Count | Should -BeGreaterThan 0
+    }
+
+    It 'runs every PowerShell session on <Page> and each prints what it shows' -ForEach $sessionPages {
+        $folder = New-FWWikiFolder
+        $failures = [System.Collections.Generic.List[string]]::new()
+        try {
+            foreach ($program in $Programs) {
+                $file = Join-Path $folder $program.Filename
+                $dir = Split-Path -Parent $file
+                if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
+                [System.IO.File]::WriteAllText($file, $program.Source, [System.Text.UTF8Encoding]::new($false))
+            }
+            foreach ($session in $Sessions) {
+                $program = ConvertTo-FWWikiSessionProgram -Session $session
+                $started = Start-FWWikiProgram -Program $program -Folder $folder -Exe $script:exe -ModuleRoot $script:moduleRoot
                 $failure = Test-FWWikiProgram -Started $started -DeadlineSeconds 60
                 if ($null -ne $failure) { $failures.Add($failure) }
             }

@@ -58,6 +58,8 @@ python plan.py
 {{< tab name="PowerShell" >}}
 ```powershell
 PS> pwsh -File plan.ps1
+band: Hierarchical
+workers: at least one
 ```
 {{< /tab >}}
 
