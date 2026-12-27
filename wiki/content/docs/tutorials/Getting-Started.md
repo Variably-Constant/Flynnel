@@ -25,7 +25,7 @@ Windows PowerShell 5.1. You do not need to install anything else.
 {{< tab name="Rust" >}}
 ```toml
 [dependencies]
-flynnel = "0.7"
+flynnel = "0.8"
 ```
 {{< /tab >}}
 

@@ -1,20 +1,30 @@
 [build-system]
-requires = ["maturin>=1.7,<2.0"]
+requires = ["maturin>=1.9.4,<2.0"]
 build-backend = "maturin"
 
 [project]
 name = "flynnel"
 description = "Runs operations on arrays, text and files on all the processors of a computer."
+readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+# LICENSE, and LICENSE-THIRD-PARTY.txt when license_texts.py has written it.
+license-files = ["LICENSE*"]
 authors = [{ name = "Mark Newton" }]
+keywords = ["parallel", "multithreading", "arrays", "hashing", "webassembly"]
 classifiers = [
     "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
     "Programming Language :: Python :: Implementation :: CPython",
     "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
 ]
 dynamic = ["version"]
+
+[project.urls]
+Documentation = "https://wiki.variablyconstant.com/flynnel/"
+Repository = "https://github.com/Variably-Constant/Flynnel"
+Changelog = "https://github.com/Variably-Constant/Flynnel/blob/main/CHANGELOG.md"
 
 [tool.maturin]
 # The crate is its own package beside the scheduler's, so the manifest is
@@ -23,3 +33,5 @@ manifest-path = "Cargo.toml"
 features = ["extension-module"]
 python-source = "python"
 module-name = "flynnel._flynnel"
+# Bytecode that a local import leaves in the package is not part of it.
+exclude = ["**/__pycache__/**"]

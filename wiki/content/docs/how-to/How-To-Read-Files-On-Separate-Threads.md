@@ -127,7 +127,7 @@ hash: ea8f163db3868292
 {{< /tab >}}
 
 {{< tab name="PowerShell" >}}
-```powershell {filename="hash_on_io_pool.ps1"}
+```powershell {filename="hash_on_io_pool.ps1" os="windows"}
 $env:FLYNNEL_SCHED_SMT_AS_IO = 'on'
 Import-Module Flynnel
 

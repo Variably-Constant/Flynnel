@@ -54,3 +54,7 @@ __pycache__/
 /py/python/flynnel/*.pyd
 /py/python/flynnel/*.pdb
 /py/python/flynnel/*.so
+
+# The license texts that license_texts.py writes before a wheel is built
+/py/LICENSE-THIRD-PARTY.txt
+/py/dist/
