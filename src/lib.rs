@@ -1,54 +1,65 @@
 //! # Flynnel
 //!
-//! A K-aware, NUMA-aware work-stealing scheduler with extended-Flynn-
-//! taxonomy dispatch. Pun-named for Michael J. Flynn (1934-), whose
-//! 1966 taxonomy of computer architectures (SISD / SIMD / MISD /
-//! MIMD) underlies the per-call execution-class plan this crate
-//! exposes.
+//! Runs work on all the processors of a computer. You call one function. It
+//! divides the work into parts, runs the parts on several threads at the same
+//! time, and returns when the work is done.
 //!
-//! ## Extended Flynn taxonomy
+//! ## A first program
 //!
-//! | Acronym | Expansion                            | Flynnel axis                          |
-//! |---------|--------------------------------------|---------------------------------------|
-//! | SISD    | Single Instruction, Single Data      | inline execution                      |
-//! | SIMD    | Single Instruction, Multiple Data    | vector lanes (in-kernel)              |
-//! | MISD    | Multiple Instruction, Single Data    | `race_variants` (first tolerable wins)|
-//! | MIMD    | Multiple Instruction, Multiple Data  | `join`; `explore_select` (all finish, best-by-comparator) |
-//! | SIMC    | Single Instruction, Multiple Cores   | `cooperative_join_n` (cross-core SIMD)|
-//! | MIMC    | Multiple Instruction, Multiple Cores | heterogeneous roles within MIMC       |
-//! | SIMT    | Single Instruction, Multiple Threads | `DispatchBackend::dispatch_kernel` on a registered accelerator; auto-routed via `dispatch_accel` |
-//! | MIMT    | Multiple Instruction, Multiple Threads | `join_hybrid` / `hybrid_pipeline` (CPU + accelerator) |
+//! The closure runs for every number, on all processors:
 //!
-//! ## Quick start
+//! ```
+//! use flynnel::flat;
 //!
-//! ```no_run
-//! use flynnel::{JobPlan, DispatchProfile, join};
-//!
-//! let plan = JobPlan::set_profile(8, 1024, DispatchProfile::PortBound);
-//! let (a, b) = join(
-//!     &plan,
-//!     || (0..1024).sum::<u32>(),
-//!     || (1024..2048).sum::<u32>(),
-//! );
-//! assert_eq!(a + b, (0..2048).sum::<u32>());
+//! let mut numbers: Vec<f64> = (1..=1_000_000).map(f64::from).collect();
+//! flat::par_for_each_mut(&mut numbers, |n| *n = n.log2());
+//! assert_eq!(numbers[1023], 10.0);
 //! ```
 //!
-//! The workhorse primitives ([`join`], [`for_each_chunk`],
-//! [`for_each_indexed`], [`for_each_chunk_ref`], [`cooperative_join_n`],
-//! [`join_hybrid`], [`hybrid_pipeline`], [`race_variants`],
-//! [`CancelToken`], [`k_join`], [`k_join_with_plan`], [`JobPlan`])
-//! are re-exported at the crate root following the rayon / tokio
-//! convention: short top-level path for the things you call
-//! constantly. Specialized variants stay namespaced under [`sched`]
-//! where they live.
+//! ## Which function to use
 //!
-//! References: rayon-core 1.13 (JobRef vtable, CoreLatch, JEC
-//! sleep), ARCAS arXiv:2503.11460 (chiplet-aware scheduling; see
-//! [`crate::numa_topology::NumaTopology::cluster_size_log2`]),
-//! Libfork arXiv:2402.18480 (continuation stealing), Olivier-Prins
-//! ROSS '11 (leader-driven cross-NUMA stealing), arXiv:2401.04494
-//! (last-successful-victim-first steal probing), arXiv:2009.00202
-//! (prefetching stolen job state into L2 on steal).
+//! | What you want | Functions |
+//! |---|---|
+//! | Change every item of a slice. | [`flat::par_for_each_mut`], [`for_each_chunk`] |
+//! | Call a closure for every index, or for every part of a slice that it only reads. | [`for_each_indexed`], [`for_each_chunk_ref`] |
+//! | Calculate one result from all indices, such as a sum. | [`sched::par_iter::reduce_chunks`] |
+//! | Make a `Vec` with one item for every index. | [`sched::par_iter::collect_indexed`] |
+//! | Run a built-in operation on an array, a text or files. | [`run_job`] with a type from [`kernels`] |
+//! | Run two closures at the same time. | [`join`], [`flat::join`] |
+//! | Run a list of closures at the same time. | [`cooperative_join_n`] |
+//! | Run several versions of a calculation and use one result. | [`race_variants`], [`race_any`], [`explore_select`] |
+//! | Use the processor and a graphics card at the same time. | [`join_hybrid`], [`hybrid_auto`], [`hybrid_auto_split`], [`hybrid_pipeline`] |
+//!
+//! Most functions take a [`JobPlan`], which describes the work: how many items
+//! there are and how long one item takes. The functions in [`flat`] do not
+//! need one. The module [`backend`] runs programs on a device, such as a
+//! graphics card. The module [`sched`] has more functions for special cases.
+//!
+//! The [documentation](https://wiki.variablyconstant.com/flynnel/) has
+//! tutorials and guides for Rust, Python and PowerShell.
+//!
+//! ## About the name
+//!
+//! In 1966, Michael J. Flynn divided computers into four classes: SISD, SIMD,
+//! MISD and MIMD. The page
+//! [Kinds Of Parallel Work](https://wiki.variablyconstant.com/flynnel/explanation/Extended-Flynn-Taxonomy/)
+//! lists the functions of this crate for these classes and for four more.
+//!
+//! ## Sources
+//!
+//! The scheduler uses methods from these works:
+//!
+//! - rayon-core 1.13: the form of a job in a queue, the latch that a thread
+//!   waits on, and the way workers go to sleep.
+//! - ARCAS, arXiv:2503.11460: work that stays on one chiplet. See
+//!   [`crate::numa_topology::NumaTopology::cluster_size_log2`].
+//! - Libfork, arXiv:2402.18480: two ways to take work from another thread. This
+//!   crate uses the one that is called child stealing.
+//! - Olivier and Prins, ROSS '11: one worker of a node takes work from another
+//!   node.
+//! - arXiv:2401.04494: a worker first tries the queue that last had work for
+//!   it.
+//! - arXiv:2009.00202: a worker loads the data of a stolen job early.
 
 #![deny(missing_docs)]
 // Module-level docs in this crate intentionally reference private
@@ -128,6 +139,7 @@ pub use sched::hybrid::{
     join_hybrid,
 };
 pub use sched::k_join::{k_join, k_join_with_plan};
+pub use sched::{run_job, run_job_from};
 pub use sched::par_iter::{for_each_chunk, for_each_chunk_ref, for_each_indexed};
 pub use sched::par_iter::BackgroundStopped;
 #[cfg(panic = "unwind")]

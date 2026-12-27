@@ -561,9 +561,9 @@ pub fn describe() -> String {
     format!(
         "oncore_spread={} batch_weight={} smt_window={} allowed_width={} \
          calibration_refusal={} latch_monitor={} backend_spin_monitor={} \
-         kernel_phase_sites={} spin_monitor={} join_park={} join_park_oversubscribed={} \
-         slot_park_now={} wasm_local_store={} spin_adaptive={} spin_window={} serve_policy={:?} \
-         occupancy_floor={}",
+         kernel_phase_sites={} spin_monitor={} join_park={} \
+         join_park_oversubscribed={} slot_park_now={} wasm_local_store={} spin_adaptive={} \
+         spin_window={} serve_policy={:?} occupancy_floor={}",
         oncore_spread(),
         batch_weight(),
         smt_from_window(),

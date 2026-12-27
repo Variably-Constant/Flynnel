@@ -1,5 +1,5 @@
-//! The array kernels: element-wise maps, pairwise zips, reductions, the
-//! running total, histograms, the dot product and the sort.
+//! The array kernels but the sort: element-wise maps, pairwise zips,
+//! reductions, the running total, histograms and the dot product.
 
 use super::{
     ARRAY_BLOCK_MIN, Block, Blocks, Job, MAX_BLOCKS, Parts, Refusal, Slots, Tracker, tracked,
@@ -1035,125 +1035,9 @@ impl Job for DotProductJob<'_> {
     }
 }
 
-// ---------------------------------------------------------------------
-// The sort
-// ---------------------------------------------------------------------
-
-/// The least number of elements a sort run holds, where the input has
-/// that many.
-const SORT_RUN_MIN: usize = 4096;
-
-/// The most runs a sort is cut into, which bounds its merge rounds at
-/// six.
-const SORT_RUNS_MAX: usize = 64;
-
-/// [`sort`]'s job: each run sorted, then merge rounds, each a phase whose
-/// blocks merge one pair of runs.
-pub struct SortJob<'a> {
-    input: &'a [f64],
-    descending: bool,
-    blocks: Blocks,
-    runs: Vec<Vec<f64>>,
-    next: Slots<Vec<f64>>,
-    /// The unpaired run of an odd round, carried to the next round's end.
-    carry: Option<Vec<f64>>,
-    done: Option<Vec<f64>>,
-    tracker: Tracker,
-}
-
-/// Sort `input`, NaN above every number: the total order
-/// `f64::total_cmp` gives, the only one a comparison sort can use. The
-/// sorted order under it is unique, so the answer is the same for any
-/// cut of the input.
-pub fn sort(input: &[f64], descending: bool) -> SortJob<'_> {
-    let blocks = Blocks::new(input.len(), SORT_RUN_MIN, SORT_RUNS_MAX);
-    let trivial = input.len() <= 1;
-    SortJob {
-        input,
-        descending,
-        runs: Vec::new(),
-        next: Slots::new(if trivial { 0 } else { blocks.count() }),
-        carry: None,
-        done: trivial.then(|| input.to_vec()),
-        tracker: Tracker::new(if trivial { None } else { opening(&blocks) }),
-        blocks,
-    }
-}
-
-/// One merge of two ascending runs.
-fn merge_runs(left: &[f64], right: &[f64]) -> Vec<f64> {
-    let mut out = Vec::with_capacity(left.len() + right.len());
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < left.len() && j < right.len() {
-        if left[i].total_cmp(&right[j]).is_le() {
-            out.push(left[i]);
-            i += 1;
-        } else {
-            out.push(right[j]);
-            j += 1;
-        }
-    }
-    out.extend_from_slice(&left[i..]);
-    out.extend_from_slice(&right[j..]);
-    out
-}
-
-impl Block for SortJob<'_> {
-    #[inline(always)]
-    fn run_block(&self, phase: usize, block: usize) {
-        if phase == 0 {
-            let mut run = self.input[self.blocks.range(block)].to_vec();
-            run.sort_unstable_by(f64::total_cmp);
-            self.next.put(block, run);
-        } else {
-            let merged = merge_runs(&self.runs[2 * block], &self.runs[2 * block + 1]);
-            self.next.put(block, merged);
-        }
-    }
-}
-
-impl Job for SortJob<'_> {
-    type Answer = Vec<f64>;
-
-    tracked!();
-
-    fn end_phase(&mut self, phase: usize) -> Result<(), Refusal> {
-        self.tracker.check_ended(phase)?;
-        let mut produced = self.next.take_all()?;
-        if let Some(carried) = self.carry.take() {
-            produced.push(carried);
-        }
-        if produced.len() <= 1 {
-            self.done = produced.pop();
-            self.runs = Vec::new();
-            self.tracker.advance(None);
-            return Ok(());
-        }
-        if produced.len() % 2 == 1 {
-            self.carry = produced.pop();
-        }
-        let pairs = produced.len() / 2;
-        self.runs = produced;
-        self.next = Slots::new(pairs);
-        self.tracker.advance(Some(pairs));
-        Ok(())
-    }
-
-    fn finish(self) -> Result<Vec<f64>, Refusal> {
-        self.tracker.check_finished()?;
-        let Some(mut out) = self.done else {
-            return Err(Refusal::internal("the merge rounds left no run"));
-        };
-        if self.descending {
-            out.reverse();
-        }
-        Ok(out)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::{BlockError, BlockState, drive, drive_serial, simd};
+    use super::super::{BlockError, BlockState, drive, drive_serial, simd, sort};
     use super::*;
 
     /// Whether two slices hold the same values bit for bit, which tells

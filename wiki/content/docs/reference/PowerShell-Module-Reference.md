@@ -3,11 +3,11 @@ title: PowerShell Module Reference
 weight: 10
 ---
 
-Every command the Flynnel PowerShell module exports, by family, with the objects and enumerations each one deals in. For the task-oriented introduction see [How To Use The PowerShell Module](How-To-Use-The-PowerShell-Module.md).
+This page lists every command of the Flynnel PowerShell module, with the objects and enumerations that the commands use. [Getting Started](Getting-Started.md) installs the module and runs a first command.
 
-183 commands, 124 object types, 53 enumerations. Every command also has a shorter name with the `Fly` prefix; the alias is listed beside each.
+The module has 197 commands, 129 object types and 55 enumerations. Every command also has a shorter name with the prefix `Fly`. The tables show it in the column "Alias".
 
-`Get-Help <command> -Full` shows the parameters, the examples and what each parameter means. This page is the map, not a substitute for it.
+`Get-Help <command> -Full` shows the parameters of a command, what each one means, and examples.
 
 ## The host (9 commands)
 
@@ -104,7 +104,7 @@ Every dial here is process-wide. A script that changes one changes it for everyt
 
 `Get-FlynnelIoPool` writes a warning and nothing when the process has no global IO pool, rather than an empty pool: an empty pool and an absent one are different states and a null result cannot say which.
 
-No command in this module submits to an IO pool. Every declared kernel dispatches on the main arena, the file ones that block included, so a pool made with `New-FlynnelIoPool` starts threads that stay idle. It is said here because the alternative is a script that creates a pool, sees the worker count it set, and concludes its file work is routed. The one thing that does use a pool is `Start-FlynnelSplitObserver`, and that is the process-wide pool rather than one this command makes.
+`Measure-FlynnelFileHash -UseIoPool` reads its files on the threads of the process's own IO pool. The process has that pool when `FLYNNEL_SCHED_SMT_AS_IO` is set before the first dispatch. `Start-FlynnelSplitObserver` uses the same pool. No command submits work to a pool that you make with `New-FlynnelIoPool`, so the threads of such a pool stay idle.
 
 ## Kernels (18 commands)
 
@@ -154,7 +154,11 @@ Enumerations: `Flynnel.MapOp` (fourteen element-wise operations), `Flynnel.ZipOp
 
 The declared kernels cut their own blocks and run them through one chunk runner, so none of them uses the pool's other primitives. `Measure-FlynnelPrimitive` runs one declared element operation through `reduce_chunks`, `for_each_chunk`, `for_each_chunk_indexed` or `collect_indexed` and writes the sum of the results, which is how a script measures the primitives against each other on one body.
 
-`Invoke-FlynnelMap` needs a typed array and refuses anything else rather than quietly boxing: the measured penalty for an untyped array is 185 times on one host and 296 on the other.
+The array commands take an array or a list of numbers of any type, one number, or an empty array. They calculate with `[double]` numbers. A command reads a `[double[]]` directly from the memory of the script, and converts an array of another number type, such as an `[int[]]`, in one step.
+
+In an untyped array, such as `1..10`, every element is a separate object. When all of them are numbers of one type, .NET first copies them into a typed array. Otherwise the command converts them one after the other. [How To Pass Arrays Quickly](How-To-Pass-Arrays-Quickly.md) shows how to make a typed array and how much time it saves.
+
+The file commands resolve a path as PowerShell does. A relative path starts from the current folder of the session, and a path can use a drive that `New-PSDrive` made. All of them but `Test-FlynnelFileHash` also take the files that `Get-ChildItem` writes, one file at a time. A file that could not be read gives an error with the path in `TargetObject`.
 
 `Get-FlynnelHistogram` takes `-AsArray` to write bare counts instead of one `Flynnel.HistogramBin` record per bin. At 50,000 bins the record shape is the pipeline's cost, not the kernel's.
 
@@ -183,7 +187,7 @@ Objects: `Flynnel.TraceState`, `Flynnel.TraceCounters`, `Flynnel.TraceEvent`, `F
 
 Enumerations: `Flynnel.NoReading`, `Flynnel.ReducePath`, `Flynnel.TraceEventKind`.
 
-`Get-FlynnelReducePath` reports `Flat` or `Bisect` for a fold the pool ran, and `Caller` for one that ran on the calling thread because its plan was capped at one worker.
+`Get-FlynnelReducePath` reports `Flat` or `Bisect` for a fold that the pool ran. It reports `Caller` for a fold on the calling thread, because the plan allows one worker or because the pool would not make the call shorter.
 
 `Set-FlynnelTraceState` turns the trace ring on or off while the process runs, which an environment variable read once at start cannot do from inside the process. `Get-FlynnelTraceState` reports `EnabledBy`: the variable until a setter has run, and the command after.
 
@@ -310,11 +314,11 @@ Registered, Available and Detected are three questions. Registered is whether an
 
 A capability of zero is not a capability. An unregistered backend has no implementation to read them from, so its capability columns are zeros; `CapabilitiesKnown` separates that from a measured zero, which the CPU backend genuinely has for host-to-device bandwidth.
 
-`Register-FlynnelWgpuDevice` registers a wgpu device. There is no cmdlet that registers a backend implementation of a script's own, since `register_backend` takes an `Arc<dyn DispatchBackend>`. The ops a device context registers are the crate's own linear-algebra ops, which stay registered for the context's lifetime.
+`Register-FlynnelWgpuDevice`, `Register-FlynnelWasmBackend` and `Register-FlynnelJaxBackend` each register a backend that a script started. There is no cmdlet that registers a backend implementation of a script's own, since `register_backend` takes an `Arc<dyn DispatchBackend>`. The ops a device context registers are the crate's own linear-algebra ops, which stay registered for the context's lifetime.
 
 An accelerator op of a script's own. `Register-FlynnelAccelOp` registers an op whose CPU side is a script block, and the op stays registered until its `Flynnel.UserAccelOp` is disposed or collected, or `Unregister-FlynnelAccelOp` takes it back.
 
-`Set-FlynnelAccelKernel` binds a kernel to it on one backend: source compiled on the backend registered under `-Kind` and `-DeviceId`, or a `Flynnel.WgpuKernel` whose device is the backend registered under its id.
+`Set-FlynnelAccelKernel` binds a kernel to it on one backend. The kernel is source or a module's bytes, compiled on the backend registered under `-Kind` and `-DeviceId`, or a `Flynnel.WgpuKernel` whose device is the backend registered under its id.
 
 `Invoke-FlynnelUserAccelOp` dispatches it once. The script runs on the pipeline thread inside the dispatch, with the count and `-CpuArguments`; the kernel receives `-Arguments` by position, as `Invoke-FlynnelWgpuKernel -Count` passes them.
 
@@ -332,15 +336,17 @@ A GPU or a software device wgpu opens, through Vulkan, Metal, Direct3D 12 or Ope
 | `Unregister-FlynnelWgpuDevice` | `Unregister-FlyWgpuDevice` | Takes it out, if it is still the backend registered there. |
 | `Wait-FlynnelWgpuDevice` | `Wait-FlyWgpuDevice` | Waits until the work submitted so far has finished. |
 | `Get-FlynnelWgpuLimit` | `Get-FlyWgpuLimit` | A row per limit it was opened with, or those `-Name` matches. |
-| `New-FlynnelWgpuBuffer` | `New-FlyWgpuBuffer` | Allocates memory on it. |
-| `Write-FlynnelWgpuBuffer` | `Write-FlyWgpuBuffer` | Writes bytes into a buffer. |
-| `Read-FlynnelWgpuBuffer` | `Read-FlyWgpuBuffer` | Reads bytes of a buffer back as one byte array. |
+| `New-FlynnelWgpuBuffer` | `New-FlyWgpuBuffer` | Allocates memory on it, and with `-Data` copies an array of numbers into the memory. |
+| `Write-FlynnelWgpuBuffer` | `Write-FlyWgpuBuffer` | Writes an array of numbers into a buffer. |
+| `Read-FlynnelWgpuBuffer` | `Read-FlyWgpuBuffer` | Reads a buffer back as one array of the type that `-As` names. |
 | `New-FlynnelWgpuKernel` | `New-FlyWgpuKernel` | Compiles a kernel from WGSL or SPIR-V and reads what it declares. |
 | `Invoke-FlynnelWgpuKernel` | `Invoke-FlyWgpuKernel` | Launches a kernel, by name or by position. |
 
 Objects: `Flynnel.WgpuDevice`, `Flynnel.WgpuLimit`, `Flynnel.WgpuBuffer`, `Flynnel.WgpuKernelBinding`, `Flynnel.WgpuKernel`, `Flynnel.WgpuLaunch`.
 
-Enumeration: `Flynnel.WgpuSubmitMode`.
+Enumerations: `Flynnel.WgpuSubmitMode`, `Flynnel.NumberType`.
+
+`-Data` and `-Immediates` take an array of numbers of one type, such as `[float[]]` or `[uint32[]]`, and copy its bytes unchanged. An untyped array, such as `1..10`, is refused unless every value in it is a `[byte]`. Cast it to the type that the kernel reads: `[uint32[]] (1..10)`. `-As` names the type of the array that a read returns, one of the ten values of `Flynnel.NumberType`: `Byte`, `SByte`, `Int16`, `UInt16`, `Int32`, `UInt32`, `Int64`, `UInt64`, `Single` and `Double`. Without `-As` the array is a `[byte[]]`.
 
 A device closes with the last object that references it. A `Flynnel.WgpuBuffer` and a `Flynnel.WgpuKernel` each reference the device that made them, so a device stays open after its own object goes while any of them exists. Dispose them, or let them be collected. WARP takes one device at a time, and a second `New-FlynnelWgpuDevice` on it is refused until they are gone. A registration lasts until `Unregister-FlynnelWgpuDevice` or until the device object goes, whichever is first.
 
@@ -350,15 +356,69 @@ A launch by name takes `-Binding`, which maps each binding the kernel uses, by i
 |---|---|
 | A `Flynnel.WgpuBuffer` | The whole buffer. |
 | A table of `Buffer`, `Size` and `Offset` if it is not 0 | That part of it, the offset a multiple of the device's alignment for the binding's kind, which `Get-FlynnelWgpuLimit` reads. |
-| A byte array | A copy made for this launch, zero-filled to what the binding needs. |
+| An array of numbers of one type | A copy made for this launch, zero-filled to what the binding needs. |
 
 The size is `-Invocations`, rounded up to whole workgroups, `-Workgroups`, or `-IndirectBuffer` with `-IndirectOffset`, whose buffer was made with `-Indirect` and contains three u32 counts. Fewer than three numbers leave the other axes at 1. `-Immediates` is the immediate data the kernel reads, from its first byte, and zeros fill the rest.
 
-A launch by position takes `-Count` with `-Arguments`, and launches as a dispatch through the backend trait does. Buffers and byte arrays bind in the kernel's group, then binding order, and `[int]`, `[uint32]`, `[long]`, `[uint64]`, `[single]` and `[double]` values fill its immediate data in order. Count is the invocations in x.
+A launch by position takes `-Count` with `-Arguments`, and launches as a dispatch through the backend trait does. Buffers and arrays of numbers bind in the kernel's group, then binding order, and `[int]`, `[uint32]`, `[long]`, `[uint64]`, `[single]` and `[double]` values fill its immediate data in order. Count is the invocations in x.
 
 A launch waits with no timeout unless `-NoWait` says otherwise. After `-NoWait`, `Wait-FlynnelWgpuDevice` or a read of a buffer waits. `-Timed` reads how long the device spent in the pass into `DeviceNs`, which stays null on a device with no timestamp queries, and it cannot take `-NoWait`. `-AsJob` runs the launch and its wait as a job.
 
 A kernel goes to the driver as written. A kernel that faults or hangs the device can lose it, and a lost device refuses every later call on it. A kernel stays compiled until the device closes, and a device can have 1024 of them.
+
+## WebAssembly (9 commands)
+
+Functions of WebAssembly modules, which run inside the PowerShell process. One command calls a function once, or once for each number of an array on Flynnel's workers. [How To Run WebAssembly Functions](How-To-Run-WebAssembly-Functions.md) has complete examples.
+
+| Command | Alias | Description |
+|---|---|---|
+| `New-FlynnelWasmBackend` | `New-FlyWasmBackend` | Starts WebAssembly in this process. |
+| `Register-FlynnelWasmBackend` | `Register-FlyWasmBackend` | Puts it in the process's backend registry under its id. |
+| `Unregister-FlynnelWasmBackend` | `Unregister-FlyWasmBackend` | Takes it out, if it is still the backend registered there. |
+| `New-FlynnelWasmKernel` | `New-FlyWasmKernel` | Compiles a module and returns one of its functions. |
+| `Invoke-FlynnelWasmKernel` | `Invoke-FlyWasmKernel` | Calls the function once, or once for each number of an array, and writes what it returns. |
+| `New-FlynnelWasmInstance` | `New-FlyWasmInstance` | Makes a copy of the module with a memory of its own. |
+| `Write-FlynnelWasmInstance` | `Write-FlyWasmInstance` | Copies an array of numbers into that memory. |
+| `Invoke-FlynnelWasmInstance` | `Invoke-FlyWasmInstance` | Calls a function of the copy and writes what it returns. |
+| `Read-FlynnelWasmInstance` | `Read-FlyWasmInstance` | Copies numbers out of that memory, as one array of the type that `-As` names. |
+
+Objects: `Flynnel.WasmBackend`, `Flynnel.WasmKernel`, `Flynnel.WasmInstance`.
+
+Enumeration: `Flynnel.WasmType`.
+
+`New-FlynnelWasmKernel` takes the file of the module with `-Path`, or its bytes with `-Module`. The properties `Parameters` and `Results` show the type of each number that the function takes and returns: `I32`, `I64`, `F32` or `F64`. The command refuses a module that needs functions of its host, and a function that takes or returns anything else than these numbers.
+
+`Invoke-FlynnelWasmKernel -Arguments` calls the function once and writes each number that it returns. With `-InputObject`, the command makes these calls:
+
+| `-InputObject` | Calls |
+|---|---|
+| An array of numbers | One call for each number, which is the function's first argument. |
+| A list of arrays, such as `$a, $b` | One call for each position, with the number that each array has there. The arrays have the same length, and a single number in the list is the same in every call. |
+| One number | One call, as with `-Arguments`. |
+
+`-Arguments` then gives the parameters after those, which are the same in every call. The results come back as one typed array in the order of the input. A function that is called this way returns one number. The calls run on several copies of the module, so the function must not use what an earlier call left in the memory of the module.
+
+A number of any type is converted to the type of its parameter. A number that does not fit, such as 2.5 for an `I32`, is refused before the function runs. WebAssembly has one type for signed and unsigned integers. The results are signed, and `-Unsigned` returns them as unsigned.
+
+A function that takes an array reads the array from the memory of its module. `Write-FlynnelWasmInstance` copies a typed array to the byte `-Offset` of a copy's memory. `Invoke-FlynnelWasmInstance` calls the function with the position and the length of the array. `Read-FlynnelWasmInstance` copies the results out.
+
+## JAX (5 commands)
+
+Python functions that JAX compiles for the processor, a graphics card or a TPU. JAX runs in a Python process of its own, which is the first `python3` or `python` of the `PATH` that can import JAX. The process ends when the backend's object and all of its kernels are disposed or collected.
+
+| Command | Alias | Description |
+|---|---|---|
+| `New-FlynnelJaxBackend` | `New-FlyJaxBackend` | Starts JAX in a Python process of its own. |
+| `Register-FlynnelJaxBackend` | `Register-FlyJaxBackend` | Puts it in the process's backend registry under its id. |
+| `Unregister-FlynnelJaxBackend` | `Unregister-FlyJaxBackend` | Takes it out, if it is still the backend registered there. |
+| `New-FlynnelJaxKernel` | `New-FlyJaxKernel` | Registers a Python function, from its source or from a file. |
+| `Invoke-FlynnelJaxKernel` | `Invoke-FlyJaxKernel` | Calls the function with numbers and arrays, and writes what it returns. |
+
+Objects: `Flynnel.JaxBackend`, `Flynnel.JaxKernel`.
+
+The first parameter of the Python function is the `-Count` of the call, and the others are its `-Arguments`. An argument is a number, an array such as a `[float[]]` or a `[float[,]]`, or an array of arrays that have the same length. The command writes each array or number that the function returns. An array with several dimensions comes back as a .NET array with those dimensions, so `$table[1, 2]` is the third number of the second row.
+
+JAX uses 32-bit numbers by default, and a `[double[]]` or a `[long[]]` is refused then. Cast it to `[float[]]` or `[int[]]`, or start the source with `jax.config.update("jax_enable_x64", True)`. One `[double]` number takes the type of the array that the function combines it with.
 
 ## Hybrid (4 commands)
 
@@ -379,7 +439,7 @@ These measure; they do not transform your data. A hybrid shape splits one call b
 
 With no device registered the backend half is the CPU backend. Both halves still run concurrently and the timings are real; every row includes `BackendIsCpu` so a reading taken that way is never read as a device measurement.
 
-Racing is the calibration. A cold size bucket runs both sides and times each, a warm bucket runs only the cheaper one, and every thirty-second call re-races so the model tracks drift. A bucket pays double work once rather than needing an offline pass.
+Racing is the calibration. A cold size bucket runs both sides and times each, and a warm bucket runs only the cheaper one. A warm bucket races again after 32 calls, multiplied by how many times slower the slower side was, so the model follows a change in the workload or in the load on the device. A bucket pays double work once rather than needing an offline pass.
 
 The measured state belongs to the cmdlet, not to your script. The site is this module's own source location, so every caller in a session shares one per size bucket. `Get-FlynnelCallSite` reads it and `Reset-FlynnelCallSite` clears it.
 
@@ -433,9 +493,9 @@ Work on the running peer: ops on its lanes, buffers resident on the device, buff
 | `Wait-FlynnelGpuOp` | `Wait-FlyGpuOp` | Waits on a ticket, reads its result and frees its slot. |
 | `Test-FlynnelGpuOp` | `Test-FlyGpuOp` | Whether a ticket has completed, without waiting. |
 | `Get-FlynnelGpuLane` | `Get-FlyGpuLane` | Each lane's team and outstanding tickets. |
-| `New-FlynnelGpuResident` | `New-FlyGpuResident` | Copies bytes into the resident pool. |
+| `New-FlynnelGpuResident` | `New-FlyGpuResident` | Copies an array of numbers into the resident pool. |
 | `Write-FlynnelGpuResident` | `Write-FlyGpuResident` | Overwrites a resident buffer. |
-| `Read-FlynnelGpuResident` | `Read-FlyGpuResident` | Reads a resident buffer back. |
+| `Read-FlynnelGpuResident` | `Read-FlyGpuResident` | Reads a resident buffer back as one array of the type that `-As` names. |
 | `Remove-FlynnelGpuResident` | `Remove-FlyGpuResident` | Frees a resident buffer. |
 | `New-FlynnelGpuRecipe` | `New-FlyGpuRecipe` | Pins bytes a user op computes on the device from resident buffers. |
 | `Get-FlynnelGpuRecipe` | `Get-FlyGpuRecipe` | What a recipe's op has shown and what its calls route by. |
@@ -466,7 +526,7 @@ Work on the running peer: ops on its lanes, buffers resident on the device, buff
 | `Remove-FlynnelGpuWideKernel` | `Remove-FlyGpuWideKernel` | Removes a wide kernel from the peer. |
 | `New-FlynnelGpuMirror` | `New-FlyGpuMirror` | A buffer stored on whichever side last worked on it. |
 | `Invoke-FlynnelGpuMirror` | `Invoke-FlyGpuMirror` | One measured step over a mirror, on host or device. |
-| `Read-FlynnelGpuMirror` | `Read-FlyGpuMirror` | A mirror's current bytes. |
+| `Read-FlynnelGpuMirror` | `Read-FlyGpuMirror` | A mirror's current numbers, as one array of the type that `-As` names. |
 | `Remove-FlynnelGpuMirror` | `Remove-FlyGpuMirror` | Frees a mirror. |
 | `Invoke-FlynnelGpuGemm` | `Invoke-FlyGpuGemm` | A batch of matrix products: exact, Ozaki or split with the CPU. |
 | `Invoke-FlynnelGpuEigen` | `Invoke-FlyGpuEigen` | A batch of symmetric eigendecompositions. |
@@ -475,6 +535,8 @@ Work on the running peer: ops on its lanes, buffers resident on the device, buff
 | `Invoke-FlynnelGpuSolve` | `Invoke-FlyGpuSolve` | Solves or inverts from those factorizations. |
 | `Invoke-FlynnelGpuEinsum` | `Invoke-FlyGpuEinsum` | A batched einsum over one or two operands. |
 | `Get-FlynnelEinsumSpec` | `Get-FlyEinsumSpec` | What an einsum spec computes for given shapes, with no device. |
+
+`-Data`, `-Payload`, `-Params` and `-Arguments` take an array of numbers of one type, and `-As` names the type that a read returns, as for the [wgpu buffers](#the-wgpu-device-11-commands).
 
 `New-FlynnelGpuResident -Shared` shares a buffer's blocks with every other `-Shared` buffer of the same bytes on the peer, matched by xxh3-128 over the bytes, so only the first copy crosses the bus (the crate's `pin_shared` and `pin_bulk_shared`). Each buffer is removed on its own and the blocks go back with the last; `Write-FlynnelGpuResident` refuses the blocks while another buffer shares them, and the row's `Shared` shows which buffers were made this way. `-Shared` copies before it returns and runs on the lane its first copy used, so it takes neither `-NoWait` nor `-Lane`.
 
@@ -563,11 +625,7 @@ try {
 }
 try {
     $values = [double[]](1.5, -2.0, 0.25, 3.0)
-    $bytes = [byte[]]::new($values.Length * 8)
-    for ($i = 0; $i -lt $values.Length; $i++) {
-        [Array]::Copy([BitConverter]::GetBytes($values[$i]), 0, $bytes, $i * 8, 8)
-    }
-    $x = New-FlynnelGpuResident -Data $bytes
+    $x = New-FlynnelGpuResident -Data $values
 
     # The same IEEE arithmetic in the same order, on the pipeline thread.
     $twin = {
@@ -579,8 +637,7 @@ try {
     }
     $y, $t = New-FlynnelGpuRecipe -Op 100 -Bytes $x.Bytes -InputBuffer $x -HostScript $twin
     if ($t) { Wait-FlynnelGpuOp -Ticket $t | Out-Null }
-    $out = Read-FlynnelGpuResident -Resident $y
-    $squares = for ($i = 0; $i -lt $values.Length; $i++) { [BitConverter]::ToDouble($out, $i * 8) }
+    $squares = Read-FlynnelGpuResident -Resident $y -As Double
     if (($squares -join ', ') -ne '2.25, 4, 0.0625, 9') { throw "the recipe computed $($squares -join ', ')" }
     "squares: $($squares -join ', ')"
     Remove-FlynnelGpuResident -Resident $y
@@ -750,17 +807,32 @@ A level that cannot be read is still listed. `peer\` exists on a host with no GP
 
 ## Conventions across every family
 
-A counter reports when it has measured nothing. The pool's burst ratio starts at 0.5 with nothing pushed, and `HasPushed` is what tells that from a measured half. A ring's `DepthKnown` does the same job for a depth of zero.
+An empty value (`$null`) means that nothing was measured. Some numbers have a second property that shows whether they were measured:
 
-Many items cross in one call. Measured at this boundary: a method call costs 1907 ns on PowerShell 7.6 and 651 ns on Windows PowerShell 5.1; the same call batched a thousand at a time costs 4.5 ns and 3.0 ns. One pipeline record costs 1712 ns and 7955 ns respectively, before any cmdlet body runs. Per-record forms exist where a script wants to interleave, and each says what a record costs in its own help.
+- `HasPushed` belongs to the burst ratio of the pool, which is 0.5 before anything is pushed.
+- `DepthKnown` belongs to the depth of a ring.
+- `CapabilitiesKnown` belongs to the capabilities of a backend.
 
-No cmdlet takes a script block to run on a worker. A script block runs only on the thread that owns the pipeline. Work that runs on the pool is work this module declares.
+A setting that Flynnel can measure has a property `Source`, which shows where its value comes from:
+
+| `Source` | Meaning |
+|---|---|
+| `Measured` | A command of this module measured it in this process. |
+| `Stored` | It comes from the calibration file, with the time of that measurement. |
+| `Default` | It is the constant that Flynnel uses when nothing was measured. |
+| `Unattributed` | It differs from that constant, and no command of this module has measured it. |
+
+A command that takes a measurement has the verb `Measure`. `Get-FlynnelHostDispatch` is the exception. The first call in a process can wait 10 to 40 ms for a measurement, and `ThisCallMeasured` in its row shows whether it did.
+
+Every call from a script takes time, so the commands and methods take whole arrays. On an AMD Ryzen 9 7900X, reading a property of an object took about 0.3 µs, and one `Push` into a ring about 1.3 µs. One pipeline record into `Send-FlynnelItem` took about 1.5 µs in PowerShell 7.7 and 2 µs in Windows PowerShell 5.1. [`pwrs/bench/CallShapes.ps1`](https://github.com/Variably-Constant/Flynnel/blob/main/pwrs/bench/CallShapes.ps1) measures these times.
+
+No cmdlet takes a script block to run on a worker. A script block runs only on the thread that owns the pipeline. The pool runs the work that this module declares, and the functions of [WebAssembly modules](#webassembly-9-commands), which are the way to run code of your own on it.
 
 The scheduler's notes arrive on the verbose stream, never on standard error. A note is a line the scheduler writes for whoever runs the program: a calibration outcome, a device that would not start, the waits `FLYNNEL_LOCKLATCH_DIAGNOSE` reports.
 
 In a session that imported the module, every command writes the notes collected since the last command on its verbose stream as `Flynnel noted: <note>`, and again as it returns, so `-Verbose` on the command whose work raised a note shows it. A command run without `-Verbose` takes the notes and writes none of them. A note raised after `Remove-Module` waits for the first command after the next import.
 
-Long and input-sized commands run as jobs. Thirty-six commands take `-AsJob`: the kernels over arrays, text and files, the linear algebra and accelerator calls, the calibration draws, the racing, hybrid and cross-process measurements, `Measure-FlynnelOccupancy`, `Compare-FlynnelVerifyChain`, `Measure-FlynnelGpuL2` and `Invoke-FlynnelGpuMirror`. The job runs the body the command runs inline and writes the same rows, which `Receive-Job` returns; records piped into one call run in order in one job, and the notes go to the job's verbose stream. A measurement that reads its own thread, such as `Measure-FlynnelOccupancy`, reads the job's.
+Long and input-sized commands run as jobs. Forty commands take `-AsJob`: the kernels over arrays, text and files, the linear algebra and accelerator calls, the calls of wgpu, wide, WebAssembly and JAX kernels, the calibration draws, the racing, hybrid and cross-process measurements, `Measure-FlynnelOccupancy`, `Compare-FlynnelVerifyChain`, `Measure-FlynnelGpuL2` and `Invoke-FlynnelGpuMirror`. The job runs the body the command runs inline and writes the same rows, which `Receive-Job` returns; records piped into one call run in order in one job, and the notes go to the job's verbose stream. A measurement that reads its own thread, such as `Measure-FlynnelOccupancy`, reads the job's.
 
 A value one parameter cannot take is refused while binding. The refusal is a ParameterArgumentValidationError naming the parameter, so the command never runs and no job starts. A check that compares two parameters, or a value with a device's state, runs in the command.
 
@@ -770,7 +842,8 @@ Every command's help links here, so `Get-Help <command> -Online` opens this page
 
 ## See also
 
-- [How To Use The PowerShell Module](How-To-Use-The-PowerShell-Module.md).
+- [Getting Started](Getting-Started.md).
+- [How To Choose A Function](How-To-Choose-A-Function.md).
 - [Python Package Reference](Python-Package-Reference.md).
 - [C Library Reference](C-Library-Reference.md).
 - [JobPlan Reference](JobPlan-Reference.md).

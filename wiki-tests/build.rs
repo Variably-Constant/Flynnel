@@ -3,7 +3,8 @@
 //! the host's C compiler, every warning an error, with its `main` renamed
 //! and a `#line` that points its diagnostics at the page. `run` calls one
 //! by the page and line it is shown at. A program for another operating
-//! system is left out of this build.
+//! system is left out of this build. The source of a Rust library becomes a
+//! module too, which nothing calls.
 
 #[allow(dead_code)]
 #[path = "src/page.rs"]
@@ -43,6 +44,19 @@ fn main() {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         let blocks = page::blocks(&text).unwrap_or_else(|e| panic!("{rel}: {e}"));
         let programs = page::programs(rel, &blocks).unwrap_or_else(|e| panic!("{e}"));
+        for library in blocks.iter().filter(|block| block.is_library()) {
+            let stem = format!("p{n:03}_{}_{}", slug(rel), library.line);
+            n += 1;
+            let file = rust_dir.join(format!("{stem}.rs"));
+            std::fs::write(&file, &library.body).unwrap_or_else(|e| panic!("write {}: {e}", file.display()));
+            writeln!(
+                modules,
+                "/// {rel}:{line}, a library\n#[allow(dead_code)]\nmod {stem} {{\n    \
+                 include!(concat!(env!(\"OUT_DIR\"), \"/rust/{stem}.rs\"));\n}}\n",
+                line = library.line,
+            )
+            .expect("writing to a String");
+        }
         for program in programs {
             if program.os.as_deref().is_some_and(|os| os != target_os) {
                 continue;
@@ -131,7 +145,8 @@ fn main() {
     std::fs::write(&file, generated).unwrap_or_else(|e| panic!("write {}: {e}", file.display()));
 }
 
-/// `rel` with every character that cannot be in an identifier made `_`.
+/// The words of `rel` in lower case, joined by `_`, for a module's name.
 fn slug(rel: &str) -> String {
-    rel.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect()
+    let words = rel.split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| !word.is_empty());
+    words.map(str::to_ascii_lowercase).collect::<Vec<_>>().join("_")
 }

@@ -78,7 +78,7 @@ Default: off.
 
 ### `FLYNNEL_MODEL_REPORT=<any value>`
 
-Reports to stderr a chunked walk that had a `task_overhead_ns` and still could not use the Tiny-Tasks model, so the overhead sized nothing and the split fell back to the caller's `min_leaf`. The model needs a per-item cost, stated by the caller or measured by the entry probe; an overhead on its own does nothing.
+Reports to stderr a chunked walk that had a `task_overhead_ns` and still could not use the Tiny-Tasks model, so the overhead sized nothing and the split fell back to the caller's `min_leaf`. The model needs a per-item cost, stated by the caller or measured on the first items of the call; an overhead on its own does nothing.
 
 A per-item cost without an overhead is not reported. That cost alone sets the tier, the inline collapse, the adaptive leaf floor and the seed depth, so such a plan is not doing nothing.
 
@@ -135,6 +135,8 @@ Default: off. For diagnosing how the external-dispatch fallback waits.
 ### `FLYNNEL_ENABLE_FLAT_FANOUT=<any value except 0, false or empty>`
 
 Turns on the flat-fanout path in `reduce_chunks` ([`src/sched/par_iter.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/par_iter.rs)). The default path is bisect only: the bench audit measured flat as slower for the measured `reduce_chunks` workloads, because each round's `external_dispatch` and `LockLatch` overhead dominates. For A/B experiments in the source.
+
+The flat path runs only for a `reduce` that takes little time. To measure this, each of the first 16 calls of a source line folds a few items twice more and times one `reduce`, while this variable is set.
 
 Default: off.
 

@@ -86,6 +86,7 @@ use cudarc::driver::{
 };
 
 use crate::sched::notify_ring::{NotifyHub, NotifySendResult, NotifySender};
+use crate::sched::spare_threads;
 
 use crate::backend::{
     Backend, BackendCapabilities, BackendError, DeviceArg, DispatchBackend, KernelArg, KernelHandle,
@@ -1154,35 +1155,10 @@ impl DispatchBackend for CudaBackend {
     }
 
     fn dispatch_parallel_for(&self, count: u32, work: &(dyn Fn(u32) + Send + Sync)) {
-        // The closure body is CPU-runnable (an arbitrary Rust
-        // closure cannot codegen to PTX). For GPU codegen, callers
-        // use the `dispatch_kernel` handle path; this method runs
-        // the CPU-shaped body fan-out so a `DispatchBackend` user
-        // sees consistent dispatch_parallel_for semantics even on
-        // GPU-class backends.
-        if count == 0 {
-            return;
-        }
-        std::thread::scope(|scope| {
-            let threads = (count as usize).min(
-                std::thread::available_parallelism()
-                    .map(std::num::NonZeroUsize::get)
-                    .unwrap_or(1),
-            );
-            let chunks = count.div_ceil(threads as u32);
-            for t in 0..threads as u32 {
-                let lo = t.saturating_mul(chunks);
-                let hi = (lo + chunks).min(count);
-                if lo >= hi {
-                    continue;
-                }
-                scope.spawn(move || {
-                    for i in lo..hi {
-                        work(i);
-                    }
-                });
-            }
-        });
+        // A closure is host code, so it runs on this computer's
+        // processors. Work for the device goes through `register_ptx`
+        // and `dispatch_kernel`.
+        spare_threads::for_each_index(count, work);
     }
 
     fn dispatch_one(&self, work: Box<dyn FnOnce() + Send>) {

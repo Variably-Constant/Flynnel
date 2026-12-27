@@ -233,8 +233,9 @@ where
 /// `i` is touched by exactly one parallel task and then by the
 /// combine thread, in sequence: combine reads block `i` only
 /// after parallel `i` signaled done. The signal-then-read
-/// happens-before relationship is established by the crossbeam
-/// channel's send/recv pair.
+/// happens-before relationship is established by `done_hub`'s
+/// send and receive.
+#[track_caller]
 pub fn par_map_serial_reduce<T, U, R, FOp, FCombine>(
     plan: &crate::sched::JobPlan,
     lhs: &mut [T],
@@ -259,6 +260,9 @@ where
     if n == 0 {
         return initial;
     }
+    // The dispatch below runs in a closure, where the caller's line is no
+    // longer known.
+    let plan = &plan.with_site_if_none(crate::sched::call_site::caller_site());
 
     let lhs_addr: usize = lhs.as_mut_ptr() as usize;
     // done-signal hub: MPSC bounded(n) from chunk workers to the
@@ -510,6 +514,19 @@ mod tests {
             |acc, x| acc.wrapping_add(*x),
         );
         assert_eq!(r, 42);
+    }
+
+    #[test]
+    fn a_line_that_calls_par_map_serial_reduce_has_its_own_site() {
+        use crate::sched::JobPlan;
+        let mut lhs = vec![1u64; 50];
+        let rhs = vec![2u64; 50];
+        let line = line!() + 1;
+        let sum = par_map_serial_reduce(&JobPlan::new(6, 50), &mut lhs, &rhs, 0, |a, b| *a += b, |sum, a| sum + a);
+        assert_eq!(sum, 150);
+        let sites = crate::sched::call_site::registered_sites();
+        let here = |at: &std::panic::Location<'_>| at.file() == file!() && at.line() == line;
+        assert!(sites.iter().any(|site| here(site.location)), "no site for line {line}");
     }
 
     #[test]

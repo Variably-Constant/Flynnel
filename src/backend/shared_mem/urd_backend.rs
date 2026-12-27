@@ -231,24 +231,9 @@ impl SharedMemoryUrdBackend {
                 closure_id: item.closure_id,
                 args: item.args_inline.to_vec(),
             };
-            match pass_registry::execute(&pass) {
-                Ok(reply) => self
-                    .latches
-                    .publish(item.latch_offset, &reply)
-                    .map_err(|e| {
-                        BackendError::Launch(format!("URD latch publish: {e:?}"))
-                    })?,
-                Err(err) => {
-                    let msg = err.to_string();
-                    let bytes = msg.as_bytes();
-                    let n = bytes.len().min(64);
-                    self.latches
-                        .publish_err(item.latch_offset, &bytes[..n])
-                        .map_err(|e| {
-                            BackendError::Launch(format!("URD latch publish_err: {e:?}"))
-                        })?;
-                }
-            }
+            self.latches
+                .publish_reply(item.latch_offset, &pass_registry::execute(&pass))
+                .map_err(|e| BackendError::Launch(format!("URD latch publish: {e:?}")))?;
         }
         Ok(Some(result.n_items))
     }

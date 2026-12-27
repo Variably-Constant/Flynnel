@@ -49,3 +49,20 @@ note = "the worker loop's own flush check, run between steals. From a Python thr
 item = "crate::sched::numa_latency::force_calibrate"
 reason = "unsafe-or-structural"
 note = "compiled only under cfg(test), so no build the package links against has it. calibrate_table(DEFAULT_PING_PONG_ITERS) is the same measurement, bound as flynnel.sched.numa_latency.calibrate_table"
+
+[[entry]]
+item = "crate::backend::wasm::WasmBackend::call_many"
+reason = "takes-a-rust-closure"
+reaches = "flynnel.backend.wasm.WasmBackend.call_arrays"
+note = "one call for each index on the workers, with the arguments from a closure. WasmBackend.call_arrays takes them from arrays and runs the same calls"
+
+[[entry]]
+item = "crate::backend::wasm::BACKGROUND_STOPPED"
+reason = "internal-to-another-surface"
+note = "the text of a stop, for which WasmBackend.call_arrays raises flynnel.BackgroundStopped"
+
+[[entry]]
+item = "crate::notice::raised_during"
+reason = "takes-a-rust-closure"
+reaches = "flynnel.backend.tpu_jax.TpuJaxBackend"
+note = "returns the notes that a closure raised. The classes that open a device open it inside one, so the BackendError of a device that does not open has the reason"

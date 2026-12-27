@@ -18,6 +18,7 @@ use flynnel::gpu_peer::ozaki;
 
 use crate::gpupeer::{JacobiShapeKind, peer_err, with_running};
 use crate::host::arg_err;
+use crate::numbers::Doubles;
 use crate::validate::above_zero_u32;
 
 /// Refuses an array whose length is not the batch's.
@@ -129,12 +130,13 @@ pub struct GpuGemm {
 )]
 #[derive(Default, Clone)]
 pub struct InvokeFlynnelGpuGemm {
-    /// Every A, packed.
+    /// The numbers of every matrix A, one matrix after the other, each row
+    /// by row: an array or a list.
     #[param(mandatory, position = 0)]
-    pub a: Vec<f64>,
-    /// Every B, packed.
+    pub a: Doubles,
+    /// The numbers of every matrix B, in the same order.
     #[param(mandatory, position = 1)]
-    pub b: Vec<f64>,
+    pub b: Doubles,
     /// How many matrices or operands are in the batch.
     #[param(mandatory, validate_with = above_zero_u32)]
     pub batch: u32,
@@ -337,9 +339,10 @@ pub struct GpuEigen {
 )]
 #[derive(Default, Clone)]
 pub struct InvokeFlynnelGpuEigen {
-    /// Every matrix, packed.
+    /// The numbers of every matrix, one matrix after the other, each row by
+    /// row: an array or a list.
     #[param(mandatory, position = 0)]
-    pub a: Vec<f64>,
+    pub a: Doubles,
     /// How many matrices or operands are in the batch.
     #[param(mandatory, validate_with = above_zero_u32)]
     pub batch: u32,
@@ -484,9 +487,10 @@ pub struct GpuSvd {
 )]
 #[derive(Default, Clone)]
 pub struct InvokeFlynnelGpuSvd {
-    /// Every matrix, packed.
+    /// The numbers of every matrix, one matrix after the other, each row by
+    /// row: an array or a list.
     #[param(mandatory, position = 0)]
-    pub a: Vec<f64>,
+    pub a: Doubles,
     /// How many matrices or operands are in the batch.
     #[param(mandatory, validate_with = above_zero_u32)]
     pub batch: u32,
@@ -644,9 +648,10 @@ pub struct GpuLu {
 )]
 #[derive(Default, Clone)]
 pub struct InvokeFlynnelGpuLu {
-    /// Every matrix, packed.
+    /// The numbers of every matrix, one matrix after the other, each row by
+    /// row: an array or a list.
     #[param(mandatory, position = 0)]
-    pub a: Vec<f64>,
+    pub a: Doubles,
     /// How many matrices or operands are in the batch.
     #[param(mandatory, validate_with = above_zero_u32)]
     pub batch: u32,
@@ -729,7 +734,7 @@ pub struct InvokeFlynnelGpuSolve {
     pub factors: GpuLu,
     /// Right-hand sides, Batch by N by Rhs.
     #[param(position = 1)]
-    pub b: Option<Vec<f64>>,
+    pub b: Option<Doubles>,
     /// Right-hand sides per item.
     #[param(validate_with = above_zero_u32)]
     pub rhs: Option<u32>,
@@ -851,15 +856,16 @@ pub struct InvokeFlynnelGpuEinsum {
     /// The spec, with an explicit output after `->`.
     #[param(mandatory, position = 0)]
     pub spec: String,
-    /// Every first operand, packed.
+    /// The numbers of every first operand, one operand after the other: an
+    /// array or a list.
     #[param(mandatory, position = 1)]
-    pub a: Vec<f64>,
+    pub a: Doubles,
     /// One item's first operand shape.
     #[param(mandatory)]
     pub a_shape: Vec<u64>,
-    /// Every second operand, packed, for a two-operand spec.
+    /// The numbers of every second operand, for a spec with two operands.
     #[param]
-    pub b: Option<Vec<f64>>,
+    pub b: Option<Doubles>,
     /// One item's second operand shape.
     #[param]
     pub b_shape: Option<Vec<u64>>,

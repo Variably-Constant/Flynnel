@@ -41,6 +41,8 @@ use pwrs::prelude::*;
 use flynnel::sched::mode_region::{MatrixModeBackend, ScalarConfig, ScalarFallback, run_in_region};
 use flynnel::sched::verify_chain::{FxFallbackHasher, VerifyChain as CrateChain};
 
+use crate::numbers::{bytes_of, bytes_of_each};
+
 /// Which hasher a chain roots with.
 #[psenum(name = "Flynnel.VerifyHasher")]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -188,18 +190,22 @@ impl VerifyChainHandle {
 
     /// Adds one chunk, answering how many the chain now holds.
     ///
+    /// A chunk is an array of numbers of one type, and the chain takes its
+    /// bytes unchanged. An untyped array of anything but [byte] values is
+    /// refused.
+    ///
     /// Costs a crossing per chunk. AddMany is the form for more than
     /// a handful.
-    pub fn add(&mut self, chunk: Vec<u8>) -> PsResult<u64> {
-        self.state.add_chunks(self.id, vec![chunk])
+    pub fn add(&mut self, chunk: PsObject) -> PsResult<u64> {
+        self.state.add_chunks(self.id, vec![bytes_of(&chunk, "The chunk")?])
     }
 
     /// Adds every chunk in one crossing, in the order given.
     ///
     /// Order is what a root means, so the order here is the order the
     /// chain folds them in.
-    pub fn add_many(&mut self, chunks: Vec<Vec<u8>>) -> PsResult<u64> {
-        self.state.add_chunks(self.id, chunks)
+    pub fn add_many(&mut self, chunks: Vec<PsObject>) -> PsResult<u64> {
+        self.state.add_chunks(self.id, bytes_of_each(&chunks, "Each chunk")?)
     }
 
     /// Chunks submitted to this chain.

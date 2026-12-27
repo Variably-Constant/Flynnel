@@ -51,6 +51,19 @@ def test_each_name_resolves_from_the_package_and_imports_by_its_module():
             assert getattr(imported, leaf) is resolve(flynnel, name), name
 
 
+def test_the_package_and_each_submodule_have_a_help_text():
+    modules = {"flynnel"} | {
+        f"flynnel.{module}"
+        for name in flynnel.__binds__
+        for module in [name.rpartition(".")[0]]
+        if module
+    }
+    modules |= {module.rpartition(".")[0] for module in modules if module.count(".") > 1}
+    for module in sorted(modules):
+        text = importlib.import_module(module).__doc__
+        assert text and text.strip().endswith("."), module
+
+
 def test_the_root_shadows_no_builtin():
     assert not set(flynnel.__all__) & set(dir(builtins))
 

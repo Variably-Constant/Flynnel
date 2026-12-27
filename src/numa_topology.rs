@@ -316,6 +316,8 @@ mod win {
     /// Win32 `KAFFINITY` (ULONG_PTR) is pointer-sized.
     pub type KAFFINITY = usize;
 
+    /// `LOGICAL_PROCESSOR_RELATIONSHIP::RelationProcessorCore`.
+    pub const RELATION_PROCESSOR_CORE: u32 = 0;
     /// `LOGICAL_PROCESSOR_RELATIONSHIP::RelationNumaNode`.
     pub const RELATION_NUMA_NODE: u32 = 1;
     pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
@@ -352,6 +354,19 @@ mod win {
         pub group_mask: GROUP_AFFINITY,
     }
 
+    /// `PROCESSOR_RELATIONSHIP` body that follows [`SlpiExHeader`]
+    /// when `relationship == RELATION_PROCESSOR_CORE`: one core. A core
+    /// is in one processor group, so the record has one group mask.
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    pub struct ProcessorRelationship {
+        pub flags: u8,
+        pub efficiency_class: u8,
+        pub reserved: [u8; 20],
+        pub group_count: u16,
+        pub group_mask: GROUP_AFFINITY,
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         pub fn GetLogicalProcessorInformationEx(
@@ -363,9 +378,12 @@ mod win {
     }
 }
 
+/// The records of one relationship that Windows returns, one after the
+/// other, each behind its [`win::SlpiExHeader`]. `None` when Windows
+/// refuses the call.
 #[cfg(target_os = "windows")]
-fn detect_windows() -> Option<NumaTopology> {
-    // First call: pass null buffer to learn required size.
+fn processor_records(relationship: u32) -> Option<Vec<u8>> {
+    // First call: pass null buffer to read the required size.
     let mut required: u32 = 0;
     // SAFETY: `GetLogicalProcessorInformationEx` with a null
     // `Buffer` and a writable `&mut required` is the documented
@@ -375,7 +393,7 @@ fn detect_windows() -> Option<NumaTopology> {
     // null lpBuffer is documented valid for the query call.
     let ok = unsafe {
         win::GetLogicalProcessorInformationEx(
-            win::RELATION_NUMA_NODE,
+            relationship,
             core::ptr::null_mut(),
             &mut required,
         )
@@ -393,76 +411,81 @@ fn detect_windows() -> Option<NumaTopology> {
     let mut len = required;
     // SAFETY: `buf` has `required` bytes (matching the size
     // the previous probe returned); `&mut len` is a live local
-    // initialized to that same size; `RELATION_NUMA_NODE` is a
-    // valid relationship constant.
+    // initialized to that same size; the caller passes one of the
+    // relationship constants.
     let ok2 = unsafe {
-        win::GetLogicalProcessorInformationEx(
-            win::RELATION_NUMA_NODE,
-            buf.as_mut_ptr(),
-            &mut len,
-        )
+        win::GetLogicalProcessorInformationEx(relationship, buf.as_mut_ptr(), &mut len)
     };
     if ok2 == 0 {
         return None;
     }
+    buf.truncate(len as usize);
+    Some(buf)
+}
 
+/// Calls `each` with the body of every record in `records`, which is a `B`
+/// behind the record's header. A record shorter than that is left out.
+///
+/// # Safety
+///
+/// `records` came from [`processor_records`] for a relationship whose
+/// records have a `B` as their body, and every bit pattern is a valid `B`.
+#[cfg(target_os = "windows")]
+unsafe fn for_each_record<B: Copy>(records: &[u8], mut each: impl FnMut(B)) {
+    let header_size = core::mem::size_of::<win::SlpiExHeader>();
+    let mut rest = records;
+    while rest.len() >= header_size {
+        // SAFETY: the loop's condition puts the header inside `rest`, and
+        // `read_unaligned` reads from an address of any alignment.
+        let header: win::SlpiExHeader = unsafe { rest.as_ptr().cast::<win::SlpiExHeader>().read_unaligned() };
+        let size = header.size as usize;
+        if size < header_size || size > rest.len() {
+            return;
+        }
+        let body = &rest[header_size..size];
+        if body.len() >= core::mem::size_of::<B>() {
+            // SAFETY: the body is long enough for a `B`, which the
+            // caller's contract says it is.
+            each(unsafe { body.as_ptr().cast::<B>().read_unaligned() });
+        }
+        rest = &rest[size..];
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows() -> Option<NumaTopology> {
+    let records = processor_records(win::RELATION_NUMA_NODE)?;
     let lt = logical_threads().max(1);
     let mut node_of_cpu = vec![0u32; lt];
-    let mut max_node: u32 = 0;
     let mut node_seen: Vec<bool> = Vec::new();
 
-    let mut offset: usize = 0;
-    while offset + core::mem::size_of::<win::SlpiExHeader>() <= len as usize {
-        // SAFETY: the `while` predicate guarantees the
-        // header bytes are inside the buffer; `read_unaligned`
-        // tolerates any alignment of the source pointer.
-        let header: win::SlpiExHeader = unsafe {
-            core::ptr::read_unaligned(buf.as_ptr().add(offset) as *const _)
-        };
-        let entry_size = header.size as usize;
-        if entry_size == 0 || offset + entry_size > len as usize {
-            break;
+    let read = |body: win::NumaNodeRelationship| {
+        let node = body.node_number;
+        if (node as usize) >= node_seen.len() {
+            node_seen.resize(node as usize + 1, false);
         }
-        if header.relationship == win::RELATION_NUMA_NODE {
-            let body_offset = offset + core::mem::size_of::<win::SlpiExHeader>();
-            if body_offset + core::mem::size_of::<win::NumaNodeRelationship>() <= len as usize {
-                // SAFETY: the enclosing `if` confirms the body
-                // bytes are in-bounds of `buf`; `read_unaligned`
-                // tolerates the unaligned source pointer.
-                let body: win::NumaNodeRelationship = unsafe {
-                    core::ptr::read_unaligned(
-                        buf.as_ptr().add(body_offset) as *const _,
-                    )
-                };
-                let node = body.node_number;
-                if node > max_node {
-                    max_node = node;
-                }
-                if (node as usize) >= node_seen.len() {
-                    node_seen.resize(node as usize + 1, false);
-                }
-                node_seen[node as usize] = true;
+        node_seen[node as usize] = true;
 
-                // GROUP_AFFINITY: each bit i of mask = "logical CPU
-                // (group * 64 + i) belongs to this node." We support
-                // group 0 only here; multi-group hosts (>64 CPUs)
-                // require iterating all GroupCount masks, which the
-                // pre-Win10 NumaNodeRelationship shape does not expose.
-                let mask = body.group_mask.mask;
-                let group = body.group_mask.group;
-                let base = (group as usize) << 6;
-                for bit in 0..(core::mem::size_of::<win::KAFFINITY>() << 3) {
-                    if (mask >> bit) & 1 == 1 {
-                        let cpu = base + bit;
-                        if cpu < lt {
-                            node_of_cpu[cpu] = node;
-                        }
-                    }
+        // GROUP_AFFINITY: each bit i of mask = "logical CPU
+        // (group * 64 + i) belongs to this node." We support
+        // group 0 only here; multi-group hosts (>64 CPUs)
+        // require iterating all GroupCount masks, which the
+        // pre-Win10 NumaNodeRelationship shape does not expose.
+        let mask = body.group_mask.mask;
+        let group = body.group_mask.group;
+        let base = (group as usize) << 6;
+        for bit in 0..(core::mem::size_of::<win::KAFFINITY>() << 3) {
+            if (mask >> bit) & 1 == 1 {
+                let cpu = base + bit;
+                if cpu < lt {
+                    node_of_cpu[cpu] = node;
                 }
             }
         }
-        offset += entry_size;
-    }
+    };
+    // SAFETY: the records are those of the NUMA nodes, whose bodies are
+    // `NumaNodeRelationship`, a type of plain integers.
+    unsafe { for_each_record(&records, read) };
 
     let num_nodes = node_seen.iter().filter(|&&seen| seen).count() as u32;
     let num_nodes = num_nodes.max(1);
@@ -476,6 +499,157 @@ fn detect_windows() -> Option<NumaTopology> {
         cluster_source: ClusterSource::None,
         source: NumaSource::WindowsGlpiEx,
     })
+}
+
+// ---------------------------------------------------------------------------
+// The cores, and the logical processors on each
+// ---------------------------------------------------------------------------
+
+/// The cores of the computer, as its operating system counts them.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProcessorCores {
+    /// How many cores there are.
+    pub(crate) cores: u32,
+    /// How many logical processors all the cores have together.
+    pub(crate) logical: u32,
+    /// How many logical processors the core with the most of them has.
+    pub(crate) most_on_one: u32,
+}
+
+impl ProcessorCores {
+    /// From the number of logical processors on each core. `None` when
+    /// there is no core, or one without a logical processor.
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
+    fn from_each(on_each_core: &[u32]) -> Option<Self> {
+        if on_each_core.is_empty() || on_each_core.contains(&0) {
+            return None;
+        }
+        Some(Self {
+            cores: on_each_core.len() as u32,
+            logical: on_each_core.iter().sum(),
+            most_on_one: on_each_core.iter().copied().fold(1, u32::max),
+        })
+    }
+
+    /// How many cores `logical` of the logical processors have: all of the
+    /// cores for all of the processors, and for fewer processors their share
+    /// of the cores, rounded up.
+    pub(crate) fn cores_of(&self, logical: u32) -> u32 {
+        if logical >= self.logical {
+            return self.cores;
+        }
+        let share = u64::from(logical) * u64::from(self.cores);
+        (share.div_ceil(u64::from(self.logical)) as u32).max(1)
+    }
+}
+
+/// Counts the cores with a call to the operating system. `None` where it
+/// has no such call, or the call fails.
+pub(crate) fn processor_cores() -> Option<ProcessorCores> {
+    #[cfg(target_os = "windows")]
+    {
+        let records = processor_records(win::RELATION_PROCESSOR_CORE)?;
+        let mut on_each_core = Vec::new();
+        let read = |core: win::ProcessorRelationship| {
+            on_each_core.push(core.group_mask.mask.count_ones());
+        };
+        // SAFETY: the records are those of the cores, whose bodies are
+        // `ProcessorRelationship`, a type of plain integers.
+        unsafe { for_each_record(&records, read) };
+        ProcessorCores::from_each(&on_each_core)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match linux_processors_on_each_core() {
+            Ok(on_each_core) => ProcessorCores::from_each(&on_each_core),
+            Err(e) => {
+                notice!(
+                    "flynnel cpu: the cores could not be counted ({e}), so the number of \
+                     threads on a core is taken from the processor's own flag"
+                );
+                None
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let cores = sysctl_number(c"hw.physicalcpu")?;
+        let logical = sysctl_number(c"hw.logicalcpu")?;
+        Some(ProcessorCores {
+            cores,
+            logical,
+            most_on_one: logical.div_ceil(cores),
+        })
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        Some(ProcessorCores {
+            cores: sysctl_number(c"kern.smp.cores")?,
+            logical: sysctl_number(c"kern.smp.cpus")?,
+            most_on_one: sysctl_number(c"kern.smp.threads_per_core")?,
+        })
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd"
+    )))]
+    {
+        None
+    }
+}
+
+/// The number of logical processors on each core. Every processor in use
+/// has a file that lists the processors of its core, so a core is counted at
+/// the first processor of its list.
+#[cfg(target_os = "linux")]
+fn linux_processors_on_each_core() -> std::io::Result<Vec<u32>> {
+    let folder = std::path::Path::new("/sys/devices/system/cpu");
+    let in_use = std::fs::read_to_string(folder.join("online"))?;
+    let mut on_each_core = Vec::new();
+    for id in parse_cpulist(in_use.trim()) {
+        let list = folder.join(format!("cpu{id}/topology/thread_siblings_list"));
+        let core = parse_cpulist(std::fs::read_to_string(list)?.trim());
+        if core.first() == Some(&id) {
+            on_each_core.push(core.len() as u32);
+        }
+    }
+    Ok(on_each_core)
+}
+
+/// A number above zero from the system's settings, by its name.
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn sysctl_number(name: &core::ffi::CStr) -> Option<u32> {
+    // The C library's function, declared here because the crate `libc` would
+    // be a dependency for this one call. Its signature in <sys/sysctl.h>:
+    //   int sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+    //                    const void *newp, size_t newlen);
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const core::ffi::c_char,
+            oldp: *mut core::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *const core::ffi::c_void,
+            newlen: usize,
+        ) -> core::ffi::c_int;
+    }
+    let mut value: i64 = 0;
+    let mut size: usize = core::mem::size_of::<i64>();
+    // SAFETY: the name ends with a zero byte, `value` and `size` are live and
+    // writable, and `size` is the size of `value`, which bounds the write. A
+    // null new value of length zero changes nothing.
+    let status = unsafe {
+        sysctlbyname(
+            name.as_ptr(),
+            (&raw mut value).cast(),
+            &raw mut size,
+            core::ptr::null(),
+            0,
+        )
+    };
+    let is_a_count = status == 0 && value > 0 && value <= i64::from(u32::MAX);
+    is_a_count.then_some(value as u32)
 }
 
 // ---------------------------------------------------------------------------
@@ -695,38 +869,7 @@ fn arm_linux_cluster_size_log2() -> u8 {
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 fn apple_perflevel0_size_log2() -> u8 {
-    // Raw libc FFI for sysctlbyname so we don't pull the `libc` crate
-    // as a build-graph dep just for one Darwin-only call site.
-    // Signature per macOS's <sys/sysctl.h>:
-    //   int sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
-    //                    const void *newp, size_t newlen);
-    unsafe extern "C" {
-        fn sysctlbyname(
-            name: *const core::ffi::c_char,
-            oldp: *mut core::ffi::c_void,
-            oldlenp: *mut usize,
-            newp: *const core::ffi::c_void,
-            newlen: usize,
-        ) -> core::ffi::c_int;
-    }
-    let mut value: i64 = 0;
-    let mut size: usize = core::mem::size_of::<i64>();
-    // SAFETY: sysctlbyname reads an OID into a typed buffer we own.
-    // Both pointers are valid and aligned; size is initialized to the
-    // buffer's exact byte size; the C string is null-terminated.
-    let rc = unsafe {
-        sysctlbyname(
-            c"hw.perflevel0.physicalcpu".as_ptr(),
-            &mut value as *mut i64 as *mut core::ffi::c_void,
-            &mut size,
-            core::ptr::null(),
-            0,
-        )
-    };
-    if rc != 0 || value <= 0 {
-        return 0;
-    }
-    log2_u32(value as u32)
+    sysctl_number(c"hw.perflevel0.physicalcpu").map_or(0, log2_u32)
 }
 
 fn log2_u32(x: u32) -> u8 {
@@ -842,6 +985,42 @@ mod tests {
             assert_eq!(super::parse_cpulist("0-1,3,5-6"), vec![0, 1, 3, 5, 6]);
             assert_eq!(super::parse_cpulist(""), Vec::<u32>::new());
         }
+    }
+
+    /// A processor with eight cores of two threads and four cores of one,
+    /// and one whose cores all have one thread.
+    #[test]
+    fn cores_are_counted_whatever_the_number_of_threads_on_each() {
+        let two_kinds = [2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1];
+        let found = ProcessorCores::from_each(&two_kinds).expect("twelve cores");
+        assert_eq!((found.cores, found.logical, found.most_on_one), (12, 20, 2));
+        assert_eq!(found.cores_of(20), 12);
+        assert_eq!(found.cores_of(64), 12, "more processors than there are");
+        assert_eq!(found.cores_of(5), 3, "five processors of twenty");
+        assert_eq!(found.cores_of(1), 1);
+
+        let found = ProcessorCores::from_each(&[1; 24]).expect("24 cores");
+        assert_eq!((found.cores, found.logical, found.most_on_one), (24, 24, 1));
+
+        assert_eq!(ProcessorCores::from_each(&[]), None);
+        assert_eq!(ProcessorCores::from_each(&[2, 0]), None);
+    }
+
+    /// Windows, Linux, macOS and FreeBSD count the cores, and a program
+    /// can use no more logical processors than they have.
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd"
+    ))]
+    #[test]
+    fn the_operating_system_counts_the_cores() {
+        let found = processor_cores().expect("this system counts its cores");
+        assert!(found.cores >= 1);
+        assert!(found.logical >= found.cores);
+        assert!(found.logical <= found.cores * found.most_on_one);
+        assert!(found.logical as usize >= logical_threads());
     }
 
     #[test]

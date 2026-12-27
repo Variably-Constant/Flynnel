@@ -1,18 +1,11 @@
-//! CPU topology hints: physical-core count + SMT factor.
+//! The processor: how many cores and threads it has, who made it, and which
+//! instructions for waiting it runs.
 //!
-//! Used by [`crate::sched`] to size primary worker pools (= physical
-//! cores) and SMT-sibling extension pools (= primary x (smt - 1)).
-//! Deliberately minimal: only the two scalars Flynnel actually
-//! consumes are exposed.
-//!
-//! Detection:
-//!
-//! - **logical_threads**: [`std::thread::available_parallelism`].
-//! - **smt_threads_per_core**: CPUID HTT bit (x86_64) gives a yes/no
-//!   for SMT-2 presence; other architectures report SMT-1. This is
-//!   coarse on Intel hybrid (P-core SMT-2 + E-core SMT-1) but
-//!   correct enough for the worker-sizing decision that consumes it.
-//! - **physical_cores**: `logical_threads / smt_threads_per_core`.
+//! The pool takes the number of its workers from the counts here. The
+//! number of logical processors is [`std::thread::available_parallelism`].
+//! The operating system counts the cores, so a processor whose cores have
+//! one thread, or whose cores do not all have the same number of threads,
+//! is counted correctly.
 
 #[cfg(target_arch = "x86_64")]
 use crate::sched::set_once::FlagOnce;
@@ -36,16 +29,16 @@ pub enum Vendor {
 /// [`crate::sched::io_pool`].
 #[derive(Copy, Clone, Debug)]
 pub struct CpuInfo {
-    /// Total number of logical processors visible to this process.
+    /// How many logical processors this process can use.
     pub logical_threads: u32,
-    /// Number of hardware threads per physical core. 1 on
-    /// non-x86_64 or when SMT is disabled in firmware; 2 on
-    /// x86_64 with HTT enabled (the canonical SMT-2 case).
+    /// How many threads a core runs at the same time. On a processor whose
+    /// cores differ, it is the number for the cores that run the most.
     pub smt_threads_per_core: u8,
-    /// `log2(smt_threads_per_core)`. 0 for SMT-1; 1 for SMT-2.
+    /// The base-2 logarithm of `smt_threads_per_core`: 0 for one thread, 1
+    /// for two.
     pub smt_threads_log2: u8,
-    /// Estimated physical-core count =
-    /// `logical_threads / smt_threads_per_core`.
+    /// How many cores this process can use. When it can use only some of
+    /// the logical processors, this is their share of the cores.
     pub physical_cores: u32,
     /// CPU vendor decoded from CPUID leaf 0. [`Vendor::Other`] on
     /// non-x86_64 targets.
@@ -66,9 +59,14 @@ impl CpuInfo {
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(1) as u32;
 
-        let smt = detect_smt_factor();
-        let physical = (logical / smt as u32).max(1);
-        let smt_log2 = if smt >= 2 { 1 } else { 0 };
+        let (physical, smt) = match crate::numa_topology::processor_cores() {
+            Some(found) => (found.cores_of(logical), found.most_on_one.min(128) as u8),
+            None => {
+                let smt = threads_per_core_from_cpuid();
+                ((logical / u32::from(smt)).max(1), smt)
+            }
+        };
+        let smt_log2 = smt.next_power_of_two().trailing_zeros() as u8;
 
         let (vendor, family, model, stepping) = detect_vendor_family_model();
 
@@ -82,6 +80,13 @@ impl CpuInfo {
             model,
             stepping,
         }
+    }
+
+    /// How many cores `logical` of this process's logical processors have,
+    /// rounded up. All of them have `physical_cores`.
+    pub(crate) fn cores_of(&self, logical: usize) -> usize {
+        let share = logical.saturating_mul(self.physical_cores as usize);
+        share.div_ceil(self.logical_threads.max(1) as usize).max(1)
     }
 }
 
@@ -167,27 +172,20 @@ pub(crate) fn dispatch_factor_for_cores(physical_cores: u32) -> u64 {
     if physical_cores < 4 { 4 } else { 1 }
 }
 
-/// Returns 2 when the host has SMT-2 hardware threads per physical
-/// core; 1 otherwise.
+/// An estimate of the threads on a core, for a system that does not count its
+/// cores. Bit 28 of EDX in CPUID leaf 1 is set when the package has more
+/// than one logical processor, which is also true for several cores of one
+/// thread each. The estimate is 2 when the bit is set and 1 when it is not.
 #[cfg(target_arch = "x86_64")]
-fn detect_smt_factor() -> u8 {
-    use std::arch::x86_64::__cpuid;
-    // CPUID leaf 1, EDX bit 28: HTT (Hyper-Threading Technology) -
-    // set when the package supports >= 2 logical processors per
-    // physical core. Note: HTT=1 only guarantees the silicon CAN do
-    // SMT; the OS may have it disabled. Cross-check against
-    // logical_threads > physical CPUID leaves; if not, default to 2.
-    let r = __cpuid(1);
-    let htt = (r.edx >> 28) & 1;
-    if htt == 1 { 2 } else { 1 }
+fn threads_per_core_from_cpuid() -> u8 {
+    let several_processors = (std::arch::x86_64::__cpuid(1).edx >> 28) & 1 == 1;
+    if several_processors { 2 } else { 1 }
 }
 
+/// An estimate of the threads on a core, for a system that does not count its
+/// cores. Processors without CPUID are taken to run one thread on a core.
 #[cfg(not(target_arch = "x86_64"))]
-fn detect_smt_factor() -> u8 {
-    // ARM, RISC-V, and other non-x86_64 targets: assume SMT-1 by
-    // default. Apple M-series, most ARM-server SoCs, and POWER9-mode
-    // SoCs are SMT-1. POWER8/POWER9-SMT8 hosts will under-report;
-    // those callers can override via the public CpuInfo constructor.
+fn threads_per_core_from_cpuid() -> u8 {
     1
 }
 
@@ -731,13 +729,31 @@ mod tests {
         assert!(info.logical_threads >= 1);
         assert!(info.physical_cores >= 1);
         assert!(info.physical_cores <= info.logical_threads);
-        assert!(matches!(info.smt_threads_per_core, 1 | 2));
-        assert_eq!(
-            info.physical_cores * info.smt_threads_per_core as u32,
-            info.logical_threads,
-            "physical * smt should reconstruct logical"
+        assert!(info.smt_threads_per_core >= 1);
+        assert!(
+            info.physical_cores * u32::from(info.smt_threads_per_core) >= info.logical_threads,
+            "no core has more threads than smt_threads_per_core"
         );
-        assert_eq!(info.smt_threads_log2, if info.smt_threads_per_core >= 2 { 1 } else { 0 });
+        assert_eq!(
+            1u32 << info.smt_threads_log2,
+            u32::from(info.smt_threads_per_core).next_power_of_two()
+        );
+    }
+
+    /// A processor with eight cores of two threads and four cores of one.
+    #[test]
+    fn a_node_has_its_share_of_the_cores() {
+        let info = CpuInfo {
+            logical_threads: 20,
+            smt_threads_per_core: 2,
+            smt_threads_log2: 1,
+            physical_cores: 12,
+            ..*cpu_info()
+        };
+        assert_eq!(info.cores_of(20), 12);
+        assert_eq!(info.cores_of(10), 6);
+        assert_eq!(info.cores_of(1), 1);
+        assert_eq!(info.cores_of(0), 1, "a node always gets one worker");
     }
 
     /// A trial that faults answers false and the process carries on; one

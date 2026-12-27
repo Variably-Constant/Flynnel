@@ -194,8 +194,10 @@ fn current_thread_node() -> u32 {
     t.node_of_cpu.get(cpu).copied().unwrap_or(0)
 }
 
+/// The logical processor that the calling thread runs on. Zero on systems
+/// other than Windows and Linux, and when the query fails.
 #[cfg(target_os = "windows")]
-fn current_thread_cpu() -> usize {
+pub(crate) fn current_thread_cpu() -> usize {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcessorNumber() -> u32;
@@ -207,8 +209,10 @@ fn current_thread_cpu() -> usize {
     unsafe { GetCurrentProcessorNumber() as usize }
 }
 
+/// The logical processor that the calling thread runs on. Zero on systems
+/// other than Windows and Linux, and when the query fails.
 #[cfg(target_os = "linux")]
-fn current_thread_cpu() -> usize {
+pub(crate) fn current_thread_cpu() -> usize {
     #[link(name = "c")]
     unsafe extern "C" {
         fn sched_getcpu() -> core::ffi::c_int;
@@ -220,8 +224,10 @@ fn current_thread_cpu() -> usize {
     if cpu < 0 { 0 } else { cpu as usize }
 }
 
+/// The logical processor that the calling thread runs on. Zero on systems
+/// other than Windows and Linux, and when the query fails.
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-fn current_thread_cpu() -> usize {
+pub(crate) fn current_thread_cpu() -> usize {
     0
 }
 

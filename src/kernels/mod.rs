@@ -12,9 +12,10 @@
 //! payload unspecified, as Rust leaves them for floating-point arithmetic.
 //!
 //! Nothing here starts a pool, reads a [`crate::JobPlan`] or touches the
-//! scheduler's global state. A caller runs the blocks wherever it likes:
-//! on its own workers, through another library's chunk runner, or in
-//! order on the calling thread with [`drive_serial`].
+//! scheduler's global state. [`crate::run_job`] runs a job's blocks on this
+//! crate's workers. A caller can also run them on its own workers, through
+//! another library's chunk runner, or in order on the calling thread with
+//! [`drive_serial`].
 //!
 //! # Driving a job
 //!
@@ -50,6 +51,7 @@
 //! read as a row of its answer, so a run over a thousand files reports
 //! the nine it could not open rather than stopping at the first.
 
+use std::cell::UnsafeCell;
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut, Range};
@@ -61,14 +63,15 @@ mod arrays;
 mod descriptor;
 mod files;
 mod simd;
+mod sort;
 mod text;
 
 use simd::{Block, OneCopy};
 
 pub use arrays::{
     DotProductJob, Element, Histogram, HistogramBin, HistogramJob, MapJob, MapOp, MapOperands,
-    PrefixSumJob, ReduceJob, ReduceOp, Reduction, SortJob, ZipJob, ZipOp, dot_product, histogram,
-    map, prefix_sum, reduce, sort, zip,
+    PrefixSumJob, ReduceJob, ReduceOp, Reduction, ZipJob, ZipOp, dot_product, histogram, map,
+    prefix_sum, reduce, zip,
 };
 pub use descriptor::{
     AnswerKind, DESCRIPTORS, InputKind, KernelDescriptor, ParamDescriptor, ParamType,
@@ -83,6 +86,7 @@ pub use files::{
     FileHash, FileHashCheckJob, FileHashJob, HashCheck, HashChecked, file_hash, file_hash_check,
     file_hash_streamed,
 };
+pub use sort::{SortJob, sort};
 pub use text::{
     SearchTextJob, SplitTextJob, TextCountJob, TextMatch, TextMeasure, TextTransform,
     UpdateTextJob, search_text, split_text, text_count, update_text,
@@ -95,7 +99,7 @@ pub use text::{
 /// The module reports it beside its native entry points, which is how a
 /// library driving these jobs on the module's pool can tell that the
 /// module's cmdlets were built from the same kernels it links.
-pub const REVISION: u32 = 2;
+pub const REVISION: u32 = 3;
 
 // ---------------------------------------------------------------------
 // Refusals
@@ -108,18 +112,22 @@ pub enum RefusalId {
     Argument,
     /// An input the kernel could not read.
     Unreadable,
+    /// The dispatch of a plan in the background stopped before every block
+    /// had run. [`crate::run_job`] refuses with it.
+    BackgroundStopped,
     /// A state the kernel's own logic says cannot arise, or a job driven
     /// out of its protocol.
     Internal,
 }
 
 impl RefusalId {
-    /// The identifier the module's error records carry:
-    /// `FlynnelArgument`, `FlynnelUnreadable` or `FlynnelInternal`.
+    /// The identifier the module's error records have: `FlynnelArgument`,
+    /// `FlynnelUnreadable`, `FlynnelBackgroundStopped` or `FlynnelInternal`.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Argument => "FlynnelArgument",
             Self::Unreadable => "FlynnelUnreadable",
+            Self::BackgroundStopped => "FlynnelBackgroundStopped",
             Self::Internal => "FlynnelInternal",
         }
     }
@@ -148,6 +156,17 @@ impl Refusal {
         Self {
             id: RefusalId::Unreadable,
             message: format!("{path} could not be read: {detail}"),
+        }
+    }
+
+    /// A background dispatch that stopped with blocks unrun, so the kernel
+    /// has no result.
+    pub(crate) fn background_stopped() -> Self {
+        Self {
+            id: RefusalId::BackgroundStopped,
+            message: "the plan is in the background and a foreground dispatch began before every \
+                      block had run, so the kernel stopped and has no result"
+                .to_string(),
         }
     }
 
@@ -465,6 +484,11 @@ impl Tracker {
         (!self.finished).then_some(self.phase)
     }
 
+    /// The level that every block of the job runs at.
+    pub(crate) fn level(&self) -> simd::Level {
+        self.level
+    }
+
     pub(crate) fn blocks(&self, phase: usize) -> Option<usize> {
         (self.open() == Some(phase)).then_some(self.states.len())
     }
@@ -669,6 +693,59 @@ impl<'a, T> Parts<'a, T> {
     }
 }
 
+/// An array that a job owns, cut into its blocks' ranges as [`Parts`] cuts a
+/// slice that the caller lends.
+///
+/// The blocks of a phase write it. Once the phase has ended,
+/// [`OwnParts::into_vec`] returns the array.
+pub(crate) struct OwnParts<T: 'static> {
+    parts: Parts<'static, T>,
+    cells: Vec<UnsafeCell<T>>,
+}
+
+// SAFETY: while the value is shared, its elements are accessed only through
+// `parts`, whose guards give each range to one thread at a time.
+unsafe impl<T: Send> Sync for OwnParts<T> {}
+
+impl<T> OwnParts<T> {
+    /// `array` cut after each of `ends`, which ascend: block `b`'s range ends
+    /// before element `ends[b]`.
+    pub(crate) fn new(array: Vec<T>, ends: impl IntoIterator<Item = usize>) -> Self {
+        let cells: Vec<UnsafeCell<T>> = array.into_iter().map(UnsafeCell::new).collect();
+        let mut begin = 0;
+        let parts = ends
+            .into_iter()
+            .map(|end| {
+                let range = &cells[begin..end];
+                begin = end;
+                Part {
+                    start: UnsafeCell::raw_get(range.as_ptr()),
+                    len: range.len(),
+                    held: AtomicBool::new(false),
+                }
+            })
+            .collect();
+        Self {
+            parts: Parts {
+                parts,
+                data: PhantomData,
+            },
+            cells,
+        }
+    }
+
+    /// Block `b`'s range, held until the guard drops, as [`Parts::take`]
+    /// returns it.
+    pub(crate) fn take(&self, b: usize) -> PartGuard<'_, T> {
+        self.parts.take(b)
+    }
+
+    /// The array with everything that the blocks wrote.
+    pub(crate) fn into_vec(self) -> Vec<T> {
+        self.cells.into_iter().map(UnsafeCell::into_inner).collect()
+    }
+}
+
 /// One block's range, writable in place until dropped.
 pub(crate) struct PartGuard<'p, T> {
     part: &'p Part<T>,
@@ -678,9 +755,9 @@ impl<T> Deref for PartGuard<'_, T> {
     type Target = [T];
 
     fn deref(&self) -> &[T] {
-        // SAFETY: the range lies inside the slice Parts borrows for at
-        // least as long as this guard, and `held` makes this guard its
-        // only holder.
+        // SAFETY: the range is inside the slice that Parts borrows or the
+        // array that OwnParts owns, for at least as long as this guard, and
+        // `held` makes this guard its only holder.
         unsafe { std::slice::from_raw_parts(self.part.start, self.part.len) }
     }
 }

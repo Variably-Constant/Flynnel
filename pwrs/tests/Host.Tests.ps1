@@ -31,10 +31,25 @@ Describe 'Get-FlynnelCpuInfo' {
         $script:cpu.PhysicalCores | Should -BeLessOrEqual $script:cpu.LogicalThreads
     }
 
-    It 'has an SMT factor of at least one that divides the two' {
+    It 'has no core with more threads than it reports for a core' {
         $script:cpu.SmtThreadsPerCore | Should -BeGreaterThan 0
-        $expected = [Math]::Max(1, [int]($script:cpu.LogicalThreads / $script:cpu.SmtThreadsPerCore))
-        $script:cpu.PhysicalCores | Should -Be $expected
+        $script:cpu.PhysicalCores * $script:cpu.SmtThreadsPerCore |
+            Should -BeGreaterOrEqual $script:cpu.LogicalThreads
+    }
+
+    It 'counts the same cores as Windows' {
+        if ([Environment]::OSVersion.Platform -ne 'Win32NT') {
+            Set-ItResult -Skipped -Because 'Win32_Processor exists on Windows only'
+            return
+        }
+        $processors = Get-CimInstance -ClassName Win32_Processor
+        $threads = ($processors | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum
+        if ($threads -ne $script:cpu.LogicalThreads) {
+            Set-ItResult -Skipped -Because 'this process can use only some of the processors'
+            return
+        }
+        $cores = ($processors | Measure-Object -Property NumberOfCores -Sum).Sum
+        $script:cpu.PhysicalCores | Should -Be $cores
     }
 
     It 'agrees with the runtime on the processor count' {

@@ -61,9 +61,11 @@ where
     RB: Send,
 {
     if K <= 4 {
-        let ra = a();
-        let rb = b();
-        (ra, rb)
+        crate::sched::arena::run_here_or_on_a_worker(plan, || {
+            let ra = a();
+            let rb = b();
+            (ra, rb)
+        })
     } else {
         crate::sched::arena::join(plan, a, b)
     }

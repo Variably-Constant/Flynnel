@@ -7,12 +7,18 @@
 //! a job cuts its input from the input alone and folds its blocks in block
 //! order, so neither the worker count nor the plan reaches an answer.
 //!
-//! An array crosses as one copy each way. A float64 buffer (an
-//! `array.array('d')`, a numpy float64 array, a memoryview) is copied into
-//! Rust while the GIL is held, any other sequence is read element by
-//! element, and an array answer comes back as `array.array('d')`. The job
-//! runs with the GIL released. A `*_into` form copies its answer back into
-//! the writable buffer it was given.
+//! An array of integers, float32 or float64 numbers (an `array.array`, a NumPy
+//! array, a memoryview) is read in one step, and any other sequence one
+//! element at a time.
+//!
+//! A calculation that returns a number or a histogram reads an array of
+//! doubles where it is, and a `*_into` form changes one there. Both hold the
+//! GIL meanwhile, so no Python code can use the array ([`in_place`] has the
+//! exceptions). Numbers of another type are copied first and become doubles.
+//!
+//! A calculation that returns an array returns an `array.array('d')`. It
+//! copies its input into that array while the GIL is held, and calculates
+//! there with the GIL released.
 //!
 //! `plan` is optional everywhere. Without one the kernel builds a plan
 //! whose band comes from the item count, capped at the Hierarchical band.
@@ -21,17 +27,16 @@
 //! open on the calling thread, makes the dispatch background work, and one
 //! that stops raises `BackgroundStopped` and answers nothing.
 
-use pyo3::buffer::PyBuffer;
+use pyo3::buffer::{ElementType, PyBuffer};
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyFloat, PyModule};
+use pyo3::types::{PyFloat, PyModule};
 
-use flynnel::kernels::{self, BlockError, Job, Refusal, RefusalId};
-use flynnel::sched::par_iter::{for_each_chunk_indexed_min_leaf, last_background_stopped};
+use flynnel::kernels::{self, Job, Refusal, RefusalId};
 
+use crate::numbers::{self, ArrayNumber, WithArray, in_native_order, typed_array, with_array};
 use crate::plan::Plan;
 use crate::scope;
-use crate::slot::OnceSlot;
 use crate::types::mirror_enum;
 
 mod describe;
@@ -199,41 +204,239 @@ impl Histogram {
 // Crossing
 // ---------------------------------------------------------------------
 
-/// A float64 input copied into Rust while the GIL is held: a buffer of
-/// doubles crosses as one copy, any other sequence element by element.
-fn read_f64(value: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
-    match PyBuffer::<f64>::get(value) {
-        Ok(buffer) => buffer.to_vec(value.py()),
-        Err(not_a_buffer) => match value.extract::<Vec<f64>>() {
-            Ok(values) => Ok(values),
-            Err(not_a_sequence) => Err(PyTypeError::new_err(format!(
-                "expected a float64 buffer or a sequence of numbers ({not_a_buffer}; \
-                 {not_a_sequence})"
+/// Whether a dispatch of `plan` may use the numbers of a caller's array where
+/// they are, while the GIL is held.
+///
+/// No Python code runs then that could change or read them. A background
+/// dispatch needs the GIL released, since it stops for the work of another
+/// thread or when another thread sets its flag. In a build for a Python
+/// without a GIL, other threads run at any time.
+fn in_place(plan: &flynnel::JobPlan) -> bool {
+    cfg!(not(Py_GIL_DISABLED)) && !plan.background && !scope::is_open()
+}
+
+/// The numbers of a Python value: the value's own memory when it has its
+/// doubles in one run there, or a copy of them.
+enum Numbers {
+    InOneRun(PyBuffer<f64>),
+    Copied(Vec<f64>),
+}
+
+impl Numbers {
+    /// How many numbers there are.
+    fn count(&self) -> usize {
+        match self {
+            Self::InOneRun(buffer) => buffer.item_count(),
+            Self::Copied(numbers) => numbers.len(),
+        }
+    }
+
+    /// The numbers where they are.
+    ///
+    /// # Safety
+    ///
+    /// The GIL is held as long as the slice is used.
+    unsafe fn slice(&self) -> &[f64] {
+        match self {
+            Self::InOneRun(buffer) => match buffer.as_slice_ptr() {
+                // SAFETY: the buffer is open, which keeps its memory in
+                // place, and no Python code changes it while the GIL is held.
+                Some(numbers) => unsafe { numbers.as_ref() },
+                None => &[],
+            },
+            Self::Copied(numbers) => numbers,
+        }
+    }
+
+    /// A copy of the numbers.
+    fn into_vec(self, py: Python<'_>) -> PyResult<Vec<f64>> {
+        match self {
+            Self::InOneRun(buffer) => buffer.to_vec(py),
+            Self::Copied(numbers) => Ok(numbers),
+        }
+    }
+
+    /// The numbers apart from the memory of `other`: a copy when they share
+    /// some of it.
+    fn apart_from(self, py: Python<'_>, other: &PyBuffer<f64>) -> PyResult<Self> {
+        let memory = |buffer: &PyBuffer<f64>| {
+            let first = buffer.buf_ptr().addr();
+            first..first + buffer.len_bytes()
+        };
+        let shared = match &self {
+            Self::InOneRun(buffer) => {
+                let (mine, others) = (memory(buffer), memory(other));
+                mine.start < others.end && others.start < mine.end
+            }
+            Self::Copied(_) => false,
+        };
+        if shared { self.into_vec(py).map(Self::Copied) } else { Ok(self) }
+    }
+
+    /// The numbers of `value`, an array or any other sequence of numbers.
+    fn of(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if let Some(numbers) = Self::in_buffer(value)? {
+            return Ok(numbers);
+        }
+        match numbers::in_one_row(value)?.extract::<Vec<f64>>() {
+            Ok(numbers) => Ok(Self::Copied(numbers)),
+            Err(refused) => Err(PyTypeError::new_err(format!(
+                "expected an array or a sequence of numbers ({refused})"
             ))),
-        },
+        }
+    }
+
+    /// The numbers of `value` when it is a [typed array](typed_array). Any other
+    /// value is read as a sequence, whose numbers Python itself reads.
+    fn in_buffer(value: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
+        /// Copies the numbers of an array as doubles.
+        struct Doubles<'py>(Python<'py>);
+        impl WithArray for Doubles<'_> {
+            type Done = Numbers;
+
+            fn with<T: ArrayNumber>(self, array: PyBuffer<T>) -> PyResult<Numbers> {
+                let doubles = |numbers: &[T]| numbers.iter().map(|number| number.double()).collect();
+                numbers::read(self.0, &array, doubles).map(Numbers::Copied)
+            }
+        }
+
+        let Some(array) = typed_array(value)? else {
+            return Ok(None);
+        };
+        let doubles = matches!(
+            ElementType::from_format(array.format()),
+            ElementType::Float { bytes: 8 }
+        );
+        if doubles && array.is_c_contiguous() {
+            return Ok(Some(Self::InOneRun(array.into_typed()?)));
+        }
+        with_array(array, Doubles(value.py()))
     }
 }
 
 /// The writable float64 buffer an in-place kernel copies its answer into.
 fn writable_f64(value: &Bound<'_, PyAny>) -> PyResult<PyBuffer<f64>> {
     let buffer = PyBuffer::<f64>::get(value)?;
-    if buffer.readonly() {
+    if !in_native_order(&buffer) {
         return Err(PyTypeError::new_err(
-            "the buffer is read-only, so the answer cannot be written back into it",
+            "the numbers of the buffer have the byte order of another kind of computer, so a \
+             result cannot be written back into it",
         ));
     }
+    numbers::check_writable(&buffer)?;
     Ok(buffer)
 }
 
-/// An array answer as `array.array('d')`.
-fn to_array<'py>(py: Python<'py>, values: &[f64]) -> PyResult<Bound<'py, PyAny>> {
-    let mut bytes = Vec::with_capacity(size_of_val(values));
-    for value in values {
-        bytes.extend_from_slice(&value.to_ne_bytes());
+/// The numbers of a Python value as doubles, copied while the GIL is held.
+fn read_f64(value: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
+    Numbers::of(value)?.into_vec(value.py())
+}
+
+/// Copies of `inputs`, made while the GIL is held.
+fn copies<const N: usize>(py: Python<'_>, inputs: [Numbers; N]) -> PyResult<Vec<Vec<f64>>> {
+    inputs.into_iter().map(|numbers| numbers.into_vec(py)).collect()
+}
+
+/// What `work` returns for the numbers of each of `inputs`, which it only
+/// reads.
+///
+/// `work` runs with the GIL held when it reads an array [in place](in_place).
+/// Otherwise it reads copies with the GIL released, which are freed before the
+/// GIL is taken again.
+fn reading<const N: usize, R: Send>(
+    py: Python<'_>,
+    inputs: [Numbers; N],
+    plan: &flynnel::JobPlan,
+    work: impl FnOnce([&[f64]; N]) -> PyResult<R> + Send,
+) -> PyResult<R> {
+    let any_array = inputs.iter().any(|numbers| matches!(numbers, Numbers::InOneRun(_)));
+    if any_array && in_place(plan) {
+        // SAFETY: the GIL is held until `work` returns.
+        return work(inputs.each_ref().map(|numbers| unsafe { numbers.slice() }));
     }
-    py.import("array")?
-        .getattr("array")?
-        .call1(("d", PyBytes::new(py, &bytes)))
+    let copies = copies(py, inputs)?;
+    py.detach(move || work(std::array::from_fn(|i| copies[i].as_slice())))
+}
+
+/// Lets `work` change the numbers of the writable buffer `target`. It reads the
+/// numbers of `inputs`, which share no memory with `target`.
+///
+/// `work` runs with the GIL held when it uses the array [in place](in_place).
+/// Otherwise it changes a copy with the GIL released, which is then copied back.
+fn changing<const N: usize>(
+    py: Python<'_>,
+    target: &PyBuffer<f64>,
+    inputs: [Numbers; N],
+    plan: &flynnel::JobPlan,
+    work: impl FnOnce(&mut [f64], [&[f64]; N]) -> PyResult<()> + Send,
+) -> PyResult<()> {
+    if in_place(plan)
+        && let Some(mut values) = target.as_slice_ptr()
+    {
+        // SAFETY: the buffer is open and writable, and the caller makes sure
+        // that no input shares its memory. The GIL is held until `work`
+        // returns, so no Python code uses the numbers.
+        return unsafe { work(values.as_mut(), inputs.each_ref().map(|numbers| numbers.slice())) };
+    }
+    let mut values = target.to_vec(py)?;
+    let copies = copies(py, inputs)?;
+    py.detach(|| work(&mut values, std::array::from_fn(|i| copies[i].as_slice())))?;
+    target.copy_from_slice(py, &values)
+}
+
+/// An array result as `array.array('d')`.
+fn to_array<'py>(py: Python<'py>, values: &[f64]) -> PyResult<Bound<'py, PyAny>> {
+    numbers::to_array(py, "d", values)
+}
+
+/// The `array.array('d')` that a call returns, while Rust calculates in it.
+struct NewArray<'py> {
+    array: Bound<'py, PyAny>,
+    /// Keeps the array's memory in place, since an array with an open view
+    /// refuses to be resized. `None` for an array without numbers.
+    view: Option<PyBuffer<f64>>,
+}
+
+impl<'py> NewArray<'py> {
+    /// An array with a copy of the numbers of `data`.
+    fn with_numbers_of(data: &Bound<'py, PyAny>) -> PyResult<Self> {
+        let py = data.py();
+        let array = match Numbers::of(data)? {
+            // SAFETY: the buffer is open until the array is made, which keeps
+            // its memory in place.
+            Numbers::InOneRun(buffer) => unsafe {
+                numbers::array_from_memory(py, "d", buffer.buf_ptr().cast(), buffer.len_bytes())?
+            },
+            Numbers::Copied(numbers) => to_array(py, &numbers)?,
+        };
+        let view = if array.is_empty()? { None } else { Some(PyBuffer::get(&array)?) };
+        Ok(Self { array, view })
+    }
+
+    /// The array's numbers.
+    fn numbers(&mut self) -> &mut [f64] {
+        match self.view.as_ref().and_then(PyBuffer::as_slice_ptr) {
+            // SAFETY: the view keeps the memory in place, and nothing else
+            // refers to the array, which `with_numbers_of` made.
+            Some(mut numbers) => unsafe { numbers.as_mut() },
+            None => &mut [],
+        }
+    }
+}
+
+/// A new `array.array('d')` with the numbers of `data`, after `work` has
+/// changed them in place. `work` runs with the GIL released, and is given
+/// the plan for that many numbers.
+fn changed_copy<'py>(
+    data: &Bound<'py, PyAny>,
+    plan: Option<&Plan>,
+    work: impl FnOnce(&flynnel::JobPlan, &mut [f64]) -> PyResult<()> + Send,
+) -> PyResult<Bound<'py, PyAny>> {
+    let mut result = NewArray::with_numbers_of(data)?;
+    let numbers = result.numbers();
+    let plan = kernel_plan(plan, numbers.len())?;
+    data.py().detach(|| work(&plan, numbers))?;
+    Ok(result.array)
 }
 
 // ---------------------------------------------------------------------
@@ -241,12 +444,14 @@ fn to_array<'py>(py: Python<'py>, values: &[f64]) -> PyResult<Bound<'py, PyAny>>
 // ---------------------------------------------------------------------
 
 /// A kernel's refusal as the exception it raises: an argument the kernel
-/// cannot take is a ValueError, an unreadable input an OSError, and a state
-/// the kernel's own logic says cannot arise a RuntimeError.
+/// cannot take is a ValueError, an unreadable input an OSError, a stopped
+/// background dispatch a BackgroundStopped, and a state the kernel's own
+/// logic says cannot arise a RuntimeError.
 fn refusal_err(r: Refusal) -> PyErr {
     match r.id {
         RefusalId::Argument => PyValueError::new_err(r.message),
         RefusalId::Unreadable => PyOSError::new_err(r.message),
+        RefusalId::BackgroundStopped => scope::stopped(),
         RefusalId::Internal => PyRuntimeError::new_err(r.message),
     }
 }
@@ -264,7 +469,7 @@ fn band_for(n: usize) -> u8 {
 
 /// The plan a dispatch runs under: the caller's if they gave one, otherwise
 /// one sized to the input.
-fn kernel_plan(caller: Option<&Plan>, n: usize) -> PyResult<flynnel::JobPlan> {
+pub(crate) fn kernel_plan(caller: Option<&Plan>, n: usize) -> PyResult<flynnel::JobPlan> {
     match caller {
         Some(plan) => plan.to_job_plan(),
         None => Ok(flynnel::JobPlan::new(
@@ -274,83 +479,14 @@ fn kernel_plan(caller: Option<&Plan>, n: usize) -> PyResult<flynnel::JobPlan> {
     }
 }
 
-/// Runs a job's blocks on the pool, phase by phase, and answers what it
-/// answers. Called with the GIL released.
+/// Runs a job's blocks on the pool and returns what the job returns.
+/// `items` is the length of the job's input. Called with the GIL released.
 ///
-/// Each kernel learns at the call site of whoever called this, so every
-/// kernel keeps a classifier of its own; with the `kernel_phase_sites` lever
-/// on, each phase learns at a keyed site of its own instead. A site the
-/// caller's plan already carries wins either way.
+/// Each kernel is measured at the source line that called this.
 #[track_caller]
 fn run_on_pool<J: Job>(plan: &flynnel::JobPlan, job: J, items: usize) -> PyResult<J::Answer> {
-    let caller = std::panic::Location::caller();
-    let kernel = flynnel::sched::levers::kernel_phase_sites().then(|| kernel_id(caller));
-    let located = (*plan).with_site_if_none(flynnel::sched::call_site::caller_site());
-    scope::run(|| drive_phases(plan, kernel, located, job, items))?
-}
-
-/// [`run_on_pool`]'s phases, each dispatched under `located` or, with
-/// `kernel` set, at the phase's own keyed site.
-fn drive_phases<J: Job>(
-    plan: &flynnel::JobPlan,
-    kernel: Option<u64>,
-    located: flynnel::JobPlan,
-    job: J,
-    items: usize,
-) -> PyResult<J::Answer> {
-    let mut phase = 0usize;
-    let mut stopped = false;
-    let answer = kernels::drive(job, |n, body| {
-        let dispatch = match kernel {
-            Some(kernel) => {
-                let key = phase_site_key(kernel, phase, items.div_ceil(n.max(1)));
-                (*plan).with_site_if_none(flynnel::sched::call_site::site_for_key(key))
-            }
-            None => located,
-        };
-        phase += 1;
-        // The phase's first error; one a later block raises is dropped.
-        let first: OnceSlot<BlockError> = OnceSlot::new();
-        let mut blocks = vec![(); n];
-        for_each_chunk_indexed_min_leaf(&dispatch, &mut blocks, 1, |start, chunk| {
-            for b in start..start + chunk.len() {
-                if let Err(e) = body(b) {
-                    first.put(e);
-                }
-            }
-        });
-        stopped |= dispatch.background && last_background_stopped();
-        match first.take() {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    });
-    if stopped {
-        return Err(scope::stopped());
-    }
-    answer.map_err(refusal_err)
-}
-
-/// A kernel's identity for [`phase_site_key`]: its call site, hashed.
-fn kernel_id(at: &std::panic::Location<'_>) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::hash::DefaultHasher::new();
-    at.file().hash(&mut hasher);
-    at.line().hash(&mut hasher);
-    at.column().hash(&mut hasher);
-    hasher.finish()
-}
-
-/// The keyed site one phase of a kernel learns at under
-/// `kernel_phase_sites`: the kernel, the phase, and the base-2 logarithm of
-/// the phase's block size in items, hashed into one key.
-fn phase_site_key(kernel: u64, phase: usize, block_items: usize) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::hash::DefaultHasher::new();
-    kernel.hash(&mut hasher);
-    phase.hash(&mut hasher);
-    block_items.max(1).ilog2().hash(&mut hasher);
-    hasher.finish()
+    let from = std::panic::Location::caller();
+    scope::run(|| flynnel::run_job_from(from, plan, items, job))?.map_err(refusal_err)
 }
 
 // ---------------------------------------------------------------------
@@ -392,7 +528,6 @@ fn prefix_sum_on_pool(plan: &flynnel::JobPlan, values: &mut [f64]) -> PyResult<(
 )]
 #[allow(clippy::too_many_arguments)]
 fn map_kernel<'py>(
-    py: Python<'py>,
     data: &Bound<'py, PyAny>,
     op: MapOp,
     min: Option<f64>,
@@ -401,16 +536,15 @@ fn map_kernel<'py>(
     addend: Option<f64>,
     plan: Option<PyRef<'py, Plan>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let mut values = read_f64(data)?;
     let operands = kernels::MapOperands {
         min,
         max,
         factor,
         addend,
     };
-    let plan = kernel_plan(plan.as_deref(), values.len())?;
-    py.detach(|| map_on_pool(&plan, &mut values, op.into(), operands))?;
-    to_array(py, &values)
+    changed_copy(data, plan.as_deref(), |plan, values| {
+        map_on_pool(plan, values, op.into(), operands)
+    })
 }
 
 /// Applies `op` to every element of the writable float64 buffer `data`, in
@@ -429,16 +563,16 @@ fn map_into<'py>(
     plan: Option<PyRef<'py, Plan>>,
 ) -> PyResult<()> {
     let target = writable_f64(data)?;
-    let mut values = target.to_vec(py)?;
     let operands = kernels::MapOperands {
         min,
         max,
         factor,
         addend,
     };
-    let plan = kernel_plan(plan.as_deref(), values.len())?;
-    py.detach(|| map_on_pool(&plan, &mut values, op.into(), operands))?;
-    target.copy_from_slice(py, &values)
+    let plan = kernel_plan(plan.as_deref(), target.item_count())?;
+    changing(py, &target, [], &plan, |values, []| {
+        map_on_pool(&plan, values, op.into(), operands)
+    })
 }
 
 /// Combines `left` and `right` element by element with `op`, answering a
@@ -446,17 +580,18 @@ fn map_into<'py>(
 #[pyfunction]
 #[pyo3(name = "zip", signature = (left, right, op, *, plan=None))]
 fn zip_kernel<'py>(
-    py: Python<'py>,
     left: &Bound<'py, PyAny>,
     right: &Bound<'py, PyAny>,
     op: ZipOp,
     plan: Option<PyRef<'py, Plan>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let mut values = read_f64(left)?;
-    let other = read_f64(right)?;
+    let mut result = NewArray::with_numbers_of(left)?;
+    let values = result.numbers();
     let plan = kernel_plan(plan.as_deref(), values.len())?;
-    py.detach(|| zip_on_pool(&plan, &mut values, &other, op.into()))?;
-    to_array(py, &values)
+    reading(left.py(), [Numbers::of(right)?], &plan, |[other]| {
+        zip_on_pool(&plan, values, other, op.into())
+    })?;
+    Ok(result.array)
 }
 
 /// Combines `left` and `right` element by element with `op`, writing the
@@ -471,11 +606,11 @@ fn zip_into<'py>(
     plan: Option<PyRef<'py, Plan>>,
 ) -> PyResult<()> {
     let target = writable_f64(left)?;
-    let mut values = target.to_vec(py)?;
-    let other = read_f64(right)?;
-    let plan = kernel_plan(plan.as_deref(), values.len())?;
-    py.detach(|| zip_on_pool(&plan, &mut values, &other, op.into()))?;
-    target.copy_from_slice(py, &values)
+    let other = Numbers::of(right)?.apart_from(py, &target)?;
+    let plan = kernel_plan(plan.as_deref(), target.item_count())?;
+    changing(py, &target, [other], &plan, |values, [other]| {
+        zip_on_pool(&plan, values, other, op.into())
+    })
 }
 
 /// Reduces `data` to one number. `min` and `max` are CountMatching's
@@ -490,10 +625,10 @@ fn reduce<'py>(
     max: Option<f64>,
     plan: Option<PyRef<'py, Plan>>,
 ) -> PyResult<Reduction> {
-    let values = read_f64(data)?;
-    let plan = kernel_plan(plan.as_deref(), values.len())?;
-    let answer = py.detach(|| {
-        let job = kernels::reduce(&values, op.into(), min, max).map_err(refusal_err)?;
+    let numbers = Numbers::of(data)?;
+    let plan = kernel_plan(plan.as_deref(), numbers.count())?;
+    let answer = reading(py, [numbers], &plan, |[values]| {
+        let job = kernels::reduce(values, op.into(), min, max).map_err(refusal_err)?;
         run_on_pool(&plan, job, values.len())
     })?;
     Ok(Reduction {
@@ -507,14 +642,10 @@ fn reduce<'py>(
 #[pyfunction]
 #[pyo3(signature = (data, *, plan=None))]
 fn prefix_sum<'py>(
-    py: Python<'py>,
     data: &Bound<'py, PyAny>,
     plan: Option<PyRef<'py, Plan>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let mut values = read_f64(data)?;
-    let plan = kernel_plan(plan.as_deref(), values.len())?;
-    py.detach(|| prefix_sum_on_pool(&plan, &mut values))?;
-    to_array(py, &values)
+    changed_copy(data, plan.as_deref(), prefix_sum_on_pool)
 }
 
 /// The running total of the writable float64 buffer `data`, in place.
@@ -526,10 +657,8 @@ fn prefix_sum_into<'py>(
     plan: Option<PyRef<'py, Plan>>,
 ) -> PyResult<()> {
     let target = writable_f64(data)?;
-    let mut values = target.to_vec(py)?;
-    let plan = kernel_plan(plan.as_deref(), values.len())?;
-    py.detach(|| prefix_sum_on_pool(&plan, &mut values))?;
-    target.copy_from_slice(py, &values)
+    let plan = kernel_plan(plan.as_deref(), target.item_count())?;
+    changing(py, &target, [], &plan, |values, []| prefix_sum_on_pool(&plan, values))
 }
 
 /// Bins `data` into `bins` equal-width buckets over `[min, max]`, each bound
@@ -544,10 +673,10 @@ fn histogram<'py>(
     max: Option<f64>,
     plan: Option<PyRef<'py, Plan>>,
 ) -> PyResult<Option<Histogram>> {
-    let values = read_f64(data)?;
-    let plan = kernel_plan(plan.as_deref(), values.len())?;
-    let answer = py.detach(|| {
-        let job = kernels::histogram(&values, bins, min, max).map_err(refusal_err)?;
+    let numbers = Numbers::of(data)?;
+    let plan = kernel_plan(plan.as_deref(), numbers.count())?;
+    let answer = reading(py, [numbers], &plan, |[values]| {
+        let job = kernels::histogram(values, bins, min, max).map_err(refusal_err)?;
         run_on_pool(&plan, job, values.len())
     })?;
     Ok(answer.map(|inner| Histogram { inner }))
@@ -562,28 +691,29 @@ fn dot_product<'py>(
     right: &Bound<'py, PyAny>,
     plan: Option<PyRef<'py, Plan>>,
 ) -> PyResult<f64> {
-    let first = read_f64(left)?;
-    let second = read_f64(right)?;
-    let plan = kernel_plan(plan.as_deref(), first.len())?;
-    py.detach(|| {
-        let job = kernels::dot_product(&first, &second).map_err(refusal_err)?;
+    let inputs = [Numbers::of(left)?, Numbers::of(right)?];
+    let plan = kernel_plan(plan.as_deref(), inputs[0].count())?;
+    reading(py, inputs, &plan, |[first, second]| {
+        let job = kernels::dot_product(first, second).map_err(refusal_err)?;
         run_on_pool(&plan, job, first.len())
     })
 }
 
-/// `data` sorted, ascending unless `descending`, answering a new array.
+/// Returns a new array with the numbers of `data` in ascending order, or in
+/// descending order when `descending` is true. NaN counts as higher than
+/// every number, and 0.0 as higher than -0.0.
 #[pyfunction]
 #[pyo3(signature = (data, *, descending=false, plan=None))]
 fn sort<'py>(
-    py: Python<'py>,
     data: &Bound<'py, PyAny>,
     descending: bool,
     plan: Option<PyRef<'py, Plan>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let values = read_f64(data)?;
-    let plan = kernel_plan(plan.as_deref(), values.len())?;
-    let sorted = py.detach(|| run_on_pool(&plan, kernels::sort(&values, descending), values.len()))?;
-    to_array(py, &sorted)
+    changed_copy(data, plan.as_deref(), |plan, values| {
+        let sorted = run_on_pool(plan, kernels::sort(values, descending), values.len())?;
+        values.copy_from_slice(&sorted);
+        Ok(())
+    })
 }
 
 // ---------------------------------------------------------------------
@@ -629,17 +759,14 @@ impl Element {
         self.inner.apply(x)
     }
 
-    /// The operation applied to every element of `data` on the calling
-    /// thread, with the GIL released, answering a new array.
-    fn apply_slice<'py>(
-        &self,
-        py: Python<'py>,
-        data: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let mut values = read_f64(data)?;
+    /// Applies the operation to every element of `data` on the calling
+    /// thread, with the GIL released, and returns a new array.
+    fn apply_slice<'py>(&self, data: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
         let element = self.inner;
-        py.detach(|| element.apply_slice(&mut values));
-        to_array(py, &values)
+        changed_copy(data, None, |_plan, values| {
+            element.apply_slice(values);
+            Ok(())
+        })
     }
 }
 

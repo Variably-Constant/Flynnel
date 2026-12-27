@@ -78,12 +78,15 @@ where
 /// when the per-element work is tight and you want SIMD-friendly
 /// loop bodies; use this per-element form for closures whose
 /// natural shape is a single-element operation.
+///
+/// Each source line that calls it has its own measured times.
+#[track_caller]
 pub fn par_for_each_mut<T, F>(items: &mut [T], op: F)
 where
     T: Send,
     F: Fn(&mut T) + Sync,
 {
-    let plan = JobPlan::new(0, items.len() as u32);
+    let plan = JobPlan::new(0, items.len().min(u32::MAX as usize) as u32);
     crate::sched::par_iter::for_each_chunk(&plan, items, move |slice: &mut [T]| {
         for x in slice.iter_mut() {
             op(x);
@@ -98,13 +101,15 @@ where
 ///
 /// Equivalent to the `&mut [T]`-closure shape of
 /// [`crate::sched::par_iter::for_each_chunk`], with a default
-/// [`JobPlan`] constructed for you.
+/// [`JobPlan`] constructed for you. Each source line that calls it has its
+/// own measured times.
+#[track_caller]
 pub fn par_for_each_chunk_mut<T, F>(items: &mut [T], op: F)
 where
     T: Send,
     F: Fn(&mut [T]) + Sync,
 {
-    let plan = JobPlan::new(0, items.len() as u32);
+    let plan = JobPlan::new(0, items.len().min(u32::MAX as usize) as u32);
     crate::sched::par_iter::for_each_chunk(&plan, items, op);
 }
 
@@ -140,6 +145,21 @@ mod tests {
         });
         for (i, &val) in v.iter().enumerate() {
             assert_eq!(val, (i as u64).wrapping_mul(5));
+        }
+    }
+
+    #[test]
+    fn each_line_that_calls_a_flat_function_has_its_own_site() {
+        let mut v = vec![0u32; 100];
+        let first = line!() + 1;
+        par_for_each_mut(&mut v, |x| *x += 1);
+        let second = line!() + 1;
+        par_for_each_chunk_mut(&mut v, |slice| slice.iter_mut().for_each(|x| *x += 1));
+        assert!(v.iter().all(|&x| x == 2));
+        let sites = crate::sched::call_site::registered_sites();
+        for line in [first, second] {
+            let here = |at: &std::panic::Location<'_>| at.file() == file!() && at.line() == line;
+            assert!(sites.iter().any(|site| here(site.location)), "no site for line {line}");
         }
     }
 

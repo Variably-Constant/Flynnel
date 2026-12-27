@@ -49,6 +49,7 @@ use crate::backends::BackendKind;
 use crate::host::arg_err;
 use crate::hybrid::PlacementKind;
 use crate::linalg::{check_len, check_max};
+use crate::numbers::Doubles;
 use crate::validate::above_zero_u32;
 
 /// The registered name of the batched GEMM op.
@@ -828,10 +829,10 @@ pub struct InvokeFlynnelAccelOp {
     /// The batch's matrices: GEMM's left operands, or the matrices eigen
     /// or SVD decomposes.
     #[param(mandatory, position = 1)]
-    pub a: Vec<f64>,
+    pub a: Doubles,
     /// GEMM's right operands. Refused for eigen and SVD.
     #[param]
-    pub b: Vec<f64>,
+    pub b: Doubles,
     /// Matrices in the batch. One when unset.
     #[param(validate_with = above_zero_u32)]
     pub batch: Option<u32>,

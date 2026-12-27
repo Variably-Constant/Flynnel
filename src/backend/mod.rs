@@ -44,9 +44,12 @@ pub mod wgpu;
 #[cfg(feature = "shared-memory-worker-reference")]
 pub mod shared_mem;
 
+mod number;
+
 use std::sync::Arc;
 
 pub use cpu::CpuBackend;
+pub use number::{Number, as_bytes, as_bytes_mut};
 pub use registry::{
     backend_by_id, backends, cpu_backend, ensure_default_registered, register_backend,
     unregister_backend, with_backend_by_id,
@@ -311,11 +314,14 @@ pub trait DispatchBackend: Send + Sync + 'static {
     /// [`Self::dispatch_kernel`].
     fn dispatch_parallel_for(&self, count: u32, work: &(dyn Fn(u32) + Send + Sync));
 
-    /// Single-shot fire-and-forget closure, run on a host thread: the
-    /// CPU, TPU and wgpu backends spawn one per call, and the CUDA and
-    /// Wasm backends send the closure to a worker thread of their own.
-    /// The shared-memory backends panic, since a closure cannot cross
-    /// a process.
+    /// Runs `work` once on a host thread and returns without waiting for
+    /// it. The CPU, TPU and wgpu backends run each closure on a thread of
+    /// its own. A thread whose closure has ended waits 10 seconds for the
+    /// next one, and a new thread starts when none is waiting. The CUDA
+    /// and Wasm backends run their closures one after another on the
+    /// backend's worker thread, so there a closure must not wait for a
+    /// later one. The shared-memory backends panic, since a closure
+    /// cannot cross a process.
     fn dispatch_one(&self, work: Box<dyn FnOnce() + Send>);
 
     /// Register a pre-built kernel. `source` is backend-specific

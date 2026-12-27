@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::chase_lev_backend::DispatchHandle;
-use super::lcrq_lifo::{self, LOH_ARGS_INLINE_BYTES, LohDeque, LohLifoEntry, Steal};
+use super::lcrq_lifo::{LOH_ARGS_INLINE_BYTES, LohDeque, LohLifoEntry, Steal};
 use super::latch_mmf::{ERR, MmfLatchArena, SET, UNSET, spin_phase};
 use super::pass_registry::{self, Pass};
 use super::wire;
@@ -211,22 +211,9 @@ impl SharedMemoryLohBackend {
             closure_id: slot.closure_id,
             args: slot.args().to_vec(),
         };
-        match pass_registry::execute(&pass) {
-            Ok(reply) => self
-                .latches
-                .publish(slot.latch_offset, &reply)
-                .map_err(|e| BackendError::Launch(format!("latch publish failed: {e:?}")))?,
-            Err(err) => {
-                let msg = err.to_string();
-                let bytes = msg.as_bytes();
-                let n = bytes.len().min(lcrq_lifo::LOH_SLOT_SIZE);
-                self.latches
-                    .publish_err(slot.latch_offset, &bytes[..n])
-                    .map_err(|e| {
-                        BackendError::Launch(format!("latch publish_err failed: {e:?}"))
-                    })?;
-            }
-        };
+        self.latches
+            .publish_reply(slot.latch_offset, &pass_registry::execute(&pass))
+            .map_err(|e| BackendError::Launch(format!("latch publish failed: {e:?}")))?;
         Ok(Some(()))
     }
 

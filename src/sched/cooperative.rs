@@ -22,7 +22,7 @@
 
 use std::panic;
 
-use crate::sched::arena::{global_local_arena, join};
+use crate::sched::arena::{global_local_arena, join, run_here_or_on_a_worker};
 use crate::sched::arena_local::{WorkerCtx, current_worker_ctx};
 use crate::sched::job::{NUMA_HINT_ANY, StackJob};
 use crate::sched::latch::{CountLatch, LockLatch};
@@ -227,7 +227,7 @@ where
     if n == 1 {
         let mut iter = closures.into_iter();
         let c = iter.next().expect("len == 1 checked");
-        return vec![c()];
+        return vec![run_here_or_on_a_worker(plan, c)];
     }
     if n == 2 {
         let mut iter = closures.into_iter();
@@ -304,7 +304,7 @@ where
     if n == 1 {
         let mut iter = closures.into_iter();
         let c = iter.next().expect("len == 1 checked");
-        return vec![c()];
+        return vec![run_here_or_on_a_worker(plan, c)];
     }
     if n == 2 {
         let mut iter = closures.into_iter();
@@ -370,7 +370,7 @@ where
     if n == 1 {
         let mut iter = closures.into_iter();
         let c = iter.next().expect("len == 1 checked");
-        return vec![c()];
+        return vec![run_here_or_on_a_worker(plan, c)];
     }
     if n == 2 {
         let mut iter = closures.into_iter();

@@ -180,7 +180,10 @@ fn op_named(name: &str) -> PsResult<AccelOpId> {
 /// registered.
 ///
 /// -Text or -Bytes is kernel source the backend compiles: PTX for Cuda, WGSL
-/// or SPIR-V for Wgpu, under -Entry. -WgpuKernel binds a kernel already
+/// or SPIR-V for Wgpu, the bytes of a module for Wasm, and Python for Tpu,
+/// under -Entry. A dispatch drops what a WebAssembly or a Python function
+/// returns, which Invoke-FlynnelWasmKernel and Invoke-FlynnelJaxKernel write
+/// to the pipeline. -WgpuKernel binds a kernel already
 /// compiled on a wgpu device, which has to be the backend registered under its
 /// id. The kernel receives what the dispatch's -Arguments carry, as the
 /// backend's dispatch_kernel_sync does. A binding names a kernel on the backend

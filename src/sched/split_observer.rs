@@ -120,13 +120,9 @@ static LEAF_SUMSQ_PER_ITEM: AtomicU64 = AtomicU64::new(0);
 /// matters.
 ///
 /// Hot-path callers in `par_iter::record_leaf` accumulate samples
-/// in a thread-local buffer and call [`record_leaf_batch`] every
-/// `LocalLeafBuffer::FLUSH_THRESHOLD` leaves instead of calling
-/// this directly per leaf (the threshold is currently 4; the
-/// trade-off between per-leaf atomic cost and classifier-
-/// convergence latency is documented on that constant). Batching
-/// drops the per-leaf cost from ~100ns (3 contended atomic
-/// fetch_adds on a 16-worker host) to ~30ns.
+/// in a thread-local buffer, `LocalLeafBuffer`, and call
+/// [`record_leaf_batch`] once for a batch of leaves, because all
+/// workers write these counters.
 #[inline]
 pub fn record_leaf_time_ns(nanos: u64) {
     LEAF_TIME_SUM_NS.fetch_add(nanos, Ordering::Relaxed);

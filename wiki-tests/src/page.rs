@@ -39,6 +39,12 @@ impl Block {
     pub fn is_output(&self) -> bool {
         self.lang == "text" && self.attr("filename") == Some("Output")
     }
+
+    /// Whether this is the source of a Rust library, marked
+    /// `library="true"`: it has no `main`, so it is compiled and never run.
+    pub fn is_library(&self) -> bool {
+        self.lang == "rust" && self.attr("library") == Some("true")
+    }
 }
 
 /// The four surfaces a program is written for, in the order their tabs
@@ -212,7 +218,7 @@ fn parse_info(info: &str) -> Result<(String, Vec<(String, String)>), String> {
 /// it outside any group. Each takes its programs, so a second Output
 /// block has none to belong to. An Output block with no program to belong
 /// to, a program in a tab named for another surface, and a program block
-/// with an empty file name are errors.
+/// with an empty file name are errors. A library is no program.
 pub fn programs(page: &str, blocks: &[Block]) -> Result<Vec<Program>, String> {
     let mut programs: Vec<Program> = Vec::new();
     let mut last_in_tab: Vec<((usize, String), usize)> = Vec::new();
@@ -244,6 +250,9 @@ pub fn programs(page: &str, blocks: &[Block]) -> Result<Vec<Program>, String> {
             for p in owners {
                 programs[p].output = Some((block.line, block.body.clone()));
             }
+            continue;
+        }
+        if block.is_library() {
             continue;
         }
         let Some(surface) = Surface::of_lang(&block.lang) else { continue };
@@ -381,6 +390,16 @@ every tab
         assert!(programs("p.md", &blocks(twice).unwrap()).unwrap_err().contains("no program before it"));
         let misplaced = "{{< tabs >}}\n{{< tab name=\"Python\" >}}\n```rust {filename=\"a.rs\"}\nfn main() {}\n```\n{{< /tab >}}\n{{< /tabs >}}\n";
         assert!(programs("p.md", &blocks(misplaced).unwrap()).unwrap_err().contains("in the Python tab"));
+    }
+
+    #[test]
+    fn a_library_is_no_program_and_takes_no_output() {
+        let page = "```rust {filename=\"src/main.rs\"}\nfn main() {}\n```\n\n```rust {filename=\"steps.rs\" library=\"true\"}\npub fn steps() {}\n```\n\n```text {filename=\"Output\"}\nhi\n```\n";
+        let blocks = blocks(page).unwrap();
+        assert!(!blocks[0].is_library() && blocks[1].is_library());
+        let programs = programs("p.md", &blocks).unwrap();
+        assert_eq!(programs.len(), 1);
+        assert_eq!(programs[0].output.as_ref().map(|(_, t)| t.as_str()), Some("hi\n"));
     }
 
     #[test]

@@ -11,6 +11,7 @@ Every primitive in the `flynnel::sched` module, organized by Flynn axis. The wor
 |------|-----------|--------|
 | MIMD | `join`, `join_context`, `join_default` | [arena](#arena) |
 | MIMD | `for_each_chunk` family, `for_each_indexed`, `for_each_chunk_ref` | [par_iter](#par_iter) |
+| MIMD | `run_job`, `run_job_from` (the built-in operations of `flynnel::kernels`) | [run_job](#run_job) |
 | MIMD const-K | `k_join`, `k_join_with_plan` | [k_join](#k_join) |
 | SIMC | `cooperative_join_n` (identical closures) | [cooperative](#cooperative) |
 | MIMC | `cooperative_join_n` (heterogeneous closures, one role per closure) | [cooperative](#cooperative) |
@@ -131,6 +132,35 @@ The background dispatch entries read it between leaves and start no further leaf
 
 The bisecting parallel-iterator family. Defined in [`src/sched/par_iter.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/par_iter.rs).
 
+### The first items of a call
+
+When the plan states no time for an item, the calling thread runs the first items of most calls and measures them. The pool gets the rest only when the other workers would take enough work off the calling thread, which is the `collapse_threshold_ns` of the [host dispatch profile](#host-dispatch-profile). [How Flynnel Uses A Plan](How-Flynnel-Uses-A-Plan.md#without-a-time-in-the-plan) describes the steps.
+
+Calls with a stated time can start this way too. The stated time then makes the call shorter than the threshold, but an earlier short call from the same source line has taken longer than the threshold. Such a call always starts on the calling thread.
+
+In every function, the times of earlier calls from the same source line can send all the items to the pool at once. This happens in two cases:
+
+- The smallest chunk usually takes at least the threshold, and the other workers would take at least four times the threshold off the calling thread.
+- The call has at least 256 items, and the other workers would take at least twice the threshold off the calling thread. In the second call and in one of 64 later calls, the calling thread measures the first items again.
+
+This table lists the other calls that start on the pool:
+
+| Functions | Calls that start on the pool |
+|---|---|
+| `for_each_chunk`, `for_each_chunk_min_leaf`, `for_each_chunk_indexed`, `for_each_chunk_triple`, `flat::par_for_each_mut`, `flat::par_for_each_chunk_mut` | The first call of a source line whose plan has `use_smt` on. |
+| `for_each_chunk_indexed_min_leaf`, `for_each_indexed`, `for_each_chunk_ref`, `collect_indexed` and its variants, `run_job` | Every call whose plan has `use_smt` on. |
+| `for_each_fixed_chunk`, `par_map_in_place`, `par_zip_apply`, `for_each_chunk_triple_min_leaf` | Calls whose plan has `use_smt` on, when there is a worker for each chunk. First calls with at least 256 items and fewer than eight chunks for each worker. Later calls whose chunks usually take at least as long as a dispatch. |
+
+`JobPlan::new` turns `use_smt` on for 32 items or fewer.
+
+Flynnel measures the time of the pool's part of each call and compares it with the time that the calling thread needs for the same items. The time that the pool lost is added for each source line, and the time that it saved is subtracted. One call counts at most four times its own time on the calling thread. When the sum is twelve times the time of a call, the next call is a test on the calling thread.
+
+When the calling thread was faster in the test, it runs the calls of this source line for as long as the time that was lost. Each further test with the same result doubles this. The longest time is 32 times the lost time or 250 ms, whichever is longer. During this time, the pool still gets the rest of a call when it takes more work off the calling thread than it has lost.
+
+Calls with a stated time are not compared, unless the calling thread measures their first items. Neither are the calls that start on the pool because `use_smt` is on, in the functions of the first two table rows except `for_each_chunk_triple`.
+
+No item may wait for another item of the same call, because one thread can run both. [How A Call Runs](How-A-Call-Runs.md#an-item-must-not-wait-for-another-item) has an example.
+
 ### `for_each_chunk`
 
 ```rust,ignore {listing="true"}
@@ -140,7 +170,9 @@ where
     F: Fn(&mut [T]) + Sync,
 ```
 
-Recursively bisect `items` and apply `op` to each leaf chunk in parallel. The leaf floor is `MIN_LEAF_ITEMS` (256); `for_each_chunk_min_leaf` takes a caller's floor instead. The splitter is SLAW (Scalable Locality-aware Adaptive Work-stealing; Guo, Zhao, Cavé and Sarkar, IPDPS 2010): the split budget halves at each level and refills to its maximum when a half is stolen.
+Cuts `items` into halves until a piece has the smallest size, and runs `op` on the pieces in parallel. The smallest size is the number of items that take the time of one dispatch, and at most `MIN_LEAF_ITEMS` (256). `for_each_chunk_min_leaf` takes a maximum of your own in place of 256.
+
+Work stealing sets how often a worker cuts, after SLAW (Scalable Locality-aware Adaptive Work-stealing; Guo, Zhao, Cavé and Sarkar, IPDPS 2010). A worker cuts further when another worker has taken one of its halves. [How Flynnel Uses A Plan](How-Flynnel-Uses-A-Plan.md#how-many-chunks-a-call-has) gives the rules.
 
 ### `for_each_fixed_chunk`
 
@@ -153,7 +185,9 @@ pub fn for_each_fixed_chunk<T, F>(
 )
 ```
 
-Variant with a fixed chunk size instead of the adaptive floor. Useful when the caller knows a SIMD-optimal chunk shape (e.g., AVX-512 16-lane FpN<16> = 64 items per chunk to fill 16 ZMM registers x 4 lanes each).
+Runs `op` on chunks of exactly `chunk_size` items. Only the last chunk is smaller, when `chunk_size` does not divide the number of items. Use it when you know the shape of a chunk, such as one row of a table, or the 64 items that fill 16 ZMM registers of 4 lanes each.
+
+Each chunk is one job. Chunks that take less time than a dispatch share a job, once Flynnel knows the time of an item.
 
 ### `for_each_chunk_triple` and `for_each_chunk_triple_min_leaf`
 
@@ -189,13 +223,13 @@ It is a floor on the size of a leaf, not a granularity leaves are multiples of. 
 
 When the plan has both `estimated_per_item_ns` and `task_overhead_ns`, the leaf width comes from [`JobPlan::optimal_chunk_count_for`](JobPlan-Reference.md#optimal_chunk_count_for), and `min_leaf` is the floor under it rather than the leaf width itself.
 
-A per-item cost the entry probe measured counts as present, so a plan that sets only `task_overhead_ns` uses the model with the host's own measurement. A plan with neither, or with only the per-item cost, does not use the model.
+A time that the calling thread has measured on [the first items](#the-first-items-of-a-call) counts as present, so a plan that sets only `task_overhead_ns` uses the model with that time. A plan with neither, or with only the per-item cost, does not use the model.
 
 The model divides by [`resolved_workers`](JobPlan-Reference.md#resolved_workers), the workers that actually run, not the pool width that counts parked SMT siblings.
 
 #### Background plans
 
-With a plan [`in_background`](JobPlan-Reference.md#background-bool), `for_each_chunk_indexed_min_leaf` and the entries built on it (`for_each_chunk_indexed`, `for_each_indexed`, `for_each_chunk_ref`) read [`foreground_waiting`](#foreground_waiting) before each leaf, entry-probe unit and split. The first read that returns true stops the dispatch:
+With a plan [`in_background`](JobPlan-Reference.md#background-bool), `for_each_chunk_indexed_min_leaf` and the entries built on it (`for_each_chunk_indexed`, `for_each_indexed`, `for_each_chunk_ref`) read [`foreground_waiting`](#foreground_waiting) before each leaf, before each part that the calling thread measures, and before each split. The first read that returns true stops the dispatch:
 
 - No further leaf starts.
 - The leaves already running finish, and the call returns once they have.
@@ -217,7 +251,7 @@ where
     F: Fn(usize, &[T]) + Sync,
 ```
 
-`for_each_indexed` calls `f(i)` for every `i` in `0..n` in parallel, each index exactly once, with no slice to mutate. It fits the read-only and side-effect shapes: fill a row of a buffer the closure addresses itself, fault a page per index, declare a cell per id through a shared resolver. It runs the indexed bisect over a zero-sized slice of length `n`, so the probe, the per-call-site statistics and the lazy-steal bisect apply unchanged and nothing is allocated for the slice.
+`for_each_indexed` calls `f(i)` for every `i` in `0..n` in parallel, each index exactly once, with no slice to mutate. It fits the read-only and side-effect shapes: fill a row of a buffer the closure addresses itself, fault a page per index, declare a cell per id through a shared resolver. It runs the indexed bisect over a zero-sized slice of length `n`, so the measured first items, the per-call-site statistics and the lazy-steal bisect apply unchanged and nothing is allocated for the slice.
 
 `for_each_chunk_ref` is the read-only counterpart of `for_each_chunk_indexed_min_leaf`, for a body that needs a fixed batch width and never writes its input. `chunk` is `items[start..start + min_leaf]` except on the trailing chunk, and the chunks tile the slice exactly once.
 
@@ -248,6 +282,12 @@ pub fn reduce_chunks<T, A, F, R, I>(
 ```
 
 Map-fold-reduce: each leaf chunk folds into an accumulator `A`; chunk-level accumulators reduce pairwise into a single result. The familiar Rayon-shape parallel reduction.
+
+`init` makes a new accumulator for each chunk. `reduce` gets the accumulators in the order of the items, and it must be associative.
+
+An item that takes the time of a dispatch or longer can be a chunk of its own. Shorter items share a chunk, because each chunk also needs an accumulator and a call of `reduce`. The smallest chunk then takes four times the `collapse_threshold_ns` of the [host dispatch profile](#host-dispatch-profile), or it has 256 items. It is never too large for each worker to get one.
+
+`par_iter::last_reduce_chunks_path()` returns how the last call on the calling thread ran: `Bisect` or `Flat` when the pool took part, and `Caller` when one thread folded the whole input.
 
 ### Host dispatch profile
 
@@ -312,10 +352,10 @@ A streaming body would measure the memory system instead. On a 24-thread host th
 | Reader | Figure | Use |
 |---|---|---|
 | The inline collapse | `collapse_threshold_ns` | A plan whose explicit per-item estimate puts the total under it runs the body once on the calling thread. |
-| The collapse's overrun check | `collapse_threshold_ns` | A collapsed body that runs longer than the threshold stops its call site collapsing for the rest of the process. |
-| The tier resolution's heavy-item override | `collapse_threshold_ns` | An explicit or probed estimate whose total is at least the threshold sends to the pool a small batch the tier would otherwise run inline. |
-| The `for_each_chunk` entry probe | `collapse_threshold_ns` | The probed tail dispatches only when its measured work is at least the threshold. |
-| Leaf sizing | `dispatch_cost_ns` | The leaf floor is the number of items in one dispatch cost of work, at an explicit, probed or call-site-measured per-item cost, and never above the caller's floor. |
+| The collapse's overrun check | `collapse_threshold_ns` | After a collapsed body has run longer than the threshold, later calls from its call site do not collapse for the rest of the process. The calling thread [measures their first items](#the-first-items-of-a-call), as it does without a stated time. |
+| The tier resolution's heavy-item override | `collapse_threshold_ns` | A stated or measured time whose total is at least the threshold sends to the pool a small batch the tier would otherwise run inline. |
+| [The first items of a call](#the-first-items-of-a-call) | `collapse_threshold_ns` | The pool gets the rest of a call when the other workers would take at least this much work off the calling thread. A call with fewer than 256 items needs four times as much in `for_each_chunk_indexed`, `for_each_chunk_triple`, `for_each_chunk_triple_min_leaf`, `for_each_fixed_chunk`, `par_map_in_place`, `par_zip_apply` and `reduce_chunks`. |
+| Leaf sizing | `dispatch_cost_ns` | The leaf floor is the number of items in one dispatch cost of work, at a stated, measured or call-site-measured per-item cost, and never above the caller's floor. |
 | The polling and wake switch in `for_each_chunk` | `jec_wake_threshold_ns` | A plan whose estimated total is at least the threshold takes the sleep-counter wake path, and one under it only polls. |
 | [`effective_spin_before_yield_ns`](JobPlan-Reference.md#effective_spin_before_yield_ns) | `collapse_threshold_ns` | A waiter polls this long before it yields, or yields at once when the plan's per-item cost is at least the threshold. A plan's own `spin_before_yield_ns` replaces it, and it is zero until a profile is installed. |
 | The notify ring | `collapse_threshold_ns` | A sender at a full ring, or a receiver in an oversubscribed process, polls this long before it parks. |
@@ -323,11 +363,11 @@ A streaming body would measure the memory system instead. On a 24-thread host th
 
 #### What a per-item estimate changes
 
-`JobPlan::new` gives a plan the classifier's default per-item cost (12, 50 or 600 ns), and the wake switch reads that default. The inline collapse reads only an estimate the caller states with `with_estimated_per_item_ns` or `with_cost_ns_per_elem`, which is the same call. The heavy-item override reads that estimate or the cost the entry probe measured. A plan with no per-item cost, such as one from `JobPlan::bare`, counts its total as unbounded and takes the wake path.
+`JobPlan::new` gives a plan the classifier's default per-item cost (12, 50 or 600 ns), and the wake switch reads that default. The inline collapse reads only an estimate the caller states with `with_estimated_per_item_ns` or `with_cost_ns_per_elem`, which is the same call. The heavy-item override reads that estimate or the time measured on [the first items](#the-first-items-of-a-call). A plan with no per-item cost, such as one from `JobPlan::bare`, counts its total as unbounded and takes the wake path.
 
 The estimate is a whole number of nanoseconds per item, so an item under a nanosecond is stated as one and its total is overstated.
 
-The collapse applies in `for_each_chunk`, `for_each_chunk_min_leaf`, `for_each_chunk_triple`, `for_each_chunk_triple_min_leaf`, `for_each_chunk_indexed` and `for_each_chunk_indexed_min_leaf`, and so in `for_each_indexed` and `for_each_chunk_ref`, which are built on the indexed entry. Every data-parallel entry runs on the calling thread when the plan is capped to one worker with `with_workers(1)`.
+The collapse applies in every function of `par_iter` except `collect_indexed` and its variants, and in `run_job`. Every data-parallel entry runs on the calling thread when the plan is capped to one worker with `with_workers(1)`. A plan with [`with_caller_runs(false)`](JobPlan-Reference.md#caller_runs-bool) moves the whole call to a worker, and the collapse then runs the body on that worker.
 
 #### Measured figures
 
@@ -338,6 +378,29 @@ The collapse applies in `for_each_chunk`, `for_each_chunk_min_leaf`, `for_each_c
 | Ryzen 9 7900X running other work | Collapse threshold | 9 | 68.2 to 71.0 us |
 
 Each figure is one process's draw. A draw describes the load its process ran under, so the first draw in a loaded process sets that load's figures for the rest of the process.
+
+## `run_job`
+
+The functions that run a built-in operation of `flynnel::kernels` on the workers. Defined in [`src/sched/kernel_jobs.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/kernel_jobs.rs).
+
+```rust,ignore {listing="true"}
+pub fn run_job<J: Job>(plan: &JobPlan, items: usize, job: J) -> Result<J::Answer, Refusal> {
+
+pub fn run_job_from<J: Job>(
+    from: &'static Location<'static>,
+    plan: &JobPlan,
+    items: usize,
+    job: J,
+) -> Result<J::Answer, Refusal> {
+```
+
+`run_job` runs the blocks of `job` and returns the job's result. `items` is the length of the job's input: the elements of an array, the bytes of a text, or the number of files. The plan sets how the blocks are shared among the workers. It cannot change the result, because a job cuts its blocks from its input alone. A time stated with [`with_estimated_per_item_ns`](JobPlan-Reference.md) is the time for one of `items`.
+
+`run_job_from` is for a function that runs jobs for its own callers from inside a closure. The function reads `Location::caller()` before the closure and passes it as `from`, and the dispatch is measured at that source line.
+
+Both return the job's `Refusal` when the job refuses. When the plan is [in the background](JobPlan-Reference.md#background-bool) and its dispatch stops before every block has run, the refusal's `id` is `RefusalId::BackgroundStopped`.
+
+Both are re-exported at the crate root.
 
 ## `k_join`
 
@@ -498,7 +561,7 @@ Runs `cpu_work` on the calling thread and `gpu_work` on whichever backend [`JobP
 
 Use this for one pair of independent CPU + GPU closures that should run concurrently. For iterated coupled workloads where the GPU half consumes outputs the CPU half produced and feeds the next CPU stage, see [`hybrid_pipeline`](#hybrid_pipeline) instead.
 
-Panic propagation: either half panicking propagates through. A panic from the GPU half is captured on the spawned thread and re-raised on the calling thread after the CPU half completes.
+When either closure panics, the call panics too. A panic of the second closure is raised on the calling thread after the first closure has ended.
 
 #### Example
 
@@ -543,20 +606,18 @@ where
     R: Send + 'static,
 ```
 
-A streaming three-stage pipeline: CPU, then GPU, then CPU. Each input goes through `pre_cpu`, `gpu` and `post_cpu` in turn. The three stages run on their own OS threads, joined by bounded channels of depth 2, so a later stage of one input runs while an earlier stage of the next does.
+Runs three steps for each input: `pre_cpu` on the processor, `gpu` on the graphics card, and `post_cpu` on the processor. Each step runs on a thread of its own outside the pool. A later step of one input therefore runs while an earlier step of the next input runs. After the call, the threads wait 10 seconds for the next call.
 
-This is the algorithmically meaningful MIMT shape: the GPU half consumes outputs the prior CPU stage produced and feeds the next CPU stage. Compare against [`join_hybrid`](#join_hybrid), which only handles one (cpu, gpu) pair and does not pipeline across iterations.
+The results come back in the order of the inputs. A channel with room for 2 items connects each step to the next one. A step waits while the channel after it is full.
 
-Channel depth: each channel between two stages has room for 2 items, so a producer is at most one item ahead of its consumer and nothing buffers without bound.
+The function does not read the plan. The `gpu` closure calls the backend itself, so move an `Arc` of the backend into the closure.
 
-Backend hint: the plan is not read here (the parameter is `_plan`), so the `gpu` closure's body names the backend, and the CUDA stream, it calls. Pass an `Arc<YourBackend>` into the closure with a `move` capture.
-
-Panic propagation: a panic on any stage thread propagates to the calling thread when that stage's `join` is awaited. The other stages run to completion before the panic is re-raised so partial results up to the panic point are not lost in-flight.
+When a step panics, the steps before it stop at their next result, and the steps after it finish the items they have received. The call then panics with the same message.
 
 #### When to use
 
-- It fits an algorithm with a CPU, GPU, CPU chain repeated for each input, such as MCMC, batched CG or MCTS with a network evaluation.
-- It does not fit when one input's stages depend on each other both ways, the CPU stage waiting on the GPU and the GPU on the CPU for the same input. Use [`join_hybrid`](#join_hybrid) for that one-pair shape.
+- Use it for a calculation that repeats the same three steps for many inputs, such as MCMC, batched CG or MCTS with a network.
+- Use [`join_hybrid`](#join_hybrid) when there is one closure for each side and neither needs the result of the other.
 
 #### Example (Metropolis MCMC shape)
 
@@ -608,7 +669,7 @@ Measured CPU-vs-backend placement for two implementations of the same computatio
 
 - Cold bucket: races both sides via [`join_hybrid`](#join_hybrid), timing each end-to-end (queueing + launch + execution). Racing is the calibration; the CPU result is returned, so the race costs one redundant computation rather than a stalled pipeline.
 - Warm bucket: routes to whichever side has the lower EWMA and times just that side, so the model stays current.
-- Reprobe: every 32nd call in a bucket re-races so a shifted workload or freed-up device gets re-measured.
+- Reprobe: a warm bucket races again to measure a workload that has shifted or a device that is free now. The calls between two races are 32 times the slower side's time divided by the faster side's time, rounded up. Two sides that take the same time race on every 32nd call, and a side that takes three times as long races on every 96th.
 
 Returns `(result, Placement)` where [`Placement`](#call_site) reports `Cpu`, `Backend`, or `Race`. End-to-end wall time on the calling side is the only signal; there is no data-residency model, so transfer cost is captured implicitly in the measured backend time. E2E walkthrough: [`examples/hybrid_auto_demo.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/examples/hybrid_auto_demo.rs).
 
@@ -635,7 +696,9 @@ pub struct SplitReport {
 }
 ```
 
-Data-parallel variant: splits `items` between the CPU and the backend at a measured share (per-mille of items to the CPU, clamped to 50..=950; 500 when cold), runs both halves concurrently, and updates per-item throughput EWMAs from the measured halves so the next call's split tracks the observed speed ratio. Blocks until both halves finish (the backend half borrows from the same slice). The returned `SplitReport` contains the realized split and per-side timings.
+Gives the first part of `items` to `cpu_fn` and the rest to `gpu_fn`, runs both at the same time, and returns when both have finished. Flynnel measures the time that each side needs for one item. The next call with a similar number of items uses these times to choose the share of each side. Each side always gets at least 5 percent of the items. Without a measurement, each side gets half.
+
+`SplitReport` contains the number of items and the time of each side, and `cpu_share_per_mille`, the share of the CPU in thousandths.
 
 ### `hybrid_auto_split_ranges`
 
@@ -651,9 +714,9 @@ where
     GF: FnOnce(std::ops::Range<usize>) + Send + 'static,
 ```
 
-The same measured split over `n` divisible items addressed by index instead of by slice: `cpu_fn` receives `0..mid` and `gpu_fn` receives `mid..n`. Neither side is passed data, so the backend side may launch on buffers already resident on the device and the CPU side may walk host data the caller owns. The caller merges results by index.
+Does the same as `hybrid_auto_split`, but passes positions and not items: `cpu_fn` receives `0..mid`, and `gpu_fn` receives `mid..n`. Use it when the data of the card is already in the memory of the card. Your program puts the two results together.
 
-The share is measured per call site and per log2 bucket of `n` (`CallSiteState::split_cpu_share_per_mille_for` / `record_split_for`), falling back to the site-wide model while a bucket is cold, because per-item cost on each side moves with the batch size. Both halves run concurrently in the `join_hybrid` shape and the call blocks until both return.
+The times are stored for each call site and for each size of `n`, where sizes between two powers of two count as one. For a size without a measurement, the call uses the times of all sizes at this call site.
 
 `gpu_peer::linalg::{gemm,syev,gesvd}_tandem_batched` are built on it.
 
@@ -860,9 +923,9 @@ where
     F: Fn(&mut T) + Sync,
 ```
 
-Apply `op` to each element in parallel, with one dispatched task per element (leaf chunk size = 1). Use this when each element's `op` is large enough to pay for a dispatch of its own. For small per-element work use [`for_each_chunk`](#for_each_chunk) instead, which groups multiple elements per leaf via the bisect splitter.
+Runs `op` on each element in parallel. Each element is one job. Elements that take less time than a dispatch share a job, once Flynnel knows the time of an element.
 
-Examples of one-task-per-element work: per-block high-precision arithmetic, per-row matrix factorization, per-particle PDE step, per-image GPU dispatch coordinator. The common shape is "few large units" rather than "many small units".
+Use it for elements that take long, such as per-block high-precision arithmetic, per-row matrix factorization, a per-particle PDE step, or a per-image GPU dispatch. For small work on many elements use [`for_each_chunk`](#for_each_chunk). Its closure gets a slice, which the compiler can turn into SIMD instructions.
 
 ### `par_zip_apply`
 
@@ -874,9 +937,9 @@ where
     F: Fn(&mut T, &U) + Sync,
 ```
 
-Parallel zip-apply: for each index `i`, call `op(&mut lhs[i], &rhs[i])`. Mutates `lhs` in place; `rhs` is read-only. Panics if `lhs.len() != rhs.len()`. One task per index by default (matches `par_map_in_place`'s granule).
+Parallel zip-apply: for each index `i`, call `op(&mut lhs[i], &rhs[i])`. Mutates `lhs` in place; `rhs` is read-only. Panics if `lhs.len() != rhs.len()`. Each index is one job, and short ones share a job, as the elements do in [`par_map_in_place`](#par_map_in_place).
 
-Useful when paired indices need disjoint mutable access that the standard slice borrow checker cannot prove (independent per-element ops with no cross-element dependency). Internally routes through `for_each_fixed_chunk` over an index-list with raw-pointer arithmetic to produce disjoint `&mut T` per index.
+Useful when paired indices need disjoint mutable access that the standard slice borrow checker cannot prove (independent per-element ops with no cross-element dependency).
 
 ## `pipeline`
 
@@ -1365,8 +1428,8 @@ pub enum NotifyTrySendResult<T> {
 - `NotifyHub::sender() -> NotifySender`: clone a producer handle.
 - `NotifyHub::register_consumer() -> NotifyReceiver`: call from the consumer thread; allocates a `Parker` capturing `thread::current()`, claims the next parker slot, returns the receiver.
 - `NotifyHub::shutdown_on_drop() -> NotifyShutdownOnDrop`: RAII guard that calls `shutdown` on drop. Hold one inside each stage thread so a panic's unwind shuts the hub down.
-- `NotifySender::send(item) -> NotifySendResult`: spin-on-full push + wake one consumer (round-robin).
-- `NotifyReceiver::recv() -> Option<T>`: blocking pop; spins via `Parker::park_until` then enters the kernel park path. Returns `None` when the hub is shut down and drained.
+- `NotifySender::send(item) -> NotifySendResult`: Puts an item into the ring and wakes one consumer. When the ring is full, the sender polls it for the time in the [table of readers](#readers). Then it sleeps until a receiver takes an item.
+- `NotifyReceiver::recv() -> Option<T>`: Takes an item from the ring. When the ring is empty, the receiver looks at it up to eight times and yields its processor after each look. Then it sleeps until a sender wakes it. When the process has more threads that want to run than there are processors, the receiver polls the ring for the time in the same table and does not yield. The result is `None` when the hub is shut down and the ring is empty.
 
 Used by the IO pool ([`io_pool`](#io_pool)), the hybrid pipeline ([`hybrid::hybrid_pipeline`](#hybrid_pipeline)), and the reference backends' per-worker dispatch ring (CUDA, WASM).
 

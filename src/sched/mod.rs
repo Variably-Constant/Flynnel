@@ -1,31 +1,17 @@
-//! Flynnel K-aware NUMA-aware unified scheduler.
+//! The scheduler: the pool of worker threads, the functions that run work on
+//! it, and the measurements that it uses.
 //!
-//! A layered dispatch system that maps a job onto the right
-//! parallelism envelope based on its `K_outer` (data size), batch
-//! size, NUMA topology, and target hardware class. The design borrows
-//! the best ideas from rayon (two-word JobRef vtable, 4-state
-//! CoreLatch with `Latch::set(*const Self)` self-invalidation
-//! discipline, JEC-protected two-phase sleep, Chase-Lev deque via
-//! a Chase-Lev work-stealing deque) and reshapes them around
-//! Flynnel's K-hierarchy.
+//! | Modules | Contents |
+//! |---|---|
+//! | [`plan`] | [`JobPlan`], which describes the work of a call, and [`pick_tier`]. |
+//! | [`par_iter`], [`k_join`], [`cooperative`], [`race`], [`pipeline`], [`hybrid`] | Functions that run work in parallel. |
+//! | [`arena`], [`arena_local`], [`arena_numa`] | The pools of worker threads. |
+//! | [`chase_lev_local`], [`khl_local`], [`fcl_local`], [`adaptive_worker`], [`injector`], [`flynnel_ring`] | The queues that contain the waiting jobs. |
+//! | [`adaptive_profile`], [`adaptive_backend`], [`call_site`], [`split_observer`], [`bg_calibration`] | Measurements of the computer and of earlier calls, and the settings made from them. |
 //!
-//! References: rayon-core 1.13 (Job vtable, CoreLatch, JEC sleep),
-//! ARCAS arXiv:2503.11460 (chiplet-aware scheduling; see
-//! [`crate::numa_topology::NumaTopology::cluster_size_log2`]),
-//! Libfork arXiv:2402.18480 (continuation stealing), Olivier-Prins
-//! ROSS '11 (leader-driven cross-NUMA stealing), BLIS
-//! Multithreading.md (parallelism at cache-hierarchy boundaries).
-//!
-//! Layers, top down: [`plan`] (JobPlan + [`pick_tier`]) -> [`arena`]
-//! / [`arena_local`] / [`arena_numa`] (work-stealing pools) ->
-//! deque primitives ([`chase_lev_local`], [`khl_local`],
-//! [`fcl_local`], [`adaptive_worker`], [`injector`],
-//! [`flynnel_ring`]). Data-parallel surfaces sit beside them:
-//! [`par_iter`], [`cooperative`], [`race`], [`pipeline`],
-//! [`k_join`], [`hybrid`]. Adaptive routing and calibration:
-//! [`adaptive_profile`], [`adaptive_backend`], [`call_site`],
-//! [`split_observer`], [`bg_calibration`]. Each module's own doc
-//! carries its contract.
+//! The crate's front page lists the sources of the methods. One more is
+//! `Multithreading.md` of the BLIS project, which divides work at the sizes of
+//! the caches.
 
 pub mod plan;
 pub mod call_site;
@@ -64,6 +50,7 @@ pub mod dispatch;
 pub mod deque_tier;
 pub mod arena;
 pub mod k_join;
+pub(crate) mod kernel_jobs;
 pub mod numa_alloc;
 pub mod sleep;
 pub mod arena_local;
@@ -86,6 +73,7 @@ pub mod verify_chain;
 pub mod split_observer;
 pub mod hazard;
 pub(crate) mod set_once;
+pub(crate) mod spare_threads;
 pub(crate) mod ring_block;
 pub mod prefetch;
 /// The mutex-backed alternative to the Chase-Lev deque, kept for the
@@ -143,6 +131,7 @@ pub use prefetch::{
     prefetch_into_l2, prefetch_into_l2_inline, prefetch_into_l3, prefetch_into_l3_inline,
 };
 pub use k_join::k_join_with_plan;
+pub use kernel_jobs::{run_job, run_job_from};
 pub use cooperative::{cooperative_join_n, cooperative_join_n_flat, cooperative_join_n_tree};
 pub use hybrid::{
     SplitReport, hybrid_auto, hybrid_auto_split, hybrid_auto_split_ranges, hybrid_pipeline,

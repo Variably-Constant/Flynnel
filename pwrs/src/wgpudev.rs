@@ -24,7 +24,9 @@ use flynnel::backend::wgpu::{
 };
 use flynnel::backend::{BackendError, BackendRef, DispatchBackend, KernelArg, KernelHandle};
 
+use crate::backends::opened;
 use crate::host::arg_err;
+use crate::numbers::{NumberType, bytes_if_numbers, bytes_of, bytes_when_given, write_numbers};
 use crate::validate::above_zero_u64;
 use crate::wildcard::{Pattern, a_wildcard_pattern, has_wildcards};
 
@@ -33,14 +35,7 @@ const BUFFER_TYPE: &str = "Flynnel.WgpuBuffer";
 
 /// A backend's refusal as a terminating error, saying what was being done.
 fn refused(doing: &str, e: &BackendError) -> PsError {
-    let category = match e {
-        BackendError::NotSupported => ErrorCategory::NotImplemented,
-        BackendError::DeviceUnavailable(_device) => ErrorCategory::DeviceError,
-        BackendError::KernelCompile(_why) => ErrorCategory::ParserError,
-        BackendError::Launch(_why) => ErrorCategory::InvalidOperation,
-        BackendError::Memory(_why) => ErrorCategory::ResourceUnavailable,
-    };
-    PsError::new(category, "FlynnelWgpu", format!("{doing}: {e}")).terminating()
+    crate::backends::refused("FlynnelWgpu", doing, e)
 }
 
 // ---------------------------------------------------------------------
@@ -176,12 +171,10 @@ impl Cmdlet for NewFlynnelWgpuDevice {
         if !ps.should_process(&format!("wgpu adapter {device_id}"), "open it as a device")? {
             return Ok(());
         }
-        let backend = WgpuBackend::open(device_id).map_err(|e| {
-            refused(
-                &format!("wgpu adapter {device_id} would not open, and -Verbose carries the reason"),
-                &e,
-            )
-        })?;
+        let backend =
+            opened("FlynnelWgpu", &format!("opening wgpu adapter {device_id}"), || {
+                WgpuBackend::open(device_id)
+            })?;
         let backend = Arc::new(backend);
         let info = backend.adapter_info();
         let caps = backend.capabilities();
@@ -505,10 +498,14 @@ pub struct WgpuBuffer {
 
 /// Allocates memory on a wgpu device, which binds as storage or as a uniform.
 ///
-/// Its size is a nonzero multiple of 4 bytes. Dispose it, or let it be
-/// collected, and the memory goes back.
+/// -Data takes an array of numbers of one type, such as [float[]], and copies
+/// it into the new memory. -Bytes gives a size instead, and the memory is
+/// filled with zeros. The size is a nonzero multiple of 4 bytes. Dispose the
+/// buffer, or let it be collected, and the memory goes back.
 ///
 /// # Examples
+///
+/// `$numbers = New-FlynnelWgpuBuffer -Device $device -Data ([float[]](1.5, 2.5, 3.5))`
 ///
 /// `$words = New-FlynnelWgpuBuffer -Device $device -Bytes 4096`
 ///
@@ -518,6 +515,7 @@ pub struct WgpuBuffer {
     verb = "New",
     noun = "FlynnelWgpuBuffer",
     alias = "New-FlyWgpuBuffer",
+    default_parameter_set = "Bytes",
     supports_should_process,
     confirm_impact = "Low",
     output = ["Flynnel.WgpuBuffer"]
@@ -528,9 +526,12 @@ pub struct NewFlynnelWgpuBuffer {
     #[param(mandatory, position = 0, value_from_pipeline)]
     pub device: PsProxy<WgpuDevice>,
     /// Its size in bytes.
-    #[param(mandatory, position = 1, validate_with = above_zero_u64)]
+    #[param(mandatory, position = 1, set = "Bytes", validate_with = above_zero_u64)]
     pub bytes: u64,
-    /// Let it also hold the counts of an indirect launch.
+    /// The array of numbers to copy into it, which sets its size.
+    #[param(mandatory, set = "Data")]
+    pub data: PsObject,
+    /// Let it also store the counts of an indirect launch.
     #[param]
     pub indirect: bool,
 }
@@ -539,12 +540,20 @@ impl Cmdlet for NewFlynnelWgpuBuffer {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let _said = crate::notes::say(ps)?;
         let (device_id, backend) = self.device.with(|d| (d.device_id, Arc::clone(&d.backend)))?;
-        let bytes = self.bytes;
+        let data = if self.data.is_null() { None } else { Some(bytes_of(&self.data, "-Data")?) };
+        let bytes = data.as_ref().map_or(self.bytes, |data| data.len() as u64);
         if !ps.should_process(&format!("wgpu device {device_id}"), &format!("allocate {bytes} bytes"))? {
             return Ok(());
         }
         let made = if self.indirect { backend.alloc_indirect(bytes) } else { backend.alloc(bytes) };
-        let buffer = made.map_err(|e| refused(&format!("allocating on wgpu device {device_id}"), &e))?;
+        let buffer = made
+            .and_then(|buffer| {
+                if let Some(data) = &data {
+                    backend.write(&buffer, 0, data)?;
+                }
+                Ok(buffer)
+            })
+            .map_err(|e| refused(&format!("allocating on wgpu device {device_id}"), &e))?;
         ps.write(WgpuBuffer {
             device_id,
             bytes,
@@ -555,14 +564,17 @@ impl Cmdlet for NewFlynnelWgpuBuffer {
     }
 }
 
-/// Writes bytes into a wgpu buffer. They land before any work submitted after
+/// Writes numbers into a wgpu buffer. They land before any work submitted after
 /// this call.
 ///
-/// The offset and the length are multiples of 4, and the bytes have to fit.
+/// -Data takes an array of numbers of one type, such as [byte[]], [int[]] or
+/// [float[]]. Its bytes are copied as they are. An untyped array, such as
+/// 1..10, is refused: cast it to the type that the kernel reads. The offset and
+/// the size are multiples of 4 bytes, and the numbers have to fit.
 ///
 /// # Examples
 ///
-/// `Write-FlynnelWgpuBuffer -Buffer $words -Data $bytes`
+/// `Write-FlynnelWgpuBuffer -Buffer $words -Data ([uint[]] (1..64))`
 ///
 /// `Write-FlynnelWgpuBuffer -Buffer $words -Data $bytes -Offset 256`
 #[cmdlet(
@@ -579,10 +591,10 @@ pub struct WriteFlynnelWgpuBuffer {
     /// The buffer to write into.
     #[param(mandatory, position = 0)]
     pub buffer: PsProxy<WgpuBuffer>,
-    /// The bytes to write.
+    /// The array of numbers to write.
     #[param(mandatory, position = 1)]
-    pub data: Vec<u8>,
-    /// Where in the buffer to start. Zero when unset.
+    pub data: PsObject,
+    /// The byte in the buffer to start at. Zero when unset.
     #[param]
     pub offset: u64,
 }
@@ -592,7 +604,8 @@ impl Cmdlet for WriteFlynnelWgpuBuffer {
         let _said = crate::notes::say(ps)?;
         let (device_id, buffer, backend) =
             self.buffer.with(|b| (b.device_id, Arc::clone(&b.buffer), Arc::clone(&b.backend)))?;
-        let (offset, len) = (self.offset, self.data.len());
+        let data = bytes_of(&self.data, "-Data")?;
+        let (offset, len) = (self.offset, data.len());
         if !ps.should_process(
             &format!("a buffer on wgpu device {device_id}"),
             &format!("overwrite {len} bytes of it at offset {offset}"),
@@ -600,20 +613,21 @@ impl Cmdlet for WriteFlynnelWgpuBuffer {
             return Ok(());
         }
         backend
-            .write(&buffer, offset, &self.data)
+            .write(&buffer, offset, &data)
             .map_err(|e| refused(&format!("writing to a buffer on wgpu device {device_id}"), &e))
     }
 }
 
-/// Reads bytes of a wgpu buffer back once the work submitted so far has written
-/// them, and writes them as one byte array.
+/// Reads a wgpu buffer back once the work submitted so far has written it, and
+/// writes it as one array.
 ///
-/// The offset and the length are multiples of 4, and they have to fit the
+/// -As names the type of the numbers. Without it the array is a byte[]. The
+/// offset and the length are multiples of 4 bytes, and they have to fit the
 /// buffer.
 ///
 /// # Examples
 ///
-/// `Read-FlynnelWgpuBuffer -Buffer $words`
+/// `$results = Read-FlynnelWgpuBuffer -Buffer $numbers -As Single`
 ///
 /// `$words | Read-FlynnelWgpuBuffer -Offset 256 -Length 16`
 #[cmdlet(
@@ -628,7 +642,10 @@ pub struct ReadFlynnelWgpuBuffer {
     /// The buffer to read.
     #[param(mandatory, position = 0, value_from_pipeline)]
     pub buffer: PsProxy<WgpuBuffer>,
-    /// Where to start. Zero when unset.
+    /// The type of the numbers to return. Byte when unset.
+    #[param(position = 1)]
+    pub r#as: NumberType,
+    /// The byte to start at. Zero when unset.
     #[param]
     pub offset: u64,
     /// How many bytes. The rest of the buffer when unset.
@@ -645,11 +662,11 @@ impl Cmdlet for ReadFlynnelWgpuBuffer {
             Some(length) => length,
             None => bytes.saturating_sub(self.offset),
         };
-        let mut out = vec![0u8; length as usize];
-        backend
-            .read(&buffer, self.offset, &mut out)
-            .map_err(|e| refused(&format!("reading a buffer on wgpu device {device_id}"), &e))?;
-        ps.write(PsArray(out))
+        write_numbers(ps, self.r#as, length as usize, |out| {
+            backend
+                .read(&buffer, self.offset, out)
+                .map_err(|e| refused(&format!("reading a buffer on wgpu device {device_id}"), &e))
+        })
     }
 }
 
@@ -886,12 +903,13 @@ fn bound_of(key: &str, value: &PsObject, backend: &Arc<WgpuBackend>) -> PsResult
         });
     }
     let name = value.type_name()?;
-    if name != "System.Byte[]" {
-        return Err(refuse(format!(
-            "is a {name}, and a binding takes a Flynnel.WgpuBuffer, a table of Buffer, Offset and Size, or a byte array"
-        )));
+    match bytes_if_numbers(value, &name)? {
+        Some(bytes) => Ok(Bound::Host(bytes)),
+        None => Err(refuse(format!(
+            "is a {name}, and a binding takes a Flynnel.WgpuBuffer, a table of Buffer, Offset and Size, or an array \
+             of numbers of one type, such as [float[]]"
+        ))),
     }
-    Ok(Bound::Host(<Vec<u8> as FromPs>::from_ps(value)?))
 }
 
 /// What the `-Arguments` entry at `position` passes. A buffer is refused when
@@ -914,18 +932,20 @@ pub(crate) fn positional_of(
         "System.UInt64" => Positional::U64(u64::from_ps(value)?),
         "System.Single" => Positional::F32(f32::from_ps(value)?),
         "System.Double" => Positional::F64(f64::from_ps(value)?),
-        "System.Byte[]" => Positional::Host(<Vec<u8> as FromPs>::from_ps(value)?),
         BUFFER_TYPE => Positional::Buffer(match backend {
             Some(backend) => own_buffer(value, backend, &label)?,
             None => PsProxy::<WgpuBuffer>::from_ps(value)?.with(|b| Arc::clone(&b.buffer))?,
         }),
-        other => {
-            return Err(arg_err(format!(
-                "{label} is a {other}, and a launch takes [int], [uint32], [long], [uint64], [single], \
-                 [double], a byte array or a Flynnel.WgpuBuffer"
-            ))
-            .terminating());
-        }
+        other => match bytes_if_numbers(value, other)? {
+            Some(bytes) => Positional::Host(bytes),
+            None => {
+                return Err(arg_err(format!(
+                    "{label} is a {other}, and a launch takes [int], [uint32], [long], [uint64], [single], \
+                     [double], an array of numbers of one type or a Flynnel.WgpuBuffer"
+                ))
+                .terminating());
+            }
+        },
     })
 }
 
@@ -1003,9 +1023,9 @@ pub struct InvokeFlynnelWgpuKernel {
     /// The byte in -IndirectBuffer the counts start at, a multiple of 4.
     #[param(set = "Indirect")]
     pub indirect_offset: u64,
-    /// The immediate data the kernel reads.
+    /// The immediate data the kernel reads, as an array of numbers of one type.
     #[param(set = ["Invocations", "Workgroups", "Indirect"])]
-    pub immediates: Vec<u8>,
+    pub immediates: PsObject,
     /// Measure how long the device spent in the pass.
     #[param(set = ["Invocations", "Workgroups", "Indirect"])]
     pub timed: bool,
@@ -1153,7 +1173,8 @@ impl InvokeFlynnelWgpuKernel {
             }
             None => LaunchSize::Workgroups(three(&self.workgroups, "Workgroups")?),
         };
-        let launch = Launch { bindings: &bindings, size, immediates: &self.immediates, timed: self.timed };
+        let immediates = bytes_when_given(&self.immediates, "-Immediates")?;
+        let launch = Launch { bindings: &bindings, size, immediates: &immediates, timed: self.timed };
         if self.no_wait {
             return Ok((backend.launch(handle, &launch)?, None));
         }

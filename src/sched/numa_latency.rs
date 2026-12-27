@@ -16,6 +16,7 @@
 //! matrix (relative integers, not nanoseconds).
 
 use core_affinity::CoreId;
+use crate::sched::par_iter::{read_tsc, ticks_since, tsc_per_ns_16};
 use crate::sched::set_once::SetOnce;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -238,8 +239,10 @@ fn measure_pair(core_a: CoreId, core_b: CoreId, iters: u32) -> u64 {
                 my_val = my_val.wrapping_add(2);
             }
 
+            // The processor's counter, because the system clock of a virtual
+            // machine can stand still for some microseconds.
             let timed_iters = (iters as u64) - warmup_iters;
-            let t0 = Instant::now();
+            let t0 = read_tsc();
             for _ in 0..timed_iters {
                 cref.0.store(my_val, Ordering::Release);
                 let expected_from_b = my_val + 1;
@@ -248,10 +251,9 @@ fn measure_pair(core_a: CoreId, core_b: CoreId, iters: u32) -> u64 {
                 }
                 my_val = my_val.wrapping_add(2);
             }
-            let elapsed = t0.elapsed();
-            (elapsed.as_nanos() as u64)
-                .checked_div(timed_iters)
-                .unwrap_or(0)
+            let ticks = ticks_since(t0);
+            let elapsed_ns = ticks.saturating_mul(16) / tsc_per_ns_16();
+            elapsed_ns.checked_div(timed_iters).unwrap_or(0)
         });
 
         // A panic in the timing thread is the measurement failing, and
@@ -501,10 +503,14 @@ mod tests {
             eprintln!("skipping: need >= 2 cores for ping-pong test");
             return;
         }
-        // Best of five: a peer preempted mid-spin by another test
-        // thread inflates one reading by a scheduler quantum, and
-        // preemption only ever inflates.
-        let rt_ns = (0..5).map(|_| measure_pair(ids[0], ids[1], 64)).min().unwrap_or(0);
+        // A peer that loses its core to another test's thread makes a
+        // reading longer by a time slice, and never shorter. So readings are
+        // taken until one is undisturbed.
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut rt_ns = measure_pair(ids[0], ids[1], 64);
+        while rt_ns >= 10_000 && std::time::Instant::now() < limit {
+            rt_ns = rt_ns.min(measure_pair(ids[0], ids[1], 64));
+        }
         // Round-trip must be positive (some measurable cost)
         // and reasonable (under 10us per round trip even on
         // the worst hosts).

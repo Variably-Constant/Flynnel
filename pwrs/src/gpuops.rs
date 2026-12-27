@@ -25,6 +25,7 @@ use flynnel::gpu_peer::{GpuPeerError, RecipeHostWork, RecipePin, RecipeStep, Res
 
 use crate::gpupeer::{Running, peer_err, with_running};
 use crate::host::arg_err;
+use crate::numbers::{NumberType, bytes_of, bytes_when_given, write_numbers};
 use crate::validate::{above_zero_u32, above_zero_u64};
 
 // ---------------------------------------------------------------------
@@ -198,7 +199,7 @@ pub(crate) fn resident_of(run: &Running, id: u64, epoch: u64) -> PsResult<Reside
 ///
 /// # Examples
 ///
-/// `$t = Submit-FlynnelGpuOp -Op SumU32 -Payload ([byte[]](1,0,0,0, 2,0,0,0))`
+/// `$t = Submit-FlynnelGpuOp -Op SumU32 -Payload ([uint32[]](1, 2))`
 ///
 /// `Submit-FlynnelGpuOp -Resident $buf -ResidentOp Add1F32 | Wait-FlynnelGpuOp`
 ///
@@ -217,12 +218,13 @@ pub struct SubmitFlynnelGpuOp {
     /// The op a payload goes to.
     #[param(position = 0)]
     pub op: GpuOpKind,
-    /// The bytes the op reads and writes in place. At most the slot's
-    /// payload size, which is SlotBytes less sixteen. Empty for Nop.
+    /// The array of numbers the op reads and writes in place, all of one
+    /// type. At most the slot's payload size in bytes, which is SlotBytes
+    /// less sixteen. Unset for Nop.
     #[param(position = 1)]
-    pub payload: Option<Vec<u8>>,
-    /// A resident buffer to run ResidentOp on where it lies, in place of
-    /// a payload. With UserOp, the buffer the op receives as its block.
+    pub payload: PsObject,
+    /// A resident buffer to run ResidentOp on without moving it, in place
+    /// of a payload. With UserOp, the buffer the op receives as its block.
     #[param]
     pub resident: Option<GpuResident>,
     /// The op a resident buffer goes to.
@@ -287,7 +289,7 @@ fn submit_user_op(
 impl Cmdlet for SubmitFlynnelGpuOp {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let _said = crate::notes::say(ps)?;
-        let payload = self.payload.take().unwrap_or_default();
+        let payload = bytes_when_given(&self.payload, "-Payload")?;
         let op = self.op;
         if let Some(user_op) = self.user_op {
             if self.resident_op.is_some() {
@@ -596,7 +598,7 @@ fn check_slot_path(run: &Running, len: usize) -> PsResult<()> {
 ///
 /// # Examples
 ///
-/// `$buf = New-FlynnelGpuResident -Data ([byte[]]::new(4096))`
+/// `$buf = New-FlynnelGpuResident -Data ([float[]](1.5, 2.5, 3.5))`
 ///
 /// `New-FlynnelGpuResident -Data $bytes -Lane 2`
 ///
@@ -614,10 +616,10 @@ fn check_slot_path(run: &Running, len: usize) -> PsResult<()> {
 )]
 #[derive(Default)]
 pub struct NewFlynnelGpuResident {
-    /// The bytes to hold.
+    /// The array of numbers to store, all of one type.
     #[param(mandatory, position = 0)]
-    pub data: Vec<u8>,
-    /// The lane ops on the buffer ride. A bulk copy only.
+    pub data: PsObject,
+    /// The lane ops on the buffer run on. A bulk copy only.
     #[param]
     pub lane: Option<u32>,
     /// Copy through a slot rather than in bulk.
@@ -639,7 +641,7 @@ pub struct NewFlynnelGpuResident {
 impl Cmdlet for NewFlynnelGpuResident {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let _said = crate::notes::say(ps)?;
-        let data = std::mem::take(&mut self.data);
+        let data = bytes_of(&self.data, "-Data")?;
         let lane = self.lane;
         let through_slot = self.through_slot;
         let no_wait = self.no_wait;
@@ -767,10 +769,10 @@ pub struct WriteFlynnelGpuResident {
     /// The buffer to write into.
     #[param(mandatory, position = 0)]
     pub resident: GpuResident,
-    /// The bytes to write.
+    /// The array of numbers to write, all of one type.
     #[param(mandatory, position = 1)]
-    pub data: Vec<u8>,
-    /// Where in the buffer to start. Zero when unset; a slot write
+    pub data: PsObject,
+    /// The byte in the buffer to start at. Zero when unset; a slot write
     /// always starts at zero.
     #[param]
     pub offset: Option<u64>,
@@ -783,7 +785,7 @@ impl Cmdlet for WriteFlynnelGpuResident {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let _said = crate::notes::say(ps)?;
         let r = self.resident.clone();
-        let data = std::mem::take(&mut self.data);
+        let data = bytes_of(&self.data, "-Data")?;
         let offset = self.offset.unwrap_or(0) as usize;
         let through_slot = self.through_slot;
         if through_slot && offset != 0 {
@@ -823,9 +825,11 @@ impl Cmdlet for WriteFlynnelGpuResident {
 /// -ThroughSlot reads from the start through a slot, in whole 32-bit
 /// words, under the same refusals New-FlynnelGpuResident makes.
 ///
+/// -As names the type of the numbers. Without it the array is a byte[].
+///
 /// # Examples
 ///
-/// `Read-FlynnelGpuResident -Resident $buf`
+/// `$results = Read-FlynnelGpuResident -Resident $buf -As Single`
 ///
 /// `Read-FlynnelGpuResident -Resident $buf -Offset 8 -Length 8`
 #[cmdlet(
@@ -840,7 +844,10 @@ pub struct ReadFlynnelGpuResident {
     /// The buffer to read.
     #[param(mandatory, position = 0, value_from_pipeline)]
     pub resident: GpuResident,
-    /// Where to start. Zero when unset.
+    /// The type of the numbers to return. Byte when unset.
+    #[param(position = 1)]
+    pub r#as: NumberType,
+    /// The byte to start at. Zero when unset.
     #[param]
     pub offset: Option<u64>,
     /// How many bytes. The rest of the buffer when unset.
@@ -858,29 +865,25 @@ impl Cmdlet for ReadFlynnelGpuResident {
         let offset = self.offset.unwrap_or(0) as usize;
         let length = self.length;
         let through_slot = self.through_slot;
-        let bytes = with_running(|run| {
-            check_epoch(run, r.epoch, "resident buffer")?;
-            let handle = run.resident(r.id)?;
-            let len = match length {
-                Some(l) => l as usize,
-                None => handle.len().saturating_sub(offset),
-            };
-            let mut out = vec![0u8; len];
-            if through_slot {
-                if offset != 0 {
-                    return Err(arg_err("a slot read starts at the buffer's first byte").terminating());
+        let len = match length {
+            Some(l) => l as usize,
+            None => with_running(|run| Ok(resident_of(run, r.id, r.epoch)?.len().saturating_sub(offset)))?,
+        };
+        write_numbers(ps, self.r#as, len, |out| {
+            with_running(|run| {
+                let handle = resident_of(run, r.id, r.epoch)?;
+                if through_slot {
+                    if offset != 0 {
+                        return Err(arg_err("a slot read starts at the buffer's first byte").terminating());
+                    }
+                    check_slot_path(run, handle.len())?;
+                    run.settle_wide()?;
+                    run.peer.fetch(&handle, out).map_err(peer_err)
+                } else {
+                    run.peer.fetch_bulk_at(&handle, offset, out).map_err(peer_err)
                 }
-                check_slot_path(run, handle.len())?;
-                run.settle_wide()?;
-                run.peer.fetch(&handle, &mut out).map_err(peer_err)?;
-            } else {
-                run.peer
-                    .fetch_bulk_at(&handle, offset, &mut out)
-                    .map_err(peer_err)?;
-            }
-            Ok(out)
-        })?;
-        ps.write(PsArray(bytes))
+            })
+        })
     }
 }
 
@@ -1060,9 +1063,10 @@ pub struct NewFlynnelGpuRecipe {
     /// The resident buffers the op reads, in the order its arguments list them.
     #[param]
     pub input_buffer: Vec<GpuResident>,
-    /// Bytes the op and the script read as parameters.
+    /// The parameters the op and the script read, as an array of numbers of
+    /// one type. The script receives their bytes.
     #[param]
-    pub params: Vec<u8>,
+    pub params: PsObject,
 }
 
 impl Cmdlet for NewFlynnelGpuRecipe {
@@ -1071,7 +1075,7 @@ impl Cmdlet for NewFlynnelGpuRecipe {
         let op = self.op;
         let bytes = self.bytes as usize;
         let buffers = std::mem::take(&mut self.input_buffer);
-        let params = std::mem::take(&mut self.params);
+        let params = bytes_when_given(&self.params, "-Params")?;
         with_running(|run| check_user_ops(run))?;
         if !ps.should_process(
             "the GPU peer's resident pool",
@@ -2627,16 +2631,17 @@ pub struct SubmitFlynnelGpuWave {
     /// The user op that runs the slice.
     #[param(mandatory, position = 1)]
     pub op: u32,
-    /// Bytes that reach the op at its payload.
+    /// The arguments the op reads from its payload, as an array of numbers of
+    /// one type.
     #[param]
-    pub arguments: Vec<u8>,
+    pub arguments: PsObject,
 }
 
 impl Cmdlet for SubmitFlynnelGpuWave {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let _said = crate::notes::say(ps)?;
         let (id, epoch, op) = (self.wave.id, self.wave.epoch, self.op);
-        let args = std::mem::take(&mut self.arguments);
+        let args = bytes_when_given(&self.arguments, "-Arguments")?;
         with_running(|run| {
             check_epoch(run, epoch, "wave")?;
             check_user_ops(run)
@@ -2779,7 +2784,7 @@ pub struct GpuMirror {
     pub state: MirrorStateKind,
 }
 
-/// Makes a mirrored buffer from host bytes.
+/// Makes a mirrored buffer from an array of numbers.
 ///
 /// A mirror moves between host and device through a slot, so it holds
 /// one block at most, in whole 32-bit words, and its moves are refused
@@ -2787,7 +2792,7 @@ pub struct GpuMirror {
 ///
 /// # Examples
 ///
-/// `$m = New-FlynnelGpuMirror -Data ([byte[]]::new(1024))`
+/// `$m = New-FlynnelGpuMirror -Data ([float[]](1.5, 2.5, 3.5))`
 #[cmdlet(
     help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "New",
@@ -2799,15 +2804,15 @@ pub struct GpuMirror {
 )]
 #[derive(Default)]
 pub struct NewFlynnelGpuMirror {
-    /// The bytes to mirror.
+    /// The array of numbers to mirror, all of one type.
     #[param(mandatory, position = 0)]
-    pub data: Vec<u8>,
+    pub data: PsObject,
 }
 
 impl Cmdlet for NewFlynnelGpuMirror {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let _said = crate::notes::say(ps)?;
-        let data = std::mem::take(&mut self.data);
+        let data = bytes_of(&self.data, "-Data")?;
         let len = data.len();
         with_running(|run| check_slot_path(run, len))?;
         let action = format!("mirror {len} bytes between the host and the device");
@@ -2912,12 +2917,14 @@ fn mirror_state(s: flynnel::gpu_peer::hybrid::MirrorState) -> MirrorStateKind {
     }
 }
 
-/// Reads a mirror's current bytes, fetching them from the device first
-/// when only the device holds them.
+/// Reads a mirror's current numbers, fetching them from the device first
+/// when only the device has them.
+///
+/// -As names the type of the numbers. Without it the array is a byte[].
 ///
 /// # Examples
 ///
-/// `Read-FlynnelGpuMirror -Mirror $m`
+/// `Read-FlynnelGpuMirror -Mirror $m -As Single`
 #[cmdlet(
     help_uri = "https://variably-constant.github.io/Flynnel/docs/reference/powershell-module-reference/",
     verb = "Read",
@@ -2930,6 +2937,9 @@ pub struct ReadFlynnelGpuMirror {
     /// The mirror.
     #[param(mandatory, position = 0, value_from_pipeline)]
     pub mirror: GpuMirror,
+    /// The type of the numbers to return. Byte when unset.
+    #[param(position = 1)]
+    pub r#as: NumberType,
 }
 
 impl Cmdlet for ReadFlynnelGpuMirror {
@@ -2942,7 +2952,10 @@ impl Cmdlet for ReadFlynnelGpuMirror {
             let (peer, mirror) = run.peer_and_mirror(m.id)?;
             Ok(mirror.host_bytes(peer).map_err(peer_err)?.to_vec())
         })?;
-        ps.write(PsArray(bytes))
+        write_numbers(ps, self.r#as, bytes.len(), |out| {
+            out.copy_from_slice(&bytes);
+            Ok(())
+        })
     }
 }
 

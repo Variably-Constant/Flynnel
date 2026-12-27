@@ -58,13 +58,14 @@ impl From<flynnel::cpu_info::Vendor> for Vendor {
 #[psclass(name = "Flynnel.CpuInfo")]
 #[derive(Clone, Default)]
 pub struct CpuInfo {
-    /// Logical processors this process can see.
+    /// Logical processors this process can use.
     pub logical_threads: u32,
-    /// Hardware threads per physical core: one where SMT is off or the
-    /// target is not x86_64, two on x86_64 with it on.
+    /// Threads that a core runs at the same time. On a processor whose
+    /// cores differ, it is the number for the cores that run the most.
     pub smt_threads_per_core: u8,
-    /// Physical cores, the logical count divided by the SMT factor.
-    /// The count the pool sizes its primary workers to.
+    /// Cores this process can use, as the operating system counts them.
+    /// The pool has one worker for each core when
+    /// FLYNNEL_SCHED_PHYSICAL_ONLY is on.
     pub physical_cores: u32,
     /// The manufacturer, which gates the per-vendor bisect routing.
     pub vendor: Vendor,

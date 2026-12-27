@@ -1,5 +1,6 @@
 //! The file kernels: hashing with BLAKE3, the manifest check, the literal
-//! search, and line and byte counts, one block per file.
+//! search, and line and byte counts. A block reads one file. A long file that
+//! is hashed is cut into parts, with a block for each.
 //!
 //! A file that cannot be read is a row of the answer carrying its
 //! refusal, in the path's own position, so a run over a thousand files
@@ -52,6 +53,16 @@ pub(crate) fn unterminated_tail(bytes: &[u8]) -> u64 {
         Some(&b'\n') => 0,
         Some(_last) => 1,
     }
+}
+
+/// The number of newlines in `bytes`.
+///
+/// It counts in parts whose count fits into one byte, so the compiler can
+/// compare and add a whole register of bytes at a time.
+fn newlines(bytes: &[u8]) -> u64 {
+    const PART: usize = 192;
+    let of_part = |part: &[u8]| part.iter().map(|&b| u8::from(b == b'\n')).sum::<u8>();
+    bytes.chunks(PART).map(|part| u64::from(of_part(part))).sum()
 }
 
 /// Whether `hay` holds `needle`.
@@ -230,10 +241,9 @@ impl Job for FileLineJob<'_> {
     fn run(&self, phase: usize, block: usize) -> Result<(), BlockError> {
         self.inner.run(phase, block, |path| {
             slurp(path).map(|bytes| {
-                let newlines = bytes.iter().filter(|&&b| b == b'\n').count() as u64;
                 FileMeasure {
                     path: path.to_string(),
-                    lines: newlines + unterminated_tail(&bytes),
+                    lines: newlines(&bytes) + unterminated_tail(&bytes),
                     bytes: bytes.len() as u64,
                 }
             })
@@ -303,6 +313,10 @@ pub use hashing::{
 
 #[cfg(feature = "verify-chain")]
 mod hashing {
+    use std::fs::File;
+    use std::io::{ErrorKind, Read, Seek, SeekFrom};
+
+    use blake3::Hasher;
     use blake3::hazmat::{
         ChainingValue, HasherExt, Mode, left_subtree_len, merge_subtrees_non_root,
         merge_subtrees_root,
@@ -347,19 +361,22 @@ mod hashing {
         pub refusal: Option<Refusal>,
     }
 
-    /// How much of a file one streamed read takes.
-    const FILE_CHUNK: usize = 1 << 20;
+    /// The most bytes one read takes.
+    const READ: u64 = 256 << 10;
 
-    /// The largest file read whole in order to hash its subtrees on
-    /// several blocks. Above it the file streams through one hasher.
-    /// Both paths give the standard root, so this bounds memory and speed
-    /// and never what the answer is.
-    const MAX_IN_MEMORY: u64 = 1 << 30;
-
-    /// The largest span one block hashes as a single subtree. Below it
-    /// one hasher runs the span, which is where BLAKE3's own SIMD
+    /// The smallest part of a file that a block of its own hashes. Below it
+    /// one hasher runs the part, which is where BLAKE3's own SIMD
     /// parallelism does the work.
-    const SUBTREE_LEAF: usize = 1 << 20;
+    const PART_MIN: u64 = 1 << 20;
+
+    /// The parts of a call's large files, together, that the size of a part
+    /// is chosen for.
+    const PARTS: u64 = 256;
+
+    /// The longest file that the first phase hashes when it has other files
+    /// beside it. A longer one is opened again to hash its parts, which is
+    /// about a hundredth of the time that hashing this many bytes takes.
+    const WHOLE_MAX: u64 = 8 << 20;
 
     /// Lower-case hex for a 32-byte root.
     fn hex32(bytes: &[u8; 32]) -> String {
@@ -372,49 +389,85 @@ mod hashing {
         s
     }
 
-    /// The BLAKE3 root of a file read a chunk at a time.
-    fn hash_file_streaming(path: &str) -> Result<(String, u64), String> {
-        use std::io::Read;
-        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        let mut reader = std::io::BufReader::new(file);
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = vec![0u8; FILE_CHUNK];
+    /// Opens a file and reads its length from the system.
+    fn open(path: &str) -> Result<(File, u64), String> {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        Ok((file, len))
+    }
+
+    /// Adds the next bytes of `file` to `hasher`, up to `most` of them, in
+    /// reads of at most `read` bytes. Returns how many there were.
+    fn add(hasher: &mut Hasher, file: &mut File, most: u64, read: u64) -> Result<u64, String> {
+        let mut buffer = vec![0u8; read as usize];
         let mut total = 0u64;
-        loop {
-            let got = reader.read(&mut buf).map_err(|e| e.to_string())?;
-            if got == 0 {
-                break;
+        while total < most {
+            let want = (most - total).min(read) as usize;
+            match file.read(&mut buffer[..want]) {
+                Ok(0) => break,
+                Ok(got) => {
+                    hasher.update(&buffer[..got]);
+                    total += got as u64;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.to_string()),
             }
-            hasher.update(&buf[..got]);
-            total += got as u64;
         }
+        Ok(total)
+    }
+
+    /// The root and the length of an open file of about `len` bytes, read
+    /// from start to end.
+    fn hash_whole((mut file, len): (File, u64)) -> Result<(String, u64), String> {
+        let mut hasher = Hasher::new();
+        // One byte more than the file has, so that its last read is full.
+        let read = (len + 1).clamp(8 << 10, READ);
+        let total = add(&mut hasher, &mut file, u64::MAX, read)?;
         Ok((hex32(hasher.finalize().as_bytes()), total))
     }
 
-    /// The subtree spans of a buffer, left to right, by BLAKE3's own
-    /// split rule, which is the only split that yields valid subtrees.
-    /// It depends on the length alone.
-    fn plan_subtrees(start: usize, len: usize, out: &mut Vec<(usize, usize)>) {
-        if len <= SUBTREE_LEAF || len <= blake3::CHUNK_LEN {
-            out.push((start, len));
-            return;
+    /// The chaining value of `len` bytes of a file from `start`, which are a
+    /// subtree of the file's BLAKE3 tree.
+    fn hash_subtree(path: &str, start: u64, len: u64) -> Result<ChainingValue, String> {
+        let (mut file, _whole) = open(path)?;
+        file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+        let mut hasher = Hasher::new();
+        hasher.set_input_offset(start);
+        if add(&mut hasher, &mut file, len, len.min(READ))? < len {
+            return Err("it became shorter while it was read".to_string());
         }
-        let left = left_subtree_len(len as u64) as usize;
-        plan_subtrees(start, left, out);
-        plan_subtrees(start + left, len - left, out);
+        Ok(hasher.finalize_non_root())
     }
 
-    /// The subtree chaining values combined back up the tree, walking the
-    /// split that produced them so each lands where it belongs.
-    fn fold_subtrees(len: usize, cvs: &[ChainingValue], next: &mut usize) -> ChainingValue {
-        if len <= SUBTREE_LEAF || len <= blake3::CHUNK_LEN {
-            let cv = cvs[*next];
-            *next += 1;
-            return cv;
+    /// The size of the parts that long files of `total` bytes together are
+    /// cut into. It is a power of two, as BLAKE3's subtrees are.
+    fn part_len(total: u64) -> u64 {
+        total.div_ceil(PARTS).next_power_of_two().max(PART_MIN)
+    }
+
+    /// Cuts the `len` bytes of a file from `start` into subtrees of at most
+    /// `part` bytes, from first to last, by BLAKE3's own split rule, which is
+    /// the only one that gives valid subtrees. It depends on the lengths
+    /// alone.
+    fn cut(file: usize, start: u64, len: u64, part: u64, out: &mut Vec<Part>) {
+        if len <= part {
+            out.push(Part::Subtree { file, start, len });
+            return;
         }
-        let left = left_subtree_len(len as u64) as usize;
-        let l = fold_subtrees(left, cvs, next);
-        let r = fold_subtrees(len - left, cvs, next);
+        let left = left_subtree_len(len);
+        cut(file, start, left, part, out);
+        cut(file, start + left, len - left, part, out);
+    }
+
+    /// The chaining value of `len` bytes from the values of their subtrees,
+    /// which `values` gives in the order in which [`cut`] made them.
+    fn fold(len: u64, part: u64, values: &mut std::slice::Iter<'_, ChainingValue>) -> ChainingValue {
+        if len <= part {
+            return *values.next().expect("cut made one subtree for each value taken here");
+        }
+        let left = left_subtree_len(len);
+        let l = fold(left, part, values);
+        let r = fold(len - left, part, values);
         merge_subtrees_non_root(&l, &r, Mode::Hash)
     }
 
@@ -423,7 +476,7 @@ mod hashing {
     /// an IO pool. The root is the one [`file_hash`] answers for the same
     /// file.
     pub fn file_hash_streamed(path: &str) -> Result<FileHash, Refusal> {
-        match hash_file_streaming(path) {
+        match open(path).and_then(hash_whole) {
             Ok((hash, bytes)) => Ok(FileHash {
                 path: path.to_string(),
                 hash,
@@ -433,89 +486,154 @@ mod hashing {
         }
     }
 
-    /// What reading the one file of a one-file hash gave.
-    enum Loaded {
-        /// The file is hashed already: small enough for one hasher, too
-        /// large to hold, or unreadable.
-        Answered(Result<(String, u64), String>),
-        /// The bytes, to be hashed as subtrees in the next phase.
-        Held(Vec<u8>),
+    /// What the first phase found in a file.
+    enum First {
+        /// The root and the length of a file that it hashed.
+        Root(String, u64),
+        /// The length of a file whose parts the second phase hashes.
+        Long(u64),
+    }
+
+    /// What one block of the second phase hashes.
+    enum Part {
+        /// A whole file, from start to end.
+        File(usize),
+        /// A subtree of a longer file.
+        Subtree { file: usize, start: u64, len: u64 },
+    }
+
+    /// What one block of the second phase found.
+    enum Found {
+        /// The root and the length of a whole file.
+        Root(String, u64),
+        /// The chaining value of a subtree.
+        Subtree(ChainingValue),
+    }
+
+    /// A file that the second phase hashes.
+    struct LongFile {
+        /// Its place in the paths.
+        file: usize,
+        len: u64,
+        /// How many parts it is cut into, and how many of them are in the
+        /// left half of its tree.
+        parts: usize,
+        left_parts: usize,
+    }
+
+    impl LongFile {
+        /// Cuts the file into parts of at most `part` bytes. The root's own
+        /// split is the one merge that is marked as the root's, so its two
+        /// halves are cut apart from each other.
+        fn cut(file: usize, len: u64, part: u64, out: &mut Vec<Part>) -> Self {
+            let before = out.len();
+            if len <= part {
+                out.push(Part::File(file));
+                return LongFile { file, len, parts: 1, left_parts: 1 };
+            }
+            let left = left_subtree_len(len);
+            cut(file, 0, left, part, out);
+            let left_parts = out.len() - before;
+            cut(file, left, len - left, part, out);
+            LongFile { file, len, parts: out.len() - before, left_parts }
+        }
+
+        /// The file's root and length from what its parts gave, or the first
+        /// reason why one of them could not be read.
+        fn root(
+            &self,
+            part: u64,
+            found: Vec<Result<Found, String>>,
+        ) -> Result<(String, u64), String> {
+            let mut values = Vec::with_capacity(self.parts);
+            for found in found {
+                match found? {
+                    Found::Root(root, len) => return Ok((root, len)),
+                    Found::Subtree(value) => values.push(value),
+                }
+            }
+            let left = left_subtree_len(self.len);
+            let (of_left, of_right) = values.split_at(self.left_parts);
+            let l = fold(left, part, &mut of_left.iter());
+            let r = fold(self.len - left, part, &mut of_right.iter());
+            Ok((hex32(merge_subtrees_root(&l, &r, Mode::Hash).as_bytes()), self.len))
+        }
     }
 
     /// [`file_hash`]'s job.
     ///
-    /// Several files: one phase with a block per file, each streamed
-    /// through one hasher. One file: a phase with one block that reads it,
-    /// then a phase with a block per BLAKE3 subtree span, folded into the
-    /// standard root, which is the file's own tree rather than a scheme of
-    /// this crate's.
+    /// The first phase has a block per file, which hashes the file, or reads
+    /// the length of a long one. The second has a block per part of the long
+    /// files. A part is a subtree of its file's own BLAKE3 tree, so the
+    /// merged parts give the standard root.
     pub struct FileHashJob<'a> {
         paths: &'a [String],
-        streamed: Slots<Result<(String, u64), String>>,
-        read: Slots<Loaded>,
-        bytes: Vec<u8>,
-        spans: Vec<(usize, usize)>,
-        /// How many of `spans` belong to the root's left half.
-        left_count: usize,
-        cvs: Slots<ChainingValue>,
-        answer: Vec<Result<(String, u64), String>>,
+        first: Slots<Result<First, String>>,
+        long: Vec<LongFile>,
+        /// The most bytes one of `parts` has.
+        part: u64,
+        parts: Vec<Part>,
+        found: Slots<Result<Found, String>>,
+        /// The root and the length of each file, or why it has none; `None`
+        /// until its phase has ended.
+        answer: Vec<Option<Result<(String, u64), String>>>,
         tracker: Tracker,
     }
 
     /// Hash each file in `paths` with BLAKE3. Each row is the file's root,
     /// or its refusal.
+    ///
+    /// Several blocks hash the parts of one long file, so a file that is much
+    /// longer than the others does not keep one worker busy after the rest
+    /// have finished.
     pub fn file_hash(paths: &[String]) -> FileHashJob<'_> {
         let n = paths.len();
-        let one = n == 1;
         FileHashJob {
             paths,
-            streamed: Slots::new(if one { 0 } else { n }),
-            read: Slots::new(if one { 1 } else { 0 }),
-            bytes: Vec::new(),
-            spans: Vec::new(),
-            left_count: 0,
-            cvs: Slots::new(0),
+            first: Slots::new(n),
+            long: Vec::new(),
+            part: 0,
+            parts: Vec::new(),
+            found: Slots::new(0),
             answer: Vec::new(),
             tracker: Tracker::new((n > 0).then_some(n)),
         }
     }
 
     impl FileHashJob<'_> {
-        fn one_file(&self) -> bool {
-            self.paths.len() == 1
+        /// The longest file that the first phase hashes.
+        fn whole_max(&self) -> u64 {
+            if self.paths.len() == 1 { PART_MIN } else { WHOLE_MAX }
         }
 
-        /// The file's contents, or its root when it needs no split.
-        fn read_one(path: &str) -> Loaded {
-            let size = match std::fs::metadata(path) {
-                Ok(m) => m.len(),
-                Err(e) => return Loaded::Answered(Err(e.to_string())),
-            };
-            if size > MAX_IN_MEMORY {
-                return Loaded::Answered(hash_file_streaming(path));
+        fn run_first(&self, path: &str) -> Result<First, String> {
+            let (file, len) = open(path)?;
+            if len > self.whole_max() {
+                return Ok(First::Long(len));
             }
-            match std::fs::read(path) {
-                Err(e) => Loaded::Answered(Err(e.to_string())),
-                Ok(bytes) if bytes.len() <= SUBTREE_LEAF => {
-                    let len = bytes.len() as u64;
-                    Loaded::Answered(Ok((hex32(blake3::hash(&bytes).as_bytes()), len)))
+            hash_whole((file, len)).map(|(root, len)| First::Root(root, len))
+        }
+
+        fn run_part(&self, part: &Part) -> Result<Found, String> {
+            match *part {
+                Part::File(file) => {
+                    open(&self.paths[file]).and_then(hash_whole).map(|(root, len)| Found::Root(root, len))
                 }
-                Ok(bytes) => Loaded::Held(bytes),
+                Part::Subtree { file, start, len } => {
+                    hash_subtree(&self.paths[file], start, len).map(Found::Subtree)
+                }
             }
         }
 
         /// The rows, each refusal naming its path.
-        fn rows(&self) -> Vec<Result<FileHash, Refusal>> {
+        fn rows(self) -> Vec<Result<FileHash, Refusal>> {
             self.answer
-                .iter()
+                .into_iter()
                 .zip(self.paths)
                 .map(|(row, path)| match row {
-                    Ok((hash, bytes)) => Ok(FileHash {
-                        path: path.clone(),
-                        hash: hash.clone(),
-                        bytes: *bytes,
-                    }),
-                    Err(detail) => Err(Refusal::unreadable(path, detail)),
+                    Some(Ok((hash, bytes))) => Ok(FileHash { path: path.clone(), hash, bytes }),
+                    Some(Err(detail)) => Err(Refusal::unreadable(path, detail)),
+                    None => Err(Refusal::internal(format!("{path} has no hash"))),
                 })
                 .collect()
         }
@@ -538,18 +656,10 @@ mod hashing {
                 phase,
                 block,
                 &OneCopy(|phase, block| {
-                    if !self.one_file() {
-                        self.streamed
-                            .put(block, hash_file_streaming(&self.paths[block]));
-                    } else if phase == 0 {
-                        self.read.put(block, Self::read_one(&self.paths[0]));
+                    if phase == 0 {
+                        self.first.put(block, self.run_first(&self.paths[block]));
                     } else {
-                        let (start, len) = self.spans[block];
-                        let cv = blake3::Hasher::new()
-                            .set_input_offset(start as u64)
-                            .update(&self.bytes[start..start + len])
-                            .finalize_non_root();
-                        self.cvs.put(block, cv);
+                        self.found.put(block, self.run_part(&self.parts[block]));
                     }
                 }),
             )
@@ -557,48 +667,32 @@ mod hashing {
 
         fn end_phase(&mut self, phase: usize) -> Result<(), Refusal> {
             self.tracker.check_ended(phase)?;
-            if !self.one_file() {
-                self.answer = self.streamed.take_all()?;
-                self.tracker.advance(None);
-                return Ok(());
-            }
             if phase == 0 {
-                let Some(read) = self.read.take_all()?.pop() else {
-                    return Err(Refusal::internal("the read of the one file left no result"));
-                };
-                match read {
-                    Loaded::Answered(row) => {
-                        self.answer = vec![row];
-                        self.tracker.advance(None);
-                    }
-                    Loaded::Held(bytes) => {
-                        // The root split is the one merge that is
-                        // root-flagged, so it is taken at the end and the
-                        // two halves are folded as ordinary subtrees.
-                        let n = bytes.len();
-                        let left = left_subtree_len(n as u64) as usize;
-                        let mut spans = Vec::new();
-                        plan_subtrees(0, left, &mut spans);
-                        self.left_count = spans.len();
-                        plan_subtrees(left, n - left, &mut spans);
-                        self.cvs = Slots::new(spans.len());
-                        self.tracker.advance(Some(spans.len()));
-                        self.spans = spans;
-                        self.bytes = bytes;
-                    }
+                let mut long = Vec::new();
+                for (file, first) in self.first.take_all()?.into_iter().enumerate() {
+                    self.answer.push(match first {
+                        Ok(First::Root(root, len)) => Some(Ok((root, len))),
+                        Ok(First::Long(len)) => {
+                            long.push((file, len));
+                            None
+                        }
+                        Err(reason) => Some(Err(reason)),
+                    });
                 }
+                self.part = part_len(long.iter().map(|&(_, len)| len).sum());
+                for (file, len) in long {
+                    self.long.push(LongFile::cut(file, len, self.part, &mut self.parts));
+                }
+                let parts = self.parts.len();
+                self.found = Slots::new(parts);
+                self.tracker.advance((parts > 0).then_some(parts));
                 return Ok(());
             }
-            let cvs = self.cvs.take_all()?;
-            let n = self.bytes.len();
-            let left = left_subtree_len(n as u64) as usize;
-            let mut from_left = 0usize;
-            let lcv = fold_subtrees(left, &cvs[..self.left_count], &mut from_left);
-            let mut from_right = 0usize;
-            let rcv = fold_subtrees(n - left, &cvs[self.left_count..], &mut from_right);
-            let root = hex32(merge_subtrees_root(&lcv, &rcv, Mode::Hash).as_bytes());
-            self.answer = vec![Ok((root, n as u64))];
-            self.bytes = Vec::new();
+            let mut found = self.found.take_all()?.into_iter();
+            for file in &self.long {
+                let row = file.root(self.part, found.by_ref().take(file.parts).collect());
+                self.answer[file.file] = Some(row);
+            }
             self.tracker.advance(None);
             Ok(())
         }
@@ -720,6 +814,80 @@ mod hashing {
             assert_eq!(row.bytes, 5_000_000);
         }
 
+        fn pattern(len: usize) -> Vec<u8> {
+            (0..len as u32).map(|i| (i.wrapping_mul(31) % 251) as u8).collect()
+        }
+
+        /// Runs every block of the open phase.
+        fn run_phase(job: &mut FileHashJob<'_>, phase: usize) -> usize {
+            let blocks = job.blocks(phase).expect("the phase is open");
+            for block in 0..blocks {
+                job.run(phase, block).expect("each block runs once");
+            }
+            job.end_phase(phase).expect("every block ran");
+            blocks
+        }
+
+        #[test]
+        fn a_long_file_is_hashed_in_parts_beside_files_hashed_whole() {
+            let mib = PART_MIN as usize;
+            let sizes = [3, WHOLE_MAX as usize + 7, 0, WHOLE_MAX as usize, 2 * mib, 9 * mib];
+            let contents: Vec<Vec<u8>> = sizes.iter().map(|&len| pattern(len)).collect();
+            let paths: Vec<String> = contents
+                .iter()
+                .enumerate()
+                .map(|(i, bytes)| scratch(&format!("mixed-{i}"), bytes))
+                .collect();
+            let mut job = file_hash(&paths);
+            assert_eq!(run_phase(&mut job, 0), sizes.len(), "one block for each file");
+            assert_eq!(run_phase(&mut job, 1), 9 + 9, "a block for each part of the two long files");
+            let rows = job.finish().expect("both phases ended");
+            for (row, bytes) in rows.iter().zip(&contents) {
+                let row = row.as_ref().expect("the file reads");
+                assert_eq!(row.hash, blake3::hash(bytes).to_hex().to_string(), "{} bytes", bytes.len());
+                assert_eq!(row.bytes, bytes.len() as u64);
+            }
+        }
+
+        #[test]
+        fn one_file_at_each_edge_of_its_parts_hashes_to_the_standard_root() {
+            let mib = PART_MIN as usize;
+            for len in [0, 1, mib - 1, mib, mib + 1, 2 * mib, 2 * mib + 1, 3 * mib - 1, 4 * mib + 1] {
+                let bytes = pattern(len);
+                let paths = vec![scratch("edge", &bytes)];
+                let rows = drive_serial(file_hash(&paths)).expect("finishes");
+                let row = rows[0].as_ref().expect("the file reads");
+                assert_eq!(row.hash, blake3::hash(&bytes).to_hex().to_string(), "{len} bytes");
+            }
+        }
+
+        #[test]
+        fn the_size_of_a_part_grows_with_the_total_so_the_parts_stay_few() {
+            let gib = 1u64 << 30;
+            assert_eq!(part_len(5_000_000), PART_MIN);
+            assert_eq!(part_len(PARTS * PART_MIN), PART_MIN);
+            assert_eq!(part_len(PARTS * PART_MIN + 1), 2 * PART_MIN);
+            assert_eq!(part_len(100 * gib), gib / 2);
+            // A thousand files of ten million bytes: each is one part.
+            let part = part_len(1_000 * 10_000_000);
+            let mut parts = Vec::new();
+            let file = LongFile::cut(4, 10_000_000, part, &mut parts);
+            assert_eq!((file.parts, parts.len()), (1, 1));
+            assert!(matches!(parts[0], Part::File(4)));
+        }
+
+        #[test]
+        fn a_file_that_becomes_shorter_between_the_phases_is_refused() {
+            let paths = vec![scratch("shorter", &pattern(3 * PART_MIN as usize))];
+            let mut job = file_hash(&paths);
+            run_phase(&mut job, 0);
+            std::fs::write(&paths[0], b"short").expect("the file is replaced");
+            run_phase(&mut job, 1);
+            let rows = job.finish().expect("both phases ended");
+            let refused = rows[0].as_ref().expect_err("its parts are gone");
+            assert!(refused.message.ends_with("it became shorter while it was read"), "{refused}");
+        }
+
         #[test]
         fn an_unreadable_file_is_a_row_naming_it() {
             let good = scratch("good", b"abc");
@@ -775,7 +943,17 @@ mod tests {
     }
 
     #[test]
-    fn lines_bytes_and_matches_answer_per_file_in_path_order() {
+    fn newlines_are_counted_at_every_length() {
+        for n in [0usize, 1, 191, 192, 193, 255, 256, 257, 1_000] {
+            assert_eq!(newlines(&vec![b'\n'; n]), n as u64, "{n} newlines");
+            let every_third: Vec<u8> =
+                (0..n).map(|i| if i % 3 == 0 { b'\n' } else { b'x' }).collect();
+            assert_eq!(newlines(&every_third), n.div_ceil(3) as u64, "{n} bytes");
+        }
+    }
+
+    #[test]
+    fn lines_bytes_and_matches_are_returned_per_file_in_path_order() {
         let a = scratch("a", b"one\r\nTwo panic\nthree");
         let b = scratch("b", b"panic\n");
         let paths = vec![a.clone(), "missing-file-for-flynnel".to_string(), b.clone()];

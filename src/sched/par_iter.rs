@@ -15,6 +15,25 @@
 //!   tier dispatch)
 //! - Linear speedup up to `worker_count()` cores
 //!
+//! # Calls that state no time for an item
+//!
+//! The calling thread runs and measures the first items of such a call,
+//! unless its source line usually has long items. A call that is too short
+//! for the pool ends there. The pool runs the rest of any other call, in
+//! leaves that fit the measured time. `first_items` has the rules.
+//!
+//! # Items that wait
+//!
+//! No item may wait for another item of the same call. One thread can run
+//! both, one after the other, and then the call never ends.
+//!
+//! # The stack of an item
+//!
+//! An item runs on a worker, whose stack has 8 MiB, or on the calling
+//! thread, whose stack can be smaller: 1 MiB for the main thread of a Rust
+//! program on Windows. [`JobPlan::with_caller_runs`]`(false)` keeps every
+//! item on the workers.
+//!
 //! # Sweeping input sizes
 //!
 //! The seeded leaf count is a power of two, so a throughput curve
@@ -24,10 +43,18 @@
 //! The steps belong to the fan-out, not to the caller's kernel; see
 //! `adaptive_seed_depth` for where they fall and how large they are.
 
-use crate::sched::arena::{global_local_arena, join_context};
+use crate::sched::arena::{global_local_arena, join_context, run_here_or_on_a_worker};
 use crate::sched::plan::JobPlan;
 
-/// The heartbeat quantum: how long a serial fill runs before it hands
+mod counter;
+mod first_items;
+pub(crate) mod pool_times;
+
+pub(crate) use counter::ticks_since;
+use first_items::{Call, Start, run_first_items, surely_pays_ns};
+use pool_times::PoolPart;
+
+/// The heartbeat quantum: how long a serial fill runs before it passes
 /// its tail to the pool, and the estimated total below which an entry
 /// gate skips the pool altogether. Below the 67µs canonical heartbeat
 /// value: the hybrid design hands the tail off to SLAW on the first
@@ -100,8 +127,10 @@ impl Drop for DispatchExitGuard {
     }
 }
 
+/// The timestamp counter on x86_64, and nanoseconds since a first use
+/// elsewhere. [`tsc_per_ns_16`] is its rate.
 #[inline(always)]
-fn read_tsc() -> u64 {
+pub(crate) fn read_tsc() -> u64 {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: `_rdtsc` is part of the base x86_64 ISA (Pentium
     // and newer). The intrinsic has no CPU-feature preconditions
@@ -286,10 +315,8 @@ impl ClockSpan {
 /// two flushes in [`LocalLeafBuffer`] convert the ticks to nanoseconds
 /// with [`tsc_per_ns_16`], so [`crate::sched::split_observer`] and the
 /// site classifier receive the unit their thresholds are stated in.
-/// Samples batch in a thread-local buffer
-/// ([`LocalLeafBuffer::FLUSH_THRESHOLD`] = 4) before flushing:
-/// unbatched, the three global fetch_adds cost ~100ns per leaf on a
-/// 16-worker host; batched, ~30ns (2 TSC reads + thread-local access).
+/// Samples batch in a thread-local buffer, [`LocalLeafBuffer`], because all
+/// workers write the counters that a flush adds to.
 /// `items` is how many items the leaf covered, which is what makes the
 /// classifier's reading a property of the work rather than of the split
 /// that produced it: a job cut into leaves of different sizes has leaf
@@ -303,7 +330,7 @@ fn record_leaf<F: FnOnce() -> R, R>(
     crate::sched::trace::emit(crate::sched::trace::TraceEvent::LeafStart, 0);
     let t0 = read_tsc();
     let out = body();
-    let dt = read_tsc().wrapping_sub(t0);
+    let dt = ticks_since(t0);
     crate::sched::trace::emit(crate::sched::trace::TraceEvent::LeafEnd, 0);
     LOCAL_LEAF_BUFFER.with(|cell| {
         let mut buf = cell.borrow_mut();
@@ -343,7 +370,7 @@ fn record_leaf_on_core<F: FnOnce() -> R, R>(
     crate::sched::trace::emit(crate::sched::trace::TraceEvent::LeafStart, 0);
     let t0 = read_tsc();
     let out = body();
-    let dt = read_tsc().wrapping_sub(t0);
+    let dt = ticks_since(t0);
     crate::sched::trace::emit(crate::sched::trace::TraceEvent::LeafEnd, 0);
     let (thread_after, _) = crate::sched::occupancy::clock_pair();
     // Both ends must have carried a count for the difference to describe
@@ -424,9 +451,9 @@ pub(crate) fn record_leaf_span_ns(
 /// delta is counter ticks, turned into nanoseconds by the conversion
 /// [`LocalLeafBuffer`] applies to leaves.
 ///
-/// The site is checked before the rate is read, because on x86_64 the
-/// first read in a process measures the rate with three
-/// one-millisecond spins, and a span with no site is dropped anyway.
+/// The site is checked before the rate is read, because on x86_64 a first
+/// read with no pool behind it spins for [`RATE_SPAN`] to measure the
+/// rate, and a span with no site is dropped anyway.
 #[inline(always)]
 fn record_leaf_span_ticks(site: Option<crate::sched::call_site::SiteRef>, ticks: u64, items: u64) {
     if site.is_some() {
@@ -436,20 +463,20 @@ fn record_leaf_span_ticks(site: Option<crate::sched::call_site::SiteRef>, ticks:
 }
 
 /// Per-thread accumulator that batches leaf-time samples before
-/// flushing them onward. Two independent accumulations run side by
-/// side:
+/// flushing them onward. All workers write the shared counters, so a
+/// flush takes several microseconds on some computers. A batch therefore
+/// has at least [`Self::FLUSH_THRESHOLD`] leaves, and they take many times
+/// as long as the last flush did. Two independent accumulations run side
+/// by side:
 ///
 /// - The **global half** feeds the process-wide observer counters
-///   via [`crate::sched::split_observer::record_leaf_batch`] on a
-///   fixed [`Self::FLUSH_THRESHOLD`]-leaf cadence, regardless of
-///   which sites the samples belong to. Keeping this cadence
-///   independent of site interleaving preserves the batch
-///   granularity the global auto-classifier and the split-observer
-///   statistics were tuned against.
+///   via [`crate::sched::split_observer::record_leaf_batch`],
+///   regardless of which sites the samples belong to, so interleaved
+///   sites do not make its batches smaller.
 /// - The **site half** feeds the per-call-site statistics via
-///   [`crate::sched::call_site::CallSiteState::record_batch_site_only`],
-///   flushing at the same threshold OR whenever a sample arrives
-///   for a different site, so site batches never mix sites.
+///   [`crate::sched::call_site::CallSiteState::record_batch_site_only`].
+///   It also flushes whenever a sample arrives for a different site, so
+///   site batches never mix sites.
 ///
 /// Each half also carries the items its leaves covered and the summed
 /// per-item squared time, which are what a dispersion of per-item cost
@@ -466,17 +493,22 @@ struct LocalLeafBuffer {
     site_count: u64,
     site_items: u64,
     site_sumsq_per_item: u64,
-    /// On-core and elapsed counts for this worker, spanning the leaves
-    /// buffered for the current site. Read once when the first sample
-    /// of a batch arrives and once at flush, so the pair costs two
-    /// clock reads per batch rather than two per leaf.
+    /// This worker's on-core and elapsed counts when the first leaf of the
+    /// site's batch arrived.
     ///
     /// The on-core count carries whether it was measured at all, so a
     /// platform without the clock contributes nothing to the site's
-    /// occupancy rather than contributing an elapsed interval with no
-    /// on-core time against it, which would read as total contention.
+    /// occupancy.
     site_thread_at_start: crate::sched::occupancy::ThreadTicks,
     site_wall_at_start: u64,
+    /// How far both counts advanced over the first
+    /// [`Self::FLUSH_THRESHOLD`] leaves of the batch. They are read again
+    /// after the last of those leaves and not when the batch ends, because
+    /// the leaves of a long batch can be from several calls, and the time
+    /// between two calls is no contention.
+    site_interval: Option<(u64, u64)>,
+    /// The ticks that the second reading took.
+    site_clocks: u64,
     /// The same leaves timed on the thread's own clock, in raw ticks,
     /// for the leaves that carried a reading. Their own item count,
     /// because a site reaches the sampled path for some leaves and not
@@ -484,6 +516,10 @@ struct LocalLeafBuffer {
     site_oncore_sum: u64,
     site_oncore_sumsq_per_item: u64,
     site_oncore_items: u64,
+    /// The ticks that the leaves of a batch take together before the global
+    /// half, and the site half, add it to the shared counters.
+    global_due: u64,
+    site_due: u64,
     /// Call site the buffered site-half samples belong to; null
     /// when the recent samples carried no site. Site changes are
     /// rare within one worker (only when it steals across
@@ -497,14 +533,8 @@ struct LocalLeafBuffer {
 }
 
 impl LocalLeafBuffer {
-    // Per-worker flush threshold. 4 lets the closing-loop auto-
-    // classifier observe a single workload-iteration's leaves on
-    // small-N workloads (16-chunk grep, 16-chunk histogram, etc.).
-    // With 1-chunk-per-worker workloads each worker produces 1
-    // sample per iteration, so 4 iterations are enough to publish
-    // a flush; the migration hysteresis then needs ~12 iterations
-    // to converge on a stable classification -- well within
-    // criterion's 3-second warm-up.
+    /// The fewest leaves of a batch. With so few, the classifiers soon see
+    /// the leaves of a call that has one long chunk for each worker.
     const FLUSH_THRESHOLD: u64 = 4;
 
     const fn new() -> Self {
@@ -523,9 +553,13 @@ impl LocalLeafBuffer {
                 crate::sched::occupancy::NoReading::NoClock,
             ),
             site_wall_at_start: 0,
+            site_interval: None,
+            site_clocks: 0,
             site_oncore_sum: 0,
             site_oncore_sumsq_per_item: 0,
             site_oncore_items: 0,
+            global_due: 0,
+            site_due: 0,
             site: core::ptr::null(),
             cut: false,
         }
@@ -552,8 +586,10 @@ impl LocalLeafBuffer {
         self.global_items = self.global_items.saturating_add(items);
         self.global_sumsq_per_item = self.global_sumsq_per_item.saturating_add(per_item_sq);
         self.global_count += 1;
-        if self.global_count >= Self::FLUSH_THRESHOLD {
+        if self.global_count >= Self::FLUSH_THRESHOLD && self.global_sum_ns >= self.global_due {
+            let began = read_tsc();
             self.flush_global();
+            self.global_due = Self::due_after(ticks_since(began));
         }
 
         if let Some(s) = site {
@@ -589,10 +625,38 @@ impl LocalLeafBuffer {
                 self.site_oncore_items = self.site_oncore_items.saturating_add(items);
             }
             self.site_count += 1;
-            if self.site_count >= Self::FLUSH_THRESHOLD {
+            if self.site_count == Self::FLUSH_THRESHOLD {
+                let began = read_tsc();
+                self.site_interval = self.interval_since_start();
+                self.site_clocks = ticks_since(began);
+            }
+            if self.site_count >= Self::FLUSH_THRESHOLD && self.site_sum_ns >= self.site_due {
+                let began = read_tsc();
                 self.flush_site();
+                let took = ticks_since(began);
+                self.site_due = Self::due_after(took.saturating_add(2 * self.site_clocks));
             }
         }
+    }
+
+    /// The ticks that the leaves of the next batch take together before it is
+    /// added to the shared counters, when adding a batch costs `cost` ticks.
+    /// The cost is then about 1/32 of the time of the leaves. An interrupted
+    /// flush can take very long, so a batch waits for a millisecond of leaves
+    /// at most.
+    fn due_after(cost: u64) -> u64 {
+        const TIMES_AS_LONG: u64 = 32;
+        const AT_MOST_NS: u64 = 1_000_000;
+        cost.saturating_mul(TIMES_AS_LONG).min(AT_MOST_NS * tsc_per_ns_16() / 16)
+    }
+
+    /// The on-core and elapsed counts since the first leaf of the site's
+    /// batch arrived. `None` when one of the two readings has no on-core
+    /// count, because an elapsed count alone would read as contention.
+    fn interval_since_start(&self) -> Option<(u64, u64)> {
+        let (thread, wall) = crate::sched::occupancy::clock_pair();
+        let on_core = thread.ticks()?.saturating_sub(self.site_thread_at_start.ticks()?);
+        Some((on_core, wall.saturating_sub(self.site_wall_at_start)))
     }
 
     /// A batch of counter ticks as nanoseconds: the summed ticks, and
@@ -647,33 +711,23 @@ impl LocalLeafBuffer {
         // the program's lifetime.
         let site: &'static crate::sched::call_site::CallSiteState =
             unsafe { &*self.site };
-        let (thread, wall) = crate::sched::occupancy::clock_pair();
-        // Both ends of the batch must have carried a count for the pair
-        // to describe an interval. Where either did not, this batch
-        // contributes neither figure: adding the elapsed side alone
-        // would grow the site's wall total against an unchanged on-core
-        // total, and the site would read as contended on precisely the
-        // platforms that cannot measure contention.
-        // The same pair gives the batch its weight, so a batch recorded
+        let interval = if self.site_count < Self::FLUSH_THRESHOLD {
+            self.interval_since_start()
+        } else {
+            self.site_interval
+        };
+        // The same interval gives the batch its weight, so a batch recorded
         // while its worker was off its core counts for the share of the
-        // interval it actually ran. A pair that measured nothing weighs
-        // a whole batch: no reading is not evidence of contention.
-        let weight = if let (Some(start), Some(end)) =
-            (self.site_thread_at_start.ticks(), thread.ticks())
-        {
-            let on_core = end.saturating_sub(start);
-            let elapsed = wall.saturating_sub(self.site_wall_at_start);
+        // interval it actually ran. A batch without an interval weighs a
+        // whole one: no reading is not evidence of contention. The pool ticks
+        // are recorded with the switch on and off, so the occupancy a site
+        // reports does not depend on it.
+        let weight = interval.and_then(|(on_core, elapsed)| {
             site.add_pool_ticks(on_core, elapsed);
-            // The pool ticks are recorded either way - they cost nothing
-            // beyond this pair, which is read regardless. Only the
-            // WEIGHTING is switched, so the occupancy a site reports
-            // does not depend on which arm is running.
             crate::sched::levers::batch_weight()
                 .then(|| crate::sched::call_site::batch_weight_per_mille(on_core, elapsed))
                 .flatten()
-        } else {
-            None
-        };
+        });
         let (sum_ns, sumsq_scaled) =
             Self::as_nanos(self.site_sum_ns, self.site_sumsq_scaled);
         let (_, sumsq_per_item) = Self::as_nanos(0, self.site_sumsq_per_item);
@@ -717,23 +771,16 @@ thread_local! {
         = const { std::cell::RefCell::new(LocalLeafBuffer::new()) };
 }
 
-/// Publishes the calling thread's buffered leaf samples on drop.
-/// Dispatch entries hold one so short dispatches (a probe plus a
-/// serial tail, or a small fan-out) feed the observer and the site
-/// before returning instead of waiting for a later dispatch to
-/// cross the batch threshold; without it a dispatch recording
-/// fewer than FLUSH_THRESHOLD leaves on the calling thread
-/// publishes nothing.
 /// Reports one dispatch's wall time against the routing arm it ran, so
 /// the site's A/B has an outcome to weigh rather than a class to trust.
 ///
 /// Held by the entry and dropped on every path out of it, including the
-/// inline-collapse and probe returns, because a dispatch that took one
-/// of those is still a dispatch that arm produced.
+/// returns of a call that ran on the calling thread alone, because such a
+/// dispatch is still one that the arm produced. A dispatch that runs no arm
+/// does not read the clock.
 struct RecordRoutingArm {
     site: Option<crate::sched::call_site::SiteRef>,
-    arm: Option<crate::sched::call_site::PolicyArm>,
-    started: std::time::Instant,
+    ran: Option<(crate::sched::call_site::PolicyArm, std::time::Instant)>,
 }
 
 impl RecordRoutingArm {
@@ -741,22 +788,19 @@ impl RecordRoutingArm {
         site: Option<crate::sched::call_site::SiteRef>,
         arm: Option<crate::sched::call_site::PolicyArm>,
     ) -> Self {
-        Self { site, arm, started: std::time::Instant::now() }
+        Self { site, ran: arm.map(|arm| (arm, std::time::Instant::now())) }
     }
 
     /// Record nothing for this dispatch, which stopped before every leaf
     /// ran, so its wall time is not what its arm costs.
     fn discard(&mut self) {
-        self.arm = None;
+        self.ran = None;
     }
 }
 
 impl Drop for RecordRoutingArm {
     fn drop(&mut self) {
-        let Some(site) = self.site else {
-            return;
-        };
-        let Some(arm) = self.arm else {
+        let (Some(site), Some((arm, started))) = (self.site, self.ran) else {
             return;
         };
         // A dispatch unwinding through here, for a stopped background scope
@@ -764,11 +808,15 @@ impl Drop for RecordRoutingArm {
         if std::thread::panicking() {
             return;
         }
-        site.get()
-            .record_routing_arm(arm, self.started.elapsed().as_nanos() as u64);
+        site.get().record_routing_arm(arm, started.elapsed().as_nanos() as u64);
     }
 }
 
+/// Publishes the calling thread's buffered leaf samples on drop. An entry
+/// holds one, so a dispatch with fewer than
+/// [`LocalLeafBuffer::FLUSH_THRESHOLD`] leaves on the calling thread
+/// reports them to the observer and the site before it returns, instead of
+/// with a later dispatch.
 struct FlushLeafStatsOnExit;
 
 impl Drop for FlushLeafStatsOnExit {
@@ -1031,58 +1079,184 @@ fn adaptive_seed_depth(plan: &JobPlan, items: usize, workers: usize) -> usize {
 /// passing `min_leaf=1` gets one item per leaf whatever the plan says.
 #[inline]
 fn adaptive_min_leaf(plan: &JobPlan, caller_floor: usize) -> usize {
-    if !plan.estimated_per_item_ns_explicit {
-        // The site's own measurement first: it is per item, so it says
-        // what use_smt was standing in for and says it about this
-        // workload rather than about the class the last window
-        // produced. A site running 5 ns items keeps its floor here even
-        // while its class holds SMT on, which is the case the floor
-        // used to get wrong: the class turned SMT on, the floor fell to
-        // 1, and the split that produced fed the class that chose it.
-        if let Some(site) = plan.site
-            && let Some(per_item_ns) = site.get().per_item_ns()
-            && per_item_ns > 0
-        {
-            let from_cost = (routing_dispatch_profile().dispatch_cost_ns / per_item_ns).max(1) as usize;
-            return from_cost.min(caller_floor);
-        }
-        // No authoritative ns hint and nothing measured, but the static
-        // classifier may have signaled heavy per-item work via
-        // use_smt=true (LatencyBound profile). For heavy items each
-        // leaf is its own item -- min_leaf=1 lets the bisect split N=5
-        // NMFD-shape batches into 5 leaves so the worker pool
-        // actually parallelizes. Without the min_leaf=1 floor the
-        // caller_floor (typically 256) caps min_leaf above
-        // batch_size and the bisect never splits: serial execution
-        // on the wrap-and-park primary, measured 2x slower than
-        // rayon on cold_workloads NMFD-like cells with
-        // `flynnel_def` (no caller ns hint).
-        if plan.use_smt {
-            return 1;
-        }
-        // For hint-less PortBound batches, the probe-and-decide path
-        // in `for_each_chunk_min_leaf` already adaptively measures
-        // per-item cost when n < workers*MIN_LEAF and feeds an
-        // amended_plan with explicit ns into the bisect. Above
-        // that threshold (n >= workers*MIN_LEAF, e.g. 16k items
-        // on 8 workers) the static caller_floor=256 default
-        // applies and the workload runs at 1.04-1.16x of rayon,
-        // a bench-noise band that doesn't justify the per-leaf
-        // bucketing overhead a finer adaptive sizing would
-        // require. The probe path is the adaptation mechanism
-        // for cells where it matters.
-        return caller_floor;
+    match leaf_by_time(plan) {
+        Some(items) => items.min(caller_floor),
+        // The classifier takes these items for long ones, so each is a
+        // leaf of its own. A floor above the batch would never split it.
+        None if plan.use_smt && !plan.estimated_per_item_ns_explicit => 1,
+        None => caller_floor,
     }
-    // A leaf carries about one dispatch cost of work, measured on
-    // this host, so the dispatch amortizes; never above the caller's
-    // floor.
-    match plan.estimated_per_item_ns {
-        Some(ns) if ns > 0 => {
-            let raw = (routing_dispatch_profile().dispatch_cost_ns / ns as u64).max(1) as usize;
-            raw.min(caller_floor)
-        }
-        _ => caller_floor,
+}
+
+/// How many items take the time of one dispatch, at least one: by the time
+/// that the plan states for an item, or else by the mean that its site has
+/// measured. `None` while there is neither.
+#[inline]
+fn leaf_by_time(plan: &JobPlan) -> Option<usize> {
+    let dispatch_ns = routing_dispatch_profile().dispatch_cost_ns as f64;
+    usual_item_ns(plan).map(|item_ns| ((dispatch_ns / item_ns) as usize).max(1))
+}
+
+/// The nanoseconds that one item takes: the time that the plan states, or
+/// else the mean that its site has measured. `None` while there is neither.
+#[inline]
+fn usual_item_ns(plan: &JobPlan) -> Option<f64> {
+    let item_ns = if plan.estimated_per_item_ns_explicit {
+        plan.estimated_per_item_ns.map(f64::from)
+    } else {
+        plan.site.and_then(|site| site.get().mean_item_ns())
+    };
+    item_ns.filter(|&ns| ns > 0.0)
+}
+
+/// Whether the calling thread measures the first items of a call of `n`
+/// items before the pool gets the rest, for an entry whose leaves are sized
+/// by time. `leaf` is the least leaf by what is known before the call.
+///
+/// It does not when the plan states a time for an item, unless the call
+/// [checks that time](checks_the_stated_time). It does not either
+/// when the plan has SMT siblings and each item is a leaf, since a few long
+/// items all start at once then. Otherwise it does when leaves of
+/// [`MIN_LEAF_ITEMS`] would be fewer than the workers, when the site has no
+/// time yet, when the call is [`usually_short`], and when the calling thread
+/// [starts the call](starts_here) for another reason. So a site whose earlier
+/// items were short does not keep a call with long items on a few threads.
+fn measures_first(plan: &JobPlan, n: usize, workers: usize, leaf: usize) -> bool {
+    if checks_the_stated_time(plan, n) {
+        return true;
     }
+    if plan.estimated_per_item_ns_explicit || n < 2 || (plan.use_smt && leaf == 1) {
+        return false;
+    }
+    has_few_items(n, workers)
+        || leaf_by_time(plan).is_none()
+        || usually_short(plan, n)
+        || starts_here(plan)
+}
+
+/// Whether the calling thread starts the next call from the plan's site,
+/// because it was faster than the pool, to test whether it is, or to measure
+/// its time for an item.
+fn starts_here(plan: &JobPlan) -> bool {
+    plan.site.is_some_and(|site| site.get().pool_times().starts_here())
+}
+
+/// The pool's part of a call that it gets without a measured start. A stated
+/// time sets how a call starts, so such a call is not compared.
+fn whole_call(plan: &JobPlan, n: usize, workers: usize) -> PoolPart {
+    let site = plan.site.filter(|_site| !plan.estimated_per_item_ns_explicit);
+    let usual_ns = site.and_then(|site| site.get().mean_item_ns()).unwrap_or(f64::INFINITY);
+    PoolPart::of_a_whole_call(site, usual_ns * tsc_per_ns_16() as f64 / 16.0, n, workers)
+}
+
+/// Whether a call of `n` items usually takes less than twice what pays for a
+/// dispatch, by the time that the plan's site has measured for an item.
+fn usually_short(plan: &JobPlan, n: usize) -> bool {
+    let pays = routing_dispatch_profile().collapse_threshold_ns as f64;
+    let item_ns = plan.site.and_then(|site| site.get().mean_item_ns());
+    item_ns.is_some_and(|item_ns| item_ns * (n as f64) < 2.0 * pays)
+}
+
+/// The items of the least leaf, for an entry that sizes its leaves by time.
+#[derive(Clone, Copy)]
+enum LeafSize {
+    /// As many as take the time of one dispatch, and at most this many.
+    ByTime(usize),
+    /// This many.
+    Of(usize),
+}
+
+impl LeafSize {
+    /// For the `left` items that a measured start leaves to the pool, each of
+    /// `item_ns` nanoseconds. The leaves are made of groups of `group` items.
+    ///
+    /// Before the site of `plan` has a usual time for an item, the workers can
+    /// still be asleep, so short groups are [gathered](Self::gathered).
+    fn of_rest(
+        plan: &JobPlan,
+        left: usize,
+        group: usize,
+        item_ns: u32,
+        workers: usize,
+    ) -> Self {
+        if leaf_by_time(plan).is_some() {
+            return Self::ByTime(MIN_LEAF_ITEMS);
+        }
+        Self::gathered(f64::from(item_ns), group, Self::two_each(left, workers))
+    }
+
+    /// For a reduction, whose leaves each need a first value and a merge too.
+    /// `most` is the largest leaf.
+    fn of_a_reduction(plan: &JobPlan, most: usize) -> Self {
+        match usual_item_ns(plan) {
+            Some(item_ns) => Self::gathered(item_ns, 1, most),
+            None => Self::ByTime(most),
+        }
+    }
+
+    /// For items of `item_ns` nanoseconds in groups of `group` items, when a
+    /// leaf costs more than its dispatch. Short groups are gathered until the
+    /// leaf takes as long as what surely pays for a dispatch, or has `most`
+    /// items. A group that takes a dispatch or longer is a leaf of its own, so
+    /// long neighbors do not wait for each other.
+    fn gathered(item_ns: f64, group: usize, most: usize) -> Self {
+        let dispatch_ns = routing_dispatch_profile().dispatch_cost_ns as f64;
+        // The first calibration on a computer is not finished yet.
+        if dispatch_ns == 0.0 {
+            return Self::Of(most);
+        }
+        if item_ns * group as f64 >= dispatch_ns {
+            return Self::Of(1);
+        }
+        let by_time = (surely_pays_ns() as f64 / item_ns.max(1.0)) as usize;
+        Self::Of(by_time.clamp(1, most))
+    }
+
+    /// The largest leaf of `left` items that still gives each worker two,
+    /// because the items that are left can take longer than the first ones.
+    fn two_each(left: usize, workers: usize) -> usize {
+        (left / workers.max(1) / 2).clamp(1, MIN_LEAF_ITEMS)
+    }
+
+    /// For a call of `n` items that the pool gets at once by the usual times
+    /// of its site. The items of this call can take much longer than usual,
+    /// and then a leaf for each worker keeps them off a few threads.
+    fn of_a_whole_call(n: usize, workers: usize) -> Self {
+        Self::ByTime((n / workers.max(1)).clamp(1, MIN_LEAF_ITEMS))
+    }
+
+    /// The items under `plan`.
+    fn items(self, plan: &JobPlan) -> usize {
+        match self {
+            Self::ByTime(most) => adaptive_min_leaf(plan, most),
+            Self::Of(items) => items,
+        }
+    }
+}
+
+/// `plan` for the `left` items that a measured start leaves to the pool. One
+/// of them takes `item_ns` nanoseconds.
+fn plan_of_rest(plan: &JobPlan, left: usize, item_ns: u32) -> JobPlan {
+    let mut rest = *plan;
+    rest.batch_size = left.min(u32::MAX as usize) as u32;
+    rest.estimated_per_item_ns = Some(item_ns);
+    rest.estimated_per_item_ns_explicit = true;
+    rest
+}
+
+/// Whether leaves of [`MIN_LEAF_ITEMS`] of a call of `n` items would be
+/// fewer than the workers.
+fn has_few_items(n: usize, workers: usize) -> bool {
+    n < workers.saturating_mul(MIN_LEAF_ITEMS)
+}
+
+/// Whether the pool runs what a measured start leaves of a call of `n` items
+/// under `plan` itself, as it runs a call that was not measured. The items
+/// are then enough for the pool by their number, and one of them takes
+/// `item_ns` nanoseconds, no longer than the plan expects.
+fn keeps_its_plan(plan: &JobPlan, n: usize, workers: usize, item_ns: u32) -> bool {
+    let expected = plan.estimated_per_item_ns;
+    !has_few_items(n, workers) && expected.is_some_and(|expected| item_ns <= expected)
 }
 
 /// What one calibration pass measures on the running host's pool.
@@ -1457,8 +1631,8 @@ pub fn inline_collapse_threshold_ns() -> u64 {
 
 /// The pool's measured cost of one dispatch in this process:
 /// [`HostDispatchProfile::dispatch_cost_ns`]. A leaf is sized to
-/// carry about this much work, and the probe's dispatch decision
-/// compares against [`inline_collapse_threshold_ns`].
+/// contain about this much work. Whether a call is dispatched at all
+/// depends on [`inline_collapse_threshold_ns`].
 ///
 /// Per process rather than per host: four processes on one Ryzen 9
 /// 7900X read 900 to 1100 ns, twelve on a Ryzen 7 2700 read 2100 to
@@ -2403,22 +2577,38 @@ fn runs_on_caller(plan: &JobPlan, n: usize) -> bool {
 ///
 /// An estimate low enough to admit work that then overruns costs the
 /// difference between running inline and running on the pool, which
-/// is unbounded in the size of the underestimate. One overrun at a
-/// site is enough to stop trusting it there.
-///
-/// The latch is per site and lives for the process, so a site that
-/// overran once dispatches every later call from that source
-/// location whatever its size. A benchmark that sweeps sizes through
-/// one call site measures its own order as well as the sizes.
+/// is unbounded in the size of the underestimate. So after one overrun
+/// the site's calls [check the stated time](checks_the_stated_time) for the
+/// rest of the process.
 #[inline]
-fn collapses_inline(plan: &JobPlan, n: usize) -> bool {
-    if plan.site.is_some_and(|s| s.get().collapse_overran()) {
-        return false;
-    }
+pub(crate) fn collapses_inline(plan: &JobPlan, n: usize) -> bool {
+    states_a_short_call(plan, n) && !stated_time_failed(plan)
+}
+
+/// Whether the calling thread measures the first items of a call of `n` items
+/// that is short by its stated time, as it does without a stated time. This
+/// is the case at a site where a body has overrun. The overrun can come from
+/// a wrong estimate, and then the pool gets the items after the first ones.
+/// It can also come from an interruption, and then the call runs on the
+/// calling thread.
+fn checks_the_stated_time(plan: &JobPlan, n: usize) -> bool {
+    n >= 2 && states_a_short_call(plan, n) && stated_time_failed(plan)
+}
+
+/// Whether `n` items take less than [`inline_collapse_threshold_ns`] by the
+/// caller's explicit estimate.
+#[inline]
+fn states_a_short_call(plan: &JobPlan, n: usize) -> bool {
     plan.estimated_per_item_ns_explicit
         && plan.effective_ns_per_elem().is_some_and(|per| {
             (per as u64).saturating_mul(n as u64) < routing_dispatch_profile().collapse_threshold_ns
         })
+}
+
+/// Whether a collapsed body has overrun at the site of `plan`.
+#[inline]
+fn stated_time_failed(plan: &JobPlan) -> bool {
+    plan.site.is_some_and(|site| site.get().collapse_overran())
 }
 
 /// Run `body` on the calling thread and record it as a leaf.
@@ -2431,16 +2621,17 @@ fn collapses_inline(plan: &JobPlan, n: usize) -> bool {
 /// host profile, whose first read measures by dispatching into the pool.
 #[inline]
 fn run_on_caller<R>(plan: &JobPlan, items: usize, body: impl FnOnce() -> R) -> R {
-    let t0 = std::time::Instant::now();
-    let out = record_leaf(plan.site, items, body);
+    crate::sched::trace::emit(crate::sched::trace::TraceEvent::LeafStart, 0);
+    let t0 = read_tsc();
+    let out = body();
+    let ticks = ticks_since(t0);
+    crate::sched::trace::emit(crate::sched::trace::TraceEvent::LeafEnd, 0);
+    first_items::record(plan.site, ticks, items);
     if !capped_to_caller(plan)
         && let Some(site) = plan.site
     {
-        site.get()
-            .note_collapsed_body(
-                t0.elapsed().as_nanos() as u64,
-                routing_dispatch_profile().collapse_threshold_ns,
-            );
+        let (ns, _) = LocalLeafBuffer::as_nanos(ticks, 0);
+        site.get().note_collapsed_body(ns, routing_dispatch_profile().collapse_threshold_ns);
     }
     out
 }
@@ -2463,10 +2654,17 @@ fn run_on_caller<R>(plan: &JobPlan, items: usize, body: impl FnOnce() -> R) -> R
 /// `with_oversubscription_log2` shifts that depth; one from a profile
 /// or a learned class does not.
 ///
-/// Without one, a probe measures a prefix and the tail runs under a
-/// split budget of `workers * effective_leaves_per_worker()`, halved
-/// per level and replenished to the full budget when a subtree is
-/// stolen. That multiplier belongs to the split observer, which
+/// Without one, the calling thread runs and measures the first items of
+/// most calls. It runs the whole call when the other threads would take
+/// less work off it than [`HostDispatchProfile::collapse_threshold_ns`],
+/// and while it has been faster than the pool at this source line. A call
+/// of at least 256 items goes to the pool at once when the earlier calls
+/// from the line show that the other threads take twice that threshold off
+/// the calling thread.
+///
+/// What the calling thread leaves runs under a split budget of
+/// `workers * effective_leaves_per_worker()`, halved per level and
+/// replenished to the full budget when a subtree is stolen. That multiplier belongs to the split observer, which
 /// retunes it from the pool's steal rate within `[1, 8]` unless the
 /// caller pinned one with `with_oversubscription_log2`, so the budget
 /// is a figure this process holds at that moment rather than a
@@ -2519,12 +2717,11 @@ where
 /// the recursion stops, and the count that results depends on the
 /// per-item estimate and on how much the pool steals.
 ///
-/// `min_leaf` bounds leaf size from the opposite side to the sibling
-/// helpers: `adaptive_min_leaf` may only pick at or below it, so
-/// `items.len() / min_leaf` is a lower bound on the leaf count. In
+/// `min_leaf` is the largest value that the floor can have here:
+/// `adaptive_min_leaf` returns a size at or below it. In
 /// [`for_each_chunk_indexed_min_leaf`] and
-/// [`for_each_chunk_triple_min_leaf`] it reaches the bisect unchanged
-/// and the same quotient is an upper bound.
+/// [`for_each_chunk_triple_min_leaf`] it is the floor itself, so
+/// `items.len() / min_leaf` limits the number of leaves there.
 #[track_caller]
 pub fn for_each_chunk_min_leaf<T, F>(
     plan: &JobPlan,
@@ -2548,9 +2745,8 @@ where
     // Per-call-site identity from the caller's source location
     // (track_caller chain). An outer entry's attachment (or a
     // caller's explicit with_site) wins.
-    let (plan_owned, routing_arm) = plan
-        .with_site_if_none(crate::sched::call_site::caller_site())
-        .apply_site_class_measured();
+    let located = plan.with_site_if_none(crate::sched::call_site::caller_site());
+    let (plan_owned, routing_arm) = located.apply_site_class_measured();
     let _routing = RecordRoutingArm::start(plan_owned.site, routing_arm);
     let plan = &plan_owned;
     // Declared before the flush guard so it drops after it: the pool
@@ -2573,7 +2769,17 @@ where
         .unwrap_or(u64::MAX);
     let use_jec_wake = estimated_total_ns >= routing_dispatch_profile().jec_wake_threshold_ns;
     let _jec_scope = crate::sched::arena_local::DispatchScope::new_if_change(use_jec_wake);
+    run_here_or_on_a_worker(plan, || run_chunk_leaves(plan, items, min_leaf, &op));
+}
 
+/// Runs `op` over `items` for [`for_each_chunk_min_leaf`], on this thread
+/// alone or on the pool too. `plan` has its site attached.
+fn run_chunk_leaves<T, F>(plan: &JobPlan, items: &mut [T], min_leaf: usize, op: &F)
+where
+    T: Send,
+    F: Fn(&mut [T]) + Sync,
+{
+    let n = items.len();
     // Inline-collapse fast path: when the caller has supplied an
     // authoritative per-item cost (via with_estimated_per_item_ns or
     // with_cost_ns_per_elem) and total work is under this host's
@@ -2585,9 +2791,8 @@ where
     // 600 ns. For N=4 BigFloat-heavy items the classifier default
     // (12 * 4 = 48 ns, below the measured collapse threshold) would
     // falsely trigger inline-collapse
-    // even though each item is 10ms of real compute. The probe path
-    // downstream measures actual cost; let it run instead of
-    // shortcutting here based on a guess.
+    // even though each item is 10ms of real compute. Such a call
+    // measures its first items below instead.
     if runs_on_caller(plan, n) {
         run_on_caller(plan, items.len(), || op(items));
         return;
@@ -2641,225 +2846,46 @@ where
         }
     }
 
-    // Probe-and-decide path: when the caller hasn't given us a cost
-    // estimate and the workload is small relative to the worker
-    // count (n < workers * MIN_LEAF_ITEMS, meaning we can't even
-    // make one MIN_LEAF-sized chunk per worker), we don't know
-    // whether this work is dispatch-dominated (Light bench) or
-    // genuinely parallelizable (Heavy bench).
-    //
-    // Probe a tiny leaf inline, measure actual per-element cost,
-    // then decide:
-    //   * the tail's measured work is below this host's collapse
-    //     crossover -> finish inline serially, skipping the pool.
-    //   * otherwise -> bisect the tail with the observed cost as the
-    //     leaves_per_worker driver.
-    //
-    // That crossover is the routed collapse threshold, measured on
-    // the running host and cached for the process, and the comparison
-    // is against the whole tail rather than a per-worker share.
-    //
-    // Gated on `plan.oversubscription_log2.is_none()` too: if the
-    // caller explicitly set an oversub override they opted in to
-    // a specific dispatch shape and we honor it. The probe is
-    // 32 items - small enough that the overhead is in the
-    // single-digit-microsecond range even on Heavy ops (~19us
-    // for 600ns/elem), but big enough that per-call function
-    // overhead doesn't dominate the timing.
-    const PROBE_SIZE: usize = 32;
-    // Probe-and-decide fires when we lack an authoritative per-item cost
-    // information. JobPlan::new + set_profile auto-populate
-    // `estimated_per_item_ns` with a classifier default (12 / 50 /
-    // 600 ns); those values are routing hints, not measurements. When
-    // the caller hasn't explicitly called with_estimated_per_item_ns,
-    // we treat the auto-populated value as a guess and probe to learn
-    // actual cost. Caller-explicit hints (the bench's
-    // with_estimated_per_item_ns calls, or production code that
-    // measured the workload) skip the probe -- they're authoritative.
-    let cost_authoritative = plan.estimated_per_item_ns_explicit;
-    // The probe path runs item 0 serially first to measure cost,
-    // then bisects the tail. For heavy items this adds a full
-    // item's runtime to the critical path: NMFD 5x100ms takes
-    // 100ms-of-serial-probe + 50ms-of-parallel-tail = 150ms vs
-    // rayon's 62ms (8-core ideal). That serial probe is the main
-    // reason `flynnel_def` measured 2x slower than rayon on
-    // cold_workloads NMFD-like cells.
-    //
-    // Skip the probe when the static classifier has already
-    // signaled heavy per-item via use_smt=true (LatencyBound).
-    // In that case the workload character is known; jumping
-    // straight to the bisect with min_leaf=1 (from
-    // adaptive_min_leaf's use_smt shortcut) gives full parallel
-    // distribution from the very first call. When the classifier's
-    // heavy guess is wrong, the observer migrates the global
-    // class within a few iterations.
-    if !cost_authoritative
-        && !plan.use_smt
-        && n < workers.saturating_mul(MIN_LEAF_ITEMS)
-    {
-        // Cold-path entry: production callers either supply
-        // with_estimated_per_item_ns (cost_authoritative=true) or
-        // hit the LatencyBound classifier shortcut (use_smt=true).
-        // The probe path only fires for hint-less PortBound calls
-        // at small N -- the rare measurement-detour case. Mark it
-        // cold so LLVM (>= 21 since rust 1.96) keeps the
-        // hint/SMT-classified fast paths icache-warm and reorders
-        // this probe-and-amend-plan sequence into a cold section.
-        core::hint::cold_path();
-        // Probe must leave a non-empty tail so the bisect path has
-        // items to parallelize after measurement. A `n.min(PROBE_SIZE)`
-        // probe consumes the entire input when n <= PROBE_SIZE
-        // (n=5 -> probe=5, tail=0, return before bisect),
-        // serializing small-N heavy-per-item workloads (BigFloat
-        // verify, NMFD with n<=8 instances) that rayon
-        // parallelizes 3-4x.
-        //
-        // Formula: probe is at most 1/8 of the input, floored at 1,
-        // capped at PROBE_SIZE. For n=5: probe=1, tail=4. For n=32:
-        // probe=4, tail=28. For n=256: probe=32, tail=224. Tail
-        // always has at least 7/8 of the items so the post-probe
-        // bisect can drive parallel work-stealing.
-        let probe_size = (n / 8).clamp(1, PROBE_SIZE);
-        // Staged probe: time one item first. A single item at or
-        // above the trust floor (20x the measured timer bracket,
-        // bracket error <= ~5%) is a reliable heavy measurement,
-        // and the remaining probe_size - 1 items skip the serial
-        // detour: at 128 items x 500us the full n/8 probe costs
-        // ~8 ms of serial work vs ~0.5 ms for one item. A light
-        // first item is bracket-noise-dominated, so the rest of
-        // the n/8 batch is probed for a reliable average (cheap,
-        // the items are light).
-        let (first, after_first) = items.split_at_mut(1);
-        let start = std::time::Instant::now();
-        record_leaf(plan.site, first.len(), || op(first));
-        let first_ns = start.elapsed().as_nanos() as u64;
-        if after_first.is_empty() {
-            // n=1: the single item was just processed inline.
-            return;
-        }
-        let (probe_ns, probed, tail) = if first_ns >= probe_trust_floor_ns() || probe_size == 1 {
-            (first_ns, 1usize, after_first)
-        } else {
-            let extra = (probe_size - 1).min(after_first.len().saturating_sub(1));
-            if extra == 0 {
-                (first_ns, 1usize, after_first)
-            } else {
-                let (more, rest) = after_first.split_at_mut(extra);
-                let t2 = std::time::Instant::now();
-                record_leaf(plan.site, more.len(), || op(more));
-                let more_ns = t2.elapsed().as_nanos() as u64;
-                (first_ns + more_ns, 1 + extra, rest)
+    // A call without a stated time starts on the calling thread. The measured
+    // time sets the least leaf of what it leaves, and in the plan it lets
+    // `pick_tier` send a few long items to the pool. Few items run under the
+    // split observer's budget, and many as a call that was not measured.
+    let (mut plan, mut items, mut effective_min_leaf) = (*plan, items, effective_min_leaf);
+    let _part;
+    if !measures_first(&plan, n, workers, effective_min_leaf) {
+        _part = whole_call(&plan, n, workers);
+    } else {
+        let at_once = !checks_the_stated_time(&plan, n);
+        let call = Call { site: plan.site, n, unit: 1, workers, surely: false, at_once };
+        let start = run_first_items(call, &mut |part| {
+            op(&mut items[part]);
+            true
+        });
+        match start {
+            Start::Done => return,
+            Start::Whole { part } => {
+                _part = part;
+                let by_time = LeafSize::of_a_whole_call(n, workers).items(&plan);
+                effective_min_leaf = by_time.min(min_leaf.max(1));
             }
-        };
-        let mut per_elem_ns = probe_ns.max(1) / probed as u64;
-        let mut tail = tail;
-        // The tail dispatches when its measured work is past this
-        // host's collapse crossover, the same question the explicit
-        // estimate answers at entry.
-        let dispatch_floor_ns = routing_dispatch_profile().collapse_threshold_ns;
-        // Confirmation probe: a probe preempted by the OS
-        // mid-measurement overstates per-item cost by orders of
-        // magnitude and would misroute a trivial workload to the
-        // pool. When the probe says "dispatch" and the light-path
-        // batch ran (probed >= 8, so re-measurement is cheap
-        // relative to it), time a tiny second probe and take the
-        // MIN per-item estimate: preemption inflates a
-        // measurement, never deflates one. The staged-heavy path
-        // (probed == 1) skips confirmation: a second heavy item
-        // on the critical path is the cost the staged probe
-        // exists to avoid, and an inflated single-item reading
-        // still routes to the pool, where the bisect's leaf
-        // timing corrects the site.
-        const CONFIRM_SIZE: usize = 4;
-        // A single trusted item is confirmed when it could be a cold
-        // first call rather than a heavy item: the first call at a
-        // site pays one-time costs (code and site state faulting in)
-        // that measured 30 us on a quiet 16-worker host and 79 us
-        // under a saturated one for a one-add item. The floor is the
-        // host's measured collapse threshold, and the allowance is
-        // four of them. Up to three further items are
-        // timed one at a time and the minimum taken, since preemption
-        // only ever inflates a reading (a Windows quantum runs to
-        // milliseconds); the loop stops at the first reading that
-        // puts the tail under the floor, so a light item costs one
-        // confirmation and a heavy one at most three, each at most
-        // the allowance. It runs only when the tail is at least a
-        // worker's width, where a misreading would dispatch a wide
-        // tail of light items; a small tail costs little either way
-        // and keeps the single-item critical path. An item beyond
-        // the allowance is heavy on its own evidence.
-        const CONFIRM_SINGLE_MAX: usize = 3;
-        let cold_start_allowance_ns = dispatch_floor_ns.saturating_mul(4);
-        if probed == 1 && first_ns < cold_start_allowance_ns && tail.len() >= workers {
-            for _ in 0..CONFIRM_SINGLE_MAX {
-                if per_elem_ns.saturating_mul(tail.len() as u64) < dispatch_floor_ns
-                    || tail.len() <= 1
-                {
-                    break;
+            Start::Rest { from, item_ns, part } => {
+                _part = part;
+                items = &mut items[from..];
+                let timed = plan_of_rest(&plan, items.len(), item_ns);
+                let size = LeafSize::of_rest(&plan, items.len(), 1, item_ns, workers);
+                effective_min_leaf = size.items(&timed);
+                if !keeps_its_plan(&plan, n, workers, item_ns) {
+                    plan = timed;
                 }
-                let (one, rest) = tail.split_at_mut(1);
-                let start = std::time::Instant::now();
-                record_leaf(plan.site, one.len(), || op(one));
-                per_elem_ns = per_elem_ns.min(start.elapsed().as_nanos().max(1) as u64);
-                tail = rest;
             }
         }
-        if per_elem_ns.saturating_mul(tail.len() as u64) >= dispatch_floor_ns
-            && probed >= 8
-            && tail.len() > CONFIRM_SIZE
-        {
-            let (confirm, rest) = tail.split_at_mut(CONFIRM_SIZE);
-            let start = std::time::Instant::now();
-            record_leaf(plan.site, confirm.len(), || op(confirm));
-            let confirm_ns = start.elapsed().as_nanos() as u64;
-            per_elem_ns = per_elem_ns.min(confirm_ns.max(1) / CONFIRM_SIZE as u64);
-            tail = rest;
-        }
-        let est_tail_ns = per_elem_ns.saturating_mul(tail.len() as u64);
-        if est_tail_ns < dispatch_floor_ns {
-            // Dispatch overhead would exceed remaining work; complete
-            // the tail serially on the calling thread.
-            record_leaf(plan.site, tail.len(), || op(tail));
+        if has_few_items(n, workers) {
+            let budget = workers.saturating_mul(plan.effective_leaves_per_worker()).max(1);
+            bisect(&plan, items, op, budget, budget, false, effective_min_leaf);
             return;
         }
-        // Tail is worth parallelizing. Match the observer-tuned
-        // multiplier (default 2 leaves per worker) - the probe path
-        // fires when no profile was provided, so we shouldn't
-        // over-bisect to clamp(.., 8) like the cost-derived branch
-        // would. Measured on Genoa EPYC 9B14, the
-        // 8-clamp regressed Heavy/10k by 8% via probe-path
-        // over-bisection vs the conservative observer-multiplier
-        // choice.
-        let leaves_per_worker = plan.effective_leaves_per_worker();
-        let max_budget = workers.saturating_mul(leaves_per_worker).max(1);
-        // Probe path: use the per-element cost we just measured to
-        // pick min_leaf adaptively (same formula as the main path
-        // above). per_elem_ns came from the probe measurement so
-        // it's authoritative for this workload's actual cost on
-        // this host.
-        let probe_min_leaf = routing_dispatch_profile()
-            .dispatch_cost_ns
-            .checked_div(per_elem_ns)
-            .map(|raw| (raw.max(1) as usize).min(MIN_LEAF_ITEMS))
-            .unwrap_or(MIN_LEAF_ITEMS);
-        // Amend the plan with the measured per_item_ns so the bisect's
-        // join_context -> pick_tier path observes a heavy-per-item
-        // signal and routes to the worker pool. Without this, pick_tier
-        // returns Inline for batch_size < 32 and the bisect runs
-        // serially regardless of what min_leaf we computed. The probe
-        // already learned the workload is heavy; record that knowledge
-        // in the plan we hand down.
-        let mut amended_plan = *plan;
-        amended_plan.estimated_per_item_ns = Some(per_elem_ns.min(u32::MAX as u64) as u32);
-        // Mark the probe-derived estimate as authoritative: it came
-        // from a real measurement on this host, not a classifier
-        // default. pick_tier's heavy_override consults this flag
-        // when deciding small-N parallel dispatch.
-        amended_plan.estimated_per_item_ns_explicit = true;
-        amended_plan.batch_size = tail.len() as u32;
-        bisect(&amended_plan, tail, &op, max_budget, max_budget, false, probe_min_leaf);
-        return;
     }
+    let plan = &plan;
 
     // Default path: continuation-steal-lazy bisect. First level
     // always splits to seed initial fanout (workers eager leaves);
@@ -2870,7 +2896,7 @@ where
     // the 12-cell (host x workload x size) bench matrix.
     if plan.bisect_variant.is_none() {
         let seed_depth = adaptive_seed_depth(plan, items.len(), workers);
-        bisect_lazy_steal_driven(plan, items, &op, seed_depth, 0, effective_min_leaf);
+        bisect_lazy_steal_driven(plan, items, op, seed_depth, 0, effective_min_leaf);
         return;
     }
 
@@ -2898,17 +2924,23 @@ where
     };
     let max_budget = workers.saturating_mul(leaves_per_worker).max(1);
     if use_rayon_replenish {
-        bisect_rayon_style(plan, items, &op, max_budget, workers, false, effective_min_leaf);
+        bisect_rayon_style(plan, items, op, max_budget, workers, false, effective_min_leaf);
     } else {
-        bisect(plan, items, &op, max_budget, max_budget, false, effective_min_leaf);
+        bisect(plan, items, op, max_budget, max_budget, false, effective_min_leaf);
     }
 }
 
-/// Apply `op` to each chunk of size at most `chunk_size`, in
-/// parallel. Chunks at the slice's tail may be smaller than
-/// `chunk_size`. Useful when the caller knows a SIMD-optimal
-/// chunk shape (e.g., AVX-512 16-lane FpN<16> = 64 items per
-/// chunk to fill 16 ZMM registers x 4 lanes each).
+/// Apply `op` to each chunk of exactly `chunk_size` items, in
+/// parallel. Only the last chunk is smaller, when `chunk_size` does not
+/// divide the number of items. Useful when the caller knows the shape of
+/// a chunk, such as one row of a table, or the 64 items that fill 16
+/// ZMM registers of 4 lanes each.
+///
+/// Each chunk is one job. Chunks that take less time than a dispatch share
+/// a job, once the time of an item is known: from the plan, from earlier
+/// calls at the same source line, or from the first chunks, which the
+/// calling thread runs and measures when the call can be too short for the
+/// pool.
 #[track_caller]
 pub fn for_each_fixed_chunk<T, F>(
     plan: &JobPlan,
@@ -2924,36 +2956,38 @@ where
     if n == 0 {
         return;
     }
-    // Per-call-site identity from the caller's source location
-    // (track_caller chain); an outer attachment wins.
-    let (plan_owned, routing_arm) = plan
-        .with_site_if_none(crate::sched::call_site::caller_site())
-        .apply_site_class_measured();
-    let _routing = RecordRoutingArm::start(plan_owned.site, routing_arm);
-    let plan = &plan_owned;
     let chunk = chunk_size.max(1);
     if n <= chunk {
         // Whole-input serial pass: one span for the SITE's
         // statistics only. It is not a chunk leaf, so it stays out
         // of the process-global per-leaf counters.
+        let site = plan.with_site_if_none(crate::sched::call_site::caller_site()).site;
         let t0 = std::time::Instant::now();
-        op(items);
-        record_leaf_span_ns(plan.site, t0.elapsed().as_nanos() as u64, n as u64);
+        run_here_or_on_a_worker(plan, || op(items));
+        record_leaf_span_ns(site, t0.elapsed().as_nanos() as u64, n as u64);
         return;
     }
-    if capped_to_caller(plan) {
-        // The same chunks a dispatch would hand out, in order: a caller
-        // such as par_zip_apply builds its body around the width.
-        run_on_caller(plan, n, || {
-            for c in items.chunks_mut(chunk) {
-                op(c);
-            }
-        });
-        return;
+    let slots = SlotsApart { first: items.as_mut_ptr(), len: n };
+    indexed_erased(plan, n, Walk::groups(chunk), &|first, len| {
+        // SAFETY: as in `for_each_chunk_indexed_min_leaf`.
+        unsafe { run_chunks(&op, &slots, chunk, first, len) }
+    });
+}
+
+/// Runs `op` over the `len` items from `first` on, `chunk` of them at a
+/// time. `first` is a multiple of `chunk`.
+///
+/// # Safety
+///
+/// No other leaf uses those items while this one runs.
+unsafe fn run_chunks<T, F>(op: &F, slots: &SlotsApart<T>, chunk: usize, first: usize, len: usize)
+where
+    F: Fn(&mut [T]),
+{
+    // SAFETY: by this function's contract the range is this leaf's alone.
+    for one in unsafe { slots.range(first, len) }.chunks_mut(chunk) {
+        op(one);
     }
-    let n_chunks = n.div_ceil(chunk);
-    let max_budget = n_chunks.max(1);
-    bisect_fixed(plan, items, &op, max_budget, max_budget, chunk, false);
 }
 
 /// Recursive bisection driver for `for_each_chunk`. Cuts the
@@ -3261,12 +3295,11 @@ where
 /// the right granule for SIMD slice kernels (mul_slice, add_slice,
 /// sub_slice in the consumer crate's SIMD primitives).
 ///
-/// All three slices must have the same length (asserted). The
-/// bisect always cuts at the midpoint so the three sub-slices
-/// stay aligned by index.
+/// All three slices must have the same length (asserted). Each leaf
+/// gets the same range of the three.
 ///
-/// Same SLAW splitter as [`for_each_chunk`]: budget halves per
-/// level; replenishes to `max_budget` on observed steal.
+/// The leaves are sized and the first items are measured as in
+/// [`for_each_chunk_indexed`], which cuts the same way.
 #[track_caller]
 pub fn for_each_chunk_triple<T1, T2, T3, F>(
     plan: &JobPlan,
@@ -3281,16 +3314,16 @@ where
     T3: Send + Sync,
     F: Fn(&mut [T1], &[T2], &[T3]) + Sync,
 {
-    let leaf = adaptive_min_leaf(plan, MIN_LEAF_ITEMS);
-    for_each_chunk_triple_min_leaf(plan, out, a, b, leaf, op)
+    triple_over(plan, out, a, b, Walk::by_time().over_three_slices(), op)
 }
 
 /// Leaf width from the Tiny-Tasks model over `n` items: `n` items in
 /// `c` chunks, rounded up so `c` chunks still cover `n`.
 ///
-/// `None` unless the plan carries a `task_overhead_ns` and a per-item
-/// cost the caller stated or the entry probe measured. A classifier
-/// default for the profile does not count as stated.
+/// `None` unless the plan has a `task_overhead_ns` and a per-item
+/// cost that the caller stated or that the first items of the call were
+/// measured at. A classifier default for the profile does not count as
+/// stated.
 ///
 /// Both hints are checked before the worker count is resolved, because
 /// resolving it reads the SMT variance decision and starts the arena,
@@ -3312,10 +3345,10 @@ fn model_leaf(plan: &JobPlan, n: usize) -> Option<usize> {
 /// reach the model, which means the overhead bought nothing.
 ///
 /// A per-item cost without an overhead is not reported: that cost
-/// steers the tier pick, the collapse decision, the leaf floor and the
-/// seed depth on its own, so the plan is doing work the model is not
-/// party to. Only the overhead is inert alone, and only the walk can
-/// tell whether the probe supplied the missing half.
+/// sets the tier, the inline-collapse check, the leaf floor and the
+/// seed depth on its own, so the plan is doing work the model does not
+/// cover. Only the overhead is inert alone, and only the walk can
+/// tell whether the first items supplied the missing half.
 ///
 /// One line per distinct shape, so a sweep prints once per size rather
 /// than once per dispatch.
@@ -3328,9 +3361,10 @@ fn report_unreachable_model(plan: &JobPlan, n: usize) {
     if LAST_SHAPE.swap(key, core::sync::atomic::Ordering::Relaxed) != key {
         notice!(
             "tiny-tasks model not consulted: items {n} task_overhead_ns {:?} \
-             estimated_per_item_ns {:?} stated {}. The model needs a per-item \
-             cost the caller stated or the entry probe measured, so the \
-             overhead sized nothing and the split used the caller's min_leaf.",
+             estimated_per_item_ns {:?} stated {}. The model needs a time for \
+             an item that the plan states or that the first items were \
+             measured at, so the overhead sized nothing and the split used \
+             the caller's min_leaf.",
             plan.task_overhead_ns, plan.estimated_per_item_ns, plan.estimated_per_item_ns_explicit
         );
     }
@@ -3377,45 +3411,18 @@ where
     T3: Send + Sync,
     F: Fn(&mut [T1], &[T2], &[T3]) + Sync,
 {
-    assert_eq!(out.len(), a.len(), "for_each_chunk_triple: out.len() != a.len()");
-    assert_eq!(out.len(), b.len(), "for_each_chunk_triple: out.len() != b.len()");
-    let n = out.len();
-    if n == 0 {
-        return;
-    }
-    // Per-call-site identity from the caller's source location
-    // (track_caller chain); an outer attachment wins.
-    let (plan_owned, routing_arm) = plan
-        .with_site_if_none(crate::sched::call_site::caller_site())
-        .apply_site_class_measured();
-    let _routing = RecordRoutingArm::start(plan_owned.site, routing_arm);
-    let plan = &plan_owned;
-    // Capped to one worker, or under the dispatch floor by the
-    // caller's own estimate: the body runs here, as in
-    // for_each_chunk.
-    if runs_on_caller(plan, n) {
-        run_on_caller(plan, out.len(), || op(out, a, b));
-        return;
-    }
-    let leaf = min_leaf.max(1);
-    let workers = plan.effective_workers(global_local_arena().total_workers());
-    // The caller's floor bounds the model's width from below.
-    let dispatch_leaf = model_leaf(plan, n).map_or(leaf, |derived| leaf.max(derived));
-    let max_budget = workers.saturating_mul(plan.effective_leaves_per_worker()).max(1);
-    bisect_triple(plan, out, a, b, &op, dispatch_leaf, max_budget, max_budget, false);
+    triple_over(plan, out, a, b, Walk::slices(min_leaf), op)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bisect_triple<T1, T2, T3, F>(
+/// The three-slice entries, cut as `walk` says.
+#[track_caller]
+fn triple_over<T1, T2, T3, F>(
     plan: &JobPlan,
     out: &mut [T1],
     a: &[T2],
     b: &[T3],
-    op: &F,
-    min_leaf: usize,
-    splits: usize,
-    max_budget: usize,
-    migrated: bool,
+    walk: Walk,
+    op: F,
 )
 where
     T1: Send,
@@ -3423,28 +3430,38 @@ where
     T3: Send + Sync,
     F: Fn(&mut [T1], &[T2], &[T3]) + Sync,
 {
-    if out.len() <= min_leaf {
-        record_leaf_bracket_sampled(plan.site, out.len(), || op(out, a, b));
+    assert_eq!(out.len(), a.len(), "for_each_chunk_triple: out.len() != a.len()");
+    assert_eq!(out.len(), b.len(), "for_each_chunk_triple: out.len() != b.len()");
+    let n = out.len();
+    if n == 0 {
         return;
     }
-    let cur_splits = if migrated { max_budget } else { splits };
-    // Leaf at `<= 1`, not `== 0`. See `bisect` for the rationale:
-    // splitting at cur_splits=1 emits two children each holding
-    // 0 budget, both immediately leaf, doubling leaf count.
-    if cur_splits <= 1 {
-        record_leaf_bracket_sampled(plan.site, out.len(), || op(out, a, b));
-        return;
-    }
-    let mid = out.len() >> 1;
-    let (out_lo, out_hi) = out.split_at_mut(mid);
-    let (a_lo, a_hi) = a.split_at(mid);
-    let (b_lo, b_hi) = b.split_at(mid);
-    let half = cur_splits >> 1;
-    join_context(
-        plan,
-        |left_inj| bisect_triple(plan, out_lo, a_lo, b_lo, op, min_leaf, half, max_budget, left_inj),
-        |right_stolen| bisect_triple(plan, out_hi, a_hi, b_hi, op, min_leaf, half, max_budget, right_stolen),
-    );
+    let slots = SlotsApart { first: out.as_mut_ptr(), len: n };
+    indexed_erased(plan, n, walk, &|first, len| {
+        // SAFETY: as in `for_each_chunk_indexed_min_leaf`.
+        unsafe { run_triple(&op, &slots, a, b, first, len) }
+    });
+}
+
+/// Runs `op` over the `len` items from `first` on of the three slices.
+///
+/// # Safety
+///
+/// No other leaf uses those items of the first slice while this one runs.
+unsafe fn run_triple<T1, T2, T3, F>(
+    op: &F,
+    out: &SlotsApart<T1>,
+    a: &[T2],
+    b: &[T3],
+    first: usize,
+    len: usize,
+)
+where
+    F: Fn(&mut [T1], &[T2], &[T3]),
+{
+    let range = first..first + len;
+    // SAFETY: by this function's contract the range is this leaf's alone.
+    op(unsafe { out.range(first, len) }, &a[range.clone()], &b[range]);
 }
 
 /// Apply `op(start_index, chunk)` to every chunk of `items` in
@@ -3454,56 +3471,193 @@ where
 /// LU trailing-update row id) can compute it from
 /// `start + i_in_chunk`.
 ///
-/// Same SLAW splitter as [`for_each_chunk`]: budget halves per
-/// level; replenishes to `max_budget` on observed steal.
+/// The least leaf has as many items as take the time of one dispatch, and
+/// at most 256, by the time of an item that the plan states or that the
+/// calling thread measures on the first items.
 #[track_caller]
 pub fn for_each_chunk_indexed<T, F>(plan: &JobPlan, items: &mut [T], op: F)
 where
     T: Send,
     F: Fn(usize, &mut [T]) + Sync,
 {
-    let leaf = adaptive_min_leaf(plan, MIN_LEAF_ITEMS);
-    for_each_chunk_indexed_min_leaf(plan, items, leaf, op)
+    indexed_over(plan, items, Walk::by_time(), op)
 }
 
-/// One-time measurement of the `Instant` bracket cost on this host
-/// (Windows QPC measured ~91 ns on Zen+ R7 2700; rdtsc-backed
-/// clocks run ~20-40 ns). Measured at first use: 4096 empty
-/// brackets, ~0.4 ms once per process.
-fn timer_bracket_ns() -> u64 {
-    static BRACKET_NS: crate::sched::set_once::WordOnce = crate::sched::set_once::WordOnce::new();
-    BRACKET_NS.get_or_find(|| {
-        let iters = 4_096u32;
-        let t0 = std::time::Instant::now();
-        for _ in 0..iters {
-            std::hint::black_box(std::time::Instant::now().elapsed());
+/// How one entry of the indexed dispatch cuts its items, which calls start
+/// on the calling thread, and whether foreground work stops them.
+#[derive(Clone, Copy)]
+pub(crate) struct Walk {
+    least: Least,
+    /// The items of the smallest part that the calling thread measures.
+    unit: usize,
+    measured: Measured,
+    /// Whether a dispatch in the background stops at its boundaries. One
+    /// that does not stop runs every item.
+    stops: bool,
+    /// Whether the calling thread can run every item of a call whose plan has
+    /// SMT siblings, when it was faster than the pool. For the other entries,
+    /// the items of such a call always start at once.
+    alone: bool,
+}
+
+/// The least leaf of a dispatch.
+#[derive(Clone, Copy)]
+enum Least {
+    /// This many items.
+    Items(usize),
+    /// As many items as take the time of one dispatch, and at most
+    /// [`MIN_LEAF_ITEMS`].
+    ByTime,
+    /// One group of this many items, or as many whole groups as
+    /// [`Least::ByTime`] once the time of an item is known. Every leaf
+    /// starts with a group.
+    Groups(usize),
+}
+
+/// Which calls the calling thread starts, to measure their first items. A
+/// call whose plan states the time of an item is not one of them.
+#[derive(Clone, Copy)]
+enum Measured {
+    /// Each call that has two units, unless its plan has SMT siblings. Then
+    /// every item starts at once.
+    Each,
+    /// The calls that [`measures_first`] is true for.
+    ByCount,
+    /// A call too small for the pool by its number of items, a call whose
+    /// items are short by what the site has measured, and a first call of a
+    /// site with many units. Any other call goes to the pool at once.
+    UnlessLong,
+}
+
+impl Walk {
+    /// Leaves of `least` items or more, for an entry whose caller sets the
+    /// least leaf.
+    pub(crate) fn from_least(least: usize) -> Self {
+        let unit = least.max(1);
+        let (least, measured) = (Least::Items(unit), Measured::Each);
+        Self { least, unit, measured, stops: true, alone: false }
+    }
+
+    /// Leaves sized by the time of an item.
+    fn by_time() -> Self {
+        let (least, measured) = (Least::ByTime, Measured::ByCount);
+        Self { least, unit: 1, measured, stops: true, alone: false }
+    }
+
+    /// Leaves of `least` items or more over several slices. The calling
+    /// thread measures single items.
+    fn slices(least: usize) -> Self {
+        let (least, measured) = (Least::Items(least.max(1)), Measured::UnlessLong);
+        Self { least, unit: 1, measured, stops: false, alone: true }
+    }
+
+    /// Whole groups of `items` items, each a leaf of its own unless it is
+    /// short.
+    fn groups(items: usize) -> Self {
+        let unit = items.max(1);
+        let (least, measured) = (Least::Groups(unit), Measured::UnlessLong);
+        Self { least, unit, measured, stops: false, alone: true }
+    }
+
+    /// This walk for the entry over three slices, which runs every item of a
+    /// background dispatch.
+    fn over_three_slices(self) -> Self {
+        Self { stops: false, alone: true, ..self }
+    }
+
+    /// The items that every leaf starts at a multiple of.
+    fn group(self) -> usize {
+        match self.least {
+            Least::Items(_) | Least::ByTime => 1,
+            Least::Groups(items) => items,
         }
-        ((t0.elapsed().as_nanos() as u64) / iters as u64).max(1)
-    })
-}
+    }
 
-/// Trust floor for a single-item probe measurement: 20x the
-/// measured timer bracket, bounding the bracket's contribution to
-/// the reading at ~5%.
-fn probe_trust_floor_ns() -> u64 {
-    timer_bracket_ns().saturating_mul(20)
-}
+    /// Whether the pool gets the rest of a call of `n` items only when that
+    /// pays on a busy computer too. This is the case for a call too small for
+    /// the pool by its number of items, unless each call measures.
+    fn surely(self, n: usize) -> bool {
+        n < MIN_LEAF_ITEMS && !matches!(self.measured, Measured::Each)
+    }
 
-/// Probe size for the min_leaf-style entry probes, floored at the
-/// caller's min_leaf.
-const PROBE_SIZE_FLOOR: usize = 16;
-/// Item count from which the min_leaf-style entries probe
-/// `max(PROBE_SIZE_FLOOR, min_leaf)` items.
-const PROBE_MIN_N: usize = 64;
-/// Item count from which a one-min_leaf-unit probe fires (subject
-/// to `n >= 2 * min_leaf` so the tail stays non-empty). Swept at
-/// 2/4/8/16 on both bench hosts (PortBound heavy ~2-3ms items,
-/// min_leaf 1, cold fresh-process sites, median of 5): 2 wins or
-/// ties every cell. Zen+ R7 2700: n=3 heavy 5.70ms vs 8.19ms at
-/// gate 4, n=4 heavy 5.70ms vs 11.60ms at gate 8. AVX-512 host:
-/// n=3 heavy 3.80ms vs 5.06ms, n=8 heavy 4.0ms vs 13.4ms at gate
-/// 16. Light items cost 4-16us at every gate on both hosts.
-const PROBE_SMALL_MIN_N: usize = 2;
+    /// The least items between two boundaries of a background dispatch while
+    /// the calling thread measures its first items.
+    fn piece(self) -> usize {
+        match self.least {
+            Least::Items(items) | Least::Groups(items) => items,
+            Least::ByTime => MIN_LEAF_ITEMS,
+        }
+    }
+
+    /// The least leaf for `n` items under `plan` on `workers` workers. `size`
+    /// is for one that is sized by time.
+    fn least_leaf(self, plan: &JobPlan, n: usize, workers: usize, size: LeafSize) -> usize {
+        // A plan with SMT siblings starts a few groups at once, so each is a
+        // leaf of its own, unless the plan states the time of an item.
+        let at_once = plan.use_smt && !plan.estimated_per_item_ns_explicit;
+        let apart = |items| at_once && n.div_ceil(items) <= workers;
+        let least = match self.least {
+            Least::Items(items) => items,
+            Least::ByTime => size.items(plan),
+            Least::Groups(items) if apart(items) => items,
+            Least::Groups(items) => {
+                let by_time = match size {
+                    LeafSize::ByTime(most) => {
+                        let most = most.max(n / workers.max(1) / 4);
+                        leaf_by_time(plan).map_or(1, |leaf| leaf.min(most))
+                    }
+                    LeafSize::Of(leaf) => leaf,
+                };
+                (by_time / items).max(1) * items
+            }
+        };
+        // The entry's least leaf bounds the model's width from below.
+        model_leaf(plan, n).map_or(least, |by_model| by_model.max(least)).next_multiple_of(self.group())
+    }
+
+    /// Whether the calling thread starts a call of `n` items.
+    fn measures(self, plan: &JobPlan, n: usize, workers: usize) -> bool {
+        if n > self.unit && checks_the_stated_time(plan, n) {
+            return true;
+        }
+        if plan.estimated_per_item_ns_explicit || n <= self.unit {
+            return false;
+        }
+        if self.alone && plan.site.is_some_and(|site| site.get().pool_times().has_to_start_here()) {
+            return true;
+        }
+        match self.measured {
+            Measured::Each => !plan.use_smt && n / 2 >= self.unit,
+            Measured::ByCount => {
+                measures_first(plan, n, workers, adaptive_min_leaf(plan, MIN_LEAF_ITEMS))
+            }
+            Measured::UnlessLong => {
+                // `pick_tier` runs so few items on the calling thread.
+                if n < MIN_LEAF_ITEMS && !plan.use_smt {
+                    return true;
+                }
+                // A plan with SMT siblings starts a few units at once, which
+                // units that wait for each other need.
+                let units = n.div_ceil(self.unit);
+                if plan.use_smt && units <= workers {
+                    return false;
+                }
+                match leaf_by_time(plan) {
+                    // Every other unit waits for the one that is measured. So
+                    // that one is at most an eighth of what a worker runs.
+                    None => !plan.use_smt && units / 8 >= workers,
+                    Some(_items) if starts_here(plan) => true,
+                    // Leaves of the usual time would be too few to keep the
+                    // workers busy if the items are long this time.
+                    Some(items) => {
+                        let few = n / 4 < workers.saturating_mul(items.min(MIN_LEAF_ITEMS));
+                        items > self.unit && (few || usually_short(plan, n))
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// What one of [`for_each_chunk_indexed_min_leaf`]'s leaves runs, and
 /// whether its dispatch goes on past a leaf boundary.
@@ -3512,6 +3666,8 @@ trait LeafOp<T>: Sync {
     fn admits(&self) -> bool;
     /// Run the leaf over `items`, whose first is item `start`.
     fn run(&self, start: usize, items: &mut [T]);
+    /// Set the least items between two boundaries inside a leaf.
+    fn set_piece(&self, items: usize);
 }
 
 /// A foreground dispatch's leaf body. Every boundary admits it, so the
@@ -3529,6 +3685,10 @@ impl<T, F: Fn(usize, &mut [T]) + Sync> LeafOp<T> for Ungated<F> {
     fn run(&self, start: usize, items: &mut [T]) {
         (self.0)(start, items)
     }
+
+    /// A foreground leaf has no boundary inside it.
+    #[inline(always)]
+    fn set_piece(&self, _items: usize) {}
 }
 
 /// A background dispatch's leaf body, behind its dispatch's gate. A leaf
@@ -3537,7 +3697,7 @@ impl<T, F: Fn(usize, &mut [T]) + Sync> LeafOp<T> for Ungated<F> {
 struct Gated<'a, F> {
     op: &'a F,
     gate: &'a BackgroundGate<'a>,
-    piece: usize,
+    piece: std::sync::atomic::AtomicUsize,
 }
 
 impl<T, F: Fn(usize, &mut [T]) + Sync> LeafOp<T> for Gated<'_, F> {
@@ -3551,7 +3711,7 @@ impl<T, F: Fn(usize, &mut [T]) + Sync> LeafOp<T> for Gated<'_, F> {
     /// partway marks itself cut, so its record is dropped.
     #[inline]
     fn run(&self, start: usize, items: &mut [T]) {
-        let piece = self.piece;
+        let piece = self.piece.load(std::sync::atomic::Ordering::Relaxed);
         let mut at = start;
         let mut rest = items;
         loop {
@@ -3568,6 +3728,12 @@ impl<T, F: Fn(usize, &mut [T]) + Sync> LeafOp<T> for Gated<'_, F> {
             at += take;
             rest = tail;
         }
+    }
+
+    /// Called on the calling thread before the pool has a leaf of the
+    /// dispatch, so every leaf reads the last value.
+    fn set_piece(&self, items: usize) {
+        self.piece.store(items, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -3756,8 +3922,8 @@ pub fn in_background_scope<R>(work: impl FnOnce() -> R) -> Result<R, BackgroundS
 
 /// As [`in_background_scope`], with `stop` read beside
 /// [`crate::sched::foreground_waiting`] at every boundary of every dispatch
-/// the scope covers: each leaf, probe unit and split. The first boundary at
-/// which either answers true stops its dispatch, and the scope answers
+/// the scope covers: each leaf, measured part and split. The first boundary at
+/// which either returns true stops its dispatch, and the scope returns
 /// [`BackgroundStopped`] as it does for a foreground dispatch.
 ///
 /// It is for foreground work the pool cannot see, such as a caller's own
@@ -3857,23 +4023,22 @@ impl Drop for ScopesHeldShut {
 ///
 /// With both `estimated_per_item_ns` and `task_overhead_ns` set, the
 /// width comes from [`JobPlan::optimal_chunk_count_for`] and
-/// `min_leaf` is the floor under it. A cost the entry probe measured
-/// counts, so `task_overhead_ns` alone reaches the model on a plan
-/// that lets the probe run. With neither, or with only the per-item
-/// cost, the floor is the whole answer.
+/// `min_leaf` is the floor under it. A cost that the first items were
+/// measured at counts too, so `task_overhead_ns` alone gets to the model
+/// on a plan that measures. With neither, or with only the per-item
+/// cost, the floor alone sets the width.
 ///
-/// Probe sizing shared by the min_leaf-style entries (this and
-/// [`collect_indexed`]): at `n >= PROBE_MIN_N` the probe is
-/// `max(PROBE_SIZE_FLOOR, min_leaf)` items; at
-/// `PROBE_SMALL_MIN_N.max(2 * min_leaf) <= n < PROBE_MIN_N` it is
-/// one min_leaf unit, which is a complete work unit by the
-/// min_leaf contract and leaves a non-empty tail. Heavy measured
-/// cost promotes the tail to the pool; light measured cost
-/// reclassifies to FineGrain and the tail runs inline.
+/// A plan that states no time for an item and has no SMT siblings makes
+/// the calling thread run and measure the first items, `min_leaf` of them
+/// or a multiple. It runs the whole call when the other threads would take
+/// less work off it than [`HostDispatchProfile::collapse_threshold_ns`].
+/// Where `min_leaf` items usually take that long, the pool gets a call of
+/// five such parts or more at once. [`collect_indexed`] and the entries
+/// built on this one do the same.
 ///
 /// A plan [`JobPlan::in_background`] makes this a background dispatch,
 /// which reads [`crate::sched::foreground_waiting`] before each leaf,
-/// probe unit and split, and between the pieces of `min_leaf` items each
+/// measured part and split, and between the pieces of `min_leaf` items each
 /// leaf runs in (the last piece taking the remainder), starts nothing more
 /// once it answers true, and leaves whether it stopped for
 /// [`last_background_stopped`]. An
@@ -3895,22 +4060,48 @@ where
     T: Send,
     F: Fn(usize, &mut [T]) + Sync,
 {
+    indexed_over(plan, items, Walk::from_least(min_leaf), op)
+}
+
+/// The entries over one slice whose body is given an index, cut as `walk`
+/// says.
+#[track_caller]
+fn indexed_over<T, F>(plan: &JobPlan, items: &mut [T], walk: Walk, op: F)
+where
+    T: Send,
+    F: Fn(usize, &mut [T]) + Sync,
+{
     if items.is_empty() {
         return;
     }
     let n = items.len();
     let slots = SlotsApart { first: items.as_mut_ptr(), len: n };
-    indexed_min_leaf_erased(plan, n, min_leaf, &|first, len| {
-        // SAFETY: each leaf of the erased dispatch is given a range of one
-        // slice of `n` units the scheduler cut, so no two leaves' ranges
-        // meet, and each is inside `items`, which stays borrowed by this
-        // call until the dispatch returns.
-        op(first, unsafe { slots.range(first, len) })
+    indexed_erased(plan, n, walk, &|first, len| {
+        // SAFETY: each leaf of the erased dispatch is given a range of its
+        // own out of `n` units, so no two leaves' ranges meet, and each is
+        // inside `items`, which stays borrowed by this call until the
+        // dispatch returns.
+        unsafe { run_leaf(&op, &slots, first, len) }
     });
 }
 
-/// The items of a dispatch through [`indexed_min_leaf_erased`], each leaf
-/// reaching its own range of them.
+/// Runs `op` over the `len` items from `first` on. Its address stands for
+/// the code of `op` where the measured times of two loop bodies are kept
+/// apart.
+///
+/// # Safety
+///
+/// No other leaf uses those items while this one runs.
+unsafe fn run_leaf<T, F>(op: &F, slots: &SlotsApart<T>, first: usize, len: usize)
+where
+    F: Fn(usize, &mut [T]),
+{
+    // SAFETY: by this function's contract the range is this leaf's alone.
+    op(first, unsafe { slots.range(first, len) });
+}
+
+/// The items of a dispatch through [`indexed_erased`], each leaf getting to
+/// its own range of them.
 struct SlotsApart<T> {
     first: *mut T,
     len: usize,
@@ -3937,37 +4128,42 @@ impl<T> SlotsApart<T> {
     }
 }
 
-/// [`for_each_chunk_indexed_min_leaf`]'s dispatch over `n` items, compiled
-/// once for every caller: the scheduler cuts a slice of `n` units, which
-/// takes no memory, and each leaf reaches its work through `op`, given its
-/// first item and its count.
+/// The dispatch of the entries over numbered items, `n` of them, compiled
+/// once for every caller: each leaf gets to its work through `op`, given
+/// its first item and its count.
 #[track_caller]
 #[inline(never)]
-fn indexed_min_leaf_erased(
+fn indexed_erased(plan: &JobPlan, n: usize, walk: Walk, op: &(dyn Fn(usize, usize) + Sync)) {
+    // Per-call-site identity from the caller's source location
+    // (track_caller chain); an outer attachment wins.
+    let located = plan.with_site_if_none(crate::sched::call_site::caller_site());
+    dispatch_indexed(&located, n, walk, op);
+}
+
+/// Runs `n` items as `plan` and `walk` say, each leaf through `op`, given
+/// its first item and its count. The scheduler cuts a slice of as many
+/// units, which takes no memory. `plan` has its site attached.
+pub(crate) fn dispatch_indexed(
     plan: &JobPlan,
     n: usize,
-    min_leaf: usize,
+    walk: Walk,
     op: &(dyn Fn(usize, usize) + Sync),
 ) {
     let mut units = vec![(); n];
     let items: &mut [()] = &mut units;
     let op = |first: usize, part: &mut [()]| op(first, part.len());
-    // Per-call-site identity from the caller's source location
-    // (track_caller chain); an outer attachment wins.
-    let (plan_owned, routing_arm) = plan
-        .with_site_if_none(crate::sched::call_site::caller_site())
-        .apply_site_class_measured();
+    let (plan_owned, routing_arm) = plan.apply_site_class_measured();
     let mut routing = RecordRoutingArm::start(plan_owned.site, routing_arm);
     let _flush_on_exit = FlushLeafStatsOnExit;
-    if plan_owned.background || background_scope_open() {
+    if walk.stops && (plan_owned.background || background_scope_open()) {
         let foreground = crate::sched::arena::foreground_waiting;
-        if run_in_background(&plan_owned, items, min_leaf, &op, foreground) {
+        if run_in_background(&plan_owned, items, walk, &op, foreground) {
             routing.discard();
             end_scope_at_stop();
         }
         return;
     }
-    indexed_min_leaf(&plan_owned, items, min_leaf, &Ungated(op));
+    run_indexed(&plan_owned, items, walk, &Ungated(op));
 }
 
 /// [`for_each_chunk_indexed_min_leaf`]'s dispatch of a plan in the
@@ -3980,7 +4176,7 @@ fn indexed_min_leaf_erased(
 fn run_in_background<T, F>(
     plan: &JobPlan,
     items: &mut [T],
-    min_leaf: usize,
+    walk: Walk,
     op: &F,
     foreground: fn() -> bool,
 ) -> bool
@@ -3990,18 +4186,27 @@ where
 {
     let until = if background_scope_open() { scope_until() } else { None };
     let gate = BackgroundGate::new(foreground, until);
-    indexed_min_leaf(plan, items, min_leaf, &Gated { op, gate: &gate, piece: min_leaf.max(1) });
+    let piece = std::sync::atomic::AtomicUsize::new(walk.piece());
+    run_indexed(plan, items, walk, &Gated { op, gate: &gate, piece });
     let stopped = gate.stopped();
     LAST_BACKGROUND_STOPPED.with(|cell| cell.set(stopped));
     stopped
 }
 
-/// The body of [`for_each_chunk_indexed_min_leaf`] past its site and
-/// routing record, over a leaf body that says at each boundary whether
-/// the dispatch goes on. A foreground body always does, so its instance
-/// is the dispatch it always was.
+/// Runs `items` as `walk` says, past the site and the routing record of the
+/// entry, over a leaf body that says at each boundary whether the dispatch
+/// goes on. A foreground body always does.
 #[inline(always)]
-fn indexed_min_leaf<T, O>(plan: &JobPlan, items: &mut [T], min_leaf: usize, op: &O)
+fn run_indexed<T, O>(plan: &JobPlan, items: &mut [T], walk: Walk, op: &O)
+where
+    T: Send,
+    O: LeafOp<T>,
+{
+    run_here_or_on_a_worker(plan, || run_indexed_leaves(plan, items, walk, op));
+}
+
+/// [`run_indexed`] on this thread, alone or with the pool.
+fn run_indexed_leaves<T, O>(plan: &JobPlan, items: &mut [T], walk: Walk, op: &O)
 where
     T: Send,
     O: LeafOp<T>,
@@ -4016,126 +4221,82 @@ where
         }
         return;
     }
-    let leaf = min_leaf.max(1);
     let workers = plan.effective_workers(global_local_arena().total_workers());
-
-    // Probe-and-decide: when the caller hasn't supplied a per-item
-    // cost estimate and the workload is big enough to amortize a
-    // probe, run a tiny prefix through the closure to measure the
-    // actual per-item cost. The measurement feeds the static
-    // classifier (via JobPlan::with_estimated_per_item_ns) so the
-    // bulk dispatch already routes to the right WorkloadClass on
-    // the first call -- no caller hint, no observer warm-up
-    // iterations required.
-    //
-    // The probe runs on items[0..probe_n] with start_idx=0,
-    // executes the work for those items (it isn't wasted), and the
-    // bulk dispatch then operates on items[probe_n..] with
-    // start_idx=probe_n to preserve absolute-index semantics for
-    // the caller's closure.
-    //
-    // probe_n must be at least min_leaf. The caller's closure body
-    // is sized around the leaf granularity: a stride-w row kernel,
-    // a chunked accumulator over min_leaf-sized blocks, etc. A
-    // probe shorter than min_leaf would feed the closure a
-    // half-complete unit and produce a near-zero per-item estimate,
-    // which would mis-classify the workload into FineGrain /
-    // Streaming when the actual work is much heavier.
-    let plan_holder: JobPlan;
-    // Probe path consults estimated_per_item_ns_explicit (not just
-    // is_none) so classifier-default 12/50/600 ns doesn't suppress
-    // measurement for JobPlan::new callers. Same fix as for_each_chunk.
-    // use_smt gate matches for_each_chunk's probe: when the
-    // classifier already signals heavy per-item work, skip the
-    // serial probe so every item starts concurrently (racing and
-    // fan-out callers rely on this).
-    let cost_authoritative = plan.estimated_per_item_ns_explicit;
-    let probe_quota: usize = if cost_authoritative || plan.use_smt {
-        0
-    } else if n >= PROBE_MIN_N.max(leaf) {
-        PROBE_SIZE_FLOOR.max(leaf).min(n)
-    } else if n >= PROBE_SMALL_MIN_N.max(2 * leaf) {
-        leaf
+    let unit = if walk.measures(plan, n, workers) {
+        walk.unit
     } else {
-        0
+        let leaf = walk.least_leaf(plan, n, workers, LeafSize::ByTime(MIN_LEAF_ITEMS));
+        if n > leaf {
+            let _part = whole_call(plan, n, workers);
+            cut_indexed(plan, items, 0, walk, op, leaf, workers);
+            return;
+        }
+        // A call of one leaf has nothing to divide. It runs as one part.
+        n
     };
-    let (effective_plan, items_to_dispatch, start_offset): (&JobPlan, &mut [T], usize) =
-        if probe_quota > 0 {
-            // Staged: one leaf unit first. A unit reading at or
-            // above the trust floor is reliable on its own and the
-            // rest of the quota skips the serial detour; a light
-            // unit is bracket-noise-dominated, so the remaining
-            // quota is probed for a reliable average.
-            let (first, rest) = items.split_at_mut(leaf.min(probe_quota));
-            let first_n = first.len();
-            if !op.admits() {
-                return;
-            }
-            let t0 = std::time::Instant::now();
-            record_leaf(plan.site, first_n, || op.run(0, first));
-            let first_ns = t0.elapsed().as_nanos() as u64;
-            let (probe_ns, probed, tail): (u64, usize, &mut [T]) =
-                if first_ns >= probe_trust_floor_ns() || probe_quota <= first_n {
-                    (first_ns, first_n, rest)
-                } else {
-                    let extra = (probe_quota - first_n).min(rest.len().saturating_sub(1));
-                    if extra == 0 {
-                        (first_ns, first_n, rest)
-                    } else {
-                        let (more, rest2) = rest.split_at_mut(extra);
-                        if !op.admits() {
-                            return;
-                        }
-                        let t2 = std::time::Instant::now();
-                        record_leaf(plan.site, more.len(), || op.run(first_n, more));
-                        let more_ns = t2.elapsed().as_nanos() as u64;
-                        (first_ns + more_ns, first_n + extra, rest2)
-                    }
-                };
-            let per_item_ns = (probe_ns.max(1) / probed as u64).min(u32::MAX as u64) as u32;
-            plan_holder = (*plan).with_estimated_per_item_ns(per_item_ns);
-            (&plan_holder, tail, probed)
-        } else {
-            (plan, items, 0)
-        };
+    let at_once = !checks_the_stated_time(plan, n);
+    let call = Call { site: plan.site, n, unit, workers, surely: walk.surely(n), at_once };
+    let start = run_first_items(call, &mut |part| {
+        let goes_on = op.admits();
+        if goes_on {
+            op.run(part.start, &mut items[part]);
+        }
+        goes_on
+    });
+    match start {
+        Start::Done => {}
+        Start::Whole { part: _part } => {
+            let size = LeafSize::of_a_whole_call(n, workers);
+            let leaf = walk.least_leaf(plan, n, workers, size);
+            cut_indexed(plan, items, 0, walk, op, leaf, workers);
+        }
+        Start::Rest { from, item_ns, part: _part } => {
+            let rest = &mut items[from..];
+            let size = LeafSize::of_rest(plan, rest.len(), walk.group(), item_ns, workers);
+            let timed = plan_of_rest(plan, rest.len(), item_ns).with_estimated_per_item_ns(item_ns);
+            let leaf = walk.least_leaf(&timed, rest.len(), workers, size);
+            let plan = if keeps_its_plan(plan, n, workers, item_ns) { plan } else { &timed };
+            cut_indexed(plan, rest, from, walk, op, leaf, workers);
+        }
+    }
+}
 
-    if items_to_dispatch.is_empty() {
+/// Cuts `items`, the first of which is item `start` of the call, into
+/// leaves of `leaf` items or more.
+fn cut_indexed<T, O>(
+    plan: &JobPlan,
+    items: &mut [T],
+    start: usize,
+    walk: Walk,
+    op: &O,
+    leaf: usize,
+    workers: usize,
+)
+where
+    T: Send,
+    O: LeafOp<T>,
+{
+    op.set_piece(leaf);
+    let group = walk.group();
+    // Groups that are leaves of their own are jobs of their own from the
+    // start, so long ones do not wait for each other.
+    if matches!(walk.least, Least::Groups(items) if items == leaf) {
+        bisect_indexed(plan, items, start, op, leaf, group, usize::MAX, usize::MAX, false);
         return;
     }
-
-    // The caller's floor bounds the model's width from below. Read
-    // from `effective_plan` over the items left after the probe, so a
-    // probed cost counts and the width sizes the remaining run.
-    let dispatch_leaf = model_leaf(effective_plan, items_to_dispatch.len())
-        .map_or(leaf, |derived| leaf.max(derived));
-
     // Default: continuation-steal-lazy bisect with absolute-index
     // passthrough. Uses adaptive_seed_depth so heavy items get more
     // eager splits for load-balance headroom; light items get
     // log2(workers) to minimize dispatch overhead.
-    if effective_plan.bisect_variant.is_none() {
-        let seed_depth = adaptive_seed_depth(effective_plan, items_to_dispatch.len(), workers);
-        bisect_lazy_steal_driven_indexed(
-            effective_plan, items_to_dispatch, start_offset, op, dispatch_leaf, seed_depth, 0,
-        );
+    if plan.bisect_variant.is_none() {
+        let seed_depth = adaptive_seed_depth(plan, items.len(), workers);
+        bisect_lazy_steal_driven_indexed(plan, items, start, op, leaf, group, seed_depth, 0);
         return;
     }
-    // Pinned variant: fall back to the eager all-the-way-to-min_leaf
-    // bisect_indexed for callers who explicitly opted into a fixed
-    // split shape.
-    let max_budget = workers
-        .saturating_mul(effective_plan.effective_leaves_per_worker())
-        .max(1);
-    bisect_indexed(
-        effective_plan,
-        items_to_dispatch,
-        start_offset,
-        op,
-        dispatch_leaf,
-        max_budget,
-        max_budget,
-        false,
-    );
+    // Pinned variant: a split budget for callers who explicitly opted
+    // into a fixed split shape.
+    let budget = workers.saturating_mul(plan.effective_leaves_per_worker()).max(1);
+    bisect_indexed(plan, items, start, op, leaf, group, budget, budget, false);
 }
 
 /// Call `f(i)` for every `i` in `0..n` in parallel, each index
@@ -4144,8 +4305,8 @@ where
 /// resolver, fault a page per index, fill a row of a buffer the
 /// closure addresses itself). `min_leaf` is the bisect floor in
 /// indices, as in [`for_each_chunk_indexed_min_leaf`], which this
-/// runs over a zero-sized slice of length `n` so the probe, the
-/// per-call-site statistics and the lazy-steal bisect all apply
+/// runs over a zero-sized slice of length `n` so the measured first
+/// items, the per-call-site statistics and the lazy-steal bisect all apply
 /// unchanged. Nothing is allocated for the slice.
 ///
 /// `min_leaf` is a floor on leaf size, so `n / min_leaf` caps the leaf
@@ -4197,7 +4358,13 @@ where
     }
     let width = min_leaf.max(1);
     let n_chunks = n.div_ceil(width);
-    for_each_indexed(plan, n_chunks, 1, |i| {
+    // The dispatch counts chunks, so the time that the plan states for an
+    // item becomes the time for a chunk.
+    let mut by_chunk = crate::sched::kernel_jobs::timed_by_block(*plan, width);
+    if by_chunk.estimated_per_item_ns_explicit {
+        by_chunk.batch_size = n_chunks.min(u32::MAX as usize) as u32;
+    }
+    for_each_indexed(&by_chunk, n_chunks, 1, |i| {
         let lo = i * width;
         let hi = (lo + width).min(n);
         f(lo, &items[lo..hi]);
@@ -4210,8 +4377,9 @@ where
 /// original input. Used by [`for_each_chunk_indexed_min_leaf`] as
 /// the default path; closes the per-dispatch overhead gap between
 /// the indexed and non-indexed paths at fine-grain leaves. Each call
-/// asks `op` first whether its dispatch goes on, which a foreground
-/// body always answers yes to.
+/// first checks with `op` whether its dispatch goes on, which a
+/// foreground body always allows. It splits at multiples of `group`
+/// items, and `min_leaf` is one of them.
 #[allow(clippy::too_many_arguments)]
 fn bisect_lazy_steal_driven_indexed<T, O>(
     plan: &JobPlan,
@@ -4219,6 +4387,7 @@ fn bisect_lazy_steal_driven_indexed<T, O>(
     start: usize,
     op: &O,
     min_leaf: usize,
+    group: usize,
     seed_splits_remaining: usize,
     last_seen_steals: u64,
 )
@@ -4270,20 +4439,23 @@ where
         record_leaf_bracket_sampled(plan.site, items.len(), || op.run(start, items));
         return;
     }
-    let mid = items.len() / 2;
+    let mid = (items.len() / 2).next_multiple_of(group);
     let (left, right) = items.split_at_mut(mid);
     let right_start = start + mid;
-    let next_seed = seed_splits_remaining.saturating_sub(1);
+    let seed = seed_splits_remaining.saturating_sub(1);
+    let seen = new_last_seen;
     join_context(
         plan,
-        |_| bisect_lazy_steal_driven_indexed(plan, left, start, op, min_leaf, next_seed, new_last_seen),
-        |_| bisect_lazy_steal_driven_indexed(plan, right, right_start, op, min_leaf, next_seed, new_last_seen),
+        |_| bisect_lazy_steal_driven_indexed(plan, left, start, op, min_leaf, group, seed, seen),
+        |_| bisect_lazy_steal_driven_indexed(plan, right, right_start, op, min_leaf, group, seed, seen),
     );
 }
 
-/// The pinned-variant bisect behind [`for_each_chunk_indexed_min_leaf`],
-/// split all the way to the budget. Each call asks `op` first whether
-/// its dispatch goes on, as the lazy bisect does.
+/// The budgeted bisect behind [`for_each_chunk_indexed_min_leaf`]: the
+/// split budget halves per level, and a stolen half gets the whole budget
+/// again. A budget of `usize::MAX` splits down to `min_leaf`. Each call
+/// first checks with `op` whether its dispatch goes on, and it splits at
+/// multiples of `group` items, as the lazy bisect does.
 #[allow(clippy::too_many_arguments)]
 fn bisect_indexed<T, O>(
     plan: &JobPlan,
@@ -4291,6 +4463,7 @@ fn bisect_indexed<T, O>(
     start: usize,
     op: &O,
     min_leaf: usize,
+    group: usize,
     splits: usize,
     max_budget: usize,
     migrated: bool,
@@ -4312,18 +4485,18 @@ where
         record_leaf_bracket_sampled(plan.site, items.len(), || op.run(start, items));
         return;
     }
-    let mid = items.len() >> 1;
+    let mid = (items.len() / 2).next_multiple_of(group);
     let (left, right) = items.split_at_mut(mid);
     let right_start = start + mid;
     let half = cur_splits >> 1;
     join_context(
         plan,
         |left_inj| {
-            bisect_indexed(plan, left, start, op, min_leaf, half, max_budget, left_inj)
+            bisect_indexed(plan, left, start, op, min_leaf, group, half, max_budget, left_inj)
         },
         |right_stolen| {
             bisect_indexed(
-                plan, right, right_start, op, min_leaf, half, max_budget, right_stolen,
+                plan, right, right_start, op, min_leaf, group, half, max_budget, right_stolen,
             )
         },
     );
@@ -4370,115 +4543,103 @@ where
     // (track_caller chain). An outer entry (heartbeat /
     // token-bucket / tiny-tasks) that already attached its own
     // site wins via with_site_if_none.
-    let (plan_owned, routing_arm) = plan
-        .with_site_if_none(crate::sched::call_site::caller_site())
-        .apply_site_class_measured();
+    let located = plan.with_site_if_none(crate::sched::call_site::caller_site());
+    if capped_to_caller(&located) {
+        let (plan, routing_arm) = located.apply_site_class_measured();
+        let _routing = RecordRoutingArm::start(plan.site, routing_arm);
+        let _flush_on_exit = FlushLeafStatsOnExit;
+        return run_on_caller(&plan, n, || (0..n).map(&f).collect());
+    }
+
+    // Allocate buffer of `MaybeUninit<R>` with exact capacity, no
+    // zero-init. `fill_buffer` writes every slot before the buffer becomes
+    // a `Vec<R>`.
+    let mut buf: Vec<std::mem::MaybeUninit<R>> = Vec::with_capacity(n);
+    // SAFETY: `MaybeUninit<R>` does not require initialization.
+    // `set_len` is valid for any value <= capacity.
+    unsafe { buf.set_len(n); }
+
+    run_here_or_on_a_worker(&located, || fill_buffer(&located, &mut buf, min_leaf, &f));
+
+    let mut buf = std::mem::ManuallyDrop::new(buf);
+    // SAFETY: every slot was written exactly once above.
+    // `MaybeUninit<R>` has the same layout as `R`, so reconstructing
+    // the Vec with the same allocation is sound.
+    unsafe { Vec::from_raw_parts(buf.as_mut_ptr() as *mut R, n, buf.capacity()) }
+}
+
+/// Fills `buf` for [`collect_indexed`] as `plan` says: the slot at `i`
+/// gets `f(i)`. `plan` has its site attached and no worker cap of one.
+fn fill_buffer<R, F>(
+    plan: &JobPlan,
+    buf: &mut [std::mem::MaybeUninit<R>],
+    min_leaf: usize,
+    f: &F,
+)
+where
+    R: Send,
+    F: Fn(usize) -> R + Sync,
+{
+    let n = buf.len();
+    let (plan_owned, routing_arm) = plan.apply_site_class_measured();
     let _routing = RecordRoutingArm::start(plan_owned.site, routing_arm);
     let plan = &plan_owned;
     let _flush_on_exit = FlushLeafStatsOnExit;
-    if capped_to_caller(plan) {
-        return run_on_caller(plan, n, || (0..n).map(&f).collect());
-    }
 
+    if collapses_inline(plan, n) {
+        run_on_caller(plan, n, || fill_slots(buf, 0, f));
+        return;
+    }
     let leaf = min_leaf.max(1);
     let workers = plan.effective_workers(global_local_arena().total_workers());
     let max_budget = workers.saturating_mul(plan.effective_leaves_per_worker()).max(1);
 
-    // Allocate buffer of `MaybeUninit<R>` with exact capacity, NO
-    // zero-init. We promise to write every slot via the probe +
-    // collect_inner before transmuting back to `Vec<R>`.
-    let mut buf: Vec<std::mem::MaybeUninit<R>> = Vec::with_capacity(n);
-    // SAFETY: `MaybeUninit<R>` does not require initialization.
-    // `set_len` is valid for any value <= capacity. After the probe
-    // and `collect_inner` fill every slot, we transmute to `Vec<R>`.
-    unsafe { buf.set_len(n); }
-
-    // Entry probe, same sizing contract as
-    // [`for_each_chunk_indexed_min_leaf`]: measures per-item cost
-    // when the caller supplied none so the bulk dispatch routes on
-    // a measurement instead of a classifier guess.
-    // Same use_smt gate as the for_each_chunk probes: a plan with
-    // use_smt set skips the serial probe so every item starts
-    // concurrently. The races in race.rs set it on their arms'
-    // plan (JobPlan::for_race_arms) for that reason.
-    let cost_authoritative = plan.estimated_per_item_ns_explicit;
-    let probe_quota: usize = if cost_authoritative || plan.use_smt {
-        0
-    } else if n >= PROBE_MIN_N.max(leaf) {
-        PROBE_SIZE_FLOOR.max(leaf).min(n)
-    } else if n >= PROBE_SMALL_MIN_N.max(2 * leaf) {
-        leaf
-    } else {
-        0
-    };
-    let plan_holder: JobPlan;
-    let (effective_plan, start_offset): (&JobPlan, usize) = if probe_quota > 0 {
-        let base = buf.as_mut_ptr() as *mut R;
-        // Staged, matching for_each_chunk_indexed_min_leaf: one
-        // leaf unit first; a trust-floor reading skips the rest of
-        // the quota, a light reading probes the remainder for a
-        // reliable average. Every probed slot is written exactly
-        // once; the bulk dispatch below starts past them.
-        let first_n = leaf.min(probe_quota);
-        let t0 = std::time::Instant::now();
-        record_leaf(plan.site, first_n, || {
-            for i in 0..first_n {
-                // SAFETY: `i < first_n <= n = buf.len()`; slots
-                // below `probed` are written only here and in the
-                // extra-probe loop over a disjoint range.
-                unsafe {
-                    base.add(i).write(f(i));
-                }
-            }
-        });
-        let first_ns = t0.elapsed().as_nanos() as u64;
-        let (probe_ns, probed): (u64, usize) =
-            if first_ns >= probe_trust_floor_ns() || probe_quota <= first_n {
-                (first_ns, first_n)
-            } else {
-                let extra = (probe_quota - first_n).min(n - first_n - 1);
-                if extra == 0 {
-                    (first_ns, first_n)
-                } else {
-                    let t2 = std::time::Instant::now();
-                    record_leaf(plan.site, extra, || {
-                        for i in first_n..first_n + extra {
-                            // SAFETY: `i < first_n + extra < n`;
-                            // disjoint from the first-unit range.
-                            unsafe {
-                                base.add(i).write(f(i));
-                            }
-                        }
-                    });
-                    let more_ns = t2.elapsed().as_nanos() as u64;
-                    (first_ns + more_ns, first_n + extra)
-                }
-            };
-        let per_item_ns = (probe_ns.max(1) / probed as u64).min(u32::MAX as u64) as u32;
-        plan_holder = (*plan).with_estimated_per_item_ns(per_item_ns);
-        (&plan_holder, probed)
-    } else {
-        (plan, 0)
-    };
-
-    if start_offset < n {
-        collect_inner(
-            effective_plan,
-            &mut buf[start_offset..],
-            start_offset,
-            &f,
-            leaf,
-            max_budget,
-            max_budget,
-            false,
-        );
+    // The start of [`for_each_chunk_indexed_min_leaf`]. A plan with SMT
+    // siblings starts every item at once, which the races in race.rs need:
+    // `JobPlan::for_race_arms` sets it on their arms' plan.
+    if !Walk::from_least(leaf).measures(plan, n, workers) {
+        let _part = whole_call(plan, n, workers);
+        collect_inner(plan, buf, 0, f, leaf, max_budget, max_budget, false);
+        return;
     }
+    let at_once = !checks_the_stated_time(plan, n);
+    let call = Call { site: plan.site, n, unit: leaf, workers, surely: false, at_once };
+    let start = run_first_items(call, &mut |part| {
+        let first = part.start;
+        fill_slots(&mut buf[part], first, f);
+        true
+    });
+    match start {
+        Start::Done => {}
+        Start::Whole { part: _part } => {
+            collect_inner(plan, buf, 0, f, leaf, max_budget, max_budget, false);
+        }
+        Start::Rest { from, item_ns, part: _part } => {
+            let rest = &mut buf[from..];
+            let timed = plan_of_rest(plan, rest.len(), item_ns).with_estimated_per_item_ns(item_ns);
+            let plan = if keeps_its_plan(plan, n, workers, item_ns) { plan } else { &timed };
+            collect_inner(plan, rest, from, f, leaf, max_budget, max_budget, false);
+        }
+    }
+}
 
-    let mut buf = std::mem::ManuallyDrop::new(buf);
-    // SAFETY: every slot was written exactly once by
-    // `collect_inner`. `MaybeUninit<R>` has the same layout as `R`,
-    // so reconstructing the Vec with the same allocation is sound.
-    unsafe { Vec::from_raw_parts(buf.as_mut_ptr() as *mut R, n, buf.capacity()) }
+/// Fills `slots` in order: the slot at `i` gets `f(start + i)`.
+///
+/// It writes through a raw pointer, as rayon's `CollectConsumer` does in
+/// `consume_iter`, because `MaybeUninit::write` can keep LLVM from
+/// vectorizing the loop.
+#[inline(always)]
+fn fill_slots<R, F>(slots: &mut [std::mem::MaybeUninit<R>], start: usize, f: &F)
+where
+    F: Fn(usize) -> R,
+{
+    let len = slots.len();
+    let base = slots.as_mut_ptr() as *mut R;
+    for i in 0..len {
+        // SAFETY: `i < len`, so the slot is inside `slots`, and a
+        // `MaybeUninit<R>` has the layout of an `R`.
+        unsafe { base.add(i).write(f(start + i)); }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4496,38 +4657,14 @@ where
     R: Send,
     F: Fn(usize) -> R + Sync,
 {
-    // Leaf fill via raw pointer arithmetic, matching rayon's
-    // `CollectConsumer`-`consume_iter` byte-for-byte:
-    // `self.start.0.add(i).write(item)`. This avoids the
-    // `MaybeUninit::write` API which (per MICRO 2024 / rayon-demo
-    // measurements) can occasionally inhibit LLVM auto-vec via
-    // the `&mut MaybeUninit<R>` reference dance.
-    #[inline(always)]
-    fn fill_leaf<R, F>(items: &mut [std::mem::MaybeUninit<R>], start: usize, f: &F)
-    where
-        F: Fn(usize) -> R,
-    {
-        let len = items.len();
-        let base = items.as_mut_ptr() as *mut R;
-        for i in 0..len {
-            // SAFETY: `base.add(i)` is in-bounds (`i < len`) and
-            // points to a `MaybeUninit<R>` slot, which is valid
-            // for writing an `R` by transmute (same layout).
-            // Caller's contract: every slot is written exactly
-            // once before `collect_indexed` transmutes back to
-            // `Vec<R>`.
-            unsafe { base.add(i).write(f(start + i)); }
-        }
-    }
-
     if items.len() <= min_leaf {
-        record_leaf(plan.site, items.len(), || fill_leaf(items, start, f));
+        record_leaf(plan.site, items.len(), || fill_slots(items, start, f));
         return;
     }
     let cur_splits = if migrated { max_budget } else { splits };
     // Leaf at `<= 1` (see `bisect` for the doubling-bug rationale).
     if cur_splits <= 1 {
-        record_leaf(plan.site, items.len(), || fill_leaf(items, start, f));
+        record_leaf(plan.site, items.len(), || fill_slots(items, start, f));
         return;
     }
     let mid = items.len() >> 1;
@@ -4629,8 +4766,18 @@ where
         .apply_site_class_measured();
     let _routing = RecordRoutingArm::start(plan_owned.site, routing_arm);
     let plan = &plan_owned;
+    run_here_or_on_a_worker(plan, || collect_with_heartbeat(plan, n, &f))
+}
+
+/// [`collect_indexed_heartbeat`] on this thread, alone or with the pool.
+/// `plan` has its site attached.
+fn collect_with_heartbeat<R, F>(plan: &JobPlan, n: usize, f: &F) -> Vec<R>
+where
+    R: Send,
+    F: Fn(usize) -> R + Sync,
+{
     if capped_to_caller(plan) {
-        return run_on_caller(plan, n, || (0..n).map(&f).collect());
+        return run_on_caller(plan, n, || (0..n).map(f).collect());
     }
 
     // Plan-estimate gate (entry-only, no rdtsc-polling in hot loop).
@@ -4646,7 +4793,7 @@ where
     {
         if total_ns < HEARTBEAT_NS {
             // Run fully serial: no scheduler involvement at all.
-            return serial_collect_indexed(n, &f);
+            return serial_collect_indexed(n, f);
         }
         // Estimate says heartbeat would fire immediately - skip the
         // serial-prefix-then-handoff dance and go straight to SLAW.
@@ -4672,7 +4819,7 @@ where
     // is written by `heartbeat_fill` before transmute.
     unsafe { buf.set_len(n); }
 
-    heartbeat_fill(plan, &mut buf[..], 0, &f);
+    heartbeat_fill(plan, &mut buf[..], 0, f);
 
     let mut buf = std::mem::ManuallyDrop::new(buf);
     if cv2.is_some() {
@@ -4801,7 +4948,7 @@ where
         if (i & POLL_MASK) == 0 && (n - i) >= 2 * MIN_LEAF_ITEMS {
             let now = read_tsc();
             if now.wrapping_sub(last_tick) >= quantum {
-                record_leaf_span_ticks(plan.site, now.wrapping_sub(span_t0), i as u64);
+                record_leaf_span_ticks(plan.site, ticks_since(span_t0), i as u64);
                 let (_filled, tail) = items.split_at_mut(i);
                 let mid = tail.len() >> 1;
                 let (near, far) = tail.split_at_mut(mid);
@@ -4818,7 +4965,7 @@ where
     }
     // Loop completed without promoting: the whole run was one
     // serial span.
-    record_leaf_span_ticks(plan.site, read_tsc().wrapping_sub(span_t0), n as u64);
+    record_leaf_span_ticks(plan.site, ticks_since(span_t0), n as u64);
 }
 
 /// Pure serial fill into a `MaybeUninit<R>` slice. Used by
@@ -4875,8 +5022,19 @@ where
         .apply_site_class_measured();
     let _routing = RecordRoutingArm::start(plan_owned.site, routing_arm);
     let plan = &plan_owned;
+    run_here_or_on_a_worker(plan, || collect_with_tokens(plan, n, &work_per_item, &f))
+}
+
+/// [`collect_indexed_token_bucket`] on this thread, alone or with the pool.
+/// `plan` has its site attached.
+fn collect_with_tokens<R, F, W>(plan: &JobPlan, n: usize, work_per_item: &W, f: &F) -> Vec<R>
+where
+    R: Send,
+    F: Fn(usize) -> R + Sync,
+    W: Fn(usize) -> u32 + Sync,
+{
     if capped_to_caller(plan) {
-        return run_on_caller(plan, n, || (0..n).map(&f).collect());
+        return run_on_caller(plan, n, || (0..n).map(f).collect());
     }
 
     // Entry gate identical to `collect_indexed_heartbeat`: skip the
@@ -4888,7 +5046,7 @@ where
         && let Some(total_ns) = plan.estimated_total_ns()
     {
         if total_ns < HEARTBEAT_NS {
-            return serial_collect_indexed(n, &f);
+            return serial_collect_indexed(n, f);
         }
         return collect_indexed(plan, n, 1, f);
     }
@@ -4902,7 +5060,7 @@ where
     // up to capacity is sound. `token_bucket_fill` below writes
     // every slot before we transmute.
     unsafe { buf.set_len(n); }
-    token_bucket_fill(plan, &mut buf[..], 0, &f, &work_per_item);
+    token_bucket_fill(plan, &mut buf[..], 0, f, work_per_item);
     let mut buf = std::mem::ManuallyDrop::new(buf);
     // SAFETY: `token_bucket_fill` wrote every slot exactly once.
     // `MaybeUninit<R>` and `R` share layout, so reconstructing
@@ -5005,7 +5163,7 @@ where
         if (token_trip || tick_trip) && i + 1 < n {
             let remaining = n - i;
             if remaining >= 2 {
-                record_leaf_span_ticks(plan.site, read_tsc().wrapping_sub(span_t0), i as u64);
+                record_leaf_span_ticks(plan.site, ticks_since(span_t0), i as u64);
                 let (_filled, tail) = items.split_at_mut(i);
                 collect_inner(
                     plan, tail, start + i, f, 1,
@@ -5018,108 +5176,52 @@ where
         }
     }
     // Loop completed without promoting: one serial span.
-    record_leaf_span_ticks(plan.site, read_tsc().wrapping_sub(span_t0), n as u64);
-}
-
-/// Recursive bisection with a fixed `chunk_size` floor + adaptive
-/// splitter. Same SLAW pattern as `bisect`.
-fn bisect_fixed<T, F>(
-    plan: &JobPlan,
-    items: &mut [T],
-    op: &F,
-    splits: usize,
-    max_budget: usize,
-    chunk_size: usize,
-    migrated: bool,
-)
-where
-    T: Send,
-    F: Fn(&mut [T]) + Sync,
-{
-    if items.len() <= chunk_size {
-        record_leaf(plan.site, items.len(), || op(items));
-        return;
-    }
-    let cur_splits = if migrated { max_budget } else { splits };
-    // Leaf at `<= 1` (see `bisect` for the doubling-bug rationale).
-    if cur_splits <= 1 {
-        record_leaf(plan.site, items.len(), || op(items));
-        return;
-    }
-    let mid = items.len() / 2;
-    let (left, right) = items.split_at_mut(mid);
-    let half = cur_splits >> 1;
-    join_context(
-        plan,
-        |left_inj| bisect_fixed(plan, left, op, half, max_budget, chunk_size, left_inj),
-        |right_stolen| bisect_fixed(plan, right, op, half, max_budget, chunk_size, right_stolen),
-    );
+    record_leaf_span_ticks(plan.site, ticks_since(span_t0), n as u64);
 }
 
 /// Parallel reduction: split `items` into chunks, fold each chunk
 /// with `fold`, then combine pairs with `reduce` until one value
 /// remains.
 ///
-/// `reduce` must be associative. The combine tree is binary and the
-/// order of combination is not fixed, so an operator that is not
-/// associative returns a value that depends on the shape of the tree.
-/// Commutativity is not required.
+/// `init` is called once per chunk, and `fold` starts each chunk from that
+/// value. So the value needs no `Copy`.
 ///
-/// The shape is chosen per call from state this call site has learned,
-/// so it is not a property of the input. Below four timed samples the
-/// reduce cost is unknown and the call takes the bisect tree; from the
-/// fourth call an average exists and the flat shape can be selected
-/// instead; the average goes on moving until sixteen. The flat shape
-/// then splits into `workers * split_multiplier()` chunks, and that
-/// multiplier is the process-global split observer's, retuned from the
-/// pool's steal rate every 200ms.
+/// `reduce` must be associative. It need not be commutative: its left value
+/// is always from items before those of the right one. The number of chunks
+/// and the tree that joins them follow from the plan, from the workers that
+/// are free and from the times that the source line has measured, so they
+/// are not a property of the input. With an operator that is not
+/// associative, two calls over the same input can return different values.
+/// The addition of floating-point numbers is the usual case.
 ///
-/// So for a non-associative `reduce`, the same call site over the same
-/// input on one host in one process can return one value early and
-/// another later. Floating-point addition is the usual case. A caller
-/// who needs a reproducible result needs an associative operator, not
-/// a quiet host.
+/// An item that takes a dispatch or longer can be a chunk of its own.
+/// Shorter items share a chunk, because each chunk also needs a value of
+/// `init` and a call of `reduce`. The smallest chunk then takes four times
+/// [`HostDispatchProfile::collapse_threshold_ns`], or has [`MIN_LEAF_ITEMS`]
+/// items. It is never too large for each worker to get one.
 ///
-/// `init` is called once per chunk to seed its accumulator (so
-/// each chunk gets a fresh `init` value, allowing thread-local
-/// accumulators of types that aren't `Copy`).
+/// The calling thread folds and measures the first items of a call that
+/// states no time, as in [`for_each_chunk`], and it folds the whole call
+/// when the pool would not make that shorter. A plan capped at one worker
+/// folds the whole input there in one chunk. In both cases
+/// [`last_reduce_chunks_path`] returns [`ReduceChunksPath::Caller`].
 ///
-/// # Strategy selection (adaptive)
+/// # Dispatch shapes
 ///
-/// A plan capped at one worker takes neither shape below: `fold` runs
-/// once over the whole input on the calling thread, and
-/// [`last_reduce_chunks_path`] answers [`ReduceChunksPath::Caller`].
-/// Otherwise two dispatch shapes, picked automatically per call:
-///
-/// - **Flat fan-out**: pre-split into `workers * split_multiplier()`
-///   contiguous chunks and dispatch via
-///   [`crate::sched::cooperative_join_n_flat`] in one burst, then
-///   parallel-tree-reduce the chunk results. Wins on uniform-cost
-///   trivial-reduce workloads like histogram (256-bin element-wise
-///   add, ~4us per merge) where the bisect's depth-first descent
-///   ramp-up cost dominates.
-/// - **Recursive bisect** (default): the [`reduce_inner`]
-///   tree-bisect path. Wins when chunk costs vary (steal-driven
-///   rebalancing absorbs variance) or when `reduce` is heavy
-///   (word_count's HashMap merge at ~5ms per merge: the
-///   serial-final-reduce cost in the flat path dominates).
-///
-/// Pick signal: observer-learned **reduce-cost**. The OOB
-/// calibration block at the top of every reduce_chunks call
-/// times one populated-accumulator `reduce(a, b)` merge on the
-/// bench thread (bounded at 16 samples per call site) and
-/// publishes the average to the caller's
-/// [`crate::sched::call_site::CallSiteState`]. Subsequent calls
-/// read it: if observed average is below the calibrated
-/// trivial-reduce ceiling and input is large enough for clean
-/// chunks above MIN_LEAF_ITEMS, flat-fanout fires. Otherwise
-/// bisect.
-///
-/// The reduce-cost observer lives on the caller's
-/// [`crate::sched::call_site::CallSiteState`], so a histogram
-/// merge and a HashMap merge observe their own costs even through
-/// the same generic entry (see [`crate::sched::call_site`] for why
-/// a `static` cannot provide that identity).
+/// - Recursive bisect (default): [`reduce_inner`] joins the values of two
+///   halves on the worker that split them. It suits chunks whose times vary,
+///   since a free worker steals a half, and a `reduce` that takes long, since
+///   the joins run in parallel.
+/// - Flat fan-out, only while `FLYNNEL_ENABLE_FLAT_FANOUT` is set: the input
+///   is cut into `workers * effective_leaves_per_worker()` chunks, which
+///   [`crate::sched::cooperative_join_n_flat`] dispatches in one burst. It
+///   runs for an input of at least [`MIN_LEAF_ITEMS`] items for each chunk
+///   whose `reduce` takes less than the calibrated ceiling of a trivial one.
+///   While the variable is set, each of a source line's first 16 calls with
+///   such an input times one `reduce`, and the average counts from the
+///   fourth on. The average is in the line's
+///   [`crate::sched::call_site::CallSiteState`], so two lines with different
+///   operators do not share it.
 #[track_caller]
 pub fn reduce_chunks<T, A, F, R, I>(
     plan: &JobPlan,
@@ -5135,28 +5237,100 @@ where
     F: Fn(A, &[T]) -> A + Sync,
     R: Fn(A, A) -> A + Sync,
 {
-    use std::sync::atomic::Ordering::Relaxed;
     // Per-call-site identity from the caller's source location
     // (track_caller chain): hosts the reduce-cost observer and
     // flows into the inner collect/for_each dispatches.
-    let plan_owned = plan.with_site_if_none(crate::sched::call_site::caller_site());
-    let plan = &plan_owned;
-    if capped_to_caller(plan) {
-        record_reduce_chunks_path(ReduceChunksPath::Caller);
-        return run_on_caller(plan, items.len(), || fold(init(), items));
-    }
-    let site = plan.site.expect("attached above").get();
-    // Trivial-reduce ceiling from the live calibratable thresholds
-    // (default 30k cycles ~= 10us at 3 GHz; separates a 256-bin
-    // element-wise add from a HashMap merge). Calibration measures
-    // the reference merge in the running binary, so the value is
-    // always in this build profile's own cycle units.
-    let trivial_reduce_cycles_threshold: u64 =
-        crate::sched::adaptive_profile::class_thresholds()
-            .trivial_reduce_cycles
-            .load(Relaxed);
+    let located = plan.with_site_if_none(crate::sched::call_site::caller_site());
+    let (value, path) = run_here_or_on_a_worker(&located, || {
+        reduce_as_planned(&located, items, &init, &fold, &reduce)
+    });
+    record_reduce_chunks_path(path);
+    value
+}
 
+/// [`reduce_chunks`] as `plan` says, which has its site attached, on this
+/// thread, alone or with the pool. Returns the value and the path it took.
+fn reduce_as_planned<T, A, F, R, I>(
+    plan: &JobPlan,
+    items: &[T],
+    init: &I,
+    fold: &F,
+    reduce: &R,
+) -> (A, ReduceChunksPath)
+where
+    T: Sync,
+    A: Send + 'static,
+    I: Fn() -> A + Sync,
+    F: Fn(A, &[T]) -> A + Sync,
+    R: Fn(A, A) -> A + Sync,
+{
+    let n = items.len();
+    if runs_on_caller(plan, n) {
+        let value = run_on_caller(plan, n, || fold(init(), items));
+        return (value, ReduceChunksPath::Caller);
+    }
     let workers = plan.effective_workers(global_local_arena().total_workers());
+    // The leaves on the pool are not recorded, so a site with no time yet
+    // measures its first items however long they are.
+    if !measures_first(plan, n, workers, MIN_LEAF_ITEMS) {
+        let leaf = LeafSize::of_a_reduction(plan, MIN_LEAF_ITEMS).items(plan);
+        let _part = whole_call(plan, n, workers);
+        return reduce_apart(plan, items, init, fold, reduce, workers, leaf);
+    }
+    let mut folded: Option<A> = None;
+    let at_once = !checks_the_stated_time(plan, n);
+    let call = Call { site: plan.site, n, unit: 1, workers, surely: n < MIN_LEAF_ITEMS, at_once };
+    let start = run_first_items(call, &mut |part| {
+        let value = fold(init(), &items[part]);
+        folded = Some(match folded.take() {
+            Some(before) => reduce(before, value),
+            None => value,
+        });
+        true
+    });
+    let (from, item_ns, _part) = match start {
+        Start::Done => {
+            let value = folded.expect("the first part leaves its value");
+            return (value, ReduceChunksPath::Caller);
+        }
+        Start::Whole { part: _part } => {
+            let one_each = (n / workers).clamp(1, MIN_LEAF_ITEMS);
+            let leaf = LeafSize::of_a_reduction(plan, one_each).items(plan);
+            return reduce_apart(plan, items, init, fold, reduce, workers, leaf);
+        }
+        Start::Rest { from, item_ns, part } => (from, item_ns, part),
+    };
+    let rest = &items[from..];
+    let timed = plan_of_rest(plan, rest.len(), item_ns);
+    let two_each = LeafSize::two_each(rest.len(), workers);
+    let leaf = LeafSize::of_a_reduction(&timed, two_each).items(&timed);
+    let plan = if keeps_its_plan(plan, n, workers, item_ns) { plan } else { &timed };
+    let (on_pool, path) = reduce_apart(plan, rest, init, fold, reduce, workers, leaf);
+    let value = match folded {
+        Some(first) => reduce(first, on_pool),
+        None => on_pool,
+    };
+    (value, path)
+}
+
+/// Reduces `items` on the pool in leaves of `leaf` items or more, and
+/// returns the value and the path it took. `plan` has its site attached.
+fn reduce_apart<T, A, F, R, I>(
+    plan: &JobPlan,
+    items: &[T],
+    init: &I,
+    fold: &F,
+    reduce: &R,
+    workers: usize,
+    leaf: usize,
+) -> (A, ReduceChunksPath)
+where
+    T: Sync,
+    A: Send + 'static,
+    I: Fn() -> A + Sync,
+    F: Fn(A, &[T]) -> A + Sync,
+    R: Fn(A, A) -> A + Sync,
+{
     let multiplier = plan.effective_leaves_per_worker();
     // Default chunk-count budget: workers * multiplier (multiplier=2
     // by default -> 32 chunks on a 16-worker host).
@@ -5177,48 +5351,6 @@ where
         _ => workers.saturating_mul(multiplier).max(1),
     };
 
-    // Out-of-band calibration: time one reduce call on the bench thread
-    // (never on workers, to avoid the wait-loop recursion +
-    // measure_reduce stack-overflow problem documented in
-    // reduce_inner). Bounded at MAX_SAMPLES; after convergence,
-    // overhead drops to zero (the if-branch is skipped).
-    //
-    // Time the reduce over representative folded accumulators,
-    // not reduce of init() pairs. Naive reduce(init(), init())
-    // measures empty-input cost which is O(0) for HashMap-merge
-    // reducers (word_count) and similar collection-shaped
-    // accumulators -- it classifies them as trivial and routes
-    // them to flat-fanout, which kills their perf because the
-    // tree-reduce final stage merges fully-populated maps
-    // serially-on-leaves rather than via bisect's natural
-    // parallel-merge along the recursion unwind.
-    //
-    // Folding a small CAL_SLICE_LEN sample produces accumulators
-    // with genuinely populated state, then reduce times the actual
-    // merge cost. Total bench-thread overhead: 16 samples * (fold
-    // cost over CAL_SLICE_LEN items + reduce of two populated
-    // values). For histogram: ~16 * 2us = 32us total. For
-    // word_count: ~16 * 50us = 0.8ms total. Negligible against a
-    // 3-second criterion warm-up.
-    if site.reduce_cost_wants_sample() {
-        let cal_slice_len = MIN_LEAF_ITEMS.min(items.len());
-        if cal_slice_len > 0 {
-            let cal_a = fold(init(), &items[..cal_slice_len]);
-            let cal_b = fold(init(), &items[..cal_slice_len]);
-            let t0 = read_tsc();
-            let drained = reduce(cal_a, cal_b);
-            let dt = read_tsc().wrapping_sub(t0);
-            site.record_reduce_cost_sample(dt);
-            drop(drained);
-        }
-    }
-
-    // Read the observer signal. `None` = cold path: not enough
-    // data, default to bisect (the always-correct path).
-    let observed_trivial = site
-        .reduce_cost_avg_cycles()
-        .is_some_and(|avg_cycles| avg_cycles < trivial_reduce_cycles_threshold);
-
     // Adaptive fast path (gated): trivial reduce + large input
     // -> flat fan-out. Audit found this path consistently slower
     // than bisect for the three characterized reduce_chunks
@@ -5234,14 +5366,53 @@ where
     let flat_enabled = std::env::var_os("FLYNNEL_ENABLE_FLAT_FANOUT")
         .is_some_and(|v| v != "0" && v != "false" && !v.is_empty());
     if flat_enabled
-        && observed_trivial
         && items.len() >= max_budget.saturating_mul(MIN_LEAF_ITEMS)
+        && reduces_quickly(plan, items, init, fold, reduce)
     {
-        record_reduce_chunks_path(ReduceChunksPath::Flat);
-        return reduce_chunks_flat(plan, items, &init, &fold, &reduce, max_budget);
+        let value = reduce_chunks_flat(plan, items, init, fold, reduce, max_budget);
+        return (value, ReduceChunksPath::Flat);
     }
-    record_reduce_chunks_path(ReduceChunksPath::Bisect);
-    reduce_inner(plan, items, &init, &fold, &reduce, max_budget, max_budget, false)
+    let value = reduce_inner(plan, items, init, fold, reduce, leaf, max_budget, max_budget, false);
+    (value, ReduceChunksPath::Bisect)
+}
+
+/// Whether one `reduce` at this site takes less than the calibrated
+/// ceiling of a trivial one, which the flat fan-out needs. False until the
+/// site has the samples for an average.
+///
+/// Each of a site's first calls times one `reduce` here, on the calling
+/// thread, until [`CallSiteState::reduce_cost_wants_sample`] is false. It
+/// folds the first items twice for that, because a merge of two empty
+/// accumulators, such as two maps, takes no time.
+///
+/// [`CallSiteState::reduce_cost_wants_sample`]: crate::sched::call_site::CallSiteState::reduce_cost_wants_sample
+fn reduces_quickly<T, A, F, R, I>(
+    plan: &JobPlan,
+    items: &[T],
+    init: &I,
+    fold: &F,
+    reduce: &R,
+) -> bool
+where
+    I: Fn() -> A,
+    F: Fn(A, &[T]) -> A,
+    R: Fn(A, A) -> A,
+{
+    let site = plan.site.expect("the entry attaches a site").get();
+    if site.reduce_cost_wants_sample() {
+        let sample = &items[..MIN_LEAF_ITEMS.min(items.len())];
+        let (a, b) = (fold(init(), sample), fold(init(), sample));
+        let t0 = read_tsc();
+        let reduced = reduce(a, b);
+        site.record_reduce_cost_sample(ticks_since(t0));
+        drop(reduced);
+    }
+    // The ceiling is in this build's own cycles: it separates an
+    // element-wise add of 256 bins from a merge of two maps.
+    let trivial = crate::sched::adaptive_profile::class_thresholds()
+        .trivial_reduce_cycles
+        .load(std::sync::atomic::Ordering::Relaxed);
+    site.reduce_cost_avg_cycles().is_some_and(|cycles| cycles < trivial)
 }
 
 /// Which dispatch path [`reduce_chunks`] last selected. Exposed
@@ -5260,8 +5431,10 @@ pub enum ReduceChunksPath {
     /// observer hasn't converged yet OR observed reduce is
     /// non-trivial OR input is too small.
     Bisect,
-    /// One fold over the whole input on the calling thread, because
-    /// the plan capped the dispatch at one worker.
+    /// One thread folded the whole input in order, because the plan caps
+    /// the call at one worker or because the pool would not make the call
+    /// shorter. It is the calling thread, or one worker for a plan that
+    /// turns off [`JobPlan::caller_runs`].
     Caller,
 }
 
@@ -5432,6 +5605,7 @@ fn reduce_inner<T, A, F, R, I>(
     init: &I,
     fold: &F,
     reduce: &R,
+    leaf: usize,
     splits: usize,
     max_budget: usize,
     migrated: bool,
@@ -5443,7 +5617,7 @@ where
     F: Fn(A, &[T]) -> A + Sync,
     R: Fn(A, A) -> A + Sync,
 {
-    if items.len() <= MIN_LEAF_ITEMS {
+    if items.len() <= leaf {
         return fold(init(), items);
     }
     let cur_splits = if migrated { max_budget } else { splits };
@@ -5456,53 +5630,59 @@ where
     let half = cur_splits >> 1;
     let (la, ra) = join_context(
         plan,
-        |left_inj| reduce_inner(plan, left, init, fold, reduce, half, max_budget, left_inj),
-        |right_stolen| reduce_inner(plan, right, init, fold, reduce, half, max_budget, right_stolen),
+        |left_inj| reduce_inner(plan, left, init, fold, reduce, leaf, half, max_budget, left_inj),
+        |right_stolen| reduce_inner(plan, right, init, fold, reduce, leaf, half, max_budget, right_stolen),
     );
     reduce(la, ra)
 }
 
-/// Apply `op` to each element of `items` in parallel, with one
-/// dispatched task per element. The leaf chunk size is 1: every
-/// element is one unit of work for the scheduler.
+/// Apply `op` to each element of `items` in parallel. Each element is one
+/// job. Elements that take less time than a dispatch share a job, once the
+/// time of an element is known, as chunks do in [`for_each_fixed_chunk`].
 ///
-/// Use this when each element's `op` is large enough (~10us+) to
-/// amortize per-task dispatch overhead. For small per-element work
-/// use [`for_each_chunk`] instead, which groups multiple elements
-/// per leaf via the bisect splitter.
-///
-/// Examples of one-task-per-element work: per-block high-precision
-/// arithmetic, per-row matrix factorization, per-particle PDE
-/// step, per-image GPU dispatch coordinator. The common shape is
-/// "few large units" rather than "many small units".
+/// Use it for elements that take long, such as per-block high-precision
+/// arithmetic, per-row matrix factorization, a per-particle PDE step, or a
+/// per-image GPU dispatch. For small work on many elements use
+/// [`for_each_chunk`], whose body gets a slice that a compiler can
+/// vectorize over.
 #[track_caller]
 pub fn par_map_in_place<T, F>(plan: &JobPlan, items: &mut [T], op: F)
 where
     T: Send,
     F: Fn(&mut T) + Sync,
 {
-    for_each_fixed_chunk(plan, items, 1, |slice| {
-        for x in slice {
-            op(x);
-        }
+    let n = items.len();
+    if n == 0 {
+        return;
+    }
+    let slots = SlotsApart { first: items.as_mut_ptr(), len: n };
+    indexed_erased(plan, n, Walk::groups(1), &|first, len| {
+        // SAFETY: as in `for_each_chunk_indexed_min_leaf`.
+        unsafe { run_each(&op, &slots, first, len) }
     });
+}
+
+/// Runs `op` on each of the `len` items from `first` on.
+///
+/// # Safety
+///
+/// No other leaf uses those items while this one runs.
+unsafe fn run_each<T, F>(op: &F, slots: &SlotsApart<T>, first: usize, len: usize)
+where
+    F: Fn(&mut T),
+{
+    // SAFETY: by this function's contract the range is this leaf's alone.
+    for item in unsafe { slots.range(first, len) } {
+        op(item);
+    }
 }
 
 /// Parallel zip-apply: for each index `i`, call `op(&mut lhs[i],
 /// &rhs[i])`. Mutates `lhs` in place; `rhs` is read-only. Panics
 /// if `lhs.len() != rhs.len()`.
 ///
-/// One task per index by default (matches [`par_map_in_place`]'s
-/// granule). Useful when paired indices need disjoint mutable
-/// access that the standard slice borrow checker cannot prove
-/// (e.g., independent per-element ops with no cross-element
-/// dependency).
-///
-/// Implementation routes through `for_each_fixed_chunk` over an
-/// index-list and uses raw-pointer arithmetic internally to
-/// produce disjoint `&mut T` per index. Each chunk owns a
-/// disjoint contiguous index range so the pointer dereferences
-/// never alias.
+/// Each index is one job, and short ones share a job, as the elements do
+/// in [`par_map_in_place`].
 #[track_caller]
 pub fn par_zip_apply<T, U, F>(plan: &JobPlan, lhs: &mut [T], rhs: &[U], op: F)
 where
@@ -5519,21 +5699,27 @@ where
     if n == 0 {
         return;
     }
-    // Address-as-usize sidesteps the edition-2021 disjoint-capture
-    // inspection that sees through *mut T newtypes; routing via
-    // primitive `usize` keeps the closure capture trivially Sync.
-    let lhs_addr: usize = lhs.as_mut_ptr() as usize;
-    let mut indices: Vec<usize> = (0..n).collect();
-    for_each_fixed_chunk(plan, &mut indices, 1, move |chunk| {
-        let lhs_ptr: *mut T = lhs_addr as *mut T;
-        for &i in chunk.iter() {
-            // SAFETY: each index `i` belongs to exactly one chunk
-            // by construction, so the resulting `&mut T` does not
-            // alias any other concurrent `&mut T` on lhs.
-            let t: &mut T = unsafe { &mut *lhs_ptr.add(i) };
-            op(t, &rhs[i]);
-        }
+    let slots = SlotsApart { first: lhs.as_mut_ptr(), len: n };
+    indexed_erased(plan, n, Walk::groups(1), &|first, len| {
+        // SAFETY: as in `for_each_chunk_indexed_min_leaf`.
+        unsafe { run_pairs(&op, &slots, rhs, first, len) }
     });
+}
+
+/// Runs `op` on each of the `len` pairs of `lhs` and `rhs` from `first` on.
+///
+/// # Safety
+///
+/// No other leaf uses those items of `lhs` while this one runs.
+unsafe fn run_pairs<T, U, F>(op: &F, lhs: &SlotsApart<T>, rhs: &[U], first: usize, len: usize)
+where
+    F: Fn(&mut T, &U),
+{
+    // SAFETY: by this function's contract the range is this leaf's alone.
+    let lhs = unsafe { lhs.range(first, len) };
+    for (left, right) in lhs.iter_mut().zip(&rhs[first..first + len]) {
+        op(left, right);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5601,18 +5787,16 @@ mod tests {
 
     #[test]
     fn bisect_variants_all_produce_identical_result() {
-        // Correctness baseline for the two BisectVariant entries:
-        // same input through default (None, the lazy-steal path) and
-        // through each variant must produce the same output. Forces n large enough that the probe-and-decide
-        // path does not fire (`n >= workers * MIN_LEAF_ITEMS` with
-        // workers ~16 and MIN_LEAF_ITEMS=256 -> n >= 4096). At n=20000
-        // every variant exercises the bisect path it routes through.
+        // The same input through the default (None, the lazy-steal path)
+        // and through each variant gives the same output. The stated time
+        // sends every call to the pool at once, so each one goes through
+        // the bisect that it names.
         let n = 20_000usize;
         let template: Vec<u32> = (0..n as u32).collect();
 
         let run = |variant: Option<crate::sched::plan::BisectVariant>| -> Vec<u32> {
             let mut v = template.clone();
-            let mut plan = JobPlan::new(6, n as u32);
+            let mut plan = JobPlan::new(6, n as u32).with_estimated_per_item_ns(1_000);
             plan.bisect_variant = variant;
             for_each_chunk(&plan, &mut v, |slice| {
                 for x in slice {
@@ -5650,18 +5834,16 @@ mod tests {
         // calling thread without entering the pool.
         //
         // The estimate is explicit because that is what the collapse
-        // gates on. With a probed cost the decision follows a live
-        // measurement of the body, and a loaded host reads a one-add
+        // gates on. With a measured cost the route follows a live
+        // reading of the body, and a loaded host reads a one-add
         // item as expensive enough to dispatch, which is the routing
         // working rather than failing. An assertion over that path
         // states a fact about the host at the moment it runs;
         // `for_each_chunk_small_input_without_an_estimate` covers that
         // path with the invariant that does hold there.
         //
-        // The runtime may probe-and-decide (one small probe plus a
-        // tail), so op can be called more than once, but every call
-        // must come from the calling thread. That is what separates
-        // inline-collapse from pool dispatch.
+        // Every call of op must come from the calling thread. That is
+        // what separates inline-collapse from pool dispatch.
         use std::sync::atomic::{AtomicUsize, Ordering};
         crate::sched::adaptive_profile::migrate_dispatch_profile(
             crate::DispatchProfile::PortBound,
@@ -5670,7 +5852,9 @@ mod tests {
         let mut v: Vec<u32> = (0..n as u32).collect();
         // One nanosecond an item puts the total at tens of
         // nanoseconds, below any measured threshold, which is floored
-        // at this host's dispatch cost.
+        // at this host's dispatch cost. Until it is measured the
+        // threshold reads as zero, and then nothing is under it.
+        assert_ne!(host_dispatch_profile().collapse_threshold_ns, 0);
         let plan = JobPlan::new(6, n as u32).with_estimated_per_item_ns(1);
         let snap = format!(
             "use_smt={} est_pi={:?} explicit={} oversub={:?} global={:?}",
@@ -5704,7 +5888,7 @@ mod tests {
         assert_eq!(
             total_processed.load(Ordering::Relaxed),
             n,
-            "all items must be processed exactly once across probe + tail"
+            "all items must be processed exactly once"
         );
         for (i, &x) in v.iter().enumerate() {
             assert_eq!(x, i as u32 + 1000);
@@ -5713,8 +5897,8 @@ mod tests {
 
     #[test]
     fn for_each_chunk_small_input_without_an_estimate() {
-        // The same small input with no authoritative cost. Here the
-        // probe measures the body and routes on what it finds, so
+        // The same small input with no authoritative cost. Here the call
+        // measures its first items and routes on what it finds, so
         // whether the work lands on the calling thread or in the pool
         // depends on the host at that moment, and neither outcome is a
         // defect. What must hold either way is that the walk covers
@@ -5736,7 +5920,7 @@ mod tests {
         assert_eq!(
             total_processed.load(Ordering::Relaxed),
             n,
-            "every item is processed exactly once across probe and tail, on whichever thread"
+            "every item is processed exactly once, on whichever thread"
         );
         for (i, &x) in v.iter().enumerate() {
             assert_eq!(x, i as u32 + 1000, "item {i} processed exactly once");
@@ -6019,9 +6203,9 @@ mod tests {
         // site, with work in each leaf the compiler cannot discard.
         //
         // The estimate keeps every dispatch on the pool. Without one
-        // the entry probes the body, and a probe that reads the whole
-        // call under the host's collapse threshold runs it on the
-        // caller as one leaf, through a recorder that never brackets.
+        // the calling thread measures the first items, and it runs a call
+        // under the host's collapse threshold alone, as one leaf, through
+        // a recorder that never brackets.
         // The bracket is taken one leaf in the stride on each thread and
         // a leaf reaches the site when its thread has batched four for
         // the site, so which dispatch first lands a bracketed leaf at
@@ -6335,8 +6519,10 @@ mod tests {
     fn triple_min_leaf_small_explicit_estimate_runs_on_the_caller() {
         // 200 items at 1 ns each is 0.2 us of work, under any host's
         // measured dispatch cost: the body runs once, on the calling
-        // thread.
+        // thread. Until the threshold is measured it reads as zero, and
+        // then nothing is under it.
         use std::sync::atomic::{AtomicUsize, Ordering};
+        assert_ne!(host_dispatch_profile().collapse_threshold_ns, 0);
         let n = 200usize;
         let a: Vec<u32> = (0..n as u32).collect();
         let b: Vec<u32> = vec![1; n];
@@ -6362,6 +6548,7 @@ mod tests {
     #[test]
     fn indexed_min_leaf_small_explicit_estimate_runs_on_the_caller() {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        assert_ne!(host_dispatch_profile().collapse_threshold_ns, 0);
         let n = 200usize;
         let mut v: Vec<u32> = vec![0; n];
         let plan = JobPlan::new(6, n as u32).with_estimated_per_item_ns(1);
@@ -6581,32 +6768,43 @@ mod tests {
         );
     }
 
+    /// Every test of a process would see the variable that opens the flat
+    /// fan-out, so the check runs in a child of this binary.
     #[test]
-    fn bench_audit_explicit_heavy_reduce_routes_to_bisect() {
-        // Explicit-cost audit: the reduce closure busy-spins for
-        // ~50us, comfortably above the trivial-reduce ceiling
-        // regardless of input shape, build profile (debug vs
-        // release), or cold-vs-warm worker state. This is the only
-        // routing-audit test that's reliable across all build/run
-        // contexts. Trivial-reducer routing tests are unreliable
-        // methodology here: the calibration cycle reading varies
-        // with cold-warm pool state and with build profile, so no
-        // such test exists in this module.
-        //
-        // Enable the flat-fanout gate (production keeps it off by
-        // default since the bench audit found flat is structurally
-        // slower for the three characterized reduce_chunks
-        // consumers; the gate is for in-source experiments).
-        // SAFETY: process-global env-var set; tests in this module
-        // are expected to run with --test-threads=1 if they touch
-        // shared process state.
-        unsafe {
-            std::env::set_var("FLYNNEL_ENABLE_FLAT_FANOUT", "1");
+    fn a_long_reduce_takes_the_bisect_while_the_flat_fan_out_is_open() {
+        let child = "sched::par_iter::tests::\
+                     a_long_reduce_takes_the_bisect_while_the_flat_fan_out_is_open_child";
+        let this_binary = std::env::current_exe().expect("this test binary's path");
+        let output = std::process::Command::new(this_binary)
+            .args([child, "--exact", "--nocapture", "--test-threads=1"])
+            .env("FLYNNEL_ENABLE_FLAT_FANOUT", "1")
+            .output()
+            .expect("the child starts");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "the child failed:\n{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "the child ran its one test:\n{stdout}");
+    }
+
+    /// The body that the test above runs in its child. It returns at once in
+    /// a process without the variable. The `reduce` spins for about 50 us,
+    /// far above the ceiling of a trivial one in any build. No test checks a
+    /// trivial `reduce`, whose measured cycles vary with the build and with
+    /// what else the computer runs.
+    #[test]
+    fn a_long_reduce_takes_the_bisect_while_the_flat_fan_out_is_open_child() {
+        if std::env::var_os("FLYNNEL_ENABLE_FLAT_FANOUT").is_none() {
+            return;
         }
         LAST_REDUCE_CHUNKS_PATH.with(|c| c.set(None));
         let n = 64 * 1024usize;
         let v: Vec<u32> = (0..n as u32).collect();
-        let plan = JobPlan::new(6, n as u32).with_estimated_per_item_ns(1);
+        // The stated split factor keeps the call on the pool. Without it
+        // the calling thread, which reduces nothing, is measured to be
+        // faster and runs the call.
+        let plan = JobPlan::new(6, n as u32)
+            .with_estimated_per_item_ns(1)
+            .with_oversubscription_log2(1);
         let mut last_path = None;
         for _ in 0..8 {
             let _result = reduce_chunks(
@@ -6755,6 +6953,13 @@ mod tests {
         std::hint::black_box(acc)
     }
 
+    /// One item of a fill of `n` that takes more than 5 ms together. The
+    /// system clock of a virtual machine can stand still for a third of a
+    /// millisecond, so a shorter fill can seem to take no time.
+    fn long_span_test_item(i: usize, n: usize) -> u64 {
+        (0..100_000 / n).fold(0, |acc, _| acc ^ span_test_item(i))
+    }
+
     /// Check that the one span a fill recorded against `site` arrived in
     /// nanoseconds, given the wall time measured around the fill and the
     /// interval from its first item's start to its last item's end,
@@ -6792,11 +6997,11 @@ mod tests {
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn a_rate_read_over_the_shortest_span_agrees_with_timed_spins() {
-        let read = tsc_rate_since(ClockStamp::now());
-        // Interference only adds wall time and so only lowers the rate
-        // a spin reads, which makes the highest of three the reference.
-        let mut timed = 0u64;
-        for _ in 0..3 {
+        // While other tests use every core, an interruption moves either
+        // reading, so both are taken again until they agree.
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let read = tsc_rate_since(ClockStamp::now());
             let wall_start = std::time::Instant::now();
             let tsc_start = read_tsc();
             while wall_start.elapsed() < std::time::Duration::from_millis(1) {
@@ -6804,12 +7009,15 @@ mod tests {
             }
             let ticks = read_tsc().wrapping_sub(tsc_start);
             let nanos = wall_start.elapsed().as_nanos() as u64;
-            timed = timed.max(ticks.saturating_mul(16) / nanos);
+            let timed = ticks.saturating_mul(16) / nanos;
+            if read.abs_diff(timed) <= 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < limit,
+                "the stamps read {read} sixteenths and a timed spin {timed}, more than rounding apart"
+            );
         }
-        assert!(
-            read.abs_diff(timed) <= 2,
-            "the stamps read {read} sixteenths and timed spins {timed}, more than rounding apart"
-        );
     }
 
     #[test]
@@ -6850,7 +7058,7 @@ mod tests {
             if i == 0 {
                 first_ns.store(base.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
-            let out = span_test_item(i);
+            let out = long_span_test_item(i, n);
             if i == n - 1 {
                 last_ns.store(base.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
@@ -6906,7 +7114,7 @@ mod tests {
             if i == 0 {
                 first_ns.store(base.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
-            let out = span_test_item(i);
+            let out = long_span_test_item(i, n);
             if i == n - 1 {
                 last_ns.store(base.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
@@ -7112,6 +7320,386 @@ mod tests {
         let plan = JobPlan::new(8, 0);
         par_zip_apply(&plan, &mut lhs, &rhs, |_a, _b| panic!("must not run"));
         assert!(lhs.is_empty());
+    }
+
+    /// A site that no other test uses.
+    fn fresh_site() -> crate::sched::call_site::SiteRef {
+        use crate::sched::call_site::{CallSiteState, SiteRef};
+        SiteRef::new(Box::leak(Box::new(CallSiteState::new())))
+    }
+
+    /// Runs an entry over `n` items with a body that calls `item` for each.
+    type Entry = fn(&JobPlan, usize, &(dyn Fn() + Sync));
+
+    /// Every entry that sets its own leaves, and whether foreground work
+    /// stops its background dispatches.
+    const ENTRIES: [(&str, bool, Entry); 16] = [
+        ("for_each_chunk", false, |plan, n, item| {
+            for_each_chunk(plan, &mut vec![0u8; n], |chunk| chunk.iter().for_each(|_| item()));
+        }),
+        ("for_each_chunk_min_leaf", false, |plan, n, item| {
+            let each = |chunk: &mut [u8]| chunk.iter().for_each(|_| item());
+            for_each_chunk_min_leaf(plan, &mut vec![0u8; n], 1, each);
+        }),
+        ("for_each_fixed_chunk", false, |plan, n, item| {
+            let each = |chunk: &mut [u8]| chunk.iter().for_each(|_| item());
+            for_each_fixed_chunk(plan, &mut vec![0u8; n], 1, each);
+        }),
+        ("for_each_chunk_triple", false, |plan, n, item| {
+            let (a, b) = (vec![0u8; n], vec![0u8; n]);
+            let each = |chunk: &mut [u8], _: &[u8], _: &[u8]| chunk.iter().for_each(|_| item());
+            for_each_chunk_triple(plan, &mut vec![0u8; n], &a, &b, each);
+        }),
+        ("for_each_chunk_triple_min_leaf", false, |plan, n, item| {
+            let (a, b) = (vec![0u8; n], vec![0u8; n]);
+            let each = |chunk: &mut [u8], _: &[u8], _: &[u8]| chunk.iter().for_each(|_| item());
+            for_each_chunk_triple_min_leaf(plan, &mut vec![0u8; n], &a, &b, 1, each);
+        }),
+        ("for_each_chunk_indexed", true, |plan, n, item| {
+            let each = |_: usize, chunk: &mut [u8]| chunk.iter().for_each(|_| item());
+            for_each_chunk_indexed(plan, &mut vec![0u8; n], each);
+        }),
+        ("for_each_chunk_indexed_min_leaf", true, |plan, n, item| {
+            let each = |_: usize, chunk: &mut [u8]| chunk.iter().for_each(|_| item());
+            for_each_chunk_indexed_min_leaf(plan, &mut vec![0u8; n], 1, each);
+        }),
+        ("for_each_indexed", true, |plan, n, item| for_each_indexed(plan, n, 1, |_| item())),
+        ("for_each_chunk_ref", true, |plan, n, item| {
+            for_each_chunk_ref(plan, &vec![0u8; n], 1, |_, _| item());
+        }),
+        ("collect_indexed", false, |plan, n, item| {
+            assert_eq!(collect_indexed(plan, n, 1, |_| item()).len(), n);
+        }),
+        ("collect_indexed_heartbeat", false, |plan, n, item| {
+            assert_eq!(collect_indexed_heartbeat(plan, n, |_| item()).len(), n);
+        }),
+        ("collect_indexed_token_bucket", false, |plan, n, item| {
+            assert_eq!(collect_indexed_token_bucket(plan, n, |_| 1, |_| item()).len(), n);
+        }),
+        ("collect_indexed_tiny_tasks", false, |plan, n, item| {
+            assert_eq!(collect_indexed_tiny_tasks(plan, n, |_| item()).len(), n);
+        }),
+        ("reduce_chunks", false, |plan, n, item| {
+            let fold = |sum: usize, chunk: &[u8]| {
+                chunk.iter().for_each(|_| item());
+                sum + chunk.len()
+            };
+            assert_eq!(reduce_chunks(plan, &vec![0u8; n], || 0, fold, |a, b| a + b), n);
+        }),
+        ("par_map_in_place", false, |plan, n, item| {
+            par_map_in_place(plan, &mut vec![0u8; n], |_| item());
+        }),
+        ("par_zip_apply", false, |plan, n, item| {
+            par_zip_apply(plan, &mut vec![0u8; n], &vec![0u8; n], |_, _| item());
+        }),
+    ];
+
+    /// Items that wait for each other.
+    #[derive(Default)]
+    struct Meeting {
+        arrived: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Meeting {
+        /// One item. It ends once `together` items have started, or after
+        /// `limit`.
+        fn item(&self, together: usize, limit: std::time::Duration) {
+            let began = std::time::Instant::now();
+            self.arrived.fetch_add(1, Ordering::SeqCst);
+            while !self.took_place(together) && began.elapsed() < limit {
+                std::thread::yield_now();
+            }
+            if !self.took_place(together) {
+                self.arrived.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        /// Whether `together` items were in flight at one time.
+        fn took_place(&self, together: usize) -> bool {
+            self.arrived.load(Ordering::SeqCst) >= together
+        }
+    }
+
+    #[test]
+    fn every_entry_runs_long_items_at_the_same_time() {
+        if global_local_arena().total_workers() < 2 {
+            return;
+        }
+        let limit = std::time::Duration::from_millis(20);
+        let cases = [("a new line", 100, 0), ("many after short ones", 100, 200), ("few after short ones", 8, 200)];
+        let mut one_by_one = Vec::new();
+        for (name, _, run) in ENTRIES {
+            for (case, n, short_calls) in cases {
+                let plan = JobPlan::new(6, n as u32).with_site(fresh_site());
+                for _call in 0..short_calls {
+                    run(&plan, n, &|| {});
+                }
+                let meeting = Meeting::default();
+                run(&plan, n, &|| meeting.item(2, limit));
+                if !meeting.took_place(2) {
+                    one_by_one.push(format!("{name}, {case}"));
+                }
+            }
+        }
+        assert!(one_by_one.is_empty(), "these ran one item after the other: {one_by_one:?}");
+    }
+
+    /// When a line's items usually take long, the calling thread does not run
+    /// the first one before the pool gets the others.
+    #[test]
+    fn two_long_items_start_together_where_items_usually_take_long() {
+        if global_local_arena().total_workers() < 2 {
+            return;
+        }
+        let limit = std::time::Duration::from_secs(20);
+        let long_ns = 100 * host_dispatch_profile().collapse_threshold_ns;
+        let profile = crate::dispatch_profile::DispatchProfile::PortBound;
+        for (name, _, run) in ENTRIES {
+            let site = fresh_site();
+            for _leaf in 0..4 {
+                record_leaf_span_ns(Some(site), long_ns, 1);
+            }
+            let plan = JobPlan::set_profile(6, 2, profile).with_site(site);
+            assert!(!plan.use_smt, "a plan whose items need not start at once");
+            let meeting = Meeting::default();
+            run(&plan, 2, &|| meeting.item(2, limit));
+            assert!(meeting.took_place(2), "{name} ran one item after the other");
+        }
+    }
+
+    /// Every test of a process would see the pinned dispatch cost, so the
+    /// check runs in a child of this binary.
+    #[test]
+    fn long_items_have_a_leaf_for_each_worker_where_many_usually_take_long_together() {
+        let child = "sched::par_iter::tests::\
+                     long_items_have_a_leaf_for_each_worker_where_many_usually_take_long_together_child";
+        let this_binary = std::env::current_exe().expect("this test binary's path");
+        let output = std::process::Command::new(this_binary)
+            .args([child, "--exact", "--nocapture", "--test-threads=1"])
+            .env("FLYNNEL_HOST_PROFILE_NS", "3600,3600,3200")
+            .output()
+            .expect("the child starts");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "the child failed:\n{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "the child ran its one test:\n{stdout}");
+    }
+
+    /// The body that the test above runs in its child. It returns at once in
+    /// a process without a pinned dispatch cost.
+    ///
+    /// The pool gets a whole call of many items that usually take long
+    /// together. The items of one call can take much longer than usual, and
+    /// then a leaf for each worker keeps them off a few threads.
+    #[test]
+    fn long_items_have_a_leaf_for_each_worker_where_many_usually_take_long_together_child() {
+        let Some(pinned) = pinned_host_profile() else {
+            return;
+        };
+        let workers = global_local_arena().total_workers();
+        if !(2..=MIN_LEAF_ITEMS).contains(&workers) {
+            return;
+        }
+        // The usual time of all items is three dispatches, so by that time
+        // alone the call has four leaves or fewer.
+        let together = workers.min(8);
+        let limit = std::time::Duration::from_millis(20);
+        let usual_ns = 3 * pinned.dispatch_cost_ns;
+        for (name, _, run) in ENTRIES {
+            let site = fresh_site();
+            for _leaf in 0..4 {
+                record_leaf_span_ns(Some(site), usual_ns, MIN_LEAF_ITEMS as u64);
+            }
+            let plan = JobPlan::new(6, MIN_LEAF_ITEMS as u32).with_site(site);
+            let meeting = Meeting::default();
+            run(&plan, MIN_LEAF_ITEMS, &|| meeting.item(together, limit));
+            assert!(meeting.took_place(together), "{name} ran its items on a few threads");
+        }
+    }
+
+    #[test]
+    fn units_that_each_have_a_worker_start_together_where_items_are_usually_short() {
+        const UNITS: usize = 4;
+        if global_local_arena().total_workers() < UNITS {
+            return;
+        }
+        assert!(host_dispatch_profile().dispatch_cost_ns > 0, "leaves are sized by the measured cost");
+        let limit = std::time::Duration::from_secs(20);
+        let profile = crate::dispatch_profile::DispatchProfile::LatencyBound;
+        for (name, _, run) in ENTRIES {
+            if !["for_each_fixed_chunk", "par_map_in_place", "par_zip_apply"].contains(&name) {
+                continue;
+            }
+            let site = fresh_site();
+            for _leaf in 0..4 {
+                record_leaf_span_ns(Some(site), 1_000_000, 1_000_000);
+            }
+            let plan = JobPlan::set_profile(6, UNITS as u32, profile).with_site(site);
+            let meeting = Meeting::default();
+            run(&plan, UNITS, &|| meeting.item(UNITS, limit));
+            assert!(meeting.took_place(UNITS), "{name} put two units into one job");
+        }
+    }
+
+    #[test]
+    fn foreground_work_stops_the_background_dispatches_of_the_indexed_entries_only() {
+        use std::sync::atomic::AtomicUsize;
+        let node = global_local_arena().node_arc(None);
+        let _foreground = node.sleep.note_unslotted_foreground();
+        for (name, stops, run) in ENTRIES {
+            for (n, caller_runs) in [(100usize, true), (5_000, true), (100, false), (5_000, false)] {
+                let ran = AtomicUsize::new(0);
+                let plan = JobPlan::new(6, n as u32).in_background().with_site(fresh_site());
+                run(&plan.with_caller_runs(caller_runs), n, &|| {
+                    ran.fetch_add(1, Ordering::Relaxed);
+                });
+                let expected = if stops { 0 } else { n };
+                let case = format!("{name} over {n} items, caller_runs {caller_runs}");
+                assert_eq!(ran.load(Ordering::Relaxed), expected, "{case}");
+                if stops {
+                    assert!(last_background_stopped(), "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_plan_that_turns_off_caller_runs_keeps_every_item_off_the_calling_thread() {
+        use std::sync::atomic::AtomicUsize;
+        let caller = std::thread::current().id();
+        let (ran, here) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let item = || {
+            ran.fetch_add(1, Ordering::Relaxed);
+            if std::thread::current().id() == caller {
+                here.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        for (name, _, run) in ENTRIES {
+            for n in [1usize, 8, 100, 20_000, 120_000] {
+                for stated_ns in [None, Some(1), Some(10_000)] {
+                    let mut plan = JobPlan::new(6, n as u32).with_site(fresh_site());
+                    if let Some(ns) = stated_ns {
+                        plan = plan.with_estimated_per_item_ns(ns);
+                    }
+                    run(&plan.with_caller_runs(false), n, &item);
+                    let case = format!("{name} over {n} items, {stated_ns:?} ns stated");
+                    assert_eq!(ran.swap(0, Ordering::Relaxed), n, "{case}");
+                    assert_eq!(here.swap(0, Ordering::Relaxed), 0, "on the calling thread: {case}");
+                }
+            }
+        }
+
+        let short = JobPlan::new(0, 100).with_caller_runs(false);
+        crate::sched::join(&short, item, item);
+        crate::sched::k_join_with_plan::<2, _, _, _, _>(&short, item, item);
+        assert_eq!(ran.swap(0, Ordering::Relaxed), 4);
+        assert_eq!(here.load(Ordering::Relaxed), 0, "a join on the calling thread");
+
+        let one: Vec<Box<dyn FnOnce() -> std::thread::ThreadId + Send>> =
+            vec![Box::new(|| std::thread::current().id())];
+        assert_ne!(crate::sched::cooperative_join_n(&short, one), [caller]);
+    }
+
+    #[test]
+    fn fixed_chunks_have_the_given_size_and_start_at_its_multiples() {
+        use std::sync::atomic::AtomicUsize;
+        let sizes = [(10, 3), (64, 64), (65, 64), (200, 1), (1_000, 7), (5_000, 97), (20_000, 977), (30_000, 64)];
+        for (n, chunk) in sizes {
+            for stated_ns in [None, Some(1), Some(10_000)] {
+                let mut plan = JobPlan::new(6, n as u32).with_site(fresh_site());
+                if let Some(ns) = stated_ns {
+                    plan = plan.with_estimated_per_item_ns(ns);
+                }
+                for call in 0..6 {
+                    let case = format!("{n} items, {chunk} in a chunk, {stated_ns:?}, call {call}");
+                    let mut items: Vec<(usize, u32)> = (0..n).map(|i| (i, 0)).collect();
+                    let wrong = AtomicUsize::new(0);
+                    for_each_fixed_chunk(&plan, &mut items, chunk, |part| {
+                        let first = part[0].0;
+                        let in_order = part.iter().enumerate().all(|(k, item)| item.0 == first + k);
+                        if first % chunk != 0 || part.len() != chunk.min(n - first) || !in_order {
+                            wrong.fetch_add(1, Ordering::Relaxed);
+                        }
+                        part.iter_mut().for_each(|item| item.1 += 1);
+                    });
+                    assert_eq!(wrong.load(Ordering::Relaxed), 0, "chunks of another shape: {case}");
+                    assert!(items.iter().all(|item| item.1 == 1), "every item runs once: {case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn in_a_first_call_a_group_of_a_dispatch_or_longer_is_a_leaf_of_its_own() {
+        let plan = JobPlan::new(4, 1_000_000).with_site(fresh_site());
+        assert!(host_dispatch_profile().dispatch_cost_ns > 0, "the profile is measured");
+        let leaf = |group: usize, item_ns: u32| {
+            LeafSize::of_rest(&plan, 1_000_000, group, item_ns, 2).items(&plan)
+        };
+        assert_eq!(leaf(1, 1_000_000_000), 1, "items of a second");
+        assert_eq!(leaf(1_000_000_000, 1), 1, "groups of a second");
+        assert!(leaf(1, 1) > 1, "items of a nanosecond share a leaf");
+    }
+
+    #[test]
+    fn a_reduction_gathers_short_items_and_keeps_long_ones_apart() {
+        assert!(host_dispatch_profile().dispatch_cost_ns > 0, "the profile is measured");
+        let leaf = |stated_ns: u32| {
+            let plan = JobPlan::new(4, 100_000).with_estimated_per_item_ns(stated_ns);
+            LeafSize::of_a_reduction(&plan, MIN_LEAF_ITEMS).items(&plan)
+        };
+        assert_eq!(leaf(1), MIN_LEAF_ITEMS, "items of a nanosecond");
+        assert_eq!(leaf(1_000_000_000), 1, "items of a second");
+    }
+
+    #[test]
+    fn a_first_call_measures_a_group_only_when_there_are_many() {
+        let plan = JobPlan::new(4, 2_048).with_site(fresh_site());
+        let walk = Walk::groups(64);
+        assert!(!walk.measures(&plan, 5 * 64, 4), "four workers would wait for one of five groups");
+        assert!(walk.measures(&plan, 32 * 64, 4));
+    }
+
+    #[test]
+    fn a_reduction_folds_each_item_once_into_a_fresh_value_and_keeps_the_order() {
+        for n in [1usize, 2, 40, 300, 20_000] {
+            let items: Vec<u32> = (0..n as u32).collect();
+            for stated_ns in [None, Some(1), Some(50_000)] {
+                let mut plan = JobPlan::new(6, n as u32).with_site(fresh_site());
+                if let Some(ns) = stated_ns {
+                    plan = plan.with_estimated_per_item_ns(ns);
+                }
+                for call in 0..6 {
+                    let fold = |before: Vec<u32>, chunk: &[u32]| {
+                        assert!(before.is_empty(), "each fold starts from a value of init");
+                        chunk.to_vec()
+                    };
+                    let join = |mut left: Vec<u32>, right: Vec<u32>| {
+                        left.extend(right);
+                        left
+                    };
+                    let joined = reduce_chunks(&plan, &items, Vec::new, fold, join);
+                    assert_eq!(joined, items, "{n} items, {stated_ns:?}, call {call}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stated_time_counts_for_every_item_of_a_read_only_chunk() {
+        if global_local_arena().total_workers() < 2 {
+            return;
+        }
+        // Four chunks of 10,000 items at 100 ns, which is 4 ms of work. Four
+        // items at that time would be too short for the pool.
+        let items = vec![0u8; 40_000];
+        let plan = JobPlan::new(6, 40_000).with_estimated_per_item_ns(100).with_site(fresh_site());
+        let meeting = Meeting::default();
+        for_each_chunk_ref(&plan, &items, 10_000, |_, chunk| {
+            assert_eq!(chunk.len(), 10_000);
+            meeting.item(2, std::time::Duration::from_secs(20));
+        });
+        assert!(meeting.took_place(2), "the chunks ran one after the other");
     }
 
     #[test]
@@ -7479,8 +8067,55 @@ mod tests {
         }
     }
 
+    /// The number of items that take less than the collapse threshold when
+    /// each is stated to take a nanosecond, and that fill several leaves.
+    fn items_of_a_short_call() -> usize {
+        let threshold = host_dispatch_profile().collapse_threshold_ns as usize;
+        assert!(threshold > 2 * MIN_LEAF_ITEMS, "a threshold of {threshold} ns");
+        (4 * MIN_LEAF_ITEMS).min(threshold - 1)
+    }
+
+    #[test]
+    fn short_calls_stay_on_the_calling_thread_after_an_overrun() {
+        use crate::sched::call_site::{CallSiteState, SiteRef};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static SITE: CallSiteState = CallSiteState::new();
+        SITE.note_collapsed_body(2, 1);
+        let n = items_of_a_short_call();
+        let plan = JobPlan::new(0, n as u32)
+            .with_site(SiteRef::new(&SITE))
+            .with_estimated_per_item_ns(1);
+        assert!(!collapses_inline(&plan, n), "the site has overrun");
+        let here = std::thread::current().id();
+        let mut items = vec![0u8; n];
+        let mut stays = || {
+            let left = AtomicBool::new(false);
+            for_each_chunk(&plan, &mut items, |chunk| {
+                left.fetch_or(std::thread::current().id() != here, Ordering::Relaxed);
+                chunk.iter_mut().for_each(|x| *x = x.wrapping_add(1));
+            });
+            !left.load(Ordering::Relaxed)
+        };
+        let stayed = (0..100).filter(|_call| stays()).count();
+        assert!(stayed > 50, "{stayed} of 100 calls ran on the calling thread");
+        assert!(items.iter().all(|&x| x == 100), "every call ran every item");
+    }
+
+    #[test]
+    fn a_collect_with_a_short_stated_time_runs_on_the_calling_thread() {
+        let n = items_of_a_short_call();
+        let plan = JobPlan::new(0, n as u32).with_estimated_per_item_ns(1);
+        let here = std::thread::current().id();
+        let stays = || {
+            let ran_here = collect_indexed(&plan, n, 1, |_i| std::thread::current().id() == here);
+            ran_here.into_iter().all(|ran_here| ran_here)
+        };
+        let stayed = (0..100).filter(|_call| stays()).count();
+        assert!(stayed > 50, "{stayed} of 100 calls ran on the calling thread");
+    }
+
     /// A body admitted inline by an estimate that reads far too low
-    /// latches its site, and later calls dispatch instead.
+    /// latches its site, and later calls do not collapse there.
     #[test]
     fn a_collapsed_body_that_overruns_stops_its_site_collapsing() {
         use crate::sched::call_site::{CallSiteState, SiteRef};
@@ -7667,7 +8302,8 @@ mod tests {
     fn background_run(n: usize, foreground: fn() -> bool) -> (bool, Vec<u32>) {
         let mut items = vec![0u32; n];
         let plan = JobPlan::new(0, n as u32).in_background();
-        let stopped = run_in_background(&plan, &mut items, 1, &|_, chunk: &mut [u32]| {
+        let one_by_one = Walk::from_least(1);
+        let stopped = run_in_background(&plan, &mut items, one_by_one, &|_, chunk: &mut [u32]| {
             for item in chunk {
                 *item += 1;
             }
@@ -7707,7 +8343,8 @@ mod tests {
         let count = |_: usize, chunk: &mut [u32]| {
             ran.fetch_add(chunk.len(), Ordering::Relaxed);
         };
-        if run_in_background(&JobPlan::new(0, n as u32), &mut items, 1, &count, foreground) {
+        let one_by_one = Walk::from_least(1);
+        if run_in_background(&JobPlan::new(0, n as u32), &mut items, one_by_one, &count, foreground) {
             end_scope_at_stop();
         }
         ran.load(Ordering::Relaxed)
@@ -7860,7 +8497,7 @@ mod tests {
         };
         let gate = BackgroundGate::new(foreground, None);
         let mut items = vec![0u32; n];
-        Gated { op: &op, gate: &gate, piece: 3 }.run(10, &mut items);
+        Gated { op: &op, gate: &gate, piece: AtomicUsize::new(3) }.run(10, &mut items);
         (0..calls.load(Ordering::Relaxed))
             .map(|call| (starts[call].load(Ordering::Relaxed), lens[call].load(Ordering::Relaxed)))
             .collect()
@@ -7889,5 +8526,50 @@ mod tests {
         assert!(!buf.cut, "the mark goes with the record it dropped");
         buf.add(None, 1_000, 4, None);
         assert_eq!(buf.global_count, 1, "the next leaf records as before");
+    }
+
+    #[test]
+    fn a_batch_goes_to_its_site_with_four_leaves_that_took_long_enough() {
+        static SITE: crate::sched::call_site::CallSiteState =
+            crate::sched::call_site::CallSiteState::new();
+        let site = Some(crate::sched::call_site::SiteRef::new(&SITE));
+        let mut buf = LocalLeafBuffer::new();
+        buf.site_due = 1_000;
+        (0..3).for_each(|_leaf| buf.add(site, 1_000, 2, None));
+        assert_eq!(SITE.leaf_count(), 0, "three leaves are too few, however long they took");
+        buf.add(site, 1_000, 2, None);
+        assert_eq!(SITE.leaf_count(), 4);
+        buf.site_due = 1_000;
+        (0..9).for_each(|_leaf| buf.add(site, 100, 2, None));
+        assert_eq!(SITE.leaf_count(), 4, "nine short leaves took 900 of 1,000 ticks");
+        buf.add(site, 100, 2, None);
+        assert_eq!(SITE.leaf_count(), 14);
+    }
+
+    #[test]
+    fn the_next_batch_is_due_after_32_times_the_cost_of_one_or_a_millisecond() {
+        let a_millisecond = 1_000_000 * tsc_per_ns_16() / 16;
+        assert_eq!(LocalLeafBuffer::due_after(10), 320);
+        assert_eq!(LocalLeafBuffer::due_after(a_millisecond), a_millisecond);
+    }
+
+    #[test]
+    fn the_on_core_interval_of_a_batch_ends_with_its_fourth_leaf() {
+        static SITE: crate::sched::call_site::CallSiteState =
+            crate::sched::call_site::CallSiteState::new();
+        let site = Some(crate::sched::call_site::SiteRef::new(&SITE));
+        let mut buf = LocalLeafBuffer::new();
+        buf.site_due = u64::MAX;
+        (0..4).for_each(|_leaf| buf.add(site, 100, 1, None));
+        let interval = buf.site_interval;
+        let has_a_thread_clock = crate::sched::occupancy::clock_pair().0.ticks().is_some();
+        assert_eq!(interval.is_some(), has_a_thread_clock);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        (0..4).for_each(|_leaf| buf.add(site, 100, 1, None));
+        buf.flush_site();
+        assert_eq!(SITE.leaf_count(), 8);
+        if let Some(interval) = interval {
+            assert_eq!(SITE.pool_ticks(), interval, "the pause after the fourth leaf is not in it");
+        }
     }
 }

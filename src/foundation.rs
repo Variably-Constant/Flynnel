@@ -70,14 +70,14 @@ pub enum SchedTier {
     /// where any scheduling overhead exceeds the actual work.
     #[default]
     Inline,
-    /// Single-arena work-stealing inside one NUMA node. Child-
-    /// stealing, randomized victim selection, Chase-Lev deque.
+    /// The workers of one NUMA node, which take work from each other.
     Local,
-    /// Multi-arena (one per NUMA node) with leader-driven cross-arena
-    /// steals per Olivier-Prins ROSS '11 / ARCAS '25.
+    /// Runs in the same way as `Local`. It is the tier of the larger
+    /// items, with `k_outer` 8 to 10, on a computer with several NUMA
+    /// nodes.
     Hierarchical,
-    /// Multi-pool federation: per-NUMA arenas + tiered storage +
-    /// per-NUMA constant replication. FLINT-style pull-pool.
+    /// Runs in the same way as `Local`. It is the tier of the largest
+    /// items, with `k_outer` 11 or more.
     Federated,
 }
 
@@ -91,9 +91,8 @@ impl SchedTier {
         SchedTier::Federated,
     ];
 
-    /// Recommended `thread::yield_now()` spin rounds a worker should
-    /// run before parking on its condvar. Picked per tier from
-    /// empirical observations on Zen+ and Skylake-X.
+    /// A number of `thread::yield_now()` rounds for a waiter of your own
+    /// to run before it sleeps. No function of this crate reads it.
     pub fn spin_rounds(self) -> u32 {
         match self {
             SchedTier::Inline => 0,

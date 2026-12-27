@@ -3,15 +3,15 @@
 //!
 //! Tier boundaries:
 //!
-//! | Tier         | K_outer band            | Why                                           |
-//! |--------------|-------------------------|-----------------------------------------------|
-//! | Inline       | K <= 4 (<= 16 limbs)    | Sub-microsecond per op; scheduler overhead dominates |
-//! | Local        | K = 5..7 (32-128 limbs) | Single-NUMA work-steal; rayon-style           |
-//! | Hierarchical | K = 8..10 (256-1024 limbs) | Per-NUMA arenas + leader-driven cross-arena |
-//! | Federated    | K >= 11 (>= 2048 limbs) | Multi-pool + tiered storage + constant replication |
+//! | Tier         | K_outer band               | Where the work runs                  |
+//! |--------------|----------------------------|--------------------------------------|
+//! | Inline       | K <= 4 (<= 16 limbs)       | On the calling thread                |
+//! | Local        | K = 5..7 (32-128 limbs)    | On the workers of one NUMA node      |
+//! | Hierarchical | K = 8..10 (256-1024 limbs) | In the same way as Local             |
+//! | Federated    | K >= 11 (>= 2048 limbs)    | In the same way as Local             |
 //!
-//! These defaults can be overridden by a per-host calibration table
-//! populated at install time.
+//! [`pick_tier`] then moves a job to another tier by its number of items
+//! and the other values of its plan.
 
 use crate::backend::{Backend, BackendRef, cpu_backend};
 use crate::dispatch_profile::DispatchProfile;
@@ -148,12 +148,10 @@ pub struct JobPlan {
     /// [`Self::new`] / [`Self::set_profile`] (which writes the
     /// per-profile default 12 / 50 / 600 ns).
     ///
-    /// The probe-and-decide path in `for_each_chunk` consults this
-    /// flag: classifier defaults are routing hints (good enough for
-    /// most workloads) but not authoritative per-item-cost truth.
-    /// When the caller did not give an explicit hint and N is small
-    /// enough that the wrong default would cost real wall-clock,
-    /// the probe path measures actual per-element cost and overrides.
+    /// The data-parallel entries read this flag: classifier defaults are
+    /// routing hints (good enough for most workloads) but not the time
+    /// that an item takes. Where the caller gave no hint, an entry
+    /// measures the first items of a call and uses their time instead.
     pub estimated_per_item_ns_explicit: bool,
     /// Per-task overhead in nanoseconds (Tiny-Tasks model from Acar
     /// 2013): the cost paid once for every chunk. The scheduler's own
@@ -300,12 +298,16 @@ pub struct JobPlan {
     /// IMUL-bound work to skip the SMT siblings even when
     /// `use_smt = true`.
     pub worker_cap: Option<u32>,
-    /// Whether a caller outside the pool may run its own job. Once the
-    /// spin it makes before it parks is spent with the job still in its
-    /// slot, such a caller runs the job itself, on a stack of a worker's
-    /// size kept for its thread, rather than park until a worker takes
-    /// it. True unless [`Self::with_caller_runs`] turns it off, which
-    /// keeps every body of the dispatch off the calling thread.
+    /// Whether items may run on a calling thread outside the pool, which
+    /// is true unless [`Self::with_caller_runs`] turns it off.
+    ///
+    /// Such a thread runs a short call, and the first items of a call that
+    /// it measures, on its own stack. When no worker has taken its job by
+    /// the end of its spin, it runs the job too, on a stack of a worker's
+    /// size that it keeps. With this off, a worker runs the whole call while
+    /// the calling thread waits. A cap of one worker
+    /// ([`Self::with_workers`]) runs the call on the calling thread in
+    /// either case.
     pub caller_runs: bool,
     /// Whether this dispatch is background work, which gives way to
     /// foreground work; see [`Self::in_background`]. False unless that
@@ -313,11 +315,13 @@ pub struct JobPlan {
     pub background: bool,
     /// Select an alternate `for_each_chunk` policy variant for
     /// bench A/B comparison. `None` (default) runs the production
-    /// probe-and-decide baseline; `Some(v)` routes through the
-    /// matching variant in [`BisectVariant`].
+    /// path; `Some(v)` routes through the matching variant in
+    /// [`BisectVariant`]. Either one measures the first items of a call
+    /// that states no time.
     ///
-    /// Only `for_each_chunk` reads this; other parallel primitives
-    /// (`for_each_chunk_triple`, `for_each_fixed_chunk`) ignore it.
+    /// Only `for_each_chunk` reads which variant it is. The entries over
+    /// numbered items, three slices and fixed chunks split under a
+    /// budget with any variant.
     pub bisect_variant: Option<BisectVariant>,
     /// SIMC/MIMC mailbox routing hint. When `true`, the
     /// `sched::arena::join` right-half-push attempts to route the
@@ -959,8 +963,8 @@ impl JobPlan {
     /// [`Self::optimal_chunk_count_for`], which needs a per-item cost
     /// as well, so a plan setting this and nothing else routes exactly
     /// as a plan setting neither. Pair it with
-    /// [`Self::with_estimated_per_item_ns`], or leave the entry probe
-    /// to measure the cost, and the chunked walks size their leaf from
+    /// [`Self::with_estimated_per_item_ns`], or let the call measure
+    /// its first items, and the chunked walks size their leaf from
     /// the model.
     pub fn with_task_overhead_ns(mut self, overhead_ns: u32) -> Self {
         self.task_overhead_ns = Some(overhead_ns);
@@ -1077,10 +1081,9 @@ impl JobPlan {
         self
     }
 
-    /// Builder: whether a caller outside the pool runs its own job when
-    /// no worker has taken it by the end of its spin; see
-    /// [`Self::caller_runs`]. Off, such a caller parks until a worker
-    /// takes the job, so no body of the dispatch runs on its thread.
+    /// Builder: whether items may run on a calling thread outside the pool;
+    /// see [`Self::caller_runs`]. Turn it off for items that must not run on
+    /// that thread, or that need more stack than it has. A worker has 8 MiB.
     pub fn with_caller_runs(mut self, enable: bool) -> Self {
         self.caller_runs = enable;
         self
@@ -1336,7 +1339,7 @@ impl JobPlan {
     /// with a default, so a plan that states only `task_overhead_ns`
     /// gets an answer here computed from a cost its caller never wrote.
     /// The chunked walks require the cost to have been stated or
-    /// probed, and consult `estimated_per_item_ns_explicit` first.
+    /// measured, and consult `estimated_per_item_ns_explicit` first.
     #[inline]
     pub fn optimal_chunk_count_for(&self, workers: usize, n: usize) -> Option<u32> {
         let per_item = self.estimated_per_item_ns? as u64;
@@ -1518,7 +1521,7 @@ pub fn kband_for(k_outer: u8) -> SchedTier {
 }
 
 /// Pick the scheduler tier for a job given its plan and the host's
-/// NUMA topology. Honors the K-band classification with two
+/// NUMA topology. Honors the K-band classification with three
 /// adjustments:
 ///
 /// 1. Local / Hierarchical work with `batch_size < 32` falls back to
@@ -1526,6 +1529,8 @@ pub fn kband_for(k_outer: u8) -> SchedTier {
 ///    items.
 /// 2. K_outer in the Hierarchical band collapses to Local when the
 ///    host is single-NUMA (no benefit from per-node arenas).
+/// 3. A plan that turns off [`JobPlan::caller_runs`] is never Inline,
+///    because none of its items may run on the calling thread.
 ///
 /// Marked `#[inline(always)]` so the tier dispatch collapses at
 /// every call site where `k_outer` or `batch_size` is a compile-time
@@ -1534,6 +1539,15 @@ pub fn kband_for(k_outer: u8) -> SchedTier {
 /// batch_size threshold branches via const propagation.
 #[inline(always)]
 pub fn pick_tier(plan: &JobPlan, topo: &NumaTopology) -> SchedTier {
+    match tier_by_work(plan, topo) {
+        SchedTier::Inline if !plan.caller_runs => SchedTier::Local,
+        tier => tier,
+    }
+}
+
+/// [`pick_tier`] by the amount of work and the host alone.
+#[inline(always)]
+fn tier_by_work(plan: &JobPlan, topo: &NumaTopology) -> SchedTier {
     // Caller-explicit parallelism opt-in: if the caller has set a
     // leaf-shape hint (LeafShape::PortCompute, LatencyCompute,
     // etc.) via the `with_leaf_shape` builder, the workload is
@@ -1600,9 +1614,10 @@ pub fn pick_tier(plan: &JobPlan, topo: &NumaTopology) -> SchedTier {
     // behind the explicit-estimate check: the calibration's own joins
     // carry no explicit estimate and must not re-enter it.
     //
-    // Only trust the per-item-cost estimate when the caller marked it
-    // authoritative (via with_estimated_per_item_ns or the probe-path
-    // amended_plan). Classifier defaults are routing hints and would
+    // Only trust the per-item-cost estimate when it is marked
+    // authoritative: by the caller through with_estimated_per_item_ns, or
+    // by an entry that measured the first items of the call. Classifier
+    // defaults are routing hints and would
     // produce false positives (12ns * 32 = 384ns -> never fires) or
     // miss false negatives in the heavy direction without measurement.
     let heavy_override = plan.estimated_per_item_ns_explicit
@@ -1659,9 +1674,9 @@ pub fn pick_tier(plan: &JobPlan, topo: &NumaTopology) -> SchedTier {
             // use_smt promotes for the same reason as in the Local
             // band below: with_smt, set_profile(LatencyBound), and
             // the hint-less batch <= 32 classifier all set it for
-            // heavy-per-item work. The par_iter probes reclassify
-            // light hint-less work to FineGrain (use_smt off), so
-            // tiny light batches stay inline.
+            // heavy-per-item work. A source line that has measured light
+            // items gets the FineGrain class (use_smt off), so its tiny
+            // batches stay inline.
             if plan.batch_size >= 256 || heavy_override || tile_override || plan.use_smt {
                 SchedTier::Local
             } else {
@@ -1940,6 +1955,16 @@ mod tests {
         // Small K + small batch: serial wins.
         let plan = JobPlan::new(2, 100);
         assert_eq!(pick_tier(&plan, &topo), SchedTier::Inline);
+    }
+
+    #[test]
+    fn a_plan_that_turns_off_caller_runs_is_never_inline() {
+        let topo = NumaTopology::fallback();
+        for (k_outer, batch) in [(0, 1), (2, 100), (6, 40)] {
+            let plan = JobPlan::set_profile(k_outer, batch, DispatchProfile::PortBound);
+            let off_the_caller = plan.with_caller_runs(false);
+            assert_eq!(pick_tier(&off_the_caller, &topo), SchedTier::Local, "k {k_outer}, {batch} items");
+        }
     }
 
     #[test]

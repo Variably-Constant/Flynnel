@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "flynnel"
-description = "A K-aware, NUMA-aware work-stealing scheduler, bound to Rust directly."
+description = "Runs operations on arrays, text and files on all the processors of a computer."
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Mark Newton" }]
@@ -13,7 +13,6 @@ classifiers = [
     "Programming Language :: Python :: Implementation :: CPython",
     "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
-    "Operating System :: POSIX :: BSD :: FreeBSD",
 ]
 dynamic = ["version"]
 

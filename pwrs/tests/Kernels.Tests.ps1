@@ -402,16 +402,78 @@ Describe 'Get-FlynnelHistogram' {
             Should -Not -Be 'System.Object'
     }
 
-    It 'refuses an empty array the same way with AsArray as without' {
-        # PowerShell will not bind an empty array to a mandatory
-        # parameter, so the kernel's own empty-input branch is not
-        # reachable from a script at all and there is no "writes
-        # nothing" behavior to assert. What is worth holding is that
-        # AsArray does not move where that refusal happens.
-        { Get-FlynnelHistogram -InputObject ([double[]]@()) -Bins 4 -ErrorAction Stop } |
-            Should -Throw -ExpectedMessage '*empty array*'
-        { Get-FlynnelHistogram -InputObject ([double[]]@()) -Bins 4 -AsArray -ErrorAction Stop } |
-            Should -Throw -ExpectedMessage '*empty array*'
+    It 'writes nothing for an empty array, with AsArray and without' {
+        Get-FlynnelHistogram -InputObject ([double[]]@()) -Bins 4 | Should -BeNullOrEmpty
+        Get-FlynnelHistogram -InputObject @() -Bins 4 -AsArray | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'the numbers an array parameter takes' {
+    BeforeAll {
+        $script:Pairs = @(
+            , [double[]](1, 2, 250)
+            , [float[]](1, 2, 250)
+            , [byte[]](1, 2, 250)
+            , [int16[]](1, 2, 250)
+            , [uint16[]](1, 2, 250)
+            , [int[]](1, 2, 250)
+            , [uint32[]](1, 2, 250)
+            , [long[]](1, 2, 250)
+            , [uint64[]](1, 2, 250)
+            , [decimal[]](1, 2, 250)
+            , [string[]](1, 2, 250)
+            , @(1, 2.0, '250')
+            , [System.Collections.ArrayList]@(1, 2, 250)
+            , [System.Collections.Generic.List[double]](1, 2, 250)
+            , [System.Collections.Generic.List[int]](1, 2, 250)
+            , [System.Collections.Generic.List[object]](1, 2, 250)
+        )
+    }
+
+    It 'takes an array of any type of number, and a list' {
+        foreach ($numbers in $script:Pairs) {
+            $squares = Invoke-FlynnelMap -InputObject $numbers -Operation Square
+            $squares.GetType() | Should -Be ([double[]])
+            $squares | Should -Be @(1, 4, 62500) -Because "the input is a $($numbers.GetType())"
+        }
+        $signed = Invoke-FlynnelMap -InputObject ([sbyte[]](-3, 3)) -Operation Square
+        $signed | Should -Be @(9, 9)
+    }
+
+    It 'takes one number, and one number per record from the pipeline' {
+        $one = Invoke-FlynnelMap -InputObject 5 -Operation Square
+        $one.GetType() | Should -Be ([double[]])
+        $one | Should -Be 25
+        $each = 1..3 | Invoke-FlynnelMap -Operation Square
+        $each.Count | Should -Be 3
+        $each[2] | Should -Be 9
+    }
+
+    It 'takes an empty array, as Rust and Python do' {
+        foreach ($none in @(, @()) + @(, [double[]]@()) + @(, [int[]]@())) {
+            $mapped = Invoke-FlynnelMap -InputObject $none -Operation Square
+            $mapped.GetType() | Should -Be ([double[]])
+            $mapped.Count | Should -Be 0
+            $sum = Measure-FlynnelReduce -InputObject $none -Operation Sum
+            $sum.Count | Should -Be 0
+            $sum.Value | Should -Be 0
+            (Measure-FlynnelReduce -InputObject $none -Operation Mean).Value | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'refuses a value that is no number, and names the reason' {
+        { Invoke-FlynnelMap -InputObject 'twelve' -Operation Square -ErrorAction Stop } |
+            Should -Throw -ErrorId 'FlynnelArgument*' -ExpectedMessage '*not an array of numbers*twelve*'
+        { Get-FlynnelDotProduct -Left (1, 2) -Right (1, 'two') -ErrorAction Stop } |
+            Should -Throw -ErrorId 'FlynnelArgument*' -ExpectedMessage '*not an array of numbers*two*'
+        { Invoke-FlynnelMap -InputObject $null -Operation Square } | Should -Throw
+    }
+
+    It 'leaves the array of the caller unchanged' {
+        $numbers = [double[]](1, 2, 3)
+        $squares = Invoke-FlynnelMap -InputObject $numbers -Operation Square
+        $squares | Should -Be @(1, 4, 9)
+        $numbers | Should -Be @(1, 2, 3)
     }
 }
 
@@ -451,21 +513,81 @@ Describe 'Invoke-FlynnelSort' {
             Should -Be ($script:Data | Measure-Object -Sum).Sum
     }
 
-    It 'sorts an odd run count, where the last run has no partner' {
-        # A sort cuts runs of at least 4,096 elements, so 13,000 is three
-        # runs and the third waits a round for a partner.
-        $odd = 1..13000 | ForEach-Object { [double]((7919 * $_) % 9973) }
-        $got = Invoke-FlynnelSort -InputObject $odd
-        $want = $odd | Sort-Object
+    It 'sorts <Count> numbers' -ForEach @(
+        # One worker sorts fewer than 16,384 numbers. The workers divide a
+        # longer array into ranges of values.
+        @{ Count = 13000 }
+        @{ Count = 16384 }
+    ) {
+        $numbers = 1..$Count | ForEach-Object { [double]((7919 * $_) % 9973) }
+        $got = Invoke-FlynnelSort -InputObject $numbers
+        $want = $numbers | Sort-Object
         (Compare-Object $got $want -SyncWindow 0).Count | Should -Be 0
     }
 
-    It 'answers the same under Sort-FlynnelArray and Sort-FlyArray' {
+    It 'puts every NaN above every number' {
+        # [double]::NaN has a minus sign, and this one has none.
+        $plusNaN = [BitConverter]::Int64BitsToDouble(0x7FF8000000000000)
+        [double[]] $numbers = 2, [double]::NaN, [double]::PositiveInfinity, $plusNaN, -1
+        $got = Invoke-FlynnelSort -InputObject $numbers
+        $got[0..2] | Should -Be @(-1, 2, [double]::PositiveInfinity)
+        $got[3..4] | ForEach-Object { [double]::IsNaN($_) | Should -BeTrue }
+        $got = Invoke-FlynnelSort -InputObject $numbers -Descending
+        $got[0..1] | ForEach-Object { [double]::IsNaN($_) | Should -BeTrue }
+        $got[2..4] | Should -Be @([double]::PositiveInfinity, 2, -1)
+    }
+
+    It 'writes the same result under Sort-FlynnelArray and Sort-FlyArray' {
         $want = Invoke-FlynnelSort -InputObject $script:Data -Descending
         foreach ($name in 'Sort-FlynnelArray', 'Sort-FlyArray') {
             $got = & $name -InputObject $script:Data -Descending
             (Compare-Object $got $want -SyncWindow 0).Count | Should -Be 0 -Because "$name is an alias"
         }
+    }
+}
+
+Describe 'the array that a script passes' {
+    # The commands read a double[] in the script's own memory, and copy the
+    # numbers of any other value.
+    BeforeEach {
+        $script:Own = [double[]] $script:Data
+        $script:Same = [double[]] $script:Data
+    }
+
+    It 'has the same numbers after each command that reads it' {
+        $null = Measure-FlynnelReduce $script:Own -Operation Variance
+        $null = Get-FlynnelHistogram $script:Own -Bins 10
+        $null = Get-FlynnelDotProduct $script:Own $script:Other
+        $null = Get-FlynnelPrefixSum $script:Own
+        $null = Invoke-FlynnelMap $script:Own -Operation Negate
+        $null = Invoke-FlynnelZip $script:Own $script:Other -Operation Add
+        $null = Invoke-FlynnelSort $script:Own
+        [Linq.Enumerable]::SequenceEqual($script:Own, $script:Same) | Should -BeTrue
+    }
+
+    It 'can be both operands of one command' {
+        $x = [double[]] (1, 2, 3)
+        Get-FlynnelDotProduct $x $x | Should -Be 14
+        $sums = Invoke-FlynnelZip $x $x -Operation Add
+        $sums | Should -Be @(2, 4, 6)
+        $x | Should -Be @(1, 2, 3)
+    }
+
+    It 'can be used again by the next command of the pipeline' {
+        $largest = Measure-FlynnelReduce $script:Own -Operation Sum |
+            ForEach-Object { Measure-FlynnelReduce $script:Own -Operation Max }
+        $largest.Value | Should -Be 596
+        $squares = Invoke-FlynnelMap $script:Own -Operation Square |
+            ForEach-Object { Measure-FlynnelReduce $script:Own -Operation Min }
+        $squares.Value | Should -Be -400
+    }
+
+    It 'can change while a job works with its numbers' {
+        $expected = (Measure-FlynnelReduce $script:Own -Operation Sum).Value
+        $job = Measure-FlynnelReduce $script:Own -Operation Sum -AsJob
+        [Array]::Clear($script:Own, 0, $script:Own.Length)
+        $null = Wait-Job $job
+        (Receive-Job $job -Wait -AutoRemoveJob).Value | Should -Be $expected
     }
 }
 
@@ -708,6 +830,93 @@ Describe 'Measure-FlynnelFileLine and Measure-FlynnelFileByte' {
     It 'measures many files in one call' {
         $rows = @(Measure-FlynnelFileByte -Path @($script:ThreeLines, $script:NoNewline))
         $rows.Count | Should -Be 2
+    }
+}
+
+Describe 'the paths of the file commands' {
+    # A command opens the file that Get-Item opens for the same path: the
+    # session's folder and drives count, and the process's folder does not.
+    BeforeAll {
+        $script:PathFolder = Join-Path $script:Work 'paths'
+        New-Item -ItemType Directory -Path $script:PathFolder -Force | Out-Null
+        $script:PathFile = Join-Path $script:PathFolder 'lines.txt'
+        Set-Content -LiteralPath $script:PathFile -Value @('one NEEDLE', 'two', 'three')
+        $script:PathHash = (Measure-FlynnelFileHash -Path $script:PathFile).Hash
+        $script:PathBytes = (Get-Item -LiteralPath $script:PathFile).Length
+    }
+
+    It 'starts a relative path from the session''s folder' {
+        Push-Location -LiteralPath $script:PathFolder
+        try {
+            (Measure-FlynnelFileHash -Path 'lines.txt').Hash | Should -Be $script:PathHash
+            (Test-FlynnelFileHash -Path 'lines.txt' -Manifest $script:PathHash).IsMatch | Should -BeTrue
+            @(Search-FlynnelFile -Pattern 'NEEDLE' -Path './lines.txt').Count | Should -Be 1
+            (Measure-FlynnelFileLine -Path 'lines.txt').Lines | Should -Be 3
+            $row = Measure-FlynnelFileByte -Path 'lines.txt'
+            $row.Bytes | Should -Be $script:PathBytes
+            $row.Path | Should -Be $script:PathFile
+        } finally {
+            Pop-Location
+        }
+    }
+
+    It 'opens a file on a drive that only the session has' {
+        New-PSDrive -Name FlyPaths -PSProvider FileSystem -Root $script:PathFolder | Out-Null
+        try {
+            $row = Measure-FlynnelFileByte -Path 'FlyPaths:/lines.txt'
+            $row.Bytes | Should -Be $script:PathBytes
+            $row.Path | Should -Be $script:PathFile
+        } finally {
+            Remove-PSDrive -Name FlyPaths
+        }
+    }
+
+    It 'resolves the path before a job starts' {
+        Push-Location -LiteralPath $script:PathFolder
+        try {
+            $job = Measure-FlynnelFileHash -Path 'lines.txt' -AsJob
+        } finally {
+            Pop-Location
+        }
+        $null = Wait-Job $job
+        (Receive-Job $job -Wait -AutoRemoveJob).Hash | Should -Be $script:PathHash
+    }
+
+    It 'takes the files that Get-ChildItem writes for another folder' {
+        $files = Get-ChildItem -LiteralPath $script:PathFolder -File
+        ($files | Measure-FlynnelFileHash).Hash | Should -Be $script:PathHash
+        @($files | Search-FlynnelFile -Pattern 'NEEDLE').Count | Should -Be 1
+        ($files | Measure-FlynnelFileLine).Lines | Should -Be 3
+        ($files | Measure-FlynnelFileByte).Bytes | Should -Be $script:PathBytes
+    }
+
+    It 'gives an unreadable file''s path as the target of its error' {
+        $missing = Join-Path $script:PathFolder 'missing.txt'
+        $rows = @(Measure-FlynnelFileHash -Path @($script:PathFile, $missing) `
+            -ErrorAction SilentlyContinue -ErrorVariable errors -WarningAction SilentlyContinue)
+        $rows.Count | Should -Be 1
+        $errors[0].TargetObject | Should -Be $missing
+        $errors[0].FullyQualifiedErrorId | Should -BeLike 'FlynnelUnreadable*'
+    }
+
+    It 'gives the session''s reason for a path that the session cannot resolve' {
+        $given = 'NoSuchDrive:/a.txt'
+        $rows = @(Test-FlynnelFileHash -Path @($given, $script:PathFile) `
+            -Manifest @($script:PathHash, $script:PathHash) `
+            -ErrorAction SilentlyContinue -ErrorVariable errors -WarningAction SilentlyContinue)
+        $rows.Count | Should -Be 2
+        $rows[0].Path | Should -Be $given
+        $rows[0].IsMatch | Should -BeFalse
+        $rows[1].IsMatch | Should -BeTrue
+        $errors[0].TargetObject | Should -Be $given
+        $errors[0].Exception.Message | Should -BeLike "$given could not be read*NoSuchDrive*"
+    }
+
+    It 'refuses a path on a drive that has no files' {
+        $rows = @(Measure-FlynnelFileByte -Path 'Env:PATH' `
+            -ErrorAction SilentlyContinue -ErrorVariable errors -WarningAction SilentlyContinue)
+        $rows.Count | Should -Be 0
+        $errors[0].Exception.Message | Should -BeLike 'Env:PATH could not be read*no files*'
     }
 }
 

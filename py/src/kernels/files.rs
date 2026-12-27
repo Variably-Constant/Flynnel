@@ -32,6 +32,8 @@ mirror_enum! {
         Argument,
         /// An input the kernel could not read.
         Unreadable,
+        /// A background dispatch stopped before every block had run.
+        BackgroundStopped,
         /// A state the kernel's own logic says cannot arise.
         Internal,
     }
@@ -39,8 +41,8 @@ mirror_enum! {
 
 #[pymethods]
 impl RefusalId {
-    /// The identifier the module's error records carry:
-    /// `FlynnelArgument`, `FlynnelUnreadable` or `FlynnelInternal`.
+    /// The identifier the module's error records use: `FlynnelArgument`,
+    /// `FlynnelUnreadable`, `FlynnelBackgroundStopped` or `FlynnelInternal`.
     fn as_str(&self) -> &'static str {
         kernels::RefusalId::from(*self).as_str()
     }
@@ -411,8 +413,9 @@ fn file_byte<'py>(
     per_path(py, results, &paths, Route::Workers, measure_row)
 }
 
-/// Hashes each file in `paths` with BLAKE3. One file is split across the
-/// workers by BLAKE3's own tree, so the root is standard BLAKE3.
+/// Hashes each file in `paths` with BLAKE3. Several workers hash different
+/// parts of a long file, cut as BLAKE3's own tree is, so the root is
+/// standard BLAKE3.
 ///
 /// With `use_io_pool` the reads run on the process-wide IO pool, so a
 /// blocking read holds no worker that compute could use. A process with no
@@ -568,8 +571,9 @@ fn file_byte_job(paths: Vec<PathBuf>) -> PyResult<jobs::Job> {
     Ok(jobs::Job::new("file_byte", owned))
 }
 
-/// The job behind `file_hash`, answering its FileRows. One file alone is
-/// split by BLAKE3's own tree into a second phase of blocks.
+/// The job behind `file_hash`, which returns its FileRows. Its first phase
+/// has a block for each file, and its second, when there is one, has a block
+/// for each part of the long files.
 #[pyfunction]
 fn file_hash_job(paths: Vec<PathBuf>) -> PyResult<jobs::Job> {
     let owned = jobs::Owned::new(

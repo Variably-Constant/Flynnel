@@ -59,12 +59,12 @@ pub fn spin_rounds(self) -> u32 {
 
 Which scheduler tier runs a job. [`pick_tier`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/plan.rs) sets it per call: `kband_for(k_outer)` gives a band, and the batch size, the overrides below and the NUMA topology then move the job within it.
 
-| Tier | Execution | Band |
+| Tier | Where the job runs | Band |
 |------|-----------|------|
-| `Inline` | Serial in the caller, with no scheduler overhead. | `k_outer` 4 or under. A batch of 256 or more, or any override below, promotes it to `Local`. |
-| `Local` | Work-stealing in one arena inside one NUMA node: child stealing, randomized victims, a Chase-Lev deque. | `k_outer` 5 to 7. A batch under 32 with no override folds it to `Inline`. |
-| `Hierarchical` | One arena per NUMA node, with leader-driven steals across arenas. | `k_outer` 8 to 10. On a single-node host it is `Local`, with the same fold under 32. |
-| `Federated` | Per-NUMA arenas, tiered storage and per-NUMA constant replication, in a FLINT-style pull pool. | `k_outer` 11 or more. |
+| `Inline` | On the calling thread, without the pool. | `k_outer` 4 or under. A batch of 256 or more, or any override below, promotes it to `Local`. |
+| `Local` | On the workers of one NUMA node, which take work from each other. | `k_outer` 5 to 7. A batch under 32 with no override folds it to `Inline`. |
+| `Hierarchical` | In the same way as `Local`. | `k_outer` 8 to 10. On a single-node host it is `Local`, with the same fold under 32. |
+| `Federated` | In the same way as `Local`. | `k_outer` 11 or more. |
 
 The overrides:
 
@@ -73,7 +73,7 @@ The overrides:
 - A matrix-extension `hw_class` with more than one item and no stated cost promotes a batch that would otherwise run inline.
 - `use_smt` promotes in the same way.
 
-`SchedTier::ALL` lists the tiers by ascending parallelism cost. `spin_rounds` gives the `thread::yield_now()` rounds a worker runs before parking: 0 for `Inline`, 8 for `Local`, 32 for `Hierarchical` and 0 for `Federated`, chosen from observations on Zen+ and Skylake-X. `Display` writes `inline`, `local`, `hierarchical` or `federated`. The default is `Inline`.
+`SchedTier::ALL` lists the tiers by ascending parallelism cost. `spin_rounds` gives a number of `thread::yield_now()` rounds for a waiter of your own: 0 for `Inline`, 8 for `Local`, 32 for `Hierarchical` and 0 for `Federated`. No function of Flynnel reads it. `Display` writes `inline`, `local`, `hierarchical` or `federated`. The default is `Inline`.
 
 ## `HwClass`
 

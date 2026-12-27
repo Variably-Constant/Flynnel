@@ -38,6 +38,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, 
 use crate::sched::adaptive_profile::{
     WorkloadClass, class_tag_decode, class_tag_encode, classify_window,
 };
+use crate::sched::par_iter::pool_times::PoolTimes;
 
 /// Sentinel tag meaning "this site has not been classified yet".
 const TAG_UNINIT: u8 = 0xFF;
@@ -174,6 +175,18 @@ fn reprobe_rounds(cpu_ns: u64, backend_ns: u64) -> u32 {
     rounds.min(u64::from(u32::MAX)) as u32
 }
 
+/// Whether call number `calls` of a bucket measures the slower of its two
+/// sides again: on one re-probe tick in [`reprobe_rounds`] of their
+/// estimates.
+#[inline]
+pub(super) fn reprobe_due(calls: u32, cpu_ns: u64, backend_ns: u64) -> bool {
+    if calls % PLACEMENT_REPROBE_CADENCE != PLACEMENT_REPROBE_CADENCE - 1 {
+        return false;
+    }
+    let rounds = reprobe_rounds(cpu_ns, backend_ns);
+    (calls / PLACEMENT_REPROBE_CADENCE) % rounds == rounds - 1
+}
+
 /// Number of log2-size buckets for the placement EWMAs. Bucket i
 /// covers batch sizes in `[2^i, 2^(i+1))`; 40 buckets cover every
 /// `u32` batch size and then some.
@@ -292,8 +305,7 @@ const EWMA_COUNT_MASK: u64 = 0x7F;
 /// the cell's word says `held` holds a sample, so a call with nothing held
 /// reads the one word and writes it back.
 #[inline]
-fn split_update(cell: &AtomicU64, held: &AtomicU64, sample_ns: u64) {
-    let sample = sample_ns.max(1);
+fn split_update(cell: &AtomicU64, held: &AtomicU64, sample: u64) {
     let packed = cell.load(Ordering::Relaxed);
     if (packed >> EWMA_COUNT_SHIFT) & EWMA_COUNT_MASK < PLACEMENT_SEED_SAMPLES {
         placement_update(cell, sample);
@@ -309,6 +321,15 @@ fn split_update(cell: &AtomicU64, held: &AtomicU64, sample_ns: u64) {
         ewma_next(ewma_next(packed, held.load(Ordering::Relaxed)), sample)
     };
     cell.store(next, Ordering::Relaxed);
+}
+
+/// The time of one item in picoseconds, for a side that took `ns`
+/// nanoseconds for `items` items: at least 1, since zero marks a side with
+/// no measurement, and at most what an averaged cell holds.
+#[inline]
+fn item_ps(ns: u64, items: usize) -> u64 {
+    let ps = u128::from(ns) * 1_000 / items as u128;
+    ps.clamp(1, u128::from(EWMA_VALUE_MASK)) as u64
 }
 
 /// Cold events in flight: calibration draws and the pool's start.
@@ -357,7 +378,9 @@ pub(crate) fn warm_mark() -> WarmMark {
 }
 
 impl WarmMark {
-    fn still_warm(&self) -> bool {
+    /// Whether no cold event was in flight at the mark and none has begun
+    /// or ended since.
+    pub(crate) fn still_warm(&self) -> bool {
         self.quiet && COLD_EVENTS.load(Ordering::SeqCst) == self.events
     }
 }
@@ -548,12 +571,13 @@ pub struct CallSiteState {
     // Split-throughput model: learned per-item cost on each side for
     // proportional slice splitting, site-wide and per log2-size
     // bucket (a batch's per-item cost changes with its size on both
-    // sides, so the share is learned per bucket and falls back to
-    // the site-wide value while a bucket is cold).
-    split_cpu_ns_per_item: AtomicU64,
-    split_backend_ns_per_item: AtomicU64,
-    split_cpu_ns_per_item_by_size: [AtomicU64; PLACEMENT_BUCKETS],
-    split_backend_ns_per_item_by_size: [AtomicU64; PLACEMENT_BUCKETS],
+    // sides, so the share is measured per bucket and falls back to
+    // the site-wide value while a bucket is cold). In picoseconds,
+    // since a side often takes under a nanosecond for an item.
+    split_cpu_item_ps: AtomicU64,
+    split_backend_item_ps: AtomicU64,
+    split_cpu_item_ps_by_size: [AtomicU64; PLACEMENT_BUCKETS],
+    split_backend_item_ps_by_size: [AtomicU64; PLACEMENT_BUCKETS],
     // The sample each split cell holds back for confirmation, read only
     // while the cell's word carries SPLIT_HELD_FLAG (see `split_update`).
     split_cpu_held: AtomicU64,
@@ -569,9 +593,12 @@ pub struct CallSiteState {
     reduce_cost_samples: AtomicU32,
     /// True once a body this site ran on the calling thread took
     /// longer than the collapse threshold that admitted it. While
-    /// set, the site's calls dispatch regardless of the caller's
-    /// per-item estimate.
+    /// set, the calling thread measures the first items of a call that
+    /// is short by the caller's per-item estimate.
     collapse_overran: AtomicBool,
+    /// Whether the pool's part of this site's calls takes longer than the
+    /// calling thread needs for it.
+    pool_times: PoolTimes,
     /// Seed-depth hysteresis: the depth in force, the depth a recent
     /// call asked for instead, and how many consecutive calls have
     /// asked for it.
@@ -681,10 +708,10 @@ impl CallSiteState {
             place_cpu_ns: [const { AtomicU64::new(0) }; PLACEMENT_BUCKETS],
             place_backend_ns: [const { AtomicU64::new(0) }; PLACEMENT_BUCKETS],
             place_calls: [const { AtomicU32::new(0) }; PLACEMENT_BUCKETS],
-            split_cpu_ns_per_item: AtomicU64::new(0),
-            split_backend_ns_per_item: AtomicU64::new(0),
-            split_cpu_ns_per_item_by_size: [const { AtomicU64::new(0) }; PLACEMENT_BUCKETS],
-            split_backend_ns_per_item_by_size: [const { AtomicU64::new(0) }; PLACEMENT_BUCKETS],
+            split_cpu_item_ps: AtomicU64::new(0),
+            split_backend_item_ps: AtomicU64::new(0),
+            split_cpu_item_ps_by_size: [const { AtomicU64::new(0) }; PLACEMENT_BUCKETS],
+            split_backend_item_ps_by_size: [const { AtomicU64::new(0) }; PLACEMENT_BUCKETS],
             split_cpu_held: AtomicU64::new(0),
             split_backend_held: AtomicU64::new(0),
             split_cpu_held_by_size: [const { AtomicU64::new(0) }; PLACEMENT_BUCKETS],
@@ -692,6 +719,7 @@ impl CallSiteState {
             reduce_cost_sum_cycles: AtomicU64::new(0),
             reduce_cost_samples: AtomicU32::new(0),
             collapse_overran: AtomicBool::new(false),
+            pool_times: PoolTimes::new(),
             active_depth: AtomicU32::new(DEPTH_UNSET),
             pending_depth: AtomicU32::new(DEPTH_UNSET),
             depth_run: AtomicU32::new(0),
@@ -787,10 +815,10 @@ impl CallSiteState {
             place_cpu_ns,
             place_backend_ns,
             place_calls,
-            split_cpu_ns_per_item,
-            split_backend_ns_per_item,
-            split_cpu_ns_per_item_by_size,
-            split_backend_ns_per_item_by_size,
+            split_cpu_item_ps,
+            split_backend_item_ps,
+            split_cpu_item_ps_by_size,
+            split_backend_item_ps_by_size,
             split_cpu_held,
             split_backend_held,
             split_cpu_held_by_size,
@@ -798,6 +826,7 @@ impl CallSiteState {
             reduce_cost_sum_cycles,
             reduce_cost_samples,
             collapse_overran,
+            pool_times,
             active_depth,
             pending_depth,
             depth_run,
@@ -843,8 +872,8 @@ impl CallSiteState {
             window_oncore_cv2,
             window_oncore_cv2_max,
             window_oncore_ticks,
-            split_cpu_ns_per_item,
-            split_backend_ns_per_item,
+            split_cpu_item_ps,
+            split_backend_item_ps,
             split_cpu_held,
             split_backend_held,
             reduce_cost_sum_cycles,
@@ -871,8 +900,8 @@ impl CallSiteState {
             &routing_ewma_ns[..],
             &place_cpu_ns[..],
             &place_backend_ns[..],
-            &split_cpu_ns_per_item_by_size[..],
-            &split_backend_ns_per_item_by_size[..],
+            &split_cpu_item_ps_by_size[..],
+            &split_backend_item_ps_by_size[..],
             &split_cpu_held_by_size[..],
             &split_backend_held_by_size[..],
         ] {
@@ -893,6 +922,7 @@ impl CallSiteState {
         }
         recent_occupancy_pct.store(OCCUPANCY_UNREPORTED, Ordering::Relaxed);
         collapse_overran.store(false, Ordering::Relaxed);
+        pool_times.reset();
         #[cfg(feature = "persisted-calibration")]
         stored.reset();
     }
@@ -1015,11 +1045,17 @@ impl CallSiteState {
     }
 
     /// True once this site ran a collapsed body slower than the
-    /// collapse threshold, which means its estimate reads low enough
-    /// to have made the wrong call.
+    /// collapse threshold. Either its estimate reads too low, or that
+    /// body was interrupted.
     #[inline]
     pub fn collapse_overran(&self) -> bool {
         self.collapse_overran.load(Ordering::Relaxed)
+    }
+
+    /// The times of the pool's part of this site's calls.
+    #[inline]
+    pub(crate) fn pool_times(&self) -> &PoolTimes {
+        &self.pool_times
     }
 
     /// Record that a collapsed body took `elapsed_ns` against a
@@ -1276,6 +1312,16 @@ impl CallSiteState {
             return None;
         }
         Some(self.leaf_sum_ns.load(Ordering::Relaxed) / items)
+    }
+
+    /// [`Self::per_item_ns`] with its fraction, so that an item shorter
+    /// than a nanosecond has a time.
+    pub(crate) fn mean_item_ns(&self) -> Option<f64> {
+        let items = self.leaf_items.load(Ordering::Relaxed);
+        if items == 0 || self.leaf_count.load(Ordering::Relaxed) < 4 {
+            return None;
+        }
+        Some(self.leaf_sum_ns.load(Ordering::Relaxed) as f64 / items as f64)
     }
 
     /// cv^2 per mille of per-item cost at this site, weighted by the
@@ -1788,13 +1834,9 @@ impl CallSiteState {
         }
         let cpu = ewma_value(&self.place_cpu_ns[b]);
         let dev = ewma_value(&self.place_backend_ns[b]);
-        // Every Nth call is a re-probe tick, and one tick in reprobe_rounds
-        // races; every other call costs one compare here.
-        if calls % PLACEMENT_REPROBE_CADENCE == PLACEMENT_REPROBE_CADENCE - 1 {
-            let rounds = reprobe_rounds(cpu, dev);
-            if (calls / PLACEMENT_REPROBE_CADENCE) % rounds == rounds - 1 {
-                return Placement::Race;
-            }
+        // A race costs one compare on every other call.
+        if reprobe_due(calls, cpu, dev) {
+            return Placement::Race;
         }
         if cpu <= dev { Placement::Cpu } else { Placement::Backend }
     }
@@ -1978,12 +2020,12 @@ impl CallSiteState {
 
     /// CPU share of a divisible workload per the learned per-item
     /// throughputs, in parts-per-1000. 500 (an even split) until both
-    /// sides have measurements. CPU share = backend_ns_per_item /
-    /// (cpu_ns_per_item + backend_ns_per_item): the faster side gets
-    /// the larger share.
+    /// sides have measurements. The CPU share is the backend's time for
+    /// an item over the two sides' times for an item added up, so the
+    /// faster side gets the larger share.
     pub fn split_cpu_share_per_mille(&self) -> u32 {
-        let c = ewma_value(&self.split_cpu_ns_per_item);
-        let g = ewma_value(&self.split_backend_ns_per_item);
+        let c = ewma_value(&self.split_cpu_item_ps);
+        let g = ewma_value(&self.split_backend_item_ps);
         if c == 0 || g == 0 {
             return 500;
         }
@@ -2004,16 +2046,16 @@ impl CallSiteState {
     ) {
         if cpu_items > 0 {
             split_update(
-                &self.split_cpu_ns_per_item,
+                &self.split_cpu_item_ps,
                 &self.split_cpu_held,
-                (cpu_ns / cpu_items as u64).max(1),
+                item_ps(cpu_ns, cpu_items),
             );
         }
         if backend_items > 0 {
             split_update(
-                &self.split_backend_ns_per_item,
+                &self.split_backend_item_ps,
                 &self.split_backend_held,
-                (backend_ns / backend_items as u64).max(1),
+                item_ps(backend_ns, backend_items),
             );
         }
     }
@@ -2023,8 +2065,8 @@ impl CallSiteState {
     /// both sides, the site-wide model otherwise.
     pub fn split_cpu_share_per_mille_for(&self, n: u32) -> u32 {
         let b = Self::bucket(n);
-        let c = ewma_value(&self.split_cpu_ns_per_item_by_size[b]);
-        let g = ewma_value(&self.split_backend_ns_per_item_by_size[b]);
+        let c = ewma_value(&self.split_cpu_item_ps_by_size[b]);
+        let g = ewma_value(&self.split_backend_item_ps_by_size[b]);
         if c == 0 || g == 0 {
             return self.split_cpu_share_per_mille();
         }
@@ -2045,16 +2087,16 @@ impl CallSiteState {
         let b = Self::bucket(n);
         if cpu_items > 0 {
             split_update(
-                &self.split_cpu_ns_per_item_by_size[b],
+                &self.split_cpu_item_ps_by_size[b],
                 &self.split_cpu_held_by_size[b],
-                (cpu_ns / cpu_items as u64).max(1),
+                item_ps(cpu_ns, cpu_items),
             );
         }
         if backend_items > 0 {
             split_update(
-                &self.split_backend_ns_per_item_by_size[b],
+                &self.split_backend_item_ps_by_size[b],
                 &self.split_backend_held_by_size[b],
-                (backend_ns / backend_items as u64).max(1),
+                item_ps(backend_ns, backend_items),
             );
         }
         self.record_split(cpu_items, cpu_ns, backend_items, backend_ns);
@@ -2914,14 +2956,36 @@ mod tests {
 
     #[test]
     fn resetting_every_site_covers_the_ones_just_made() {
-        // Safe to run beside the other tests in this module even though
-        // the sweep is process-wide: every one of them that asserts on
-        // counters owns its state as a `static CallSiteState`, which is
-        // never in the registry, and the ones that use caller_site or
-        // site_for_key assert identity and listing, neither of which a
-        // reset changes. This is the one test that resets, so the keyed
-        // site's counters are checked here rather than in a test of
-        // their own that this sweep could land inside.
+        // The sweep clears every site in the registry, also one that
+        // another test is counting at, so it runs in a process of its own.
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("this test binary's path"),
+        )
+        .args([
+            "sched::call_site::tests::resetting_every_site_covers_the_ones_just_made_child",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(SWEEP_ROLE, "sweep")
+        .output()
+        .expect("the child starts");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "the child failed:\n{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "the child ran its one test:\n{stdout}");
+    }
+
+    /// Set in the child process of the test above.
+    const SWEEP_ROLE: &str = "FLYNNEL_TEST_SITE_SWEEP";
+
+    /// The body the test above runs in its child; anywhere else it returns
+    /// at once.
+    #[test]
+    fn resetting_every_site_covers_the_ones_just_made_child() {
+        if std::env::var_os(SWEEP_ROLE).is_none() {
+            return;
+        }
         let mine = caller_site();
         mine.get().record_seed_depth(2);
         mine.get().record_seed_depth(7);
@@ -3514,6 +3578,27 @@ mod tests {
         S.record_split(1000, 10_000, 1000, 30_000);
         let share = S.split_cpu_share_per_mille();
         assert!((700..=800).contains(&share), "share {share}");
+    }
+
+    #[test]
+    fn split_share_tells_apart_two_sides_under_a_nanosecond_an_item() {
+        static S: CallSiteState = CallSiteState::new();
+        let n = 1_000_000;
+        // CPU 0.2 ns an item, backend 0.6 ns.
+        S.record_split_for(n as u32, n, 200_000, n, 600_000);
+        assert_eq!(S.split_cpu_share_per_mille_for(n as u32), 750);
+        assert_eq!(S.split_cpu_share_per_mille(), 750);
+        // CPU 0.6 ns an item, backend 0.9 ns, in another size bucket.
+        S.record_split_for(4 * n as u32, 4 * n, 2_400_000, 4 * n, 3_600_000);
+        assert_eq!(S.split_cpu_share_per_mille_for(4 * n as u32), 600);
+        assert_eq!(S.split_cpu_share_per_mille_for(n as u32), 750);
+    }
+
+    #[test]
+    fn the_time_of_one_item_stays_inside_an_averaged_cell() {
+        assert_eq!(item_ps(0, 10), 1, "a side that took no time is still a measured side");
+        assert_eq!(item_ps(3, 2), 1_500);
+        assert_eq!(item_ps(u64::MAX, 1), EWMA_VALUE_MASK);
     }
 
     #[test]

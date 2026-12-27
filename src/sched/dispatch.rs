@@ -214,7 +214,7 @@ impl AdaptiveDispatcher {
         T: Send,
         F: Fn(&mut [T]) + Sync + Send,
     {
-        let plan = self.build_plan(items.len() as u32);
+        let plan = self.build_plan(items.len().min(u32::MAX as usize) as u32);
         crate::sched::par_iter::for_each_chunk(&plan, items, op);
     }
 
@@ -229,17 +229,15 @@ impl AdaptiveDispatcher {
         op()
     }
 
-    /// Backend-adaptive indexed parallel-for: invokes `work(i)` for
-    /// `i` in `0..count`, routed through the global active
-    /// backend's `DispatchBackend::dispatch_parallel_for` impl.
+    /// Calls `work(i)` once for each `i` in `0..count` through the
+    /// active backend's `DispatchBackend::dispatch_parallel_for`.
     ///
-    /// When the active backend is CPU, this routes through the
-    /// work-stealing arena (same as the per-slice
-    /// [`Self::execute_for_each`] path). When active is CUDA /
-    /// ROCm / Metal / TPU, this dispatches via the GPU/TPU
-    /// runtime if a registered backend is available; falls back
-    /// to CPU gracefully when the active backend is not
-    /// registered.
+    /// `work` is host code, so it runs on this computer's processors
+    /// whichever backend is active: on the work-stealing pool for the
+    /// CPU and Wasm backends, and on threads outside the pool for the
+    /// CUDA, TPU and wgpu backends. The shared-memory backends run
+    /// nothing, since a closure cannot cross a process. The CPU backend
+    /// takes the call when the active backend is not registered.
     ///
     /// Returns `true` when the active backend was not registered
     /// and the work ran on the CPU, so the caller can record the

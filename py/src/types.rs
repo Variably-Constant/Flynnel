@@ -90,11 +90,13 @@ mirror_enum! {
         /// No scheduler at all: serial in the caller, which is right when
         /// any dispatch would cost more than the work.
         Inline,
-        /// One work-stealing arena inside a single NUMA node.
+        /// The workers of one NUMA node, which take work from each other.
         Local,
-        /// One arena per node, with leader-driven steals between them.
+        /// Runs in the same way as Local. It is the tier of the larger items,
+        /// with k_outer 8 to 10, on a computer with several NUMA nodes.
         Hierarchical,
-        /// A federation of pools with per-node replication.
+        /// Runs in the same way as Local. It is the tier of the largest items,
+        /// with k_outer 11 or more.
         Federated,
     }
 }

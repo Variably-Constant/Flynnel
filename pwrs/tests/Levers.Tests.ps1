@@ -99,16 +99,16 @@ Describe 'Get-FlynnelLever' {
             $row.Price | Should -Not -BeNullOrEmpty -Because "$name ships on and must say what it costs"
         }
         foreach ($name in 'batch_weight', 'smt_window', 'latch_monitor', 'backend_spin_monitor',
-                          'kernel_phase_sites', 'spin_monitor', 'join_park', 'slot_park_now',
-                          'wasm_local_store') {
+                          'kernel_phase_sites', 'spin_monitor', 'join_park',
+                          'slot_park_now', 'wasm_local_store') {
             $row = $script:Levers | Where-Object Name -eq $name
             $row.Default | Should -Be 'false'
         }
     }
 
     It 'says why each switch that was measured and kept off stays off' {
-        # The row is where a script reads why a switch it might reach for
-        # is off, so a switch a measurement turned down carries it.
+        # The row is where a script reads why a switch it might use
+        # is off, so a switch a measurement turned down has it.
         foreach ($name in 'join_park', 'slot_park_now', 'wasm_local_store') {
             $row = $script:Levers | Where-Object Name -eq $name
             $row.Price | Should -Not -BeNullOrEmpty -Because "$name was measured and is off"

@@ -40,9 +40,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::chase_lev_mmf::{
-    self, ARGS_INLINE_BYTES, MmfChaseLevDeque, RemoteJobSlot, Steal,
-};
+use super::chase_lev_mmf::{ARGS_INLINE_BYTES, MmfChaseLevDeque, RemoteJobSlot, Steal};
 use super::latch_mmf::{ERR, MmfLatchArena, SET, UNSET, spin_phase};
 use super::pass_registry::{self, Pass};
 use super::wire;
@@ -201,24 +199,9 @@ impl SharedMemoryChaseLevBackend {
             closure_id: slot.closure_id,
             args: slot.args().to_vec(),
         };
-        // Execute via the local pass_registry. The success branch
-        // publishes the reply bytes; the error branch publishes a
-        // utf-8 diagnostic.
-        match pass_registry::execute(&pass) {
-            Ok(reply) => self.latches.publish(slot.latch_offset, &reply).map_err(|e| {
-                BackendError::Launch(format!("latch publish failed: {e:?}"))
-            })?,
-            Err(err) => {
-                let msg = err.to_string();
-                let bytes = msg.as_bytes();
-                let truncated_len = bytes.len().min(chase_lev_mmf::SLOT_SIZE);
-                self.latches
-                    .publish_err(slot.latch_offset, &bytes[..truncated_len])
-                    .map_err(|e| {
-                        BackendError::Launch(format!("latch publish_err failed: {e:?}"))
-                    })?
-            }
-        };
+        self.latches
+            .publish_reply(slot.latch_offset, &pass_registry::execute(&pass))
+            .map_err(|e| BackendError::Launch(format!("latch publish failed: {e:?}")))?;
         Ok(Some(()))
     }
 
@@ -284,21 +267,9 @@ impl SharedMemoryChaseLevBackend {
             closure_id: slot.closure_id,
             args: slot.args().to_vec(),
         };
-        match pass_registry::execute(&pass) {
-            Ok(reply) => self.latches.publish(slot.latch_offset, &reply).map_err(|e| {
-                BackendError::Launch(format!("latch publish failed: {e:?}"))
-            })?,
-            Err(err) => {
-                let msg = err.to_string();
-                let bytes = msg.as_bytes();
-                let truncated_len = bytes.len().min(chase_lev_mmf::SLOT_SIZE);
-                self.latches
-                    .publish_err(slot.latch_offset, &bytes[..truncated_len])
-                    .map_err(|e| {
-                        BackendError::Launch(format!("latch publish_err failed: {e:?}"))
-                    })?
-            }
-        };
+        self.latches
+            .publish_reply(slot.latch_offset, &pass_registry::execute(&pass))
+            .map_err(|e| BackendError::Launch(format!("latch publish failed: {e:?}")))?;
         Ok(Some(()))
     }
 
@@ -412,7 +383,7 @@ impl DispatchBackend for SharedMemoryChaseLevBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::shared_mem::pass_registry::{hash_name, register, unregister};
+    use crate::backend::shared_mem::pass_registry::{PassError, hash_name, register, unregister};
 
     fn temp_paths(label: &str) -> (PathBuf, PathBuf) {
         let mut d = std::env::temp_dir();
@@ -524,6 +495,37 @@ mod tests {
 
         std::fs::remove_file(&d).ok();
         std::fs::remove_file(&l).ok();
+    }
+
+    #[test]
+    fn a_reply_or_an_error_that_does_not_fit_still_comes_back() {
+        let (d, l) = temp_paths("too_long");
+        let be = SharedMemoryChaseLevBackend::create(0, &d, &l, 4, 4).expect("create");
+        let error_of = |name: &str, args: &[u8]| {
+            let handle = be.dispatch_marshal(hash_name(name), args).expect("dispatch");
+            be.drain_one().expect("the peer goes on").expect("had work");
+            be.wait_handle(handle, 1024).expect("wait").expect_err("an error")
+        };
+
+        let long_reply = "flynnel.test.chase_lev.long_reply";
+        register(hash_name(long_reply), |args| Ok(vec![7; usize::from(args[0])]));
+        assert_eq!(error_of(long_reply, &[57]), "the reply has 57 bytes, and 56 fit");
+
+        let long_error = "flynnel.test.chase_lev.long_error";
+        register(hash_name(long_error), |_args| {
+            Err(PassError::ExecutionError("\u{20AC}".repeat(100)))
+        });
+        // The text of an error starts with 16 bytes of its own. 13 of the
+        // three-byte characters fit into the 40 bytes behind them.
+        let text = format!("handler failed: {}", "\u{20AC}".repeat(13));
+        assert_eq!(error_of(long_error, &[]), text);
+
+        unregister(hash_name(long_reply));
+        unregister(hash_name(long_error));
+        drop(be);
+        for path in [&d, &l] {
+            std::fs::remove_file(path).expect("the backend has closed its files");
+        }
     }
 
     #[test]

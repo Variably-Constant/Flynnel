@@ -149,6 +149,22 @@ Describe 'a different trace gives a different root' {
         $a.Root() | Should -Not -Be $b.Root()
     }
 
+    It 'tells apart numbers that are equal only after rounding, and takes their bytes unchanged' {
+        $a = New-FlynnelVerifyChain
+        $b = New-FlynnelVerifyChain
+        $c = New-FlynnelVerifyChain
+        $numbers = [double[]](1.0, 2.0)
+        $bytes = [byte[]]::new(16)
+        [Buffer]::BlockCopy($numbers, 0, $bytes, 0, 16)
+        $a.Add($numbers) | Should -Be 1
+        $b.Add([double[]](1.0, 2.001)) | Should -Be 1
+        $c.AddMany(@(, $bytes)) | Should -Be 1
+        $a.Root() | Should -Not -Be $b.Root()
+        $a.Root() | Should -Be $c.Root()
+        { (New-FlynnelVerifyChain).Add((1, 2)) } |
+            Should -Throw -ExpectedMessage '*The chunk takes an array of numbers of one type*'
+    }
+
     It 'moves the root when the same chunks are submitted in another order' {
         # Order is what a root means. If a reordering rooted the same,
         # the chain could not tell two traces apart by sequence, which

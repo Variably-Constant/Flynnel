@@ -200,28 +200,23 @@ fn reduce_chunks_folds_to_the_same_value_either_way() {
 }
 
 #[test]
-fn a_non_associative_reduce_is_bit_exact_across_routes() {
-    // Float addition is not associative, so a reduction that regrouped
-    // its operands would answer differently. The documented contract is
-    // that the algebraic order holds whichever thread ran which half.
+fn a_reduce_that_does_not_commute_keeps_the_order_of_the_items_on_each_route() {
+    // Appending one list to another is associative and not commutative, so
+    // the result shows whether each reduce got its operands in the order of
+    // the items. A reduce that is not associative, such as the addition of
+    // floating-point numbers, also depends on the chunks, which no route
+    // promises.
     let n = 4096usize;
-    let items: Vec<f64> = (0..n).map(|i| 1.0 / (i as f64 + 1.0)).collect();
-    let run = |per_item_ns: u32| {
-        reduce_chunks(
-            &plan(n, per_item_ns),
-            &items,
-            || 0.0f64,
-            |acc, chunk| chunk.iter().fold(acc, |a, &x| a + x),
-            |a, b| a + b,
-        )
+    let items: Vec<u32> = (0..n as u32).collect();
+    let append = |mut list: Vec<u32>, more: &[u32]| {
+        list.extend_from_slice(more);
+        list
     };
-    let collapsed = run(COLLAPSES);
-    let dispatched = run(DISPATCHES);
-    assert_eq!(
-        collapsed.to_bits(),
-        dispatched.to_bits(),
-        "the two routes must agree bit for bit, not merely closely: {collapsed:?} against {dispatched:?}"
-    );
+    let measured = JobPlan::new(6, n as u32);
+    for (route, plan) in [("collapsed", plan(n, COLLAPSES)), ("dispatched", plan(n, DISPATCHES)), ("measured", measured)] {
+        let listed = reduce_chunks(&plan, &items, Vec::new, append, |a, b| append(a, &b));
+        assert_eq!(listed, items, "{route}");
+    }
 }
 
 #[test]
@@ -254,16 +249,13 @@ fn a_site_that_latches_after_an_overrun_keeps_answering_correctly() {
     // from the same source location routes to the pool instead. The
     // routing changes underneath the caller and the answer must not.
     let n = 64usize;
-    let calling = std::thread::current().id();
     let expect: Vec<u64> = (0..n as u64).collect();
 
     let run = || {
-        let off = AtomicUsize::new(0);
+        let chunks = AtomicUsize::new(0);
         let mut v = vec![0u64; n];
-        for_each_chunk_indexed_min_leaf(&off_the_caller(n, COLLAPSES), &mut v, 1, |start, chunk| {
-            if std::thread::current().id() != calling {
-                off.fetch_add(1, Ordering::Relaxed);
-            }
+        for_each_chunk_indexed_min_leaf(&plan(n, COLLAPSES), &mut v, 1, |start, chunk| {
+            chunks.fetch_add(1, Ordering::Relaxed);
             for (i, slot) in chunk.iter_mut().enumerate() {
                 // Far past any measured collapse threshold, so the
                 // first collapsed body overruns and latches the site.
@@ -271,18 +263,18 @@ fn a_site_that_latches_after_an_overrun_keeps_answering_correctly() {
                 *slot = (start + i) as u64;
             }
         });
-        (v, off.load(Ordering::Relaxed))
+        (v, chunks.load(Ordering::Relaxed))
     };
 
-    let (first, first_off) = run();
+    let (first, first_chunks) = run();
     assert_eq!(first, expect, "the collapsed call is correct");
-    assert_eq!(first_off, 0, "and it did collapse");
+    assert_eq!(first_chunks, 1, "and it did collapse, into one chunk");
 
-    let (second, second_off) = run();
+    let (second, second_chunks) = run();
     assert_eq!(second, expect, "and so is the call after the site latched");
     assert!(
-        second_off > 0,
-        "the site should have stopped collapsing after the overrun, so this call reaches the pool"
+        second_chunks > 1,
+        "the site should have stopped collapsing after the overrun, so this call is cut for the pool"
     );
 }
 

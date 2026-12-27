@@ -6,8 +6,10 @@ submodule named for its crate module (``flynnel.sched.plan.kband_for``).
 ``__binds__`` maps every exported name, dotted from here, to the crate
 paths it reaches.
 
-Flynnel's own kernels run on its pool with the GIL released. A Python
-callable a call takes as a body runs on the calling thread, under the GIL.
+Flynnel's own kernels run on its pool, whose threads never take the GIL. A
+kernel holds the GIL while it uses the caller's array, and releases it
+during any other work. A Python callable a call takes as a body runs on the
+calling thread, under the GIL.
 """
 
 import sys

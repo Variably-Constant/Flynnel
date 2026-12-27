@@ -61,7 +61,8 @@ pub enum AnswerKind {
 /// A parameter's type, as the cmdlet declares it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ParamType {
-    /// An array of doubles.
+    /// Numbers, which the cmdlet reads as doubles: an array of any type of
+    /// number, a list, or one number.
     Doubles,
     /// A double.
     Double,
@@ -90,13 +91,12 @@ impl ParamType {
     /// The CLR type the module's cmdlet declares for it.
     pub const fn clr(&self) -> &'static str {
         match *self {
-            Self::Doubles => "double[]",
             Self::Double => "double",
             Self::Count => "uint",
             Self::Switch => "SwitchParameter",
             Self::Text => "string",
             Self::Texts => "string[]",
-            Self::Object => "object",
+            Self::Doubles | Self::Object => "object",
             Self::Plan => "Flynnel.JobPlan",
             Self::Choice { clr, .. } => clr,
         }

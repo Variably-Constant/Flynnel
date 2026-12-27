@@ -457,6 +457,34 @@ Describe 'work on a running peer' {
         [BitConverter]::ToSingle($r.Result, 4) | Should -Be -1
     }
 
+    It 'takes numbers of any type unchanged, and returns them as the type -As names' {
+        $sum = Submit-FlynnelGpuOp -Op SumU32 -Payload ([uint32[]](300, 70000)) | Wait-FlynnelGpuOp -ResultBytes 8
+        [BitConverter]::ToUInt64($sum.Result, 0) | Should -Be 70300
+        { Submit-FlynnelGpuOp -Op SumU32 -Payload (300, 70000) } |
+            Should -Throw -ExpectedMessage '*-Payload takes an array of numbers of one type*'
+
+        $numbers = [float[]](1.5, 2.5, 300)
+        $buf = New-FlynnelGpuResident -Data $numbers
+        try {
+            $buf.Bytes | Should -Be 12
+            Write-FlynnelGpuResident -Resident $buf -Data ([float[]](7.25)) -Offset 4
+            $back = Read-FlynnelGpuResident -Resident $buf -As Single
+            $back.GetType() | Should -Be ([float[]])
+            $back | Should -Be ([float[]](1.5, 7.25, 300))
+            { Read-FlynnelGpuResident -Resident $buf -As Double } | Should -Throw -ExpectedMessage '*12 bytes*8 bytes*'
+        } finally {
+            Remove-FlynnelGpuResident -Resident $buf
+        }
+
+        $m = New-FlynnelGpuMirror -Data $numbers
+        try {
+            $back = Read-FlynnelGpuMirror -Mirror $m -As Single
+            $back | Should -Be $numbers
+        } finally {
+            Remove-FlynnelGpuMirror -Mirror $m
+        }
+    }
+
     It 'waits on a lane oldest first, names the oldest, and counts what is outstanding' {
         # Two tickets on one lane: Nop twice lands on the next free lane each
         # time, so submit until two share a lane.

@@ -103,17 +103,17 @@ fn total_workers_counts_primaries_and_smt_siblings_together() {
     );
 }
 
-/// `min_leaf = 1` splits a heavy batch into leaves the pool can take at
-/// both the size consumers dispatch and the size where the default floor
-/// does not split it. Which threads then ran the leaves is printed, not
-/// asserted: it also measures how promptly the host ran the workers.
+/// `min_leaf = 1` splits a heavy batch into leaves the pool can take, at
+/// the size consumers dispatch and at the size of the default floor. Which
+/// threads then ran the leaves is printed, not asserted: it also measures
+/// how promptly the host ran the workers.
 ///
 /// This is the contract consumers rely on: every heavy-per-item site
 /// they own passes `min_leaf = 1`, and losing the split there costs
 /// them all parallelism on batches whose items are milliseconds to
 /// seconds of work.
 ///
-/// The companion test records why they pass it.
+/// The companion test covers the same batches at the default floor.
 #[test]
 fn min_leaf_one_keeps_a_heavy_batch_parallel_at_both_sizes() {
     require_more_than_one_worker();
@@ -128,41 +128,26 @@ fn min_leaf_one_keeps_a_heavy_batch_parallel_at_both_sizes() {
     }
 }
 
-/// The default floor serializes a heavy batch at 256 items and does not
-/// at 32.
+/// The default floor of 256 items splits a heavy batch too, at 32 items and
+/// at 256. A plan with 32 items or fewer makes each item a leaf. In a larger
+/// batch the calling thread measures the first item, and a heavy one is a
+/// leaf of its own.
 ///
-/// Consumers pass `min_leaf = 1` citing a scheduler fork's documentation
-/// that at 256 items against a 256-item floor the bisect runs serial.
-/// That claim traces to one source and reached here twice only because a
-/// second consumer had read the same document, so it arrived as folklore
-/// rather than as a measurement. It is correct: at 256 the default entry
-/// runs on one thread.
-///
-/// It is also narrower than it sounds. At 32 items the same entry spread
-/// across every worker, so the floor is not simply serializing every
-/// small batch, and a consumer reasoning from the claim alone would
-/// expect a serial run it does not get.
-///
-/// Both halves are pinned because either moving is worth knowing: if 256
-/// starts spreading, `min_leaf = 1` has become belt-and-braces; if 32
-/// stops, consumers at that size lose parallelism they currently have.
+/// A consumer that passes `min_leaf = 1` for heavy items does not depend on
+/// this. One that uses the default floor does, and a single leaf here takes
+/// its whole parallelism away.
 #[test]
-fn the_default_floor_serializes_at_the_floor_size_but_not_below_it() {
+fn the_default_floor_splits_a_heavy_batch_at_both_sizes() {
     require_more_than_one_worker();
-    let at_floor = spread_of(256, None);
-    assert_eq!(
-        (at_floor.leaves, at_floor.threads),
-        (1, 1),
-        "256 heavy items against a 256-item floor is one leaf on one thread"
-    );
-    let small = spread_of(32, None);
-    assert!(
-        small.leaves > 1,
-        "32 heavy items split at the default floor; saw {} leaf. If this \
-         becomes 1 the floor has started governing below its own size and \
-         consumers should be told",
-        small.leaves
-    );
+    for n in [32usize, 256usize] {
+        let spread = spread_of(n, None);
+        assert!(
+            spread.leaves > 1,
+            "the default floor must split {n} heavy items into more than one \
+             leaf for the pool to take; saw {}",
+            spread.leaves
+        );
+    }
 }
 
 /// How one dispatch of heavy items ran: the leaves the entry cut the

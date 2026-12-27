@@ -332,15 +332,15 @@ mod platform {
 mod tests {
     use super::{run, running_stack_low};
 
-    /// Recurses `depth` times with a page of locals in each frame, so the
-    /// whole recursion takes at least `depth` pages of stack.
+    /// Calls itself, with a page of locals in each frame, until it uses
+    /// `bytes` of stack below the address `top`. Returns the number of calls.
     #[inline(never)]
-    fn burn(depth: usize) -> u64 {
-        let page = std::hint::black_box([depth as u8; 4096]);
-        if depth == 0 {
-            return u64::from(page[0]);
+    fn use_stack(top: usize, bytes: usize) -> usize {
+        let page = std::hint::black_box([0u8; 4096]);
+        if top - page.as_ptr() as usize >= bytes {
+            return 1;
         }
-        burn(depth - 1) + u64::from(page[depth % 4096])
+        use_stack(top, bytes) + 1 + usize::from(page[0])
     }
 
     #[test]
@@ -348,13 +348,17 @@ mod tests {
         let small = std::thread::Builder::new()
             .stack_size(512 * 1024)
             .spawn(|| {
-                let mut total = 0;
-                run(8 * 1024 * 1024, || total = burn(1024)).expect("a stack was made");
-                total
+                let mut calls = 0;
+                run(8 * 1024 * 1024, || {
+                    let top = std::hint::black_box(0u8);
+                    calls = use_stack(&raw const top as usize, 4 * 1024 * 1024);
+                })
+                .expect("a stack was made");
+                calls
             })
             .expect("the thread started");
-        let total = small.join().expect("the body fit the kept stack");
-        assert_eq!(total, (1..=1024u64).map(|depth| depth % 256).sum::<u64>());
+        let calls = small.join().expect("the body fit the kept stack");
+        assert!(calls > 1, "4 MiB take more than one call");
     }
 
     #[test]

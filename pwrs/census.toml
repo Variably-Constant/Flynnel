@@ -73,6 +73,16 @@ reason = "internal-to-another-surface"
 note = "the declared kernels as jobs, bound through the kernel cmdlets family: each of Invoke-FlynnelMap, Update-FlynnelArray, Invoke-FlynnelZip, Measure-FlynnelReduce, Get-FlynnelPrefixSum, Get-FlynnelHistogram, Get-FlynnelDotProduct, Invoke-FlynnelSort, Measure-FlynnelFileHash, Test-FlynnelFileHash, Search-FlynnelFile, Measure-FlynnelFileLine, Measure-FlynnelFileByte, Search-FlynnelText, Measure-FlynnelTextCount, Split-FlynnelText and Update-FlynnelText builds its kernel's job and drives it on the pool. The job protocol and the answer types are what that driving reads, DESCRIPTORS is held to those cmdlets' metadata by the module's own test, and REVISION is Get-FlynnelNativeEntry's KernelsRevision"
 
 [[entry]]
+item = "crate::sched::run_job"
+reason = "internal-to-another-surface"
+note = "runs a declared kernel's job on the pool. Measure-FlynnelPlanRace and Measure-FlynnelPlanExplore run each arm's map through it, and every kernel cmdlet runs its job through run_job_from"
+
+[[entry]]
+item = "crate::sched::run_job_from"
+reason = "internal-to-another-surface"
+note = "run_job with the source line it is measured at given by the caller. Every kernel cmdlet runs its job through it, inside the module's background scope"
+
+[[entry]]
 item = "crate::sched::par_iter::for_each_chunk_indexed_min_leaf"
 reason = "takes-a-rust-closure"
 reaches = "Invoke-FlynnelMap"
@@ -172,7 +182,7 @@ note = "read by Get-FlynnelReducePath, which writes nothing at all when no reduc
 [[entry]]
 item = "crate::sched::par_iter::last_background_stopped"
 reason = "internal-to-another-surface"
-note = "read after each phase by the kernel driver, which writes FlynnelBackgroundStopped in place of a kernel's answer when a phase under a Background plan stopped, and by the racing cmdlets' arms, which give the stop as the arm's refusal. A script reading it would read the pipeline thread's last dispatch, which is the kernel's own and already reported"
+note = "read by Measure-FlynnelPrimitive, which writes FlynnelBackgroundStopped in place of its row when a dispatch under a Background plan stopped. A script reading it would read the pipeline thread's last dispatch, which is the command's own and already reported"
 
 [[entry]]
 item = "crate::sched::par_iter::in_background_scope"
@@ -486,7 +496,7 @@ note = "the same, against the site's measured window rather than its learned cla
 [[entry]]
 item = "crate::sched::plan::JobPlan::with_caller_runs"
 reason = "internal-to-another-surface"
-note = "the native chunk runner turns it off on its own dispatch, since its v1 contract keeps every body off the calling thread; a cmdlet's body is the module's own code, which may run on the pipeline thread's kept stack, so no Flynnel.JobPlan option asks for it"
+note = "the native chunk runner turns it off on its own dispatch, since its v1 contract keeps every body off the calling thread; a cmdlet's body is the module's own code, which may run on the pipeline thread, so no Flynnel.JobPlan option sets it"
 
 # ---------------------------------------------------------------------
 # The split observer, read through the pool family
@@ -578,7 +588,7 @@ note = "writes to stderr, which a cmdlet cannot compose; the calling thread's re
 [[entry]]
 item = "crate::sched::occupancy::OccupancyWindow"
 reason = "internal-to-another-surface"
-note = "bound as Measure-FlynnelOccupancy, which starts a window, sleeps and samples it in one call; an open window is not a thing a script can usefully hold across a pipeline"
+note = "bound as Measure-FlynnelOccupancy, which starts a window, keeps the thread busy for its length and samples it in one call; an open window is not a thing a script can usefully hold across a pipeline"
 
 # ---------------------------------------------------------------------
 # The rings, each generic over T and each bound at one instantiation
@@ -715,6 +725,21 @@ note = "the trait a backend implements for its own device memory so a KernelArg 
 item = "crate::backend::KernelHandle"
 reason = "internal-to-another-surface"
 note = "an opaque u64 the backend issued; it reaches a script as the KernelHandle column of Flynnel.AccelTarget, and a Flynnel.WgpuKernel holds its own"
+
+[[entry]]
+item = "crate::backend::Number"
+reason = "internal-to-another-surface"
+note = "the values of Flynnel.NumberType, which -As takes, and the element types of the typed arrays that -Data, -Payload and -Immediates take"
+
+[[entry]]
+item = "crate::backend::as_bytes"
+reason = "internal-to-another-surface"
+note = "called on each typed array that -Data, -Payload and -Immediates take, so a script passes [float[]] or [int[]] and writes no conversion"
+
+[[entry]]
+item = "crate::backend::as_bytes_mut"
+reason = "internal-to-another-surface"
+note = "called on the array that a read writes, whose element type -As names"
 
 [[entry]]
 item = "crate::backend::detect"
@@ -1190,7 +1215,7 @@ note = "the declarative front door: the caller describes the workload and it pic
 [[entry]]
 item = "crate::sched::plan"
 reason = "internal-to-another-surface"
-note = "JobPlan and its builders are Flynnel.Plan. New-FlynnelPlan makes one, Update-FlynnelPlan carries one parameter per builder, and Resolve-FlynnelPlan answers what the resolved methods compute: the workers, the leaves, the chunk count, the estimate and the backend. A cmdlet per builder would be a 1907 ns crossing each to set one field of an object the caller already holds. The free functions are read the same way: kband_for as Get-FlynnelKBand, pick_tier and promotes_on_tile_count and smt_window_decisions as columns on the resolved plan"
+note = "JobPlan and its builders are Flynnel.Plan. New-FlynnelPlan makes one, Update-FlynnelPlan has one parameter per builder, and Resolve-FlynnelPlan reports what the resolved methods compute: the workers, the leaves, the chunk count, the estimate and the backend. A cmdlet per builder would be one call from the script for each field of an object the caller already has. The free functions are read the same way: kband_for as Get-FlynnelKBand, pick_tier and promotes_on_tile_count and smt_window_decisions as columns on the resolved plan"
 
 [[entry]]
 item = "crate::sched::hybrid"
@@ -1400,14 +1425,140 @@ reaches = "Invoke-FlynnelMap"
 note = "the flat re-export of join and the two par_for_each helpers, for callers who want the scheduler without the module path. The same closures as sched::arena and sched::par_iter: join through every declared kernel's block dispatch, the par_for_each helpers' for_each_chunk through Measure-FlynnelPrimitive"
 
 [[entry]]
-item = "crate::backend::tpu_jax"
-reason = "unsafe-or-structural"
-note = "constructing one binds a JAX runtime this process must already host, and its device list is that runtime's. Get-FlynnelBackend reports whether the Tpu kind is registered, available and detected on this host, which is the question a script can act on; registering a backend is not"
+item = "crate::backend::tpu_jax::TpuJaxBackend"
+reason = "internal-to-another-surface"
+note = "Flynnel.JaxBackend contains one, and New-FlynnelJaxBackend starts it"
 
 [[entry]]
-item = "crate::backend::wasm"
-reason = "unsafe-or-structural"
-note = "the same shape as the JAX backend: constructing one registers a runtime rather than reading it. Get-FlynnelBackend writes the Wasm row"
+item = "crate::backend::tpu_jax::TpuJaxBackend::new"
+reason = "internal-to-another-surface"
+note = "bound as New-FlynnelJaxBackend without -DeviceId"
+
+[[entry]]
+item = "crate::backend::tpu_jax::TpuJaxBackend::with_device"
+reason = "internal-to-another-surface"
+note = "bound as New-FlynnelJaxBackend -DeviceId"
+
+[[entry]]
+item = "crate::backend::tpu_jax::TpuJaxBackend::devices"
+reason = "internal-to-another-surface"
+note = "the Devices property of Flynnel.JaxBackend"
+
+[[entry]]
+item = "crate::backend::tpu_jax::TpuJaxBackend::call"
+reason = "internal-to-another-surface"
+note = "bound as Invoke-FlynnelJaxKernel"
+
+[[entry]]
+item = "crate::backend::tpu_jax::replies_unclaimed"
+reason = "internal-to-another-surface"
+note = "the RepliesUnclaimed method of Flynnel.JaxBackend"
+
+[[entry]]
+item = "crate::backend::tpu_jax::JaxArray"
+reason = "internal-to-another-surface"
+note = "a number, a typed array or an array with several dimensions: the -Arguments of Invoke-FlynnelJaxKernel and what it writes"
+
+[[entry]]
+item = "crate::backend::tpu_jax::JaxNumber"
+reason = "internal-to-another-surface"
+note = "the element types of the arrays Invoke-FlynnelJaxKernel takes and writes"
+
+[[entry]]
+item = "crate::backend::wasm::WasmBackend"
+reason = "internal-to-another-surface"
+note = "Flynnel.WasmBackend contains one, and New-FlynnelWasmBackend starts it"
+
+[[entry]]
+item = "crate::backend::wasm::WasmBackend::new"
+reason = "internal-to-another-surface"
+note = "bound as New-FlynnelWasmBackend without -DeviceId"
+
+[[entry]]
+item = "crate::backend::wasm::WasmBackend::with_device"
+reason = "internal-to-another-surface"
+note = "bound as New-FlynnelWasmBackend -DeviceId"
+
+[[entry]]
+item = "crate::backend::wasm::WasmBackend::call"
+reason = "internal-to-another-surface"
+note = "bound as Invoke-FlynnelWasmKernel -Arguments"
+
+[[entry]]
+item = "crate::backend::wasm::WasmBackend::call_many"
+reason = "takes-a-rust-closure"
+reaches = "Invoke-FlynnelWasmKernel"
+note = "one call for each index on the workers, with the arguments from a closure. -InputObject takes them from arrays through call_arrays and runs the same calls"
+
+[[entry]]
+item = "crate::backend::wasm::BACKGROUND_STOPPED"
+reason = "internal-to-another-surface"
+note = "the text of a stop, which Invoke-FlynnelWasmKernel writes as a FlynnelBackgroundStopped error"
+
+[[entry]]
+item = "crate::backend::wasm::WasmBackend::signature"
+reason = "internal-to-another-surface"
+note = "the Parameters and Results properties of Flynnel.WasmKernel"
+
+[[entry]]
+item = "crate::backend::wasm::WasmBackend::instance"
+reason = "internal-to-another-surface"
+note = "bound as New-FlynnelWasmInstance"
+
+[[entry]]
+item = "crate::backend::wasm::WasmInstance"
+reason = "internal-to-another-surface"
+note = "Flynnel.WasmInstance contains one, and New-FlynnelWasmInstance makes it"
+
+[[entry]]
+item = "crate::backend::wasm::WasmInstance::call"
+reason = "internal-to-another-surface"
+note = "bound as Invoke-FlynnelWasmInstance"
+
+[[entry]]
+item = "crate::backend::wasm::WasmInstance::signature"
+reason = "internal-to-another-surface"
+note = "Invoke-FlynnelWasmInstance converts its -Arguments to the types it reads there"
+
+[[entry]]
+item = "crate::backend::wasm::WasmInstance::memory_bytes"
+reason = "internal-to-another-surface"
+note = "the MemoryBytes method of Flynnel.WasmInstance"
+
+[[entry]]
+item = "crate::backend::wasm::WasmInstance::write"
+reason = "internal-to-another-surface"
+note = "bound as Write-FlynnelWasmInstance"
+
+[[entry]]
+item = "crate::backend::wasm::WasmInstance::read"
+reason = "internal-to-another-surface"
+note = "bound as Read-FlynnelWasmInstance"
+
+[[entry]]
+item = "crate::backend::wasm::WasmType"
+reason = "internal-to-another-surface"
+note = "bound as Flynnel.WasmType"
+
+[[entry]]
+item = "crate::backend::wasm::WasmSignature"
+reason = "internal-to-another-surface"
+note = "the Parameters and Results properties of Flynnel.WasmKernel"
+
+[[entry]]
+item = "crate::backend::wasm::WasmArray"
+reason = "internal-to-another-surface"
+note = "the arrays -InputObject of Invoke-FlynnelWasmKernel takes, converted to the types of the parameters, and the array it writes"
+
+[[entry]]
+item = "crate::backend::wasm::WasmReturn"
+reason = "generic-over-caller-type"
+note = "the Rust type a caller names for the result of a call. Invoke-FlynnelWasmKernel writes each number in the type the function returns"
+
+[[entry]]
+item = "crate::backend::wasm::WasmValue"
+reason = "internal-to-another-surface"
+note = "each number Invoke-FlynnelWasmKernel and Invoke-FlynnelWasmInstance write"
 
 [[entry]]
 item = "crate::backend::wgpu::WgpuBackend"
@@ -2112,4 +2263,10 @@ note = "enqueues on raw device addresses and a workspace the caller made; the ho
 [[entry]]
 item = "crate::notice"
 reason = "unsafe-or-structural"
-note = "the sink an embedding program installs for the scheduler's notes is a Rust fn(&str), code a script has no way to supply. This module installs its own when it is first imported into a runspace of the process, and every command writes the notes kept since the last one on its verbose stream as 'Flynnel noted: <note>'"
+note = "the sink an embedding program installs for the scheduler's notes is a Rust fn(&str), code a script has no way to supply. This module installs its own when it is first imported into a runspace of the process, and every command writes the notes collected since the last one on its verbose stream as 'Flynnel noted: <note>'"
+
+[[entry]]
+item = "crate::notice::raised_during"
+reason = "takes-a-rust-closure"
+reaches = "New-FlynnelJaxBackend"
+note = "returns the notes that a closure raised. The commands that open a device open it inside one, so the error of a device that does not open has the reason"

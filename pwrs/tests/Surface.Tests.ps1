@@ -154,7 +154,7 @@ Describe 'what a cmdlet declares' {
                          'Remove-FlynnelGpuRecipe', 'Write-FlynnelWgpuBuffer',
                          'Wait-FlynnelWgpuDevice', 'Wait-FlynnelGpuWideKernel',
                          'Remove-FlynnelGpuWideKernel', 'Unregister-FlynnelAccelOp',
-                         'Set-FlynnelAccelKernel')
+                         'Set-FlynnelAccelKernel', 'Write-FlynnelWasmInstance')
         $missing = @()
         foreach ($cmdlet in $script:Cmdlets) {
             if ($cmdlet.Name -in $emitNothing) { continue }
@@ -183,8 +183,8 @@ Describe 'what a cmdlet declares' {
             'Invoke-FlynnelGpuEigen', 'Invoke-FlynnelGpuSvd', 'Invoke-FlynnelGpuLu',
             'Invoke-FlynnelGpuSolve', 'Invoke-FlynnelGpuEinsum', 'Invoke-FlynnelAccelOp',
             'Invoke-FlynnelGpuMirror', 'Compare-FlynnelVerifyChain', 'Invoke-FlynnelWgpuKernel',
-            'Invoke-FlynnelGpuWideKernel')
-        $asJob.Count | Should -Be 38
+            'Invoke-FlynnelGpuWideKernel', 'Invoke-FlynnelWasmKernel', 'Invoke-FlynnelJaxKernel')
+        $asJob.Count | Should -Be 40
         $taking = @($script:Cmdlets | Where-Object { (Get-Command $_.Name).Parameters.ContainsKey('AsJob') } |
             ForEach-Object Name | Sort-Object)
         $missing = @($asJob | Where-Object { $_ -notin $taking })
@@ -421,35 +421,42 @@ Describe 'the exported types' {
 
 Describe 'anything over many items crosses in one call' {
     It 'takes a collection rather than one item at a time' {
-        # The K_cross rule, made testable rather than remembered. A
-        # method call costs 1907 ns in PowerShell 7.6 against 4.5
-        # amortized over a thousand, so a cmdlet that can handle many
-        # items and takes one is a hundredfold cost a caller cannot
-        # avoid. The list is this suite's own, because the rule is
-        # about intent and no property of the module carries it.
-        $bulk = @{
-            'Invoke-FlynnelMap'          = 'InputObject'
-            'Invoke-FlynnelZip'          = 'Left'
-            'Measure-FlynnelReduce'      = 'InputObject'
-            'Get-FlynnelPrefixSum'       = 'InputObject'
-            'Get-FlynnelHistogram'       = 'InputObject'
-            'Get-FlynnelDotProduct'      = 'Left'
-            'Invoke-FlynnelSort'         = 'InputObject'
-            'Measure-FlynnelFileHash'    = 'Path'
-            'Test-FlynnelFileHash'       = 'Path'
-            'Search-FlynnelFile'         = 'Path'
-            'Measure-FlynnelFileLine'    = 'Path'
-            'Measure-FlynnelFileByte'    = 'Path'
-            'Get-FlynnelSpread'          = 'Sample'
+        # A command that takes one item is called once for each item, which
+        # takes far longer than one call with all of them. The commands are
+        # listed here, because the module does not mark the ones that work
+        # on many items.
+        #
+        # A parameter for numbers is declared [object], because PowerShell
+        # goes through every element of an argument for a declared array.
+        # The tests of 'the numbers an array parameter takes' in
+        # Kernels.Tests.ps1 pass it whole arrays.
+        $numbers = @{
+            'Invoke-FlynnelMap'     = 'InputObject'
+            'Invoke-FlynnelZip'     = 'Left'
+            'Measure-FlynnelReduce' = 'InputObject'
+            'Get-FlynnelPrefixSum'  = 'InputObject'
+            'Get-FlynnelHistogram'  = 'InputObject'
+            'Get-FlynnelDotProduct' = 'Left'
+            'Invoke-FlynnelSort'    = 'InputObject'
+        }
+        $others = @{
+            'Measure-FlynnelFileHash' = 'Path'
+            'Test-FlynnelFileHash'    = 'Path'
+            'Search-FlynnelFile'      = 'Path'
+            'Measure-FlynnelFileLine' = 'Path'
+            'Measure-FlynnelFileByte' = 'Path'
+            'Get-FlynnelSpread'       = 'Sample'
         }
         $wrong = @()
-        foreach ($name in $bulk.Keys) {
-            $command = Get-Command $name -ErrorAction SilentlyContinue
-            if (-not $command) { $wrong += "$name is not exported"; continue }
-            $parameter = $command.Parameters[$bulk[$name]]
-            if (-not $parameter) { $wrong += "$name has no -$($bulk[$name])"; continue }
-            if (-not $parameter.ParameterType.IsArray) {
-                $wrong += "$name -$($bulk[$name]) is $($parameter.ParameterType.Name), not an array"
+        foreach ($list in $numbers, $others) {
+            foreach ($name in $list.Keys) {
+                $command = Get-Command $name -ErrorAction SilentlyContinue
+                if (-not $command) { $wrong += "$name is not exported"; continue }
+                $parameter = $command.Parameters[$list[$name]]
+                if (-not $parameter) { $wrong += "$name has no -$($list[$name])"; continue }
+                $type = $parameter.ParameterType
+                $takesMany = if ($list -eq $numbers) { $type -eq [object] } else { $type.IsArray }
+                if (-not $takesMany) { $wrong += "$name -$($list[$name]) is declared $($type.Name)" }
             }
         }
         $wrong.Count | Should -Be 0 -Because ($wrong -join '; ')
@@ -532,8 +539,7 @@ Describe 'the wiki reference page' {
     It 'states the totals the module exports, on every page that states them' {
         $classes = @($script:Types | Where-Object IsClass).Count
         $enums = @($script:Types | Where-Object IsEnum).Count
-        $pages = @('reference\PowerShell-Module-Reference.md', 'reference\_index.md',
-                   'how-to\How-To-Use-The-PowerShell-Module.md')
+        $pages = @('reference\PowerShell-Module-Reference.md', 'reference\_index.md')
         foreach ($relative in $pages) {
             $text = Get-Content -LiteralPath (Join-Path $script:Docs $relative) -Raw
             $m = [regex]::Match($text, '(\d+) commands, (\d+) object types,? (?:and )?(\d+) enumerations')

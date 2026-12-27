@@ -54,7 +54,7 @@ Every field is `pub`; the constructors and builder methods below are the usual w
 
 ### `batch_size: u32`
 
-Number of independent operations being scheduled together. `pick_tier` moves an `Inline`-band plan to `Local` at 256 items or more, and folds a `Local`-band plan, or a `Hierarchical` one on a single-node host, back to `Inline` under 32 items, unless a leaf shape, a stated per-item cost, a matrix-extension `hw_class` or `use_smt` promotes it. `JobPlan::new` sets `use_smt` itself for 32 items or fewer when it has no hint, so a plan from `new` takes neither fold.
+Number of independent operations being scheduled together. `pick_tier` moves an `Inline`-band plan to `Local` at 256 items or more, and folds a `Local`-band plan, or a `Hierarchical` one on a single-node host, back to `Inline` under 32 items, unless a leaf shape, a stated per-item cost, a matrix-extension `hw_class` or `use_smt` promotes it. `JobPlan::new` sets `use_smt` itself for 32 items or fewer when it has no hint, so a plan from `new` takes neither fold. A plan that turns off [`caller_runs`](#caller_runs-bool) is never `Inline`.
 
 ### `hw_class: HwClass`
 
@@ -92,7 +92,7 @@ The source's own guidance:
 
 Caller-supplied estimate of per-item cost in nanoseconds. Lets dispatchers (`collect_indexed_heartbeat`, for example) settle serial against parallel at entry, without rdtsc-polling.
 
-When set, [`estimated_total_ns`](#estimated_total_ns) returns `estimated_per_item_ns * batch_size`, and a total below this process's measured collapse threshold (`par_iter::inline_collapse_threshold_ns()`) runs serial on the calling thread with no scheduling at all. The threshold is measured, not a constant; [the host dispatch profile](Sched-Module-Reference.md#host-dispatch-profile) describes how.
+When set, [`estimated_total_ns`](#estimated_total_ns) returns `estimated_per_item_ns * batch_size`, and a total below this process's measured collapse threshold (`par_iter::inline_collapse_threshold_ns()`) runs serial on the calling thread with no scheduling at all. The threshold is measured, not a constant; [the host dispatch profile](Sched-Module-Reference.md#host-dispatch-profile) describes how. When such a call takes longer than the threshold, the calling thread [measures the first items](Sched-Module-Reference.md#the-first-items-of-a-call) of the later ones.
 
 The source's per-op figures, on Zen 3 with `FpN<8>`:
 
@@ -106,17 +106,16 @@ The source's per-op figures, on Zen 3 with `FpN<8>`:
 
 ### `estimated_per_item_ns_explicit: bool`
 
-`true` when [`estimated_per_item_ns`](#estimated_per_item_ns-optionu32) is the caller's own, set through [`with_estimated_per_item_ns`](#builder-methods) or `with_cost_ns_per_elem`, or measured by the entry probe in `for_each_chunk`. `false` when the value is a classifier default from [`new`](#new) or [`set_profile`](#set_profile), which write the profile's default of 12, 50 or 600 ns.
+`true` when [`estimated_per_item_ns`](#estimated_per_item_ns-optionu32) is the caller's own, set through [`with_estimated_per_item_ns`](#builder-methods) or `with_cost_ns_per_elem`, or measured on [the first items of a call](Sched-Module-Reference.md#the-first-items-of-a-call). `false` when the value is a classifier default from [`new`](#new) or [`set_profile`](#set_profile), which write the profile's default of 12, 50 or 600 ns.
 
 Three readers trust only an explicit value: `pick_tier`'s heavy-item override, `with_leaf_shape`'s re-classification, and the leaf width the chunked walks derive from [`optimal_chunk_count_for`](#optimal_chunk_count_for).
 
-Without an explicit value, `for_each_chunk`'s probe measures the per-item cost. It times item 0 first and trusts a reading far enough above the timer's bracket as a heavy item.
+Without an explicit value, the calling thread measures the time on the first items of most calls. One reading can be far too long, because the first run of a closure loads its code from memory, and the system can interrupt the thread. The calling thread therefore gives the remaining items to the pool only after a reading with these properties:
 
-A first call at a site pays one-time costs that read the same way: a one-add item measured 30 us on a quiet 16-worker host and 79 us under a saturated one. So a single trusted reading below four times the [collapse threshold](Sched-Module-Reference.md#host-dispatch-profile), with a tail at least a worker's width, is confirmed:
+- It is at least ten times as long as one reading of the time stamp counter, and at least a 32nd of the work that the pool has to take off the calling thread.
+- It is at most four times as long as the time known before it, or at least as long as the [collapse threshold](Sched-Module-Reference.md#host-dispatch-profile). The time known before it is that of the part before it, or the usual time of the source line.
 
-- Up to three more items are timed one at a time, and the minimum is taken, since preemption only inflates a reading.
-- Confirmation stops at the first reading that puts the tail under the threshold.
-- A light batch costs one confirmation, and a heavy one at most three items, each under the allowance.
+Until then, the calling thread runs more items, in parts of growing size. A part has at most a quarter of the items of the call. Only the last part can have more, when it is too short to be measured.
 
 ### `spin_before_yield_ns: Option<u64>`
 
@@ -166,9 +165,9 @@ Which dispatch target to route this job to. `None` means the CPU backend; `Some(
 
 Per-call leaf-count multiplier expressed as a log2, capping the bisect leaves at `workers * 2^log2` for this dispatch only. It applies on every route, by two different mechanisms.
 
-On the routes that take a split budget (the triple, indexed and collect helpers, the token-bucket and reduce paths, and `for_each_chunk`'s probe and pinned-variant routes) it caps the leaves at `workers * 2^log2`.
+On the routes that take a split budget it caps the leaves at `workers * 2^log2`. These routes are the collect helpers, the token-bucket and reduce paths, the indexed and triple walks of a plan with a [`bisect_variant`](#bisect_variant-optionbisectvariant), and `for_each_chunk` after it has measured a call with fewer than 256 items for each worker.
 
-On the seed-depth route, which is what `for_each_chunk` and `for_each_chunk_indexed` take when the plan has an authoritative per-item estimate, it shifts the depth: `adaptive_seed_depth` derives a depth from the estimate, applies the worker floor and the hysteresis stabilizer, then adds this log2, capped at one leaf per item. A factor of 2 on a depth of 6 seeds 256 leaves rather than 64. Only a factor the caller set through [`with_oversubscription_log2`](#builder-methods) shifts the seed depth; a profile-derived or measured factor does not, and neither does the process-global split multiplier.
+On the seed-depth route, which the other calls of these functions take, it shifts the depth: `adaptive_seed_depth` derives a depth from the estimate, applies the worker floor and the hysteresis stabilizer, then adds this log2, capped at one leaf per item. A factor of 2 on a depth of 6 seeds 256 leaves rather than 64. Only a factor the caller set through [`with_oversubscription_log2`](#builder-methods) shifts the seed depth; a profile-derived or measured factor does not, and neither does the process-global split multiplier.
 
 ### A profile-derived plan follows the observer, not its own factor
 
@@ -195,9 +194,17 @@ Hard cap on the worker count for this dispatch. `None` means every available wor
 
 ### `caller_runs: bool`
 
-Whether a caller outside the pool may run its own job. A dispatch from a thread that is not a worker puts its job in the caller's slot and spins for the plan's budget. When that budget is spent with the job still in the slot, the caller runs the job itself, on a worker-sized stack reserved for its thread, taking work only from its own slot's deques.
+Whether items may run on a calling thread outside the pool. `true` unless [`with_caller_runs(false)`](#builder-methods) turns it off.
 
-`true` unless [`with_caller_runs(false)`](#builder-methods) turns it off, so that no body of the dispatch runs on the calling thread: such a caller parks until a worker takes the job. The native chunk runner turns it off, since `flynnel_run_chunks_v1` promises that no body runs on the calling thread.
+When it is on, such a thread runs items in these cases:
+
+- The call is short, and the thread runs all of it.
+- The thread runs [the first items of a call](Sched-Module-Reference.md#the-first-items-of-a-call) to measure them.
+- No worker has taken the thread's job by the end of its spin budget. The thread then runs the job itself, on a worker-sized stack reserved for it, taking work only from its own slot's deques.
+
+When it is off, a worker runs the whole call, and the calling thread waits. Only a plan capped at one worker still runs on the calling thread. Turn it off for a closure that needs more stack than the calling thread has. A worker has a stack of 8 MiB.
+
+The native chunk runner turns it off, since `flynnel_run_chunks_v1` promises that no body runs on the calling thread.
 
 ### `background: bool`
 
@@ -207,7 +214,7 @@ A foreground dispatch is one made from a thread outside the pool, with a plan no
 
 Through `par_iter::for_each_chunk_indexed_min_leaf` and the entries built on it (`for_each_chunk_indexed`, `for_each_indexed`, `for_each_chunk_ref`), a background dispatch reads `foreground_waiting()` at these points:
 
-- Before each leaf, each entry-probe unit and each split.
+- Before each leaf, each part that the calling thread measures, and each split.
 - Between the pieces each leaf runs in. A background leaf calls its body once per `min_leaf` items, the last piece taking the remainder, so no call has fewer than `min_leaf` items.
 
 The first read that returns true stops it: no further piece starts, the pieces already running finish, and the call returns once they have, with `par_iter::last_background_stopped()` returning true on the calling thread. The stopped call's skipped leaves, a leaf the stop cut between pieces, and its wall time are not recorded at its call site.
@@ -340,7 +347,7 @@ All builders take `self` by value and return `Self`, so they chain: `JobPlan::ne
 | `with_spin_before_yield_ns(ns: u64)` | Sets `spin_before_yield_ns = Some(ns)`; `0` yields at once. Replaces what the classifier and the host profile would set. |
 | `with_oversubscription_log2(log2: u8)` | Sets `oversubscription_log2 = Some(log2)`, clamped to `[0, 3]`, and marks it the caller's. |
 | `with_workers(n: u32)` | Sets `worker_cap = Some(n)`, at least 1. A cap of 1 runs the dispatch serially on the calling thread. |
-| `with_caller_runs(enable: bool)` | Sets `caller_runs`. Off, a caller outside the pool whose job no worker has taken by the end of its spin parks until one does, rather than run the job itself. |
+| `with_caller_runs(enable: bool)` | Sets [`caller_runs`](#caller_runs-bool). When it is off, a worker runs the whole call, and a calling thread outside the pool waits for it. |
 | `in_background()` | Sets `background = true`: the indexed `for_each` entries stop the dispatch at the first boundary that finds a foreground dispatch running on the pool; see [`background`](#background-bool). |
 | `with_task_overhead_ns(ns: u32)` | Sets `task_overhead_ns = Some(ns)`. Read only by the Tiny-Tasks model, which also needs a per-item cost. |
 | `with_task_span_ns(ns: u32)` | Sets `task_span_ns = Some(ns)`. |
@@ -456,9 +463,9 @@ Derivation: the total time is `serial_work / C + (O + S) * C`. A chunk pays the 
 pub fn optimal_chunk_count_for(&self, workers: usize, n: usize) -> Option<u32> {
 ```
 
-The same model over `n` items instead of over the plan's own count. A plan's `batch_size` is not always the length of the slice a helper is about to walk: an entry probe has consumed a prefix, or one plan is reused across calls. `optimal_chunk_count` delegates to this with its own count. At least one chunk and at most `n`, saturating at `u32::MAX` rather than wrapping.
+The same model over `n` items instead of over the plan's own count. A plan's `batch_size` is not always the length of the slice a helper is about to walk: the calling thread has run the first items, or one plan is reused across calls. `optimal_chunk_count` delegates to this with its own count. At least one chunk and at most `n`, saturating at `u32::MAX` rather than wrapping.
 
-The in-place chunked walks use it. [`for_each_chunk_indexed_min_leaf` and `for_each_chunk_triple_min_leaf`](Sched-Module-Reference.md#for_each_chunk_indexed-and-for_each_chunk_indexed_min_leaf) derive their leaf width from it when the plan has both `estimated_per_item_ns` and `task_overhead_ns`, treating the caller's `min_leaf` as a floor under the derived width. Those walks also require the per-item cost to be the caller's or the entry probe's; a profile default is not used there.
+The in-place chunked walks use it. [`for_each_chunk_indexed_min_leaf` and `for_each_chunk_triple_min_leaf`](Sched-Module-Reference.md#for_each_chunk_indexed-and-for_each_chunk_indexed_min_leaf) derive their leaf width from it when the plan has both `estimated_per_item_ns` and `task_overhead_ns`, treating the caller's `min_leaf` as a floor under the derived width. Those walks also require the per-item cost to be stated by the caller or measured on the first items; a profile default is not used there.
 
 ### `resolved_workers`
 

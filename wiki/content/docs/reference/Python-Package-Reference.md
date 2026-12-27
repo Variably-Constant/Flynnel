@@ -9,11 +9,13 @@ Every name the Flynnel Python package exports, dotted from the package root as P
 
 | Python name | Rust items |
 |---|---|
+| `BackendError` | `flynnel::backend::BackendError` |
 | `BackgroundStopped` | `flynnel::sched::par_iter::BackgroundStopped`<br>`flynnel::sched::par_iter::last_background_stopped` |
 | `BisectVariant` | `flynnel::sched::plan::BisectVariant` |
 | `DispatchProfile` | `flynnel::dispatch_profile::DispatchProfile`<br>`flynnel::dispatch_profile::DispatchProfile::default_ns_per_elem`<br>`flynnel::dispatch_profile::DispatchProfile::default_oversubscription_log2`<br>`flynnel::dispatch_profile::DispatchProfile::is_latency_bound`<br>`flynnel::dispatch_profile::DispatchProfile::use_mailbox_routing`<br>`flynnel::dispatch_profile::DispatchProfile::deque_tier_hint` |
 | `HwClass` | `flynnel::foundation::HwClass` |
 | `JobPlan` | `flynnel::sched::plan::JobPlan`<br>`flynnel::sched::plan::JobPlan::new`<br>`flynnel::sched::plan::JobPlan::bare`<br>`flynnel::sched::plan::JobPlan::set_profile`<br>`flynnel::sched::plan::JobPlan::with_smt`<br>`flynnel::sched::plan::JobPlan::in_background`<br>`flynnel::sched::plan::JobPlan::with_hw_class`<br>`flynnel::sched::plan::JobPlan::with_variant`<br>`flynnel::sched::plan::JobPlan::with_numa_hint`<br>`flynnel::sched::plan::JobPlan::with_leaf_shape`<br>`flynnel::sched::plan::JobPlan::with_estimated_per_item_ns`<br>`flynnel::sched::plan::JobPlan::with_task_overhead_ns`<br>`flynnel::sched::plan::JobPlan::with_task_span_ns`<br>`flynnel::sched::plan::JobPlan::with_effective_task_count`<br>`flynnel::sched::plan::JobPlan::with_k_inner_log2`<br>`flynnel::sched::plan::JobPlan::with_cost_ns_per_elem`<br>`flynnel::sched::plan::JobPlan::with_spin_before_yield_ns`<br>`flynnel::sched::plan::JobPlan::with_oversubscription_log2`<br>`flynnel::sched::plan::JobPlan::with_bisect_variant`<br>`flynnel::sched::plan::JobPlan::with_deque_tier_hint`<br>`flynnel::sched::plan::JobPlan::with_mailbox_routing`<br>`flynnel::sched::plan::JobPlan::with_cooperative_routing`<br>`flynnel::sched::plan::JobPlan::with_workload_shape`<br>`flynnel::sched::plan::JobPlan::with_workers` |
+| `KernelHandle` | `flynnel::backend::KernelHandle` |
 | `LeafShape` | `flynnel::sched::adaptive_profile::LeafShape` |
 | `ResolvedPlan` | `flynnel::sched::plan::JobPlan::resolved_workers`<br>`flynnel::sched::plan::JobPlan::caller_pinned`<br>`flynnel::sched::plan::JobPlan::effective_use_smt`<br>`flynnel::sched::plan::JobPlan::effective_ns_per_elem`<br>`flynnel::sched::plan::JobPlan::effective_oversubscription_log2`<br>`flynnel::sched::plan::JobPlan::effective_leaves_per_worker`<br>`flynnel::sched::plan::JobPlan::effective_spin_before_yield_ns`<br>`flynnel::sched::plan::JobPlan::estimated_total_ns`<br>`flynnel::sched::plan::JobPlan::k_inner_lanes`<br>`flynnel::sched::plan::JobPlan::optimal_chunk_count`<br>`flynnel::sched::plan::JobPlan::pick_backend`<br>`flynnel::sched::plan::pick_tier` |
 | `SchedTier` | `flynnel::foundation::SchedTier` |
@@ -39,6 +41,22 @@ Every name the Flynnel Python package exports, dotted from the package root as P
 | `total_self_rescues` | `flynnel::sched::total_self_rescues` |
 | `total_sleepless_backoffs` | `flynnel::sched::total_sleepless_backoffs` |
 | `yield_histogram` | `flynnel::sched::oversubscription::yield_histogram` |
+
+## `flynnel.backend.tpu_jax`
+
+| Python name | Rust items |
+|---|---|
+| `backend.tpu_jax.TpuJaxBackend` | `flynnel::backend::tpu_jax::TpuJaxBackend`<br>`flynnel::backend::tpu_jax::TpuJaxBackend::new`<br>`flynnel::backend::tpu_jax::TpuJaxBackend::with_device`<br>`flynnel::backend::tpu_jax::TpuJaxBackend::devices`<br>`flynnel::backend::tpu_jax::TpuJaxBackend::call`<br>`flynnel::backend::tpu_jax::JaxArray`<br>`flynnel::backend::tpu_jax::JaxArray::from_slice`<br>`flynnel::backend::tpu_jax::JaxArray::with_shape`<br>`flynnel::backend::tpu_jax::JaxArray::from_number`<br>`flynnel::backend::tpu_jax::JaxArray::from_bytes`<br>`flynnel::backend::tpu_jax::JaxArray::dtype`<br>`flynnel::backend::tpu_jax::JaxArray::shape`<br>`flynnel::backend::tpu_jax::JaxArray::to_vec`<br>`flynnel::backend::tpu_jax::JaxArray::as_bytes`<br>`flynnel::backend::tpu_jax::JaxNumber` |
+| `backend.tpu_jax.replies_unclaimed` | `flynnel::backend::tpu_jax::replies_unclaimed` |
+
+## `flynnel.backend.wasm`
+
+| Python name | Rust items |
+|---|---|
+| `backend.wasm.WasmBackend` | `flynnel::backend::wasm::WasmBackend`<br>`flynnel::backend::wasm::WasmBackend::new`<br>`flynnel::backend::wasm::WasmBackend::with_device`<br>`flynnel::backend::wasm::WasmBackend::call`<br>`flynnel::backend::wasm::WasmBackend::signature`<br>`flynnel::backend::wasm::WasmBackend::instance`<br>`flynnel::backend::wasm::WasmArray`<br>`flynnel::backend::wasm::WasmArray::from_numbers`<br>`flynnel::backend::wasm::WasmArray::len`<br>`flynnel::backend::wasm::WasmArray::is_empty`<br>`flynnel::backend::wasm::WasmReturn`<br>`flynnel::backend::wasm::WasmValue` |
+| `backend.wasm.WasmInstance` | `flynnel::backend::wasm::WasmInstance`<br>`flynnel::backend::wasm::WasmInstance::call`<br>`flynnel::backend::wasm::WasmInstance::signature`<br>`flynnel::backend::wasm::WasmInstance::memory_bytes`<br>`flynnel::backend::wasm::WasmInstance::write`<br>`flynnel::backend::wasm::WasmInstance::read` |
+| `backend.wasm.WasmSignature` | `flynnel::backend::wasm::WasmSignature` |
+| `backend.wasm.WasmType` | `flynnel::backend::wasm::WasmType` |
 
 ## `flynnel.kernels`
 
@@ -86,7 +104,7 @@ Every name the Flynnel Python package exports, dotted from the package root as P
 | `kernels.file_line_job` | `flynnel::kernels::file_line`<br>`flynnel::kernels::FileLineJob` |
 | `kernels.histogram` | `flynnel::kernels::histogram`<br>`flynnel::kernels::HistogramJob` |
 | `kernels.histogram_job` | `flynnel::kernels::histogram`<br>`flynnel::kernels::HistogramJob` |
-| `kernels.map` | `flynnel::kernels::map`<br>`flynnel::kernels::MapOperands`<br>`flynnel::kernels::MapJob`<br>`flynnel::kernels::drive`<br>`flynnel::kernels::Job`<br>`flynnel::kernels::Refusal`<br>`flynnel::kernels::RefusalId`<br>`flynnel::kernels::BlockError` |
+| `kernels.map` | `flynnel::kernels::map`<br>`flynnel::kernels::MapOperands`<br>`flynnel::kernels::MapJob`<br>`flynnel::sched::run_job`<br>`flynnel::sched::run_job_from`<br>`flynnel::kernels::drive`<br>`flynnel::kernels::Job`<br>`flynnel::kernels::Refusal`<br>`flynnel::kernels::RefusalId`<br>`flynnel::kernels::BlockError` |
 | `kernels.map_into` | `flynnel::kernels::map`<br>`flynnel::kernels::MapJob` |
 | `kernels.map_into_job` | `flynnel::kernels::map`<br>`flynnel::kernels::MapJob` |
 | `kernels.map_job` | `flynnel::kernels::map`<br>`flynnel::kernels::MapJob` |

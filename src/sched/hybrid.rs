@@ -27,11 +27,12 @@
 //!
 //! ## Execution model
 //!
-//! - The GPU half runs on a dedicated host-side thread spawned via
+//! - The GPU half runs on a host thread outside the pool, through
 //!   [`crate::backend::DispatchBackend::dispatch_one`]. For real
 //!   GPU backends that thread typically issues a kernel launch and
 //!   waits for completion via the backend's synchronization
-//!   primitives.
+//!   primitives. The thread waits between calls, so a call wakes a
+//!   thread and does not start one.
 //! - The CPU half runs on the calling thread (so the caller can
 //!   inline it through any in-flight closure context).
 //! - A bounded notify ring carries the GPU result back to
@@ -40,12 +41,13 @@
 //! ## Panic propagation
 //!
 //! Either half panicking propagates through [`join_hybrid`] - the
-//! GPU half's panic is captured on the spawned thread and
-//! re-raised on the calling thread after the CPU half completes.
+//! GPU half's panic is captured on its thread and re-raised on
+//! the calling thread after the CPU half completes.
 
 use crate::sched::call_site::Placement;
-use crate::sched::notify_ring::{NotifyHub, NotifySendResult};
+use crate::sched::notify_ring::{NotifyHub, NotifyReceiver, NotifySendResult, NotifyShutdownOnDrop};
 use crate::sched::plan::JobPlan;
+use crate::sched::spare_threads;
 
 /// Run `cpu_work` and `gpu_work` concurrently. `cpu_work` runs on
 /// the calling thread; `gpu_work` runs on whichever backend
@@ -261,12 +263,14 @@ pub struct SplitReport {
     pub cpu_share_per_mille: u32,
 }
 
-/// Learned-ratio hybrid split over one divisible slice: the CPU
-/// side and the backend side each process a contiguous sub-slice,
-/// sized by the per-item throughputs this call site has measured
-/// (even split until both sides have data). Both halves run
-/// concurrently in the [`join_hybrid`] shape; the measured per-item
-/// costs update the site's split model for the next call.
+/// Measured-ratio hybrid split over one divisible slice: the CPU
+/// side and the backend side each process a contiguous sub-slice.
+/// Their lengths follow the time per item that this call site has
+/// measured on each side for batches of this size, and the split is
+/// even until both sides have a measurement. Both halves run
+/// concurrently in the [`join_hybrid`] shape. The measured times
+/// update the site's split model for the next call, bucketed by
+/// `log2(items.len())`.
 ///
 /// `cpu_fn` and `gpu_fn` MUST apply the same per-item
 /// transformation; the split boundary is a performance decision.
@@ -294,7 +298,8 @@ where
         .get();
 
     let n = items.len();
-    let share = site.split_cpu_share_per_mille();
+    let n_key = n.min(u32::MAX as usize) as u32;
+    let share = site.split_cpu_share_per_mille_for(n_key);
     let mid = ((n as u64 * share as u64) / 1000) as usize;
     let mid = mid.clamp(usize::from(n > 1), n.saturating_sub(usize::from(n > 1)));
     let (cpu_part, backend_part) = items.split_at_mut(mid);
@@ -337,7 +342,7 @@ where
         },
     );
 
-    site.record_split(cpu_items, cpu_ns_out, backend_items, backend_ns_out);
+    site.record_split_for(n_key, cpu_items, cpu_ns_out, backend_items, backend_ns_out);
     SplitReport {
         cpu_items,
         backend_items,
@@ -418,12 +423,13 @@ where
 }
 
 /// Three-stage CPU-GPU-CPU pipeline. Each input flows through
-/// `pre_cpu` → `gpu` → `post_cpu`, and the three stages run on
-/// dedicated OS threads connected by depth-2 bounded channels so
-/// stage\[N+1\] of an earlier pipeline position overlaps stage\[N\]
-/// of a later one. After pipeline-fill the steady-state
-/// throughput is `1 / max(t_pre_cpu, t_gpu, t_post_cpu)` per
-/// input - the smaller stages hide entirely behind the largest.
+/// `pre_cpu` → `gpu` → `post_cpu`. Each stage runs on a thread of its
+/// own outside the pool, and that thread waits between calls. Bounded
+/// channels of depth 2 connect the stages, so stage\[N+1\] of an
+/// earlier pipeline position overlaps stage\[N\] of a later one. After
+/// pipeline-fill the steady-state throughput is
+/// `1 / max(t_pre_cpu, t_gpu, t_post_cpu)` per input, so the smaller
+/// stages add nothing to the time of the largest.
 ///
 /// The coupled MIMT shape (CPU propose -> GPU likelihood -> CPU
 /// accept, and the like); [`join_hybrid`] handles one (cpu, gpu)
@@ -437,9 +443,10 @@ where
 ///
 /// # Panics
 ///
-/// A stage-thread panic propagates to the caller when that
-/// stage's `join` is awaited; the other stages run to completion
-/// first.
+/// Raises a stage's panic again on the calling thread, after all
+/// three stages have ended. The stages before the one that panicked
+/// stop at their next result, and the stages after it finish the items
+/// they have received.
 ///
 /// # Example
 ///
@@ -483,113 +490,93 @@ where
     B: Send + 'static,
     R: Send + 'static,
 {
-    // _plan is held for trait-stability and so callers compose
-    // hybrid_pipeline the same way they compose join_hybrid /
-    // cooperative_join_n / race_variants. The current
-    // implementation runs the three stages on stock OS threads;
-    // backend selection and NUMA pinning are decisions the gpu
-    // closure makes from its captured backend reference.
-
-    // Three SPSC hand-off channels backed by NotifyHub
-    // (FlynnelRing + Parker). Each: 2-slot ring (ping-pong
-    // depth) + 1 consumer (next stage / collector).
-    let hub_ab = NotifyHub::<A>::new(2, 1);
-    let hub_bc = NotifyHub::<B>::new(2, 1);
-    let hub_out = NotifyHub::<R>::new(2, 1);
-
-    let tx_ab = hub_ab.sender();
-    let tx_bc = hub_bc.sender();
-    let tx_out = hub_out.sender();
-
-    let hub_ab_for_gpu = hub_ab.clone();
-    let hub_bc_for_post = hub_bc.clone();
-
-    // Clone an extra handle per stage so each stage holds its own
-    // shutdown-on-drop guard for its output hub. RAII drop runs
-    // on the unwind path, so a panic in any stage closure
-    // signals end-of-stream to its downstream consumer without
-    // requiring an explicit catch_unwind. Mirrors the panic-safety
-    // crossbeam channels gave us via Sender's Drop impl.
-    let hub_ab_shutdown = hub_ab.clone();
-    let hub_bc_shutdown = hub_bc.clone();
-    let hub_out_shutdown = hub_out.clone();
-
-    // Stage 1: pre_cpu producer.
-    let pre_handle = std::thread::Builder::new()
-        .name("flynnel-hybrid-pre".into())
-        .spawn({
-            let mut pre_cpu = pre_cpu;
-            move || {
-                // Panic-safety: if pre_cpu panics, the guard's
-                // Drop signals end-of-stream to the GPU stage.
-                let _ab_shutdown = hub_ab_shutdown.shutdown_on_drop();
-                for item in inputs.into_iter() {
-                    let a = pre_cpu(item);
-                    if !matches!(tx_ab.send(a), NotifySendResult::Ok) {
-                        break;
-                    }
-                }
-            }
-        })
-        .expect("spawn flynnel-hybrid-pre");
-
-    // Stage 2: gpu.
-    let gpu_handle = std::thread::Builder::new()
-        .name("flynnel-hybrid-gpu".into())
-        .spawn({
-            let mut gpu = gpu;
-            move || {
-                let _bc_shutdown = hub_bc_shutdown.shutdown_on_drop();
-                let rx_ab = hub_ab_for_gpu.register_consumer();
-                while let Some(a) = rx_ab.recv() {
-                    let b = gpu(a);
-                    if !matches!(tx_bc.send(b), NotifySendResult::Ok) {
-                        break;
-                    }
-                }
-            }
-        })
-        .expect("spawn flynnel-hybrid-gpu");
-
-    // Stage 3: post_cpu.
-    let post_handle = std::thread::Builder::new()
-        .name("flynnel-hybrid-post".into())
-        .spawn({
-            let mut post_cpu = post_cpu;
-            move || {
-                let _out_shutdown = hub_out_shutdown.shutdown_on_drop();
-                let rx_bc = hub_bc_for_post.register_consumer();
-                while let Some(b) = rx_bc.recv() {
-                    let r = post_cpu(b);
-                    if !matches!(tx_out.send(r), NotifySendResult::Ok) {
-                        break;
-                    }
-                }
-            }
-        })
-        .expect("spawn flynnel-hybrid-post");
-
-    // Collect on the calling thread. NotifyReceiver::recv
-    // returns None when the hub is shut down and the ring is
-    // drained, which fires after stage 3 finishes producing.
-    let rx_out = hub_out.register_consumer();
-    let mut results = Vec::new();
-    while let Some(r) = rx_out.recv() {
-        results.push(r);
+    // Each hub has two slots, so a stage works on one item while the next
+    // one waits.
+    let to_gpu = NotifyHub::<A>::new(2, 1);
+    let to_post = NotifyHub::<B>::new(2, 1);
+    let to_caller = NotifyHub::<R>::new(2, 1);
+    let stages = [
+        start_stage(inputs, pre_cpu, to_gpu.clone()),
+        start_stage(Received(to_gpu), gpu, to_post.clone()),
+        start_stage(Received(to_post), post_cpu, to_caller.clone()),
+    ];
+    let results = Received(to_caller).into_iter().collect();
+    for outcome in stages {
+        if let Err(payload) = outcome.recv().expect("a stage sends its outcome") {
+            std::panic::resume_unwind(payload);
+        }
     }
-
-    // Join the worker threads; propagate panics as-is.
-    pre_handle
-        .join()
-        .unwrap_or_else(|p| std::panic::resume_unwind(p));
-    gpu_handle
-        .join()
-        .unwrap_or_else(|p| std::panic::resume_unwind(p));
-    post_handle
-        .join()
-        .unwrap_or_else(|p| std::panic::resume_unwind(p));
-
     results
+}
+
+/// Runs one stage of [`hybrid_pipeline`] on a thread outside the pool: each
+/// input goes through `work`, and the result goes to `out`. The stage closes
+/// `out` when it ends, whether it returns or panics.
+///
+/// Returns the receiver of the stage's outcome, which is an error with the
+/// panic's payload when the stage panicked.
+fn start_stage<I, Y, F>(
+    inputs: I,
+    mut work: F,
+    out: NotifyHub<Y>,
+) -> NotifyReceiver<std::thread::Result<()>>
+where
+    I: IntoIterator + Send + 'static,
+    Y: Send + 'static,
+    F: FnMut(I::Item) -> Y + Send + 'static,
+{
+    let outcomes = NotifyHub::new(2, 1);
+    let outcome_tx = outcomes.sender();
+    let outcome_rx = outcomes.register_consumer();
+    let stage = move || {
+        let tx = out.sender();
+        let _closes_out = out.shutdown_on_drop();
+        for input in inputs {
+            if let NotifySendResult::Closed(_) = tx.send(work(input)) {
+                // The next stage has panicked, so no more results are needed.
+                break;
+            }
+        }
+    };
+    spare_threads::run(Box::new(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(stage));
+        assert!(
+            outcome_tx.send(outcome).is_ok(),
+            "the hub of a stage's outcome is never closed"
+        );
+    }));
+    outcome_rx
+}
+
+/// What one stage of [`hybrid_pipeline`] sends, as the inputs of the next
+/// stage or of the caller. Dropping the iterator closes the hub, so a stage
+/// whose receiver has ended stops at its next send.
+struct Received<T: Send>(NotifyHub<T>);
+
+impl<T: Send> IntoIterator for Received<T> {
+    type Item = T;
+    type IntoIter = ReceivedIter<T>;
+
+    fn into_iter(self) -> ReceivedIter<T> {
+        ReceivedIter {
+            rx: self.0.register_consumer(),
+            _closes_hub: self.0.shutdown_on_drop(),
+        }
+    }
+}
+
+/// The iterator of [`Received`], made on the thread that receives.
+struct ReceivedIter<T: Send> {
+    rx: NotifyReceiver<T>,
+    _closes_hub: NotifyShutdownOnDrop<T>,
+}
+
+impl<T: Send> Iterator for ReceivedIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.rx.recv()
+    }
 }
 
 #[cfg(test)]
@@ -598,6 +585,7 @@ mod tests {
     use crate::backend::{
         Backend, BackendCapabilities, DispatchBackend, register_backend,
     };
+    use crate::sched::call_site::{CallSiteState, SiteRef};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -696,6 +684,40 @@ mod tests {
             );
         }));
         assert!(result.is_err());
+    }
+
+    // ---- hybrid_auto_split tests -------------------------------
+
+    /// A site whose CPU side is the faster one for a large batch and
+    /// the slower one for a small batch.
+    fn site_measured_at_two_sizes(site: &CallSiteState) {
+        site.record_split_for(1_000_000, 1_000, 10_000, 1_000, 30_000);
+        site.record_split_for(1_000, 1_000, 30_000, 1_000, 10_000);
+    }
+
+    #[test]
+    fn both_splits_use_the_share_measured_for_the_size_of_the_batch() {
+        static SLICE: CallSiteState = CallSiteState::new();
+        static RANGES: CallSiteState = CallSiteState::new();
+        site_measured_at_two_sizes(&SLICE);
+        site_measured_at_two_sizes(&RANGES);
+
+        let plan = JobPlan::new(8, 1_000).with_site(SiteRef::new(&SLICE));
+        let mut items = vec![1u32; 1_000];
+        let report = hybrid_auto_split(
+            &plan,
+            &mut items,
+            |part| part.iter_mut().for_each(|x| *x += 1),
+            |part| part.iter_mut().for_each(|x| *x += 1),
+        );
+        assert_eq!(report.cpu_share_per_mille, 250);
+        assert_eq!((report.cpu_items, report.backend_items), (250, 750));
+        assert!(items.iter().all(|&x| x == 2));
+
+        let plan = JobPlan::new(8, 1_000).with_site(SiteRef::new(&RANGES));
+        let report = hybrid_auto_split_ranges(&plan, 1_000, |_| {}, |_| {});
+        assert_eq!(report.cpu_share_per_mille, 250);
+        assert_eq!((report.cpu_items, report.backend_items), (250, 750));
     }
 
     // ---- hybrid_pipeline tests ---------------------------------
@@ -799,22 +821,26 @@ mod tests {
 
     #[test]
     #[cfg(panic = "unwind")]
-    fn pipeline_propagates_stage_panic() {
-        let plan = JobPlan::new(8, 64);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            hybrid_pipeline::<_, _, _, _, i32, i32, i32>(
-                &plan,
-                0..4i32,
-                |x| x + 1,
-                |x| {
-                    if x == 2 {
-                        panic!("gpu stage boom");
+    fn a_panic_in_any_stage_ends_a_pipeline_that_has_inputs_left() {
+        for bad in 0..3 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let stage = |at: usize| {
+                    move |x: i32| {
+                        assert!(at != bad || x != 5, "stage {at} panics here");
+                        x
                     }
-                    x + 1
-                },
-                |x| x + 1,
-            )
-        }));
-        assert!(result.is_err());
+                };
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    hybrid_pipeline(&JobPlan::new(8, 64), 0..100, stage(0), stage(1), stage(2))
+                }));
+                tx.send(outcome.is_err()).expect("the test waits for the outcome");
+            });
+            assert_eq!(
+                rx.recv_timeout(std::time::Duration::from_secs(20)),
+                Ok(true),
+                "the panic of stage {bad} did not end the pipeline"
+            );
+        }
     }
 }

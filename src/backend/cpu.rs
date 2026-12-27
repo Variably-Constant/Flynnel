@@ -3,11 +3,10 @@
 //!
 //! - [`CpuBackend::dispatch_parallel_for`] routes through Flynnel's
 //!   work-stealing arena via [`crate::sched::par_iter`].
-//! - [`CpuBackend::dispatch_one`] spawns a fresh OS thread with
-//!   `std::thread::spawn`. The arena's `StackJob` lifetime
-//!   constraints do not admit an owned trait-object closure, so
-//!   thread-spawn is the documented escape hatch for single-shot
-//!   owned-closure work.
+//! - [`CpuBackend::dispatch_one`] runs the closure on a thread outside
+//!   the pool, which waits between calls and is started when no such
+//!   thread is waiting. The closure may block, so it does not hold up a
+//!   worker of the pool.
 //!
 //! This is the always-available baseline. Every host has it; the
 //! [`crate::backend::registry`] auto-registers an instance on first
@@ -17,11 +16,11 @@
 use crate::backend::{Backend, BackendCapabilities, DispatchBackend};
 use crate::sched::JobPlan;
 use crate::sched::par_iter::for_each_chunk_indexed_min_leaf;
+use crate::sched::spare_threads;
 
 /// Always-available CPU backend. `dispatch_parallel_for` routes
 /// to the work-stealing arena via [`crate::sched::par_iter`];
-/// `dispatch_one` spawns a fresh OS thread (see module docs for
-/// why).
+/// `dispatch_one` runs its closure on a thread outside the pool.
 #[derive(Debug)]
 pub struct CpuBackend {
     caps: BackendCapabilities,
@@ -78,12 +77,7 @@ impl DispatchBackend for CpuBackend {
     }
 
     fn dispatch_one(&self, work: Box<dyn FnOnce() + Send>) {
-        // Fire-and-forget on a fresh OS thread. The work-stealing
-        // arena requires `StackJob` lifetimes the trait-object
-        // shape cannot satisfy here; spawning a thread is the
-        // documented escape hatch for owned-closure single-shot
-        // work.
-        std::thread::spawn(work);
+        spare_threads::run(work);
     }
 }
 
@@ -137,22 +131,16 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_one_executes_closure_on_spawned_thread() {
-        let cpu = CpuBackend::new();
-        let observed = Arc::new(AtomicU32::new(0));
-        let o = Arc::clone(&observed);
-        cpu.dispatch_one(Box::new(move || {
-            o.store(0xDEAD_BEEF, Ordering::SeqCst);
+    fn dispatch_one_runs_its_closure_on_another_thread() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        CpuBackend::new().dispatch_one(Box::new(move || {
+            tx.send(std::thread::current().id())
+                .expect("the test waits for the id");
         }));
-        // Spin-wait briefly for the spawned thread.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while observed.load(Ordering::SeqCst) != 0xDEAD_BEEF {
-            if std::time::Instant::now() > deadline {
-                panic!("dispatch_one closure never ran");
-            }
-            std::thread::yield_now();
-        }
-        assert_eq!(observed.load(Ordering::SeqCst), 0xDEAD_BEEF);
+        let ran_on = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the closure ran");
+        assert_ne!(ran_on, std::thread::current().id());
     }
 
     #[test]

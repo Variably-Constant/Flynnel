@@ -8,50 +8,45 @@ rust-version = "1.98"
 license = "MIT"
 repository = "https://github.com/Variably-Constant/Flynnel"
 authors = ["Mark Newton"]
-description = "A K-aware, NUMA-aware work-stealing scheduler as PowerShell cmdlets and objects."
+description = "PowerShell commands that run work on all the processors of a computer."
 keywords = ["powershell", "scheduler", "parallel", "numa", "work-stealing"]
 categories = ["concurrency", "api-bindings"]
 # Ships as a PowerShell module rather than to crates.io.
 publish = false
 
-# What the gallery shows that a cargo manifest has no field for, or holds
-# in a shape the registry caps. `license` above is the SPDX name and the
-# listing wants a link, a copyright line and release notes have nowhere
-# else to live, and the icon is fetched as an image by whoever renders the
-# listing, so it names the raw file rather than the page GitHub wraps
-# around it. The listing's description is a paragraph and its tags are the
-# words a PowerShell user searches, where the package's own keep the
-# registry's one line and five keywords.
+# What the gallery shows that a cargo manifest has no field for, or stores
+# in a shape the registry limits. `license` above is the SPDX name and the
+# listing wants a link; a copyright line and release notes have no other
+# place; and the icon is fetched as an image by whatever renders the
+# listing, so it names the raw file rather than the GitHub page around it.
+# The listing's description is a paragraph and its tags are the words a
+# PowerShell user searches for, while the package's own description and
+# keywords stay within the registry's one line and five keywords.
 [package.metadata.pwrs]
-description = """A K-aware, NUMA-aware work-stealing scheduler as PowerShell \
-cmdlets and objects. The host's NUMA topology, CPU facts and cache allocation; \
-job plans that resolve a worker count, a leaf shape and an execution tier for \
-this machine; the worker pool and its spin, split and IO dials; kernels over \
-arrays, files and text that run on the scheduler's own threads; racing, where \
-several implementations start together and the first tolerable answer wins; \
-CPU-plus-GPU hybrid dispatch; the GPU as a shared-memory peer with lanes, waves \
-and resident ops; work stealing across processes through memory-mapped deques; \
-per-host calibration; and the dispatch trace, call sites and occupancy the \
-scheduler measures about itself. Bound directly to Rust with PoWerRuSt (pwrs), \
-Rust bindings for writing PowerShell binary modules in the spirit of PyO3: the \
-cmdlets are the library, not a wrapper over a command line. Anything over many \
-items is taken in one call, because the boundary is a hundred times cheaper \
-amortized than per item. Every cmdlet answers to a shorter name with the Fly \
-prefix. Windows x64 and Linux x64 in one module, on PowerShell 7 and Windows \
-PowerShell 5.1. Source and issues at \
-https://github.com/Variably-Constant/Flynnel; the binding framework at \
-https://github.com/Variably-Constant/PWRS and https://crates.io/crates/PoWerRuSt."""
+description = """Commands that run work on all the processors of your computer. \
+They calculate with arrays, read and check many files, and search and change \
+text. You give a command a whole array or a list of files in one call, and the \
+command divides the work between the processors. Other commands run functions \
+that you compile to WebAssembly, run programs on a graphics card, calculate with \
+many matrices in one call, send items between runspaces, and show how long the \
+parts of a call took. The commands call the \
+Rust library Flynnel directly. Every command also has a shorter name with the \
+prefix Fly. The module runs on Windows x64 and Linux x64. It needs PowerShell \
+7.4 or later, or Windows PowerShell 5.1. The documentation is at \
+https://wiki.variablyconstant.com/flynnel/. The source code is at \
+https://github.com/Variably-Constant/Flynnel. The module is made with \
+PoWerRuSt, https://github.com/Variably-Constant/PWRS."""
 tags = ["powershell", "scheduler", "parallel", "numa", "work-stealing", "cmdlet", "bindings"]
 license-uri = "https://github.com/Variably-Constant/Flynnel/blob/main/LICENSE"
 icon-uri = "https://raw.githubusercontent.com/Variably-Constant/Flynnel/main/assets/icon.png"
 copyright = "(c) 2026 Mark Newton"
 company = "Variably Constant"
-release-notes = """First release."""
+release-notes = """https://github.com/Variably-Constant/Flynnel/blob/main/CHANGELOG.md lists the changes of each version."""
 
 # The wasmtime repository's license, `Apache-2.0 WITH LLVM-exception`, as the
 # wasmtime 51.0.2 and cranelift-codegen 0.138.2 packages ship it, for the
-# crates of that repository the library links whose own packages carry no
-# license file. The notices quote it under each. Every entry names the
+# crates of that repository the library links whose own packages contain
+# no license file. The notices quote it under each. Every entry names the
 # version the lock resolves, and cargo-pwrs refuses an entry for a version
 # the library does not link, so a wasmtime move moves these with it.
 [package.metadata.pwrs.license-files]
@@ -72,7 +67,7 @@ release-notes = """First release."""
 crate-type = ["cdylib"]
 
 [dependencies]
-# The scheduler. A path dependency on the tree this crate sits in, and
+# The scheduler. A path dependency on the tree this crate is in, and
 # deliberately not a workspace member: the root manifest stays a single
 # package so nothing a consumer resolves changes.
 #
@@ -84,12 +79,12 @@ flynnel = { path = ".." }
 # The binding framework. Its attributes turn a struct into a cmdlet or a
 # class and its build tool generates the managed shell around the
 # library. Registered under the project's own name because crates.io
-# carries an unrelated `pwrs` from 2015; the library it builds is still
+# has an unrelated `pwrs` from 2015; the library it builds is still
 # `pwrs`, which is what the source writes.
 pwrs = { package = "PoWerRuSt", version = "1.2.0" }
 # The same BLAKE3 flynnel's verify-chain feature already links, pinned
-# to the same version so cargo unifies them and the binary carries one
-# copy. The verify cmdlets digest each chunk they are handed with it
+# to the same version so cargo unifies them and the binary contains one
+# copy. The verify cmdlets hash each chunk they are given with it
 # (src/verify.rs); the file kernels hash through flynnel::kernels.
 blake3 = "1.8.9"
 # The census tool's parser, and only its. Optional and behind the
@@ -99,7 +94,7 @@ blake3 = "1.8.9"
 syn = { version = "3.0.10", features = ["full", "parsing", "clone-impls"], optional = true }
 
 [dev-dependencies]
-# Reads each cmdlet's descriptor in the test that holds it to the
+# Reads each cmdlet's descriptor in the test that checks it against the
 # crate's kernel descriptor. The same serde_json flynnel's default
 # features already link.
 serde_json = "1.0.157"
@@ -112,7 +107,7 @@ census = ["dep:syn"]
 
 # Declared rather than discovered, because declaring any bin turns
 # cargo's discovery off for the whole kind and a second tool added
-# later would silently never build. required-features keeps it out of
+# later would silently never build. required-features leaves it out of
 # an ordinary module build.
 [[bin]]
 name = "census"

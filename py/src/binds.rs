@@ -15,6 +15,7 @@ use pyo3::types::{PyDict, PyModule};
 
 /// Every exported name with the crate items it reaches.
 pub const BINDS: &[(&str, &[&str])] = &[
+    ("BackendError", &["crate::backend::BackendError"]),
     (
         "BackgroundStopped",
         &[
@@ -64,6 +65,7 @@ pub const BINDS: &[(&str, &[&str])] = &[
             "crate::sched::plan::JobPlan::with_workers",
         ],
     ),
+    ("KernelHandle", &["crate::backend::KernelHandle"]),
     ("LeafShape", &["crate::sched::adaptive_profile::LeafShape"]),
     (
         "ResolvedPlan",
@@ -89,6 +91,60 @@ pub const BINDS: &[(&str, &[&str])] = &[
     ),
     ("Variant", &["crate::foundation::Variant"]),
     ("WorkloadClass", &["crate::sched::adaptive_profile::WorkloadClass"]),
+    (
+        "backend.tpu_jax.TpuJaxBackend",
+        &[
+            "crate::backend::tpu_jax::TpuJaxBackend",
+            "crate::backend::tpu_jax::TpuJaxBackend::new",
+            "crate::backend::tpu_jax::TpuJaxBackend::with_device",
+            "crate::backend::tpu_jax::TpuJaxBackend::devices",
+            "crate::backend::tpu_jax::TpuJaxBackend::call",
+            "crate::backend::tpu_jax::JaxArray",
+            "crate::backend::tpu_jax::JaxArray::from_slice",
+            "crate::backend::tpu_jax::JaxArray::with_shape",
+            "crate::backend::tpu_jax::JaxArray::from_number",
+            "crate::backend::tpu_jax::JaxArray::from_bytes",
+            "crate::backend::tpu_jax::JaxArray::dtype",
+            "crate::backend::tpu_jax::JaxArray::shape",
+            "crate::backend::tpu_jax::JaxArray::to_vec",
+            "crate::backend::tpu_jax::JaxArray::as_bytes",
+            "crate::backend::tpu_jax::JaxNumber",
+        ],
+    ),
+    (
+        "backend.tpu_jax.replies_unclaimed",
+        &["crate::backend::tpu_jax::replies_unclaimed"],
+    ),
+    (
+        "backend.wasm.WasmBackend",
+        &[
+            "crate::backend::wasm::WasmBackend",
+            "crate::backend::wasm::WasmBackend::new",
+            "crate::backend::wasm::WasmBackend::with_device",
+            "crate::backend::wasm::WasmBackend::call",
+            "crate::backend::wasm::WasmBackend::signature",
+            "crate::backend::wasm::WasmBackend::instance",
+            "crate::backend::wasm::WasmArray",
+            "crate::backend::wasm::WasmArray::from_numbers",
+            "crate::backend::wasm::WasmArray::len",
+            "crate::backend::wasm::WasmArray::is_empty",
+            "crate::backend::wasm::WasmReturn",
+            "crate::backend::wasm::WasmValue",
+        ],
+    ),
+    (
+        "backend.wasm.WasmInstance",
+        &[
+            "crate::backend::wasm::WasmInstance",
+            "crate::backend::wasm::WasmInstance::call",
+            "crate::backend::wasm::WasmInstance::signature",
+            "crate::backend::wasm::WasmInstance::memory_bytes",
+            "crate::backend::wasm::WasmInstance::write",
+            "crate::backend::wasm::WasmInstance::read",
+        ],
+    ),
+    ("backend.wasm.WasmSignature", &["crate::backend::wasm::WasmSignature"]),
+    ("backend.wasm.WasmType", &["crate::backend::wasm::WasmType"]),
     (
         "background_scope",
         &[
@@ -214,6 +270,8 @@ pub const BINDS: &[(&str, &[&str])] = &[
             "crate::kernels::map",
             "crate::kernels::MapOperands",
             "crate::kernels::MapJob",
+            "crate::sched::run_job",
+            "crate::sched::run_job_from",
             "crate::kernels::drive",
             "crate::kernels::Job",
             "crate::kernels::Refusal",

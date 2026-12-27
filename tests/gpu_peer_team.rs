@@ -397,68 +397,86 @@ fn a_barrier_expiry_records_its_count_and_the_ring_depth() {
 /// and nothing else, so a process from another project still holds the
 /// device. [`common::DeviceMemoryWatch`] is what separates the two
 /// cases, and a reading taken against a neighbor is reported as
-/// unmeasured instead of failing.
+/// unmeasured instead of failing. The driver names no process for a pause
+/// in which the card draws the display. Such a pause makes the worst wait of
+/// a round longer, so a team has three rounds to show the margin.
 #[test]
 fn a_healthy_team_costs_far_less_at_the_barrier_than_its_deadline() {
     let _device = common::device();
     const DEADLINE_NS: u64 = 5_000_000;
-    for team in [2u32, 4, 8, 64] {
-        let mut watch = common::DeviceMemoryWatch::before_setup();
-        let mut peer = impatient_team_peer(team, DEADLINE_NS);
-        let mut payload = vec![0u8; RESIDENT_PREFIX + MARKS];
-        watch.setup_done();
-
-        let mut incomplete = 0u32;
-        for _ in 0..32 {
-            let t = peer
-                .submit_user(layout::OP_USER_BASE + 100, None, &payload)
-                .expect("submit");
-            let status = peer.wait_status(t, Duration::from_secs(10)).expect("completes");
-            if status == STATUS_TEAM_INCOMPLETE {
-                incomplete += 1;
-            } else {
-                assert_eq!(status, STATUS_DONE, "team {team}: an op failed");
+    const ROUNDS: usize = 3;
+    let far_less = |waited: &u64| *waited < DEADLINE_NS / 10;
+    'teams: for team in [2u32, 4, 8, 64] {
+        let mut waits = Vec::new();
+        while waits.len() < ROUNDS && !waits.iter().any(far_less) {
+            match worst_healthy_wait(team, DEADLINE_NS) {
+                Some(waited) => waits.push(waited),
+                // The round was printed as unmeasured.
+                None => continue 'teams,
             }
-            peer.read_result(t, &mut payload).expect("read");
-            peer.reap(t).expect("reap");
-            watch.sample();
         }
-
-        let waited = peer.barrier_wait_max_ns();
-        let (stalls, _) = peer.barrier_stalls();
-        println!(
-            "team {team} running {}: worst healthy barrier wait {waited} ns against a \
-             {DEADLINE_NS} ns deadline; {stalls} expiries; {incomplete} of 32 ops found \
-             their team incomplete",
-            peer.team_size()
-        );
-
-        // Whether a team assembles, whether its barrier expires and how
-        // long it waits are all decided by when its blocks are free: a
-        // 64-block request runs at the device's SM count and cannot
-        // assemble until that many are. A neighbor holding them makes
-        // each a reading of the neighbor, so such a region is printed as
-        // unmeasured and not asserted.
-        if !watch.measured_or_say_why(&format!(
-            "team {team}: {waited} ns, {stalls} expiries and {incomplete} incomplete teams, \
-             read beside another process"
-        )) {
-            continue;
-        }
-        assert_eq!(incomplete, 0, "team {team}: every team should have assembled on an idle host");
-        assert_eq!(stalls, 0, "team {team}: no team should have missed on an idle host");
         assert!(
-            (waited as u64) < DEADLINE_NS / 10,
-            "team {team}: a healthy team waited {waited} ns, within an order \
+            waits.iter().any(far_less),
+            "team {team}: a healthy team waited {waits:?} ns, within an order \
              of magnitude of its {DEADLINE_NS} ns deadline. The default rests \
              on that margin being large, and without it the deadline abandons \
-             teams that assemble normally. {}",
-            watch.describe()
+             teams that assemble normally."
         );
     }
 }
 
-/// A team submission answers the caller rather than paying the
+/// The worst barrier wait of a healthy team over 32 ops, in nanoseconds, or
+/// `None` when another CUDA process used the device meanwhile.
+fn worst_healthy_wait(team: u32, deadline_ns: u64) -> Option<u64> {
+    let mut watch = common::DeviceMemoryWatch::before_setup();
+    let mut peer = impatient_team_peer(team, deadline_ns);
+    let mut payload = vec![0u8; RESIDENT_PREFIX + MARKS];
+    watch.setup_done();
+
+    let mut incomplete = 0u32;
+    for _ in 0..32 {
+        let t = peer
+            .submit_user(layout::OP_USER_BASE + 100, None, &payload)
+            .expect("submit");
+        let status = peer.wait_status(t, Duration::from_secs(10)).expect("completes");
+        if status == STATUS_TEAM_INCOMPLETE {
+            incomplete += 1;
+        } else {
+            assert_eq!(status, STATUS_DONE, "team {team}: an op failed");
+        }
+        peer.read_result(t, &mut payload).expect("read");
+        peer.reap(t).expect("reap");
+        watch.sample();
+    }
+
+    let waited = peer.barrier_wait_max_ns();
+    let (stalls, _) = peer.barrier_stalls();
+    println!(
+        "team {team} running {}: worst healthy barrier wait {waited} ns against a \
+         {deadline_ns} ns deadline; {stalls} expiries; {incomplete} of 32 ops found \
+         their team incomplete; {}",
+        peer.team_size(),
+        watch.describe()
+    );
+
+    // Whether a team assembles, whether its barrier expires and how
+    // long it waits are all set by when its blocks are free: a
+    // 64-block request runs at the device's SM count and cannot
+    // assemble until that many are. A neighbor holding them makes
+    // each a reading of the neighbor, so such a region is printed as
+    // unmeasured and not asserted.
+    if !watch.measured_or_say_why(&format!(
+        "team {team}: {waited} ns, {stalls} expiries and {incomplete} incomplete teams, \
+         read beside another process"
+    )) {
+        return None;
+    }
+    assert_eq!(incomplete, 0, "team {team}: every team should have assembled on an idle host");
+    assert_eq!(stalls, 0, "team {team}: no team should have missed on an idle host");
+    Some(waited as u64)
+}
+
+/// A team submission returns to the caller rather than paying the
 /// deadline.
 ///
 /// Rank 0 retires on a deadline of one whole quantum, and the followers

@@ -1,190 +1,186 @@
 ---
-title: Comparison To Other Schedulers
-weight: 3
+title: Flynnel And Other Libraries
+weight: 8
 ---
 
-Flynnel exists alongside several well-established Rust and non-Rust schedulers. This page positions Flynnel against each respectfully: what each crate is good at, what shape of workload fits, and where Flynnel's choices differ.
+Other libraries also run work in parallel, and one of them may fit your
+program better than Flynnel. This page describes the common ones for each
+language. You can use Flynnel together with all of them.
 
-## TL;DR
+| What your program does | What to use |
+|---|---|
+| Works on arrays, files or text with the operations that Flynnel has | Flynnel |
+| Runs your own Rust code on many items | Flynnel or [rayon](#rayon) |
+| Runs a function that you compile to WebAssembly, from Rust, Python or PowerShell | [Flynnel](How-To-Run-WebAssembly-Functions.md) |
+| Runs your own Python code on several processors | [`multiprocessing`](#multiprocessing) |
+| Runs your own PowerShell code on several processors | [`ForEach-Object -Parallel`](#foreach-object--parallel) |
+| Waits for many network connections in Rust | [tokio](#tokio) |
+| Starts one or two threads that run for a long time in Rust | [`std::thread`](#stdthread-and-crossbeam) |
 
-| Scheduler | Best at | Flynnel relationship |
-|-----------|---------|---------------------|
-| [rayon](https://github.com/rayon-rs/rayon) | Idiomatic data-parallel iteration; great `par_iter` ergonomics | Direct lineage: Flynnel borrows rayon's `JobRef` shape, latch state machine, and JEC sleep handshake. Extends with K-axis tier picker, hybrid CPU+GPU dispatch, optional reference GPU / TPU backends. |
-| [tokio](https://tokio.rs) | Async I/O, network services | Orthogonal: tokio is an async runtime for I/O; Flynnel is a CPU compute scheduler. They compose: run tokio for the I/O reactor and Flynnel for the parallel CPU work the reactor passes on. |
-| [crossbeam](https://docs.rs/crossbeam) | Lock-free primitives, channels, scoped threads | Sibling: Flynnel ships its own in-house equivalents (Chase-Lev deque, FlynnelRing Vyukov MPMC, ComposedMpsc/Mpmc Lamport rings, NotifyHub). The default build pulls one crossbeam crate, `crossbeam-utils`, through wgpu, and the dev-only graph pulls more through the `rayon` and `criterion` dev-dependencies. |
-| [std::thread](https://doc.rust-lang.org/std/thread) | Long-lived OS threads | Underneath: Flynnel spawns `std::thread::Builder` workers and uses `std::thread::{park, current().unpark()}` for the sleep primitive. |
-| [Cilk](https://en.wikipedia.org/wiki/Cilk) (research) | Fork-join with continuation-stealing | Conceptual ancestor: Cilk introduced the work-stealing model Flynnel and rayon both use. Cilk's `cilk_for` is structurally similar to `for_each_chunk`. |
+## Rust
 
-## rayon
+### rayon
 
-[rayon](https://github.com/rayon-rs/rayon) is the standard Rust crate for data-parallel iteration. Excellent ergonomics, mature implementation, broad ecosystem adoption. If you're writing `data.par_iter().map(|x| f(x)).collect()` and not thinking about K-axis dispatch, GPU offload, or NUMA-aware arenas, rayon is the right choice and Flynnel is not.
+[rayon](https://github.com/rayon-rs/rayon) changes an iterator into a
+parallel iterator. You write `numbers.par_iter()` instead of
+`numbers.iter()`, and most iterator functions work as before. Use rayon
+when your code already uses iterators, or when you want to change as little
+of it as possible.
 
-### What Flynnel borrows from rayon
+Flynnel has no parallel iterators. Its functions take a slice and a
+closure. Use Flynnel when you need one of these things:
 
-The CPU arena's primitives are direct adaptations of rayon-core 1.13:
+- A plan for each call, which sets for example the number of workers.
+- Built-in operations for arrays, files and text.
+- The same operations in Rust, Python and PowerShell.
+- Work on a graphics card, alone or together with the processor.
+- Workers that stay with the memory of their processor, on a computer with
+  several processors.
+- Several versions of a calculation that run at the same time, of which you
+  keep one result.
 
-- `JobRef` two-word vtable: `pointer + execute_fn + tag bytes`. Same shape as `rayon_core::Job` for the same reasons (no `Box<dyn Trait>` allocation; thieves classify jobs by tag without dereferencing).
-- The 4-state `CoreLatch`: `UNSET / SLEEPY / SLEEPING / SET` with the two-phase sleep handshake. Verbatim state machine.
-- JEC-protected sleep: the Jobs Event Counter protocol at `src/sched/jec_sleep.rs` is a verbatim port of `rayon-core-1.13.0::sleep::{counters,mod}`; the SMT-sibling gate additionally rides a permit-based `std::thread::park` Parker.
-- Chase-Lev work-stealing deque: shape adapted from `crossbeam::deque::{Worker, Stealer}` but reimplemented in-house at [`src/sched/chase_lev_local.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/chase_lev_local.rs) so we can expose `slot_ptr` for prefetch wiring and back the deque with the K_inner=3 adaptive backings (KHL per-slot Vyukov / Fcl counter-only Chase-Lev). Same wait-free single-owner LIFO + thief-side FIFO steal protocol per Vafeiadis et al.
-- In-worker fast path for `join`: when `join` is called from inside a worker, push the right-half to that worker's own local deque instead of the global injector. This is rayon's central perf win; Flynnel inherits it.
-- `join_context` migrated / stolen flag: drives the adaptive splitter the same way.
+This table compares the two libraries for the same calculations. The times
+on this page were measured on an AMD Ryzen 9 7900X with Windows 11. Each
+library used 24 threads.
 
-### What Flynnel adds on top
+| Calculation | Ordinary loop | Flynnel | rayon |
+|---|---|---|---|
+| Logarithms of 10,000 numbers | 0.041 ms | 0.018 ms | 0.051 ms |
+| Logarithms of 1,000,000 numbers | 4.2 ms | 0.47 ms | 0.50 ms |
+| A sum of 1,000,000 short calculations | 0.79 ms | 0.095 ms | 0.15 ms |
+| The [search for the most steps](How-To-Handle-Uneven-Work.md) among 1,000,000 numbers | 79 ms | 4.9 ms | 5.2 ms |
+| A sorted copy of 1,000,000 numbers | 20 ms | 3.0 ms | 4.2 ms |
+| 1,000 items of 10 µs each | 10 ms | 0.51 ms | 0.55 ms |
 
-- `JobPlan` and `pick_tier`. Every call site passes a `JobPlan` rather than relying on the iterator's implicit sizing. `pick_tier(plan, topo)` returns `Inline` / `Local` / `Hierarchical` / `Federated` before any scheduling work fires, and a small job runs inline without entering the pool. rayon's `par_iter` always engages the pool.
-- K-axis classifications, adaptive by default. `JobPlan::new(K, batch)` is the adaptive entry point: it classifies the plan from `K` and `batch`, the dispatch entries refine that class from the call site's measurements after its first call, and `KGating::Auto` lets the scheduler set the K_inner=3 deque backing (KHL per-slot Vyukov or Fcl counter-only) per host.
-- An explicit override. `JobPlan::set_profile(K, batch, DispatchProfile::*)` is the explicit-override surface for call sites where the caller knows the profile better than calibration (pins SMT activation, per-element cost, oversubscription factor, mailbox routing, and deque tier hint for one call). rayon does not classify ops; the pool is one fixed size.
-- NUMA-aware arena composition. `NumaArena` runs one `LocalArena` per NUMA node and sends work submitted from outside the pool to the plan's node, or to the calling thread's; pinning each node's workers to its CPUs is opt-in through `FLYNNEL_SCHED_PIN`. rayon's pool is single global; multi-NUMA distribution depends on OS scheduling.
-- Backend system. `flynnel::join_hybrid(plan, cpu_work, gpu_work)` routes one half to CPU and the other to a registered GPU / TPU backend. rayon has no GPU dispatch.
-- MISD variant racing. `flynnel::race_variants(plan, fast, faithful, correct)` is a first-class primitive. rayon has no shape that fits.
-- Cooperative cross-core vector. `cooperative_join_n` runs N closures as one mega-vector with a single sync boundary. rayon has nested `join` but no first-class N-way cooperative shape.
+A program can use both. Each library then has its own threads, one for each
+logical processor. If both work at the same time, their threads share the
+processors.
 
-### When to prefer rayon over Flynnel
+Flynnel is based on ideas and code of rayon. The source file
+[`jec_sleep.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/jec_sleep.rs),
+which puts workers to sleep and wakes them, comes from rayon.
 
-- You want `par_iter().map().collect()` ergonomics on existing iterator chains.
-- Your workload is uniform data-parallel slice work and the per-call dispatch cost is invisible to you.
-- You want the largest possible community and ecosystem integration.
-- You don't need GPU / TPU dispatch.
+### tokio
 
-### When to prefer Flynnel over rayon
+[tokio](https://tokio.rs) runs async code. It is made for programs that
+wait for many things at the same time, for example a web server. A few
+threads are enough for this, because a waiting task uses no thread.
 
-- You have a mix of micro-jobs (sub-microsecond) and macro-jobs (millisecond+) and want the tier picker to suppress dispatch on the micro side.
-- You have latency-bound vs IMUL-saturated ops in the same workload and want SMT activation per op.
-- You're running on a multi-NUMA host and want per-node arenas.
-- You want a uniform CPU + GPU + TPU dispatch surface.
-- You have a variant-racing pattern (e.g., a fast path that sometimes fails and a slow safety net).
+A long calculation in async code blocks one of these threads. Start the
+calculation with `spawn_blocking`. tokio then uses another thread for it,
+and this thread can make the Flynnel call. The program needs this
+dependency:
 
-## tokio
+```sh
+cargo add tokio --features rt-multi-thread
+```
 
-[tokio](https://tokio.rs) is the canonical Rust async runtime. It owns the async I/O, timer, and futures-executor surfaces.
-
-Tokio and Flynnel solve different problems and compose:
-
-- Tokio runs the I/O reactor, async timers, and the futures executor for network services, file I/O, channel-based message passing.
-- Flynnel runs the parallel compute work the reactor passes on: image processing, matrix math, simulation steps.
-
-A program that uses both: a task acts as a network server and sends jobs over a tokio channel, and each job's CPU work runs on Flynnel's pool from `spawn_blocking`, so it runs off the runtime's async threads.
-
-```rust,ignore {filename="tokio_bridge.rs"}
+```rust {filename="src/bin/with_tokio.rs"}
 use flynnel::{JobPlan, for_each_chunk};
 
-struct Job {
-    id: u32,
-    data: Vec<u64>,
+/// Doubles every number and returns the sum.
+fn double_and_add(mut numbers: Vec<u64>) -> u64 {
+    let plan = JobPlan::new(0, numbers.len() as u32);
+    for_each_chunk(&plan, &mut numbers, |chunk| {
+        for n in chunk {
+            *n *= 2;
+        }
+    });
+    numbers.iter().sum()
 }
 
 fn main() {
-    let runtime = tokio::runtime::Runtime::new().expect("a tokio runtime starts");
+    let runtime = tokio::runtime::Runtime::new().expect("tokio starts");
     runtime.block_on(async {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Job>(16);
-        tokio::spawn(async move {
-            for id in 0..3 {
-                let data = (0..100_000u64).collect();
-                if tx.send(Job { id, data }).await.is_err() {
-                    return;
-                }
-            }
-        });
-        while let Some(mut job) = rx.recv().await {
-            let job = tokio::task::spawn_blocking(move || {
-                for_each_chunk(&JobPlan::new(8, job.data.len() as u32), &mut job.data, |chunk| {
-                    for x in chunk.iter_mut() {
-                        *x *= 2;
-                    }
-                });
-                job
-            })
+        let numbers: Vec<u64> = (0..100_000).collect();
+        let sum = tokio::task::spawn_blocking(move || double_and_add(numbers))
             .await
-            .expect("the blocking task ran to its end");
-            let sum: u64 = job.data.iter().sum();
-            println!("job {}: sum {sum}", job.id);
-        }
+            .expect("the calculation does not panic");
+        println!("the sum is {sum}");
     });
 }
 ```
 
 ```text {filename="Output"}
-job 0: sum 9999900000
-job 1: sum 9999900000
-job 2: sum 9999900000
+the sum is 9999900000
 ```
 
-Flynnel does not compete with tokio's reactor; using Flynnel for async I/O is a category error (Flynnel has no `Future` runtime, no I/O selector, no async timer wheel). Conversely, tokio's `spawn_blocking` pool is sized for blocking syscalls (up to 512 threads by default); using it for CPU-bound parallel work wastes threads. In the program above `spawn_blocking` only moves each job off the async threads, and Flynnel's pool runs the work.
+### `std::thread` and crossbeam
 
-## crossbeam
+The standard library starts single threads with `std::thread`. This is the
+right tool for a thread that does one thing for the whole run of the
+program. For many short jobs, use Flynnel or rayon, because their threads
+already exist when a job starts.
 
-[crossbeam](https://docs.rs/crossbeam) is the canonical lock-free primitives crate for Rust. Flynnel's own code does not use it. The default build's `cargo tree -e normal` has one crossbeam node, `crossbeam-utils`, which wgpu brings in through `concurrent-queue` for the `wgpu-reference` backend; a build without that feature has none. It does appear in the dev-only graph (`cargo tree -e all`) through the `rayon` and `criterion` dev-dependencies that power the A/B benches. Flynnel ships in-house equivalents of every crossbeam primitive its own production code needs, listed in the table below.
+[crossbeam](https://docs.rs/crossbeam) has queues and other tools for
+programs that manage their own threads. Flynnel has queues too.
+[How To Send Items Between Threads](How-To-Send-Items-Between-Threads.md)
+describes them.
 
-Flynnel ships its own equivalents of every crossbeam primitive its production code needs:
+## Python
 
-| Flynnel primitive | Surface | Crossbeam analog | Module |
+### NumPy
+
+[NumPy](https://numpy.org) calculates with whole arrays and has many more
+functions than Flynnel. Most of them run on one processor. The functions of
+Flynnel use all processors, and they accept NumPy arrays.
+
+This table compares the two for the same calculations:
+
+| Operation | NumPy, 100,000 numbers | Flynnel, 100,000 numbers | NumPy, 10,000,000 numbers | Flynnel, 10,000,000 numbers |
+|---|---|---|---|---|
+| Sum | 0.019 ms | 0.033 ms | 3.7 ms | 0.84 ms |
+| Square root | 0.11 ms | 0.13 ms | 11 ms | 9.2 ms |
+| Base-2 logarithm | 0.45 ms | 0.19 ms | 44 ms | 12 ms |
+| Sort | 0.75 ms | 0.64 ms | 95 ms | 34 ms |
+| Histogram with 100 bins | 1.1 ms | 0.11 ms | 49 ms | 2.1 ms |
+
+[How To Pass Arrays Quickly](How-To-Pass-Arrays-Quickly.md) describes how
+Flynnel reads an array.
+
+### `multiprocessing`
+
+In the usual version of Python, only one thread at a time runs Python code.
+The module `multiprocessing` therefore starts several processes. Each
+process runs your function for some of the items. Python copies the
+arguments to the processes and copies the results back.
+
+The workers of Flynnel cannot run a Python function. Use `multiprocessing`
+for your own Python functions, and Flynnel for the operations that it has.
+Flynnel can also call a function that you write in another language and
+compile to WebAssembly, as
+[How To Run WebAssembly Functions](How-To-Run-WebAssembly-Functions.md)
+shows. It runs in the same process, so no second Python has to start.
+
+## PowerShell
+
+### `ForEach-Object -Parallel`
+
+PowerShell 7 can run a script block for several items at the same time.
+It uses five threads, or as many as you set with `-ThrottleLimit`. Use it
+for your own commands, for example to ask many computers for their status.
+
+The workers of Flynnel cannot run a script block. They can run a function
+that you compile to
+[WebAssembly](How-To-Run-WebAssembly-Functions.md). For the operations
+that Flynnel has, its commands do the work without running PowerShell code
+for each item.
+
+This table compares these ways for 200 files with 15,000 lines each, which
+are 187 MB in all. The first two columns used `Select-String` for the
+search and `[IO.File]::ReadAllLines` for the lines. The last column used
+`Search-FlynnelFile` and `Measure-FlynnelFileLine`.
+
+| Task | One file after the other | `ForEach-Object -Parallel` | Flynnel |
 |---|---|---|---|
-| `chase_lev_local::{Worker, Stealer, Steal}` | Single-owner LIFO + multi-thief FIFO steal | `crossbeam::deque::{Worker, Stealer, Steal}` | [`src/sched/chase_lev_local.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/chase_lev_local.rs) |
-| `injector::Injector<T>` | Global MPMC fork queue with Success/Empty/Retry steal | `crossbeam::deque::Injector<T>` | [`src/sched/injector.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/injector.rs) |
-| `flynnel_ring::FlynnelRing<T>` | Bounded MPMC (Vyukov per-slot sequence) | `crossbeam::queue::ArrayQueue<T>` | [`src/sched/flynnel_ring.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/flynnel_ring.rs) |
-| `flynnel_ring_spsc::{Producer, Consumer}` | Bounded SPSC (Lamport zero-CAS) | None (specialized) | [`src/sched/flynnel_ring_spsc.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/flynnel_ring_spsc.rs) |
-| `flynnel_ring_mpsc::{MpscProducer, Consumer}` | Bounded MPSC (CAS on producer, no CAS on consumer) | None (specialized) | [`src/sched/flynnel_ring_mpsc.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/flynnel_ring_mpsc.rs) |
-| `flynnel_ring_composed::{ComposedMpsc, ComposedMpmc}` | N-by-M Lamport SPSC grid; per-producer FIFO preserved | None | [`src/sched/flynnel_ring_composed.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/flynnel_ring_composed.rs) |
-| `notify_ring::{NotifyHub, NotifySender, NotifyReceiver}` | Blocking send / recv on top of FlynnelRing + Parker | `crossbeam::channel::{bounded, unbounded, Sender, Receiver}` | [`src/sched/notify_ring.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/notify_ring.rs) |
-| `adaptive_worker::AdaptiveWorker` | AtomicU32-tag dispatch between KHL and Fcl backings (zero per-op overhead) | None (Flynnel-specific) | [`src/sched/adaptive_worker.rs`](https://github.com/Variably-Constant/Flynnel/blob/main/src/sched/adaptive_worker.rs) |
+| Find the lines with a word | 620 ms | 390 ms | 57 ms |
+| Count the lines | 440 ms | 620 ms | 11 ms |
 
-The in-house primitives are tuned for flynnel's K-axis dispatch: Chase-Lev exposes `slot_ptr` for prefetch wiring on the steal path; FlynnelRing implements the K_inner=3 batching contract; ComposedMpsc / ComposedMpmc give per-producer FIFO with zero-CAS hot paths; NotifyHub gives crossbeam-channel's blocking semantics without a Mutex on the wake hot path (a pre-allocated boxed slice of set-once `Arc<Parker>` cells).
+## Where the method comes from
 
-If you want lower-level lock-free primitives without the full scheduler, use crossbeam directly. If you need fork-join + tier resolution + NUMA + backend dispatch + the in-house primitives in one crate, use flynnel.
-
-## std::thread
-
-`std::thread` is Rust's OS-thread surface. Flynnel uses it for:
-
-- Spawning workers via `std::thread::Builder` with named threads (`"flynnel-sched-{idx}"` for compute workers, `"flynnel-io-{idx}"` for IO pool workers).
-- Per-worker park / unpark via `std::thread::{park, current().unpark()}`.
-- Scoped threads via `std::thread::scope` for the pipeline stages and the TPU JAX bridge child management.
-
-If your workload spawns one or two long-lived threads and needs nothing else, `std::thread` is correct and Flynnel is overkill. Flynnel's value-add is at the 10+-task fork-join scale where work stealing actually matters.
-
-## std::sync::mpsc, pipes, sockets (cross-process IPC)
-
-Flynnel is a *scheduler*, but its [`SharedMemoryChaseLevBackend`](Shared-Memory-Worker-Backend.md) (feature `shared-memory-worker-reference`) overlaps with the part of the design space that cross-process IPC tools occupy. How it compares with common choices, measured per round-trip dispatch on Zen+ R7 2700:
-
-| Mechanism | Per-call (median) | What it costs |
-|---|---|---|
-| `flynnel::flat::join` (in-process) | 16.9 ns | Atomics-only fork-join inside one process. |
-| `SharedMemoryChaseLevBackend` (SMT-siblings) | 342 ns | Chase-Lev push, steal and latch publish, over a shared L1d. |
-| `SharedMemoryChaseLevBackend` (intra-CCX) | 424 ns | The same protocol over a shared L3, on two different physical cores. |
-| `SharedMemoryChaseLevBackend` (unpinned) | 533 ns | Placement left to the OS. |
-| `SharedMemoryChaseLevBackend` (cross-CCX) | 881 ns | A cross-die coherence bounce on every round trip. |
-| `std::sync::mpsc::sync_channel` (same proc) | 909.5 ns | The `Mutex<Condvar>` parking path under contention. |
-| OS pipe / Unix socket round-trip (same host) | ~20-50 us | Kernel-mediated transfer and scheduling. |
-
-The shared-memory backend lands in a gap nothing else fills cleanly: faster than in-process `std::sync::mpsc` in every coherence tier, and the work runs in a different process. If your workload already fits in one address space, use the in-process scheduler. If you need process isolation but you also need many dispatches per second, the Chase-Lev MMF backend beats every kernel-mediated alternative by 25-60x. Where Flynnel does not compete: cross-host transport. The mmap-aliasing trick only works when both peers share a kernel page cache.
-
-## Cilk
-
-[Cilk](https://en.wikipedia.org/wiki/Cilk) (MIT, 1990s+) introduced the work-stealing fork-join model both rayon and Flynnel inherit from. Cilk's `cilk_for`, `cilk_spawn`, `cilk_sync` were the original ergonomics; modern descendants (Intel Cilk Plus, OpenCilk, Tapir) still use the model.
-
-Cilk's key architectural ideas Flynnel inherits:
-
-- Continuation stealing as the work-stealing target (Cilk's classical model). Flynnel ships child stealing (rayon's model), where the child task is the one that gets stolen; continuation stealing is the more recent research direction (see [Libfork](https://arxiv.org/abs/2402.18480)).
-- Work-first principle: the owner runs its local work first, steals only when local is empty. The `WorkerCtx::find_work` order (local pop -> injector -> held external slots -> peer steal -> park) is exactly this.
-- THE protocol (Top-Half / Exchange) for the steal-vs-pop race. Crossbeam's Chase-Lev wait-free deque implements the same idea with different atomic primitives.
-
-Cilk research papers are still the canonical references for work-stealing analysis (greedy scheduling, span complexity, work-time bounds). Flynnel's design choices that depart from Cilk:
-
-- K-axis tier resolution. Cilk classes assume the work-stealing pool is always the right place for work once it has forked. Flynnel adds the "or just run it inline" tier.
-- NUMA awareness. Cilk on a single shared-memory multiprocessor predates the NUMA proliferation of the 2010s+. Flynnel's `NumaArena` runs one arena per NUMA node; its workers steal only within their own node, and `NumaArena::try_run_one` is the one path that takes work from another node's injector.
-- Heterogeneous dispatch. Cilk targets CPU; Flynnel's `Backend` system extends the model to GPU / TPU / custom accelerators.
-
-## Why Flynnel exists despite rayon
-
-Three reasons, depending on your workload:
-
-1. You're building a compute library where the K-axis matters. If you've designed your numerics around dispatch by log2(operand-size) (Karatsuba recursion, NTT, BigFloat, multi-precision arithmetic), the `JobPlan::set_profile(K, batch, DispatchProfile::*)` pattern fits naturally and `pick_tier` runs small batches inline without entering the pool. rayon's `par_iter` always pays the pool-entry cost.
-2. You need uniform CPU + GPU + TPU dispatch. rayon is CPU-only. Flynnel's `join_hybrid` + `DispatchBackend` registry is the same call site whether the GPU half runs on a real CUDA backend, a stub backend in tests, or falls back to CPU on a host without a GPU.
-3. You have a workload that fits one of the extended-Flynn axes. Variant racing (MISD), cooperative cross-core mega-vector (SIMC), or hybrid CPU + accelerator (MIMT) are first-class primitives in Flynnel; getting them in rayon means rolling your own coordination over `rayon::scope`.
-
-If none of the three apply, rayon is the right tool. Flynnel's design accepts being a more specialized choice in exchange for covering the dispatch axes its target workloads need.
-
-## A note on respect
-
-Every scheduler listed here was built by people who solved real problems thoughtfully. Flynnel's existence is not a critique of any of them; it's an exploration of what becomes possible when you take work-stealing primitives and extend them across the extended-Flynn taxonomy. The borrowing is direct and acknowledged; the divergence is documented and reasoned about. The [Benchmarks](Benchmarks.md) reference documents the internal bench harness measuring Flynnel's own dispatch overhead, cold-cache one-off latency, deque backings, and cross-mode extended-Flynn-axis path costs.
+Flynnel and rayon divide work in the same way. A thread without work takes
+a part of the work of another thread. This method is called work stealing.
+It became known through [Cilk](https://en.wikipedia.org/wiki/Cilk), a
+programming language that was developed at MIT in the 1990s.
+[How Workers Find Work](Internals-Work-Stealing.md) describes how Flynnel
+does it.

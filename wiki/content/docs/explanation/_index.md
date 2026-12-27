@@ -5,13 +5,20 @@ sidebar:
   open: true
 ---
 
-Discussion that clarifies and illuminates. The "why" behind the code: design choices, taxonomy, comparisons, internals.
+These pages explain how Flynnel works. You do not need them to use Flynnel.
+They help you to understand the times you measure and to choose between
+several solutions.
+
+If you read only one of them, read
+[How A Call Runs](How-A-Call-Runs.md).
 
 {{< cards >}}
-  {{< card link="Architecture-Overview/" title="Architecture Overview" subtitle="The layered design from `JobPlan` down to in-house Chase-Lev deques. Includes the adaptive layer (K_gating tag swap, WorkloadClass migration) and why JobPlan::new is adaptive by default." >}}
-  {{< card link="Extended-Flynn-Taxonomy/" title="Extended Flynn Taxonomy" subtitle="Why the crate is named after Flynn and how the eight-axis mapping (SISD / SIMD / MISD / MIMD / SIMC / MIMC / SIMT / MIMT) organizes every primitive." >}}
-  {{< card link="Comparison-To-Other-Schedulers/" title="Comparison To Other Schedulers" subtitle="Flynnel vs rayon, Cilk, tokio, std::thread, crossbeam: where each one fits and where Flynnel's per-call execution-class plan plus in-house lock-free primitives change the math." >}}
-  {{< card link="Internals-Work-Stealing/" title="Internals: Work-Stealing Algorithm" subtitle="The low-level mechanics inside the CPU arena: in-house Chase-Lev (chase_lev_local), KHL/Fcl K_inner=3 backings via AdaptiveWorker, FlynnelRing mailbox, Injector, NotifyHub, 4-state latch, JEC sleep protocol. For contributors." >}}
-  {{< card link="NUMA-And-Topology/" title="NUMA and Topology" subtitle="How Flynnel probes the host hardware (CPUID, sysfs, GetLogicalProcessorInformationEx) to drive arena partitioning and SMT classification." >}}
-  {{< card link="Shared-Memory-Worker-Backend/" title="Shared-Memory Worker Backend" subtitle="The off-process equivalent of `CpuBackend`: same DispatchBackend trait, peer-process execution over a lock-free MMF ring at ~800 ns per call." >}}
+  {{< card link="How-A-Call-Runs/" title="How A Call Runs" subtitle="Follow one parallel call from its start to its return." >}}
+  {{< card link="How-Flynnel-Uses-A-Plan/" title="How Flynnel Uses A Plan" subtitle="The exact rules for the number of workers and the size of the chunks." >}}
+  {{< card link="Architecture-Overview/" title="The Parts Of Flynnel" subtitle="What Flynnel consists of, and how the parts work together." >}}
+  {{< card link="Internals-Work-Stealing/" title="How Workers Find Work" subtitle="The queues of the workers, and how a worker sleeps and wakes." >}}
+  {{< card link="NUMA-And-Topology/" title="Processors And Memory" subtitle="Cores, caches and memory, and how Flynnel uses what it finds." >}}
+  {{< card link="Shared-Memory-Worker-Backend/" title="Worker Processes" subtitle="How two processes exchange calls and results through shared memory." >}}
+  {{< card link="Extended-Flynn-Taxonomy/" title="Kinds Of Parallel Work" subtitle="The eight kinds, the functions for each one, and where the name Flynnel comes from." >}}
+  {{< card link="Comparison-To-Other-Schedulers/" title="Flynnel And Other Libraries" subtitle="When to use rayon, tokio, NumPy or `ForEach-Object -Parallel` instead." >}}
 {{< /cards >}}

@@ -194,6 +194,23 @@ Describe 'what goes in comes out, in order and byte for byte' {
         }
     }
 
+    It 'stores the bytes of numbers of any type unchanged, and refuses an untyped array of them' {
+        $ring = New-FlynnelRing -Capacity 8
+        $numbers = [float[]](1.5, 300)
+        $expected = [byte[]]::new(8)
+        [Buffer]::BlockCopy($numbers, 0, $expected, 0, 8)
+        $ring.Push($numbers).Accepted | Should -BeTrue
+        @($ring.PushMany(@(, $numbers))).Count | Should -Be 1
+        @(, $numbers | Send-FlynnelItem -To $ring).Count | Should -Be 0
+        $got = $ring.PopMany(8)
+        @($got).Count | Should -Be 3
+        foreach ($item in $got) { Should-MatchBytes -Actual $item -Expected $expected -What 'an item of two floats' }
+
+        { $ring.Push((1, 2)) } | Should -Throw -ExpectedMessage '*The item takes an array of numbers of one type*'
+        { $ring.PushMany(@(, (1, 2))) } | Should -Throw -ExpectedMessage '*Each item takes*'
+        $ring.Len() | Should -Be 0
+    }
+
     It 'keeps a zero-length item distinct from no item' {
         # An empty byte[] is a real item. GotItem is what says so; the
         # payload alone reads the same as an empty pop.

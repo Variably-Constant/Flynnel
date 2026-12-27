@@ -72,11 +72,13 @@ use std::time::{Duration, Instant};
 
 use glow::HasContext;
 
+use crate::backend::number::{bytes_of, fill};
 use crate::backend::{
     Backend, BackendCapabilities, BackendError, DeviceArg, DispatchBackend, KernelArg,
-    KernelHandle,
+    KernelHandle, Number,
 };
 use crate::sched::set_once::ClaimOnce;
+use crate::sched::spare_threads;
 
 /// Kernels one backend can register, as [`crate::backend::cuda`] holds
 /// them: a registration is a startup act per distinct kernel source, and
@@ -1036,6 +1038,46 @@ impl WgpuBackend {
         Ok(Timing { set, resolve })
     }
 
+    /// A buffer that holds a copy of `numbers`, whose size is a nonzero
+    /// multiple of 4 bytes.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use flynnel::backend::wgpu::WgpuBackend;
+    /// use flynnel::{BackendError, DispatchBackend, KernelArg};
+    ///
+    /// // A WGSL module whose `squares` squares every f32 of its buffer.
+    /// fn squares(module: &str, numbers: &mut [f32]) -> Result<(), BackendError> {
+    ///     let card = WgpuBackend::open(0)?;
+    ///     let squares = card.register_kernel("squares", module.as_bytes())?;
+    ///     let buffer = card.upload(numbers)?;
+    ///     card.dispatch_kernel_sync(squares, numbers.len() as u32, &[KernelArg::Buffer(&buffer)])?;
+    ///     card.copy_out(&buffer, numbers)
+    /// }
+    /// ```
+    pub fn upload<T: Number>(&self, numbers: &[T]) -> Result<WgpuBuffer, BackendError> {
+        let bytes = bytes_of(numbers);
+        let buffer = self.alloc(bytes.len() as u64)?;
+        self.write(&buffer, 0, &bytes)?;
+        Ok(buffer)
+    }
+
+    /// Copies all of `buffer` into `numbers`, whose size in bytes must be
+    /// the buffer's, once the work submitted so far has written it.
+    pub fn copy_out<T: Number>(&self, buffer: &WgpuBuffer, numbers: &mut [T]) -> Result<(), BackendError> {
+        let room = size_of_val(numbers) as u64;
+        if room != buffer.bytes {
+            return Err(BackendError::Memory(format!(
+                "a buffer of {} bytes does not fit {} numbers of {} bytes",
+                buffer.bytes,
+                numbers.len(),
+                size_of::<T>()
+            )));
+        }
+        fill(numbers, |out| self.read(buffer, 0, out))
+    }
+
     /// Writes `data` into `buffer` at `offset`, both multiples of 4. The
     /// bytes land before any work submitted after this call.
     pub fn write(&self, buffer: &WgpuBuffer, offset: u64, data: &[u8]) -> Result<(), BackendError> {
@@ -1679,37 +1721,14 @@ impl DispatchBackend for WgpuBackend {
     }
 
     fn dispatch_parallel_for(&self, count: u32, work: &(dyn Fn(u32) + Send + Sync)) {
-        // A closure is CPU code; the kernel path is register_kernel and
-        // dispatch_kernel. This fans the body out over the host's threads,
-        // as the CUDA backend's does.
-        if count == 0 {
-            return;
-        }
-        let threads = match std::thread::available_parallelism() {
-            Ok(n) => n.get(),
-            Err(error) => {
-                notice!("[flynnel::wgpu] the host's thread count is unknown ({error}), so the body runs on one thread");
-                1
-            }
-        }
-        .min(count as usize);
-        let chunk = (count as usize).div_ceil(threads);
-        std::thread::scope(|scope| {
-            for start in (0..count as usize).step_by(chunk) {
-                let end = (start + chunk).min(count as usize);
-                scope.spawn(move || {
-                    for i in start..end {
-                        work(i as u32);
-                    }
-                });
-            }
-        });
+        // A closure is host code, so it runs on this computer's
+        // processors. Work for the device goes through `register_kernel`
+        // and `dispatch_kernel`.
+        spare_threads::for_each_index(count, work);
     }
 
     fn dispatch_one(&self, work: Box<dyn FnOnce() + Send>) {
-        if let Err(error) = std::thread::Builder::new().name("flynnel-wgpu-one".into()).spawn(work) {
-            notice!("[flynnel::wgpu] no thread started for a work item, so it did not run: {error}");
-        }
+        spare_threads::run(work);
     }
 
     fn register_kernel(&self, name: &str, source: &[u8]) -> Result<KernelHandle, BackendError> {
@@ -2074,6 +2093,32 @@ fn hash(@builtin(global_invocation_id) id: vec3<u32>) {
         let caps = backend.capabilities();
         assert!(caps.launch_latency_ns > 0, "a measured launch latency");
         assert!(caps.h2d_bw_bytes_per_sec > 0, "a measured upload rate");
+    }
+
+    #[test]
+    fn numbers_are_uploaded_and_copied_out_as_the_type_they_are() {
+        let Some(backend) = software_backend() else { return };
+        let halve = r#"
+@group(0) @binding(0) var<storage, read_write> numbers: array<f32>;
+@compute @workgroup_size(16)
+fn halve(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x < arrayLength(&numbers)) { numbers[id.x] = numbers[id.x] * 0.5; }
+}
+"#;
+        let kernel = backend.register_kernel("halve", halve.as_bytes()).expect("compiles");
+        let mut numbers: Vec<f32> = (0..100).map(|i| i as f32).collect();
+        let expected: Vec<f32> = numbers.iter().map(|n| n * 0.5).collect();
+        let buffer = backend.upload(&numbers).expect("upload");
+        assert_eq!(buffer.bytes(), 400);
+        backend.dispatch_kernel_sync(kernel, 100, &[KernelArg::Buffer(&buffer)]).expect("dispatch");
+        backend.copy_out(&buffer, &mut numbers).expect("copy out");
+        assert_eq!(numbers, expected);
+
+        let short = backend.copy_out(&buffer, &mut [0_u16; 100]).expect_err("200 bytes of 400");
+        let why = short.to_string();
+        assert!(why.contains("400 bytes does not fit 100 numbers of 2 bytes"), "{why}");
+        assert!(matches!(backend.upload(&[1_u8, 2, 3]), Err(BackendError::Memory(_))));
+        assert!(matches!(backend.upload::<f32>(&[]), Err(BackendError::Memory(_))));
     }
 
     #[test]

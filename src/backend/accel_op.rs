@@ -883,10 +883,12 @@ mod tests {
         bind_accel_kernel(op, Backend::Custom(0x7006), "k", b"").expect("stub binds");
         let plan = JobPlan::bare(0, 2048).with_backend(Backend::Custom(0x7006));
 
-        // Every call through this one expression reaches the same site, so
-        // its bucket races until it is warm and then exploits.
+        // Every call through this one expression gets to the same site, so
+        // its bucket races until it is warm and then exploits. No race
+        // counts while another test measures the dispatch cost.
         let mut placements = Vec::new();
-        for _ in 0..64 {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < limit {
             let placement = dispatch_accel(&plan, op, 2048, &[], &[]).placement;
             placements.push(placement);
             if placement == Placement::Backend {

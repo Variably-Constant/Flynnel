@@ -13,7 +13,8 @@
 //! (`os="linux"`) runs there only. A program passes when it exits
 //! successfully and prints what the Output block after it shows. The
 //! Python and PowerShell programs run in the Python package's and the
-//! PowerShell module's own suites.
+//! PowerShell module's own suites. A Rust block marked `library="true"`
+//! has no `main` and is only compiled.
 //!
 //! Every other block is an Output block; a Rust listing
 //! (`listing="true"`), on a reference page only, every line of which is a
@@ -111,6 +112,7 @@ fn play(which: &str) -> ExitCode {
 #[derive(Debug, PartialEq, Eq)]
 enum Kind {
     Program,
+    Library,
     Output,
     Listing,
     Command,
@@ -121,6 +123,9 @@ enum Kind {
 fn kind_of(rel: &str, block: &Block) -> Kind {
     if block.is_output() {
         return Kind::Output;
+    }
+    if block.is_library() {
+        return Kind::Library;
     }
     match block.lang.as_str() {
         "" => Kind::Unconverted,
@@ -206,7 +211,7 @@ fn check(root: &Path, filter: Option<&str>) -> Result<(), Vec<String>> {
                     claims += count;
                     failures.extend(bad);
                 }
-                Kind::Program | Kind::Output | Kind::Shown => {}
+                Kind::Program | Kind::Library | Kind::Output | Kind::Shown => {}
             }
         }
         if listed && unwritten == 0 {

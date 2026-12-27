@@ -26,11 +26,13 @@
 //!
 //! # Registering
 //!
-//! This family reads what the process holds. A script registers a wgpu
-//! device with `Register-FlynnelWgpuDevice`, and an accelerator operation
-//! whose CPU side is a script block with `Register-FlynnelAccelOp`. No cmdlet
-//! registers another backend implementation: `register_backend` takes an
-//! `Arc<dyn DispatchBackend>`, which takes Rust.
+//! This family reads the process's registry. A script registers a wgpu
+//! device with `Register-FlynnelWgpuDevice`, WebAssembly with
+//! `Register-FlynnelWasmBackend`, JAX with `Register-FlynnelJaxBackend`, and
+//! an accelerator operation whose CPU side is a script block with
+//! `Register-FlynnelAccelOp`. No cmdlet registers another backend
+//! implementation: `register_backend` takes an `Arc<dyn DispatchBackend>`,
+//! which takes Rust.
 
 use pwrs::prelude::*;
 
@@ -39,7 +41,50 @@ use flynnel::backend::detect;
 use flynnel::backend::registry::{
     backend_by_id, backends as registered_backends, ensure_default_registered,
 };
-use flynnel::backend::{Backend as CrateBackend, BackendCapabilities};
+use flynnel::backend::{Backend as CrateBackend, BackendCapabilities, BackendError};
+
+/// A backend's refusal as a terminating error with the id `id`, saying what
+/// was being done.
+pub(crate) fn refused(id: &str, doing: &str, e: &BackendError) -> PsError {
+    refusal(id, e, format!("{doing}: {e}"))
+}
+
+/// The device that `open` opens, or its refusal as a terminating error. A note
+/// gives the reason of a refusal that has no text of its own, so the message
+/// has the notes raised while `open` ran, and then the refusal.
+pub(crate) fn opened<D>(
+    id: &str,
+    doing: &str,
+    open: impl FnOnce() -> Result<D, BackendError>,
+) -> PsResult<D> {
+    /// A note without the name of the part of the crate that raised it.
+    fn text(note: &str) -> &str {
+        match note.strip_prefix("[flynnel::").and_then(|named| named.split_once("] ")) {
+            Some((_part, text)) => text,
+            None => note,
+        }
+    }
+
+    let (device, notes) = flynnel::notice::raised_during(open);
+    device.map_err(|e| {
+        if notes.is_empty() {
+            return refused(id, doing, &e);
+        }
+        let why: Vec<&str> = notes.iter().map(|note| text(note)).collect();
+        refusal(id, &e, format!("{doing}: {} ({e})", why.join("; ")))
+    })
+}
+
+fn refusal(id: &str, e: &BackendError, message: String) -> PsError {
+    let category = match e {
+        BackendError::NotSupported => ErrorCategory::NotImplemented,
+        BackendError::DeviceUnavailable(_device) => ErrorCategory::DeviceError,
+        BackendError::KernelCompile(_why) => ErrorCategory::ParserError,
+        BackendError::Launch(_why) => ErrorCategory::InvalidOperation,
+        BackendError::Memory(_why) => ErrorCategory::ResourceUnavailable,
+    };
+    PsError::new(category, id, message).terminating()
+}
 
 /// Which kind of device a backend drives.
 ///

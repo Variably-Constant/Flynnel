@@ -5,6 +5,175 @@ measurements from `benches/` and `tests/` on the two bench hosts, an
 RTX 3070 with a Ryzen 7 2700 (16 threads) and an RTX 5070 with a
 Ryzen 9 7900X (24 threads); the wiki has the full tables.
 
+## Unreleased
+
+### Added
+
+- **A WebAssembly function returns its results, and all workers can call it.**
+  - `WasmBackend::call` calls one function of a module and returns its value as the type that you name.
+  - `WasmBackend::call_many` calls the function many times on the workers and returns the results in the order of the calls. A closure returns the arguments of each call.
+  - `WasmBackend::call_arrays` does the same with the arguments from arrays, which are `WasmArray` values.
+  - `WasmBackend::instance` makes a copy of a module with a memory of its own, a `WasmInstance`. `write` and `read` copy an array of numbers into that memory and out of it. Several threads can work at the same time when each has its own copy.
+  - `WasmBackend::signature` returns the types of a function's parameters and results.
+
+- **A JAX function takes arrays and returns arrays.** `TpuJaxBackend::call` sends a list of `JaxArray` values to the function and returns the list of arrays that the function returns. `JaxArray::from_slice` makes one from a slice of numbers, and `to_vec` returns its numbers. `JaxArray::from_bytes` makes one from bytes, for a type that Rust does not have.
+
+- **`notice::raised_during` returns the messages that Flynnel writes while a closure runs.** For example, `TpuJaxBackend::new` returns only `BackendError::DeviceUnavailable` when no Python has JAX. The reason is such a message.
+
+- **`WgpuBackend::upload` and `copy_out` copy a slice of numbers to a graphics card and back.** `flynnel::backend::as_bytes` and `as_bytes_mut` give the bytes of a slice of numbers, for example for a job of the GPU peer.
+
+- **`run_job` runs a built-in operation on the workers.** It takes a plan and a job from `flynnel::kernels`, and returns the job's result. `run_job_from` does the same and records the measurements at a source line that its caller names.
+
+### Changed
+
+- **`RefusalId` has a new value, `BackgroundStopped`.** `run_job` returns it when a background plan stops before every block has run. A `match` on `RefusalId` without a wildcard arm needs one more arm.
+
+- **Several workers hash one long file together.** `file_hash` divides a file of more than 8 MiB into parts of at least 1 MiB, also when the call has other files. Before, only a call with a single file did this, and only up to 1 GiB. The hashes are the same. These are medians on Windows 11 Pro with a Ryzen 9 7900X and 24 workers:
+
+  | Files | 0.7.1 | Now |
+  |---|---|---|
+  | 1,000 files of 4 KiB | 55.1 ms | 8.5 ms |
+  | 100 files of 2 MiB | 13.7 ms | 9.8 ms |
+  | 100 files of 10 MiB | 49.3 ms | 44.1 ms |
+  | One file of 256 MiB | 108.0 ms | 53.5 ms |
+  | 24 files of 1 MiB and one of 256 MiB | 102.9 ms | 54.3 ms |
+
+- **`file_line` counts the lines of a long file in about half the time.** On an AMD Ryzen 9 7900X, a file of 200 MB took 129 ms and now takes 56 ms. Files of 20 KB take as long as before.
+
+- **The sort divides a long array into ranges of values.** The workers move the numbers of each range together and then sort the ranges. Before, they sorted parts of the array and merged them two at a time, and one thread did the last merge. These are the times for a sorted copy on a Ryzen 9 7900X:
+
+  | Numbers | 0.7.1 | Now |
+  |---|---|---|
+  | 10,000 in random order | 0.19 ms | 0.09 ms |
+  | 100,000 in random order | 2.3 ms | 0.36 ms |
+  | 1,000,000 in random order | 21 ms | 2.4 ms |
+  | 1,000,000 that are sorted already | 9.0 ms | 1.4 ms |
+  | 10,000,000 in random order | 180 ms | 19 ms |
+
+- **Short calls end on the calling thread, and long items use every worker.** When a plan states no time for an item, the calling thread now measures the first items in every parallel function and every built-in operation.
+  - `reduce_chunks` ran up to 256 items on one thread, however long each item took. `for_each_chunk_triple`, `par_map_in_place` and `par_zip_apply` did so for 33 to 255 items. The workers now get such items after the first one.
+  - These functions, the indexed functions and `collect_indexed` also gave very short calls to the pool. The calling thread now runs them.
+  - Elements that take less time than a dispatch share a job in `par_map_in_place` and `par_zip_apply`. Before, each element was a job.
+  - When earlier calls of a source line have shown that its items take long, the pool gets all the items at once.
+  - The chunks of a small `reduce_chunks` call now depend on measured times. The last digits of a floating-point sum can therefore differ from call to call, as they already could for more than about 500 items for each worker.
+
+- **Calls with many short jobs take less time.** A worker measures the time of each job and adds it to counters that all workers share. It did this after every four jobs. Now it waits until its jobs have taken about 32 times as long as adding their times takes. These are the median times of one call on Ubuntu 24.04 in a virtual machine with 16 processors on a Ryzen 7 5700G. The new times include the other changes of this version.
+
+  | Call | 0.7.1 | Now |
+  |---|---|---|
+  | `for_each_chunk`, 300 items of 2 µs | 185 µs | 96 µs |
+  | `for_each_chunk_indexed`, 300 items of 2 µs | 166 µs | 117 µs |
+  | `collect_indexed`, 300 items of 2 µs | 158 µs | 92 µs |
+  | `for_each_indexed`, 1,000 items of 0.11 µs | 134 µs | 77 µs |
+
+- **On a busy computer, the calling thread runs the calls that the pool makes longer.** Flynnel measures how long the pool takes for its part of a call, and compares this with the time that the calling thread needs. When the pool loses time in several calls from one source line, the calling thread runs the next calls from this line. Later, the pool gets them again. These are the times of one call on Ubuntu 24.04 in a virtual machine with 16 processors on a Ryzen 7 5700G, while 16 other threads kept all processors busy:
+
+  | Call | 0.7.1, median | Now, median | 0.7.1, mean | Now, mean |
+  |---|---|---|---|---|
+  | `for_each_chunk`, 48 items of 21 µs | 3,807 µs | 1,035 µs | 2,707 µs | 2,256 µs |
+  | `for_each_chunk`, 100,000 numbers | 304 µs | 241 µs | 1,221 µs | 476 µs |
+  | `collect_indexed`, 10,000 numbers | 147 µs | 36 µs | 1,301 µs | 61 µs |
+  | `reduce_chunks`, 1,000 items of 0.12 µs | 266 µs | 164 µs | 1,120 µs | 382 µs |
+  | `par_map_in_place`, 100,000 numbers | 41,879 µs | 287 µs | 45,563 µs | 687 µs |
+
+- **`hybrid_pipeline`, `IoPool` and `NotifyHub` stay fast on a busy computer.** A thread that waited for an item gave its processor to other threads several times before it went to sleep. When more threads want to run than there are processors, it got the processor back only after milliseconds. In this case, the thread now looks for an item for a few microseconds and then sleeps, and the sender wakes it. A sender also sleeps while the ring is full. Before, it used a processor for the whole time. These are times on Ubuntu 24.04 in a virtual machine with 16 processors on a Ryzen 7 5700G, while 24 other threads used the processors:
+
+  | Work | Before | Now |
+  |---|---|---|
+  | `hybrid_pipeline` with 400 inputs | 930 ms | 93 ms |
+  | One item to another thread and back | 3.7 ms | 0.004 ms |
+  | 256 items to four receivers | 1.4 ms | 0.09 ms |
+
+- **A stated time per item counts for the built-in operations.** A time from `JobPlan::with_estimated_per_item_ns` is the time for one number, one byte or one file. Flynnel multiplies it by the size of a block before it plans the blocks.
+
+- **The threads of the backends wait 10 seconds for the next call.** `join_hybrid`, both split functions, `hybrid_pipeline`, `dispatch_one` of the CPU, TPU and wgpu backends, and `dispatch_parallel_for` of the CUDA, TPU and wgpu backends started new threads in every call. When the operating system starts no more threads, the closure now runs on the calling thread. The wgpu backend did not run it at all in this case.
+
+- **The split between the processor and a card is measured for each size.** `hybrid_auto_split` used one share for all sizes at a call site, and both split functions stored the time of one item in whole nanoseconds. They now store it in picoseconds and separately for each size, where sizes between two powers of two count as one.
+
+- **The text that a JAX start prints no longer appears.** `TpuJaxBackend::new` tries `python3` and then `python`. It reports the errors of both only when neither has JAX.
+
+### Fixed
+
+- **A source line with a short stated time stays fast.** The calling thread runs a call that is shorter than a dispatch by its stated time. When such a call took longer once, for example because another program interrupted it, every later call from this line went to the pool. Now the calling thread measures the first items of these later calls. `collect_indexed` also gave calls with a short stated time to the pool, and now runs them on the calling thread. These are the median times of a call on an AMD Ryzen 9 7900X while other programs were running. The call has 1,000 items with a stated time of 1 ns, and a plain loop over them takes 0.8 µs.
+
+  | Function | 0.7.1 | Now |
+  |---|---|---|
+  | `for_each_chunk` | 4.9 µs | 0.8 µs |
+  | `for_each_chunk_indexed_min_leaf` | 26 µs | 0.6 µs |
+  | `for_each_indexed` | 25 µs | 1.1 µs |
+  | `for_each_chunk_ref`, chunks of 64 | 7.0 µs | 0.9 µs |
+  | `collect_indexed` | 30 µs | 1.2 µs |
+  | `reduce_chunks` | 3.3 µs | 0.9 µs |
+
+- **Few long items with a stated time that is far too short use every worker.** With fewer than 256 items, the calling thread ran all of them. The pool now gets the items after the first one. On an AMD Ryzen 9 7900X, 64 items of 60 µs with a stated time of 1 ns took 3.8 ms. They now take 0.4 to 1.3 ms, depending on what else the computer runs.
+
+- **A thread that moves to another processor no longer measures an enormous time.** Flynnel measures times with the counter of the processor. On some virtual machines, the counters of the processors differ, and on Ubuntu 24.04 in a virtual machine on a Ryzen 7 5700G this was up to 0.3 ms. When a thread moved to another processor in the middle of a measurement, the time could come out below zero. Flynnel then used it as a very long one. It now uses zero, or does not use the measurement.
+
+- **The dispatch trace has times on ARM processors.** With `FLYNNEL_TRACE_DISPATCH` set, `dispatch_trace_snapshot` and `dispatch_trace_wait_snapshot` returned times near zero there. They now return nanoseconds.
+
+- **`for_each_fixed_chunk` makes chunks of exactly the given size.** Only the last chunk is smaller. Before, the items were cut into halves until a chunk was small enough, so 300 items in chunks of 64 became eight chunks of 37 or 38 items. A call with a few chunks of long items can take longer now, because it has fewer chunks for the workers.
+
+- **`JobPlan::with_caller_runs(false)` keeps every item off the calling thread.** Before, that thread still ran short calls and the items that Flynnel measures first. A worker now runs the whole call. `pick_tier` no longer returns `Inline` for such a plan.
+
+- **Each source line that calls a `flat` function or `par_map_serial_reduce` has its own measured times.** Before, all calls of one of these functions in a program shared their times, so calls with long items and calls with short ones were cut in the same way.
+
+- **`reduce_chunks` folds each item once.** The first 16 calls of a source line with a large input folded 256 items twice more, to measure the time of `reduce`. They now do this only while `FLYNNEL_ENABLE_FLAT_FANOUT` is set, which is the only case that uses the time.
+
+- **A stated time counts for each item of a chunk in `for_each_chunk_ref`.** Before, it counted as the time of a whole chunk, so a long call could stay on the calling thread.
+
+- **A slice of 2^32 or more items has the right length in its plan.** `flat::par_for_each_mut`, `flat::par_for_each_chunk_mut` and `execute_for_each` used the remainder of a division by 2^32.
+
+- **Flynnel uses the number of cores that the operating system reports.** On an x86-64 processor whose cores have one thread each, or with SMT turned off, Flynnel counted two threads for each core and started half the workers. On a processor with different cores, it counted too few of them.
+
+- **A pool with more workers than cores has no more threads than the computer has logical processors.** With `FLYNNEL_SCHED_WORKERS` above the number of cores, each worker had a second thread for plans that use SMT.
+
+- **`hybrid_pipeline` ends when a step panics.** The call waited forever. It now panics with the same message after all three steps have ended.
+
+- **A worker process always returns a result or an error.** A result of more than 56 bytes, or an error text of more than 56 bytes, was never sent, so the main program waited until its time limit. A result that is too long is now an error that names both sizes, and a long error text is cut.
+
+- **An error of a WebAssembly function no longer ends PowerShell 7.7.** Windows protects this program with hardware shadow stacks. A function that divided by zero, or that used memory it did not have, ended the whole process. The call now returns an error.
+
+- **JAX starts in the first Python of the `PATH` on Windows.** Flynnel looked in the folder of the running program first. A program that had a `python.exe` beside it started that one.
+
+- **A sort puts every NaN above every number.** A NaN has a sign, and the sort put one with a minus sign below every number. An x86-64 processor makes such a NaN when a calculation has no result, and `[double]::NaN` in PowerShell is one too. `kernels::REVISION` is 3.
+
+### PowerShell module
+
+- **The module runs WebAssembly functions.** `Invoke-FlynnelWasmKernel` calls a function once, or once for each number of an array on all workers, and writes the results. `New-FlynnelWasmBackend` and `New-FlynnelWasmKernel` load the function. Six more commands work with the memory of a module and with the backend registry.
+
+- **The module runs JAX functions.** `Invoke-FlynnelJaxKernel` sends numbers and arrays to a Python function and writes the arrays that it returns. `New-FlynnelJaxBackend` and `New-FlynnelJaxKernel` start JAX and load the function. Two more commands work with the backend registry.
+
+- **The error for a device that does not open has the reason.** `New-FlynnelWgpuDevice` wrote the reason to the verbose stream only.
+
+- **The array commands read a `[double[]]` where it is.** Before, they copied its numbers first. A command that returns an array now copies them once, into this array, and not twice. A script in another runspace can change the array while a command reads it, and the command then calculates with old and new numbers.
+
+- **The array commands convert any other typed array in one step.** Examples are an `[int[]]`, a `[float[]]` and a `List[double]`. An array such as `1..1000`, whose elements are numbers of one type, takes two steps. The commands also take an empty array. These are the times of `Measure-FlynnelReduce` for the sum of 1,000,000 numbers in PowerShell 7.7 on a Ryzen 9 7900X:
+
+  | Array | 0.7.1 | Now |
+  |---|---|---|
+  | `[double[]]` | 1.9 ms | 0.3 ms |
+  | `List[double]` | 84 ms | 3 ms |
+  | `[int[]]` | 590 ms | 2 ms |
+  | `1..1000000`, without a type | 600 ms | 8 ms |
+
+- **`-As` names the type of the array that a read returns.** `Read-FlynnelWgpuBuffer`, `Read-FlynnelGpuResident` and `Read-FlynnelGpuMirror` have this parameter. `-Data`, `-Payload`, `-Params`, `-Arguments` and `-Immediates` take a typed array of any number type and copy its bytes. They refuse an untyped array such as `1..10`, because it does not show the size of its numbers.
+
+- **The file commands resolve paths as PowerShell does.** A relative path starts from the current folder of the session, and a path can use a drive that `New-PSDrive` made. The error for a file that cannot be read has the path in `TargetObject`.
+
+- **`Measure-FlynnelOccupancy` keeps its thread busy for the whole period.** Its thread slept, so `Percent` was 0 on every computer. It is now near 100 on a quiet computer, and lower when other programs use the same core.
+
+### Python package
+
+- **`flynnel.backend.wasm` runs WebAssembly functions.** `WasmBackend.call` calls a function once, and `call_arrays` calls it for each number of an array on all workers. `instance` makes a copy of the module with a memory of its own, for a function that needs a whole array.
+
+- **`flynnel.backend.tpu_jax` runs JAX functions in a second Python process.** `TpuJaxBackend.call` sends numbers and arrays to a function and returns the arrays that it returns.
+
+- **A call that returns a number or changes an array uses the numbers where they are.** Before, `reduce`, `histogram`, `dot_product`, `map_into`, `zip_into` and `prefix_sum_into` copied an array of 64-bit floating-point numbers first. Other Python threads now wait during such a call, so they cannot change the array. For a call in the background, Flynnel still copies the array, and the other threads run.
+
+- **`map`, `zip` and `prefix_sum` copy the numbers once.** They calculate in the array that they return.
+
+- **Arrays of any number type are read in one step.** This includes NumPy arrays of `float32` and of the integer types. An array whose numbers have the byte order of another kind of computer, or that starts at an odd address, is read correctly.
+
 ## 0.7.1
 
 ### Changed
@@ -2535,12 +2704,9 @@ is described below where it changed and is not published with it.
   watchdog, wave planner, linear-algebra chooser and peer lifecycle;
   and the cross-process router and pass registry.
 
-  **Anything over many items is passed in one call.** Measured at this
-  boundary: a method call costs 1907 ns on PowerShell 7.6 and 651 ns
-  on Windows PowerShell 5.1, the same call batched a thousand at a
-  time costs 4.5 and 3.0 ns, and one pipeline record costs 1712 and
-  7955 ns. So every cmdlet that can take many items takes them all at
-  once, and a per-record form exists only where a script wants to
+  **Anything over many items is passed in one call.** A call from a
+  script takes longer than the work on one item, so every cmdlet that
+  can take many items takes them all at once, and a per-record form exists only where a script wants to
   interleave, with its cost in its own help.
 
   **No cmdlet runs a script block on a worker.** A script block runs

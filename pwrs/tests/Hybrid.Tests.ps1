@@ -1,4 +1,4 @@
-# The hybrid shapes: the split, the learned placement and the pipeline.
+# The hybrid shapes: the split, the measured placement and the pipeline.
 #
 # These cmdlets measure, so most of what can be asserted about them is
 # structural: the halves add up to the whole, the share is in range, the
@@ -9,7 +9,7 @@
 # Neither timing claim is written as a threshold in nanoseconds. A
 # figure like that is a statement about the box, and these suites run on
 # two editions and three hosts. They are written as a comparison inside
-# one call instead, which holds wherever it runs.
+# one call instead, which does not depend on the box it runs on.
 #
 # No suite here resets the call-site registry. The registry is global to
 # the process and Pester runs every file in one, so a reset would
@@ -42,7 +42,7 @@ Describe 'the types and the enum this family exports' {
         foreach ($type in 'Flynnel.HybridJoin', 'Flynnel.HybridPlacement',
                           'Flynnel.HybridSplit', 'Flynnel.HybridPipeline') {
             @(Get-FlynnelTypeProperty -TypeName $type).Count |
-                Should -BeGreaterThan 0 -Because "$type must carry something"
+                Should -BeGreaterThan 0 -Because "$type must have something"
         }
     }
 
@@ -87,7 +87,7 @@ Describe 'Measure-FlynnelHybridJoin' {
             Should -Be 0
     }
 
-    It 'hands the backend half to a thread of its own' {
+    It 'runs the backend half on a thread of its own' {
         # The property the shape exists for is that the two halves can
         # run at once, which needs the backend half on a second thread.
         # Whether they then overlap in time is up to the host as well: with
@@ -105,7 +105,7 @@ Describe 'Measure-FlynnelHybridJoin' {
     }
 
     It 'says the backend half ran on the CPU backend when no device is registered' {
-        # Not a device reading, and the row has to say so rather than
+        # Not a device reading, and the row has to report it rather than
         # leaving a reader to infer it from a hostname.
         $r = Measure-FlynnelHybridJoin -Count 1000 -Operation Sqrt
         $cuda = Get-FlynnelBackend | Where-Object { $_.Kind -eq 'Cuda' -and $_.Registered }
@@ -117,7 +117,7 @@ Describe 'Measure-FlynnelHybridJoin' {
         $r.Backend | Should -Be 'Cpu'
     }
 
-    It 'answers a finite checksum from each half' {
+    It 'reports a finite checksum from each half' {
         # Finite as neither NaN nor infinite. [double]::IsFinite exists
         # only from .NET Core 2.1, so Windows PowerShell 5.1 on .NET
         # Framework has no such method; the two it does have say the same.
@@ -149,22 +149,22 @@ Describe 'Measure-FlynnelHybridJoin' {
 }
 
 Describe 'Measure-FlynnelHybridPlacement' {
-    It 'answers one of the three placements' {
+    It 'reports one of the three placements' {
         $r = Measure-FlynnelHybridPlacement -Count 4096 -Operation Sqrt
         [string]$r.Placement | Should -BeIn @('Cpu', 'Backend', 'Race')
     }
 
     It 'races the first call in a bucket nothing has used' {
-        # Racing is the calibration: a cold bucket has no measurement to
-        # choose on, so it runs both and times each. A first call that
-        # chose a side would be choosing on nothing.
+        # Racing is the calibration: a cold bucket has no measurement yet,
+        # so the call runs both sides and times each. A first call that
+        # ran on one side only would have no measurement behind it.
         $r = Measure-FlynnelHybridPlacement -Count 8192 -Operation Sqrt
         $r.Placement | Should -Be 'Race' -Because 'nothing in this file has used bucket 13 yet'
     }
 
     It 'stops racing once the bucket is warm' {
         # A model that raced every call would never exploit what it
-        # learned, and would pay double work forever.
+        # measured, and would pay double work forever.
         $seen = 1..12 | ForEach-Object {
             (Measure-FlynnelHybridPlacement -Count 16384 -Operation Sqrt).Placement
         }
@@ -181,10 +181,10 @@ Describe 'Measure-FlynnelHybridPlacement' {
         (Measure-FlynnelHybridPlacement -Count 777 -Operation Sqrt).Count | Should -Be 777
     }
 
-    It 'answers the same checksum whichever side ran' {
+    It 'reports the same checksum whichever side ran' {
         # The two implementations are the same declared operation, which
-        # is the contract the learned model rests on: a placement is a
-        # performance decision and never a semantic one. A checksum that
+        # is the contract the adaptive model relies on: a placement changes
+        # performance and never the result. A checksum that
         # moved with the placement would mean the two sides are not the
         # same computation.
         $runs = 1..8 | ForEach-Object {
@@ -221,7 +221,7 @@ Describe 'Measure-FlynnelHybridSplit' {
         # at this size reported 428, because an earlier call at another
         # size had timed the two sides at 4 and 3 nanoseconds an item.
         #
-        # So the claim is the fallback itself: a cold size answers a
+        # So the claim is the fallback itself: a cold size gives a
         # real share rather than a zero or a refusal.
         $r = Measure-FlynnelHybridSplit -Count 262144 -Operation Sqrt
         $r.CpuSharePerMille | Should -BeGreaterThan 0
@@ -229,7 +229,7 @@ Describe 'Measure-FlynnelHybridSplit' {
         ($r.CpuItems + $r.BackendItems) | Should -Be 262144
     }
 
-    It 'keeps the share inside its range as it learns' {
+    It 'keeps the share inside its range as it adapts' {
         $shares = 1..10 | ForEach-Object {
             (Measure-FlynnelHybridSplit -Count 131072 -Operation Sqrt).CpuSharePerMille
         }
@@ -240,19 +240,13 @@ Describe 'Measure-FlynnelHybridSplit' {
     }
 
     It 'follows the backend side getting dearer, within one size bucket' {
-        # The claim: the model reads its inputs and tracks a change in
-        # them. Asserted as a movement inside one run rather than
-        # against a band, because a band on a timing-derived ratio is a
-        # statement about the box. The first form of this test used one
-        # and flaked on Ubuntu in a virtual machine on a Ryzen 7 5700G at 488
-        # tests while passing at 467.
+        # The share depends on the computer, so the test compares two shares
+        # of one run and does not compare a share with a fixed number.
         #
-        # One bucket throughout, so the second arm is the first arm's
-        # model being corrected rather than a fresh one. Repetitions is
-        # high on purpose: the model records per-item cost as a whole
-        # number of nanoseconds, so at the default of one repetition
-        # every side of every call truncates to the same integer and
-        # nothing can be resolved at all.
+        # Every call has the same number of items, so the later calls change
+        # the times that the first ones measured. An item of the backend side
+        # takes 64 times as long in them. That is more than other programs on
+        # a busy computer slow down the workers' side.
         $bucket = 32768
         $even = 1..6 | ForEach-Object {
             (Measure-FlynnelHybridSplit -Count $bucket -Operation Exp `
@@ -261,11 +255,11 @@ Describe 'Measure-FlynnelHybridSplit' {
 
         $skewed = 1..8 | ForEach-Object {
             (Measure-FlynnelHybridSplit -Count $bucket -Operation Exp `
-                -Repetitions 16 -BackendRepetitions 64).CpuSharePerMille
+                -Repetitions 16 -BackendRepetitions 1024).CpuSharePerMille
         } | Select-Object -Last 1
 
         $skewed | Should -BeGreaterThan $even `
-            -Because 'a backend side four times dearer per item should be given fewer items'
+            -Because 'a backend side 64 times dearer per item should be given fewer items'
     }
 
     It 'times both sides' {
@@ -290,7 +284,7 @@ Describe 'Measure-FlynnelHybridSplit' {
 
 Describe 'Measure-FlynnelHybridPipeline' {
     It 'produces one result per input' {
-        # A stage that dropped work would leave a shorter answer, and a
+        # A stage that dropped work would leave a shorter output, and a
         # pipeline reporting a throughput over work it silently lost is
         # the worst of the failures available to it.
         $r = Measure-FlynnelHybridPipeline -Count 200 -Width 512
@@ -303,7 +297,7 @@ Describe 'Measure-FlynnelHybridPipeline' {
         (Measure-FlynnelHybridPipeline -Count 10).Width | Should -BeGreaterThan 0
     }
 
-    It 'answers the same checksum for the same arguments' {
+    It 'reports the same checksum for the same arguments' {
         $a = Measure-FlynnelHybridPipeline -Count 50 -Width 128
         $b = Measure-FlynnelHybridPipeline -Count 50 -Width 128
         $a.Checksum | Should -Be $b.Checksum
@@ -318,12 +312,13 @@ Describe 'Measure-FlynnelHybridPipeline' {
     }
 
     It 'costs less per input over many inputs than over one' {
-        # What pipelining buys: the fill is paid once, so the per-input
-        # cost falls toward the slowest stage as the run lengthens.
+        # One input goes through the three steps one after the other. With
+        # many inputs, the steps work on different inputs at the same time,
+        # so an input takes about as long as the slowest step.
         $one = Measure-FlynnelHybridPipeline -Count 1 -Width 8192
         $many = Measure-FlynnelHybridPipeline -Count 400 -Width 8192
         $many.NsPerInput | Should -BeLessThan $one.NsPerInput `
-            -Because 'the fill and the thread spawn are amortized over the run'
+            -Because 'the steps work on different inputs at the same time'
     }
 
     It 'refuses a count of zero' {

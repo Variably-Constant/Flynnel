@@ -14,14 +14,11 @@
 //!
 //! # Anything over many items crosses in one call
 //!
-//! Measured at this boundary in the sibling SubEtha module's
-//! `bench/CallShapes.ps1`: a method call costs 1907 ns in PowerShell
-//! 7.6 and 651 ns in Windows PowerShell, the same call batched a
-//! thousand at a time costs 4.5 and 3.0 ns, and one pipeline record
-//! costs 1712 and 7955 ns. The boundary is a hundred times cheaper
-//! amortized than per item, and on Windows PowerShell the pipeline
-//! alone caps a per-record cmdlet near 125 thousand items a second
-//! whatever runs behind it.
+//! `bench/CallShapes.ps1` measures what a call from a script costs. On a
+//! Ryzen 9 7900X, reading a property of an object takes about 0.3 us, a
+//! method call with an array about 1.3 us, and one pipeline record about
+//! 1.5 us in PowerShell 7.7 and 2 us in Windows PowerShell. This is far
+//! more than the work on one number.
 //!
 //! So every cmdlet and method here that can handle many items takes
 //! them all in one call. A per-record form exists only where a script
@@ -36,7 +33,8 @@
 //! refuses a stream call reached from another thread. Work that runs on
 //! the pool is therefore work this module declares - the kernels over
 //! arrays, files and text, the accelerator ops, and the bodies the
-//! racing and hybrid cmdlets take by name.
+//! racing and hybrid cmdlets take by name - or a WebAssembly function
+//! that a script compiles.
 
 pwrs::export_module! {
     name: "Flynnel",
@@ -142,6 +140,20 @@ pwrs::export_module! {
         wgpudev::ReadFlynnelWgpuBuffer,
         wgpudev::NewFlynnelWgpuKernel,
         wgpudev::InvokeFlynnelWgpuKernel,
+        wasm::NewFlynnelWasmBackend,
+        wasm::RegisterFlynnelWasmBackend,
+        wasm::UnregisterFlynnelWasmBackend,
+        wasm::NewFlynnelWasmKernel,
+        wasm::InvokeFlynnelWasmKernel,
+        wasm::NewFlynnelWasmInstance,
+        wasm::InvokeFlynnelWasmInstance,
+        wasm::WriteFlynnelWasmInstance,
+        wasm::ReadFlynnelWasmInstance,
+        jax::NewFlynnelJaxBackend,
+        jax::RegisterFlynnelJaxBackend,
+        jax::UnregisterFlynnelJaxBackend,
+        jax::NewFlynnelJaxKernel,
+        jax::InvokeFlynnelJaxKernel,
         accel::NewFlynnelAccelDevice,
         accel::InvokeFlynnelAccelOp,
         useraccel::RegisterFlynnelAccelOp,
@@ -299,6 +311,11 @@ pwrs::export_module! {
         wgpudev::WgpuKernelBinding,
         wgpudev::WgpuKernel,
         wgpudev::WgpuLaunch,
+        wasm::WasmBackend,
+        wasm::WasmKernel,
+        wasm::WasmInstance,
+        jax::JaxBackend,
+        jax::JaxKernel,
         useraccel::UserAccelOp,
         useraccel::AccelDispatch,
         gpuwide::GpuWideKernel,
@@ -383,7 +400,9 @@ pwrs::export_module! {
         rings::RingKind,
         accel::AccelSide,
         backends::BackendKind,
+        numbers::NumberType,
         wgpudev::WgpuSubmitMode,
+        wasm::WasmType,
         levers::ServePolicy,
         verify::VerifyHasherKind,
         hybrid::PlacementKind,
@@ -455,13 +474,16 @@ mod gpuwide;
 mod handles;
 mod host;
 mod hybrid;
+mod jax;
 mod kernels;
 mod levers;
 mod linalg;
 mod native;
 mod notes;
+mod numbers;
 mod observe;
 mod paging;
+mod paths;
 mod plan;
 mod pool;
 mod provider;
@@ -474,5 +496,6 @@ mod types;
 mod useraccel;
 mod validate;
 mod verify;
+mod wasm;
 mod wgpudev;
 mod wildcard;

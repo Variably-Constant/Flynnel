@@ -12,11 +12,11 @@
 //!
 //! ## Per-node sizing
 //!
-//! Each node's primaries are `workers_per_node`, or the node's
-//! physical cores (`cpus_in_node(n).len() / smt_threads`) when that
-//! is `None`, plus one parked SMT sibling per primary for each
-//! further SMT thread where the primaries leave some of the node's
-//! logical CPUs uncovered. With pinning on (`FLYNNEL_SCHED_PIN`),
+//! Each node's primaries are `workers_per_node`, or one for each core
+//! of the node when that is `None`. A node with fewer primaries than
+//! logical processors also gets parked siblings: one per primary for
+//! each further thread of a core, and at most one for each logical
+//! processor without a primary. With pinning on (`FLYNNEL_SCHED_PIN`),
 //! each sub-arena's CPU set is its node's own CPUs; otherwise it has
 //! none.
 //!
@@ -37,7 +37,7 @@ use crate::sched::injector::InjectorSteal as Steal;
 use crate::numa_topology::numa_topology;
 use crate::sched::arena_local::LocalArena;
 use crate::sched::job::JobRef;
-use crate::sched::numa_alloc::NUMA_NODE_LOCAL;
+use crate::sched::numa_alloc::{NUMA_NODE_LOCAL, current_thread_cpu};
 
 /// Per-NUMA arena composition. On single-NUMA hosts collapses
 /// to one sub-arena.
@@ -67,27 +67,31 @@ impl std::fmt::Debug for NumaArena {
 /// [`LocalArena::with_smt_extension`], from the cached topology, without
 /// building anything.
 ///
-/// The primaries are `workers_per_node`, or the node's physical cores
-/// (its logical CPUs over the SMT width) when that is `None`. The
-/// extension is one parked sibling per primary for each further SMT
-/// thread, and only where the primaries leave some of the node's logical
-/// CPUs uncovered; siblings wake for a plan with `use_smt`.
+/// The primaries are `workers_per_node`, or one for each core of the node
+/// when that is `None`. The extension is one parked sibling per primary for
+/// each further thread of a core, and at most as many as the node has logical
+/// processors without a primary. Siblings wake for a plan with `use_smt`.
 pub(crate) fn planned_node_workers(workers_per_node: Option<usize>) -> Vec<(usize, usize)> {
     let topo = numa_topology();
-    let n_nodes = topo.num_nodes.max(1) as usize;
-    let smt = (1usize << crate::cpu_info::cpu_info().smt_threads_log2).max(1);
-    (0..n_nodes as u32)
-        .map(|node_id| {
-            let cpus_in_node = topo.cpus_in_node(node_id).len();
-            let primary_count = workers_per_node.unwrap_or((cpus_in_node / smt).max(1));
-            let smt_extension = if smt > 1 && primary_count < cpus_in_node {
-                primary_count.saturating_mul(smt - 1)
-            } else {
-                0
-            };
-            (primary_count, smt_extension)
-        })
+    let info = crate::cpu_info::cpu_info();
+    (0..topo.num_nodes.max(1))
+        .map(|node_id| node_workers(info, topo.cpus_in_node(node_id).len(), workers_per_node))
         .collect()
+}
+
+/// The primaries and the siblings of a node with `cpus` logical processors.
+fn node_workers(
+    info: &crate::cpu_info::CpuInfo,
+    cpus: usize,
+    workers_per_node: Option<usize>,
+) -> (usize, usize) {
+    let primaries = workers_per_node.unwrap_or_else(|| info.cores_of(cpus));
+    let further_threads = usize::from(info.smt_threads_per_core).saturating_sub(1);
+    let without_a_primary = cpus.saturating_sub(primaries);
+    (
+        primaries,
+        primaries.saturating_mul(further_threads).min(without_a_primary),
+    )
 }
 
 impl NumaArena {
@@ -480,33 +484,6 @@ fn current_thread_node_idx(cpu_to_node: &[u32], n_nodes: usize) -> usize {
     n.min(n_nodes.saturating_sub(1))
 }
 
-#[cfg(target_os = "windows")]
-fn current_thread_cpu() -> usize {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentProcessorNumber() -> u32;
-    }
-    // SAFETY: `GetCurrentProcessorNumber` takes no arguments,
-    // touches no caller memory, and has no preconditions on
-    // Windows Vista or newer.
-    unsafe { GetCurrentProcessorNumber() as usize }
-}
-
-#[cfg(target_os = "linux")]
-fn current_thread_cpu() -> usize {
-    #[link(name = "c")]
-    unsafe extern "C" {
-        fn sched_getcpu() -> core::ffi::c_int;
-    }
-    let cpu = unsafe { sched_getcpu() };
-    if cpu < 0 { 0 } else { cpu as usize }
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
-fn current_thread_cpu() -> usize {
-    0
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -656,6 +633,33 @@ mod tests {
             "an explicit workers_per_node sets the primary count per node"
         );
         drop(arena);
+    }
+
+    /// A processor with eight cores of two threads and four cores of one,
+    /// and one whose 24 cores have one thread each.
+    #[test]
+    fn a_node_gets_a_worker_for_each_core_and_no_more_siblings_than_processors() {
+        let two_kinds = crate::cpu_info::CpuInfo {
+            logical_threads: 20,
+            smt_threads_per_core: 2,
+            smt_threads_log2: 1,
+            physical_cores: 12,
+            ..*crate::cpu_info::cpu_info()
+        };
+        assert_eq!(node_workers(&two_kinds, 20, None), (12, 8));
+        assert_eq!(node_workers(&two_kinds, 20, Some(4)), (4, 4));
+        assert_eq!(node_workers(&two_kinds, 20, Some(16)), (16, 4));
+        assert_eq!(node_workers(&two_kinds, 20, Some(20)), (20, 0));
+
+        let one_thread = crate::cpu_info::CpuInfo {
+            logical_threads: 24,
+            smt_threads_per_core: 1,
+            smt_threads_log2: 0,
+            physical_cores: 24,
+            ..two_kinds
+        };
+        assert_eq!(node_workers(&one_thread, 24, None), (24, 0));
+        assert_eq!(node_workers(&one_thread, 24, Some(4)), (4, 0));
     }
 
     /// One node's workers are a share of the box's, and the whole of

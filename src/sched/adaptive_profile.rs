@@ -377,6 +377,7 @@ pub fn calibrate_class_thresholds() -> ThresholdCalibration {
 /// comparison against the live set) without changing routing for
 /// the rest of the process.
 pub fn calibrate_class_thresholds_into(target: &ClassThresholds) -> ThresholdCalibration {
+    use crate::sched::par_iter::read_tsc;
     use crate::sched::plan::JobPlan;
 
     // Probe 1: in-pool empty-join floor. Warm the pool first so the
@@ -403,12 +404,12 @@ pub fn calibrate_class_thresholds_into(target: &ClassThresholds) -> ThresholdCal
     let b = [2u64; 256];
     let mut best_cycles = u64::MAX;
     for _ in 0..16 {
-        let t0 = read_tsc_cal();
+        let t0 = read_tsc();
         for i in 0..256 {
             a[i] = a[i].wrapping_add(b[i]);
         }
         std::hint::black_box(&a);
-        let dt = read_tsc_cal().wrapping_sub(t0);
+        let dt = read_tsc().wrapping_sub(t0);
         best_cycles = best_cycles.min(dt.max(1));
     }
     let trivial_reduce_cycles = (best_cycles.saturating_mul(8)).clamp(5_000, 200_000);
@@ -464,22 +465,6 @@ pub fn calibrate_class_thresholds_into(target: &ClassThresholds) -> ThresholdCal
         trivial_reduce_cycles,
         smt_ratio_per_mille,
         memory_latency_ns,
-    }
-}
-
-/// TSC read for the calibration probes. Mirrors the par_iter
-/// read_tsc shape (which is private to that module).
-#[inline]
-fn read_tsc_cal() -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: `_rdtsc` is part of the base x86_64 ISA with no
-    // CPU-feature or operand-state preconditions.
-    unsafe {
-        std::arch::x86_64::_rdtsc()
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        std::time::Instant::now().elapsed().as_nanos() as u64
     }
 }
 

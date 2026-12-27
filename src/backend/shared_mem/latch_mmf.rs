@@ -22,7 +22,7 @@
 //! +-----------------------------+
 //! | LatchArenaHeader (64B)      |  magic, capacity, next_free
 //! +-----------------------------+
-//! | LatchCell[0]   (64B)        |  state + result_bytes[55]
+//! | LatchCell[0]   (64B)        |  state + result_bytes[56]
 //! | LatchCell[1]                |
 //! | ...                         |
 //! | LatchCell[capacity - 1]     |
@@ -57,6 +57,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use memmap2::{MmapMut, MmapOptions};
+
+use super::pass_registry::PassResult;
 
 /// Magic byte sequence marking a valid latch arena file. Reads as
 /// ASCII "FLLA" then a version byte. Distinct from the Chase-Lev
@@ -400,10 +402,14 @@ impl MmfLatchArena {
 
     /// Publish an error condition into the cell. `state` transitions
     /// to [`ERR`]; the caller's `read_result` returns the diagnostic
-    /// bytes.
+    /// bytes. A diagnostic of more than [`RESULT_BYTES`] bytes is cut off
+    /// after the last whole UTF-8 character that fits.
     pub fn publish_err(&self, offset: u32, diagnostic: &[u8]) -> Result<(), LatchError> {
-        if diagnostic.len() > RESULT_BYTES {
-            return Err(LatchError::PayloadTooLarge);
+        let mut diagnostic = &diagnostic[..diagnostic.len().min(RESULT_BYTES)];
+        if let Err(error) = std::str::from_utf8(diagnostic)
+            && error.error_len().is_none()
+        {
+            diagnostic = &diagnostic[..error.valid_up_to()];
         }
         let idx = self.offset_to_idx(offset)?;
         let cell = self.cell(idx);
@@ -425,6 +431,19 @@ impl MmfLatchArena {
         }
         cell.state.store(ERR, Ordering::Release);
         Ok(())
+    }
+
+    /// Publishes what a registered handler returned: its reply, or its
+    /// error as text. A reply of more than [`RESULT_BYTES`] bytes becomes an
+    /// error that gives its length, so the process that waits for the cell
+    /// always gets one of the two.
+    pub(super) fn publish_reply(&self, offset: u32, reply: &PassResult) -> Result<(), LatchError> {
+        let text = match reply {
+            Ok(bytes) if bytes.len() <= RESULT_BYTES => return self.publish(offset, bytes),
+            Ok(bytes) => format!("the reply has {} bytes, and {RESULT_BYTES} fit", bytes.len()),
+            Err(error) => error.to_string(),
+        };
+        self.publish_err(offset, text.as_bytes())
     }
 
     /// Read the published result bytes into `dst`. Returns the cell

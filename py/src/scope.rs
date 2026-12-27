@@ -106,10 +106,16 @@ fn background_scope(until: Option<PyRef<'_, StopFlag>>) -> BackgroundScope {
     }
 }
 
+/// Whether this thread has a background scope open.
+pub(crate) fn is_open() -> bool {
+    OPEN.with(Cell::get) > 0
+}
+
 /// Runs a dispatching call's work, inside the crate's background scope when
-/// this thread has one open. Called with the GIL released.
+/// this thread has one open. The GIL must be released then, for other threads
+/// to set the scope's flags.
 pub(crate) fn run<R>(work: impl FnOnce() -> R) -> PyResult<R> {
-    if OPEN.with(Cell::get) == 0 {
+    if !is_open() {
         return Ok(work());
     }
     let flags = FLAGS.with(|flags| flags.borrow().clone());

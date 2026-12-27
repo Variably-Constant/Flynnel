@@ -140,11 +140,11 @@ Returns the backend's [`BackendCapabilities`](#backendcapabilities), read once w
 
 ### `dispatch_parallel_for`
 
-Runs `work(i)` for every `i` in `0..count` and returns when all have run. The closure is Rust, so every backend runs it on the host: the CPU and WebAssembly backends through Flynnel's pool, the CUDA, TPU and wgpu backends on host threads, at most one for each available core. The shared-memory backend runs nothing, because a closure cannot cross into another process. Device work goes through [`dispatch_kernel`](#dispatch_kernel).
+Runs `work(i)` for every `i` in `0..count` and returns when all have run. The closure is Rust code, so every backend runs it on the processors of the computer. The CPU and WebAssembly backends use Flynnel's pool. The CUDA, TPU and wgpu backends use threads outside the pool, at most one for each available core. The shared-memory backend runs nothing, because a closure cannot be sent to another process. Work for the device goes through [`dispatch_kernel`](#dispatch_kernel).
 
 ### `dispatch_one`
 
-Runs one closure without waiting for it. The CPU, TPU and wgpu backends start an OS thread for it; the CUDA and WebAssembly backends send it to a worker thread they start when constructed; the shared-memory backend panics.
+Runs one closure and returns without waiting for it. The CPU, TPU and wgpu backends run each closure on a thread of its own. A thread whose closure has ended waits 10 seconds for the next one, and a new thread starts when none is waiting. The CUDA and WebAssembly backends run their closures one after another on one thread, so a closure there must not wait for a later one. The shared-memory backend panics.
 
 ### `register_kernel`
 
@@ -202,7 +202,7 @@ Each backend passes a variant by its own calling convention, and refuses one it 
 | `HostSlice(&[u8])` | Host bytes the backend copies for the launch. The CUDA backend copies them to device memory of their own and frees it after the launch; the TPU and WebAssembly backends refuse them. |
 | `Buffer(&dyn DeviceArg)` | Device memory a backend allocated, passed by reference: a CUDA `DeviceBuffer` or `MappedBuffer`, or a wgpu buffer. A backend given memory another backend allocated refuses it. |
 
-[Reference Backends](Reference-Backends-CUDA-And-TPU.md) has each reference backend's own table.
+[CUDA, TPU And WebAssembly Backends](Device-Backends-Reference.md) shows how each of these three backends passes the arguments.
 
 ## `BackendError`
 
@@ -221,7 +221,7 @@ It implements `Display` and `std::error::Error`.
 | Variant | Displays as | Returned when |
 |---------|-------------|---------------|
 | `NotSupported` | `backend operation not supported` | The backend does not implement the call, as for a kernel call on the CPU backend. |
-| `DeviceUnavailable(Backend)` | `backend device unavailable: <name>` | The device is offline or its runtime does not load. |
+| `DeviceUnavailable(Backend)` | `backend device unavailable: <name>` | The device is offline or its runtime does not load. The reason is written to the standard error output, and `flynnel::notice::raised_during` returns it as text. |
 | `KernelCompile(String)` | `kernel compile failed: <text>` | Registering a kernel failed; the text is the compiler's or driver's diagnostic. |
 | `Launch(String)` | `kernel launch failed: <text>` | A launch failed at run time. |
 | `Memory(String)` | `backend memory error: <text>` | An allocation or a copy failed. |
@@ -450,27 +450,49 @@ The launch geometry that covers the device once is this count divided across the
 
 ### `CpuBackend`
 
-Registered in every process. `dispatch_parallel_for` runs through [`for_each_chunk_indexed_min_leaf`](Sched-Module-Reference.md#par_iter) on Flynnel's pool, and `dispatch_one` starts an OS thread. The kernel methods return `NotSupported`.
+This backend is registered in every process. `dispatch_parallel_for` runs the closure on Flynnel's pool. `dispatch_one` runs the closure on a thread outside the pool. That thread then waits 10 seconds for the next closure, and a new thread starts only when none is waiting. The kernel functions return `NotSupported`.
 
-### `CudaBackend` (feature `cuda-reference`)
+### `CudaBackend`, `TpuJaxBackend` and `WasmBackend`
 
-The cudarc reference backend for NVIDIA GPUs. It loads the driver library at run time, loads PTX through the driver's own JIT, and launches through cudarc's `launch_builder`. It allocates device memory (`alloc_zeroed`, `upload`), copies it (`copy_in`, `copy_out`, `copy_out_range`), maps host memory for the device (`map_host`), and launches on a second stream for overlapped work. See [Reference Backends](Reference-Backends-CUDA-And-TPU.md#cudabackend).
+| Backend | Cargo feature | What it runs |
+|---|---|---|
+| `CudaBackend` | `cuda-reference` | CUDA programs on an NVIDIA graphics card. |
+| `TpuJaxBackend` | `tpu-jax-reference` | JAX functions in a Python process, on the devices that JAX finds. |
+| `WasmBackend` | `wasm-reference` | WebAssembly modules on the processor. |
 
-### `TpuJaxBackend` (feature `tpu-jax-reference`)
+[CUDA, TPU And WebAssembly Backends](Device-Backends-Reference.md) lists their functions, arguments and results.
 
-A bridge to JAX in a Python child process, over one line of JSON per request on the child's standard input and output. `register_kernel` takes Python source and the bridge compiles the function with `jax.jit`; a dispatch returns once JAX has computed the result, which the bridge discards. See [Reference Backends](Reference-Backends-CUDA-And-TPU.md#tpujaxbackend).
+### `WgpuBackend`
 
-### `WasmBackend` (feature `wasm-reference`)
+`backend::wgpu::WgpuBackend` runs programs on a graphics card through the library wgpu, which uses Vulkan, Metal, Direct3D 12 or OpenGL ES. Its Cargo feature is `wgpu-reference`, and its id is `Backend::Wgpu { device_id }`. `device_id` is the position of the card in the list that `backend::wgpu::adapters()` returns. A program is WGSL text or SPIR-V.
 
-A wasmtime sandbox compiled into the binary, with Cranelift; the host needs no runtime installed. `register_kernel` compiles a `.wasm` module and instantiates it with no imports; `dispatch_kernel` checks the scalar arguments against the export's signature and calls it, ignoring `count`, since a WebAssembly function runs as one scalar call. It takes scalars only, drops the export's results and exposes no linear memory. See [Reference Backends](Reference-Backends-CUDA-And-TPU.md#wasmbackend).
+| Function | Effect |
+|---|---|
+| `WgpuBackend::open(device_id)` | Opens a card. |
+| `adapter_info()`, `limits()` | Return the name, the maker and the limits of the card. |
+| `upload(&[T])` | Returns memory on the card with a copy of a slice of numbers. |
+| `copy_out(&buffer, &mut [T])` | Copies all of a buffer to a slice of the same size. It first waits for the launches that were made before it. |
+| `alloc(bytes)` | Returns memory on the card, filled with zeros. |
+| `alloc_indirect(bytes)` | Does the same for memory that can also contain the size of a launch. |
+| `write(&buffer, offset, &[u8])` | Copies bytes to a part of a buffer. |
+| `read(&buffer, offset, &mut [u8])` | Copies a part of a buffer to a slice of bytes. It first waits, as `copy_out` does. |
+| `register_kernel(name, source)` | Compiles a program and returns the handle of its entry point `name`. |
+| `binding_info(handle)` | Lists the buffers that a program declares. |
+| `workgroup_size(handle)` | Returns the size of a program's groups in x, y and z. |
+| `dispatch_kernel(handle, count, args)` | Launches a program for `count` items and returns at once. |
+| `dispatch_kernel_sync(handle, count, args)` | Does the same and waits until the program has finished. |
+| `launch(handle, &launch)` | Launches a program whose buffers are given by name, and returns at once. |
+| `launch_sync(handle, &launch)` | Does the same and waits until the program has finished. |
+| `wait()` | Waits until all launches have finished. |
+| `submit_mode()`, `set_submit_mode(mode)` | Read and set which thread passes a launch to the card. |
+| `measured_submit_ns()`, `measured_hop_ns()` | Return the two times from which `open` chose that mode. |
 
-### `WgpuBackend` (feature `wgpu-reference`)
+The size of a buffer and of each copy is a multiple of 4 bytes. `T` is `f32`, `f64` or an integer type with 8 to 64 bits.
 
-`Backend::Wgpu { device_id }` is `backend::wgpu::WgpuBackend`: a GPU wgpu opens through Vulkan, Metal, Direct3D 12 or OpenGL ES, where `device_id` is the adapter's position in `backend::wgpu::adapters()`. Its kernels are WGSL text or SPIR-V, and a kernel's arguments are the buffers and immediate data its entry point uses.
-
-- `dispatch_kernel` takes them by position: buffers in group, then binding order, and scalar arguments in the immediate data (`var<immediate>`), in order.
-- `WgpuBackend::launch` takes a `Launch`, whose `bindings` name each binding's resource by variable name or `group:binding`: a whole buffer, a range of one, or host bytes copied for the launch. Its `size` is a workgroup count in x, y and z, invocations divided by the kernel's workgroup size, or counts the device reads from a buffer `alloc_indirect` made.
-- `binding_info` lists what a kernel declares, and every buffer binds with an explicit size, so `arrayLength` counts what was given.
+- `dispatch_kernel` takes the arguments by position. The buffers come in the order of `@group` and then `@binding`. The numbers fill the immediate data (`var<immediate>`) in order.
+- `launch` takes a `Launch`. Its `bindings` give each buffer by the name of the variable or as `group:binding`: a whole buffer, a part of one, or bytes that are copied for this launch.
+- The `size` of a `Launch` is a number of groups in x, y and z, a number of items, or a buffer from `alloc_indirect` that contains the number of groups.
+- Every buffer is passed with its exact size, so `arrayLength` in the program returns the size you gave.
 
 `dispatch_kernel` and `launch` return once the work is on its way. They submit on the calling thread, or pass the work to a submission thread of the backend's when the submit `open` measured costs more than a cold thread hop, and launches enter the queue in the order they were made either way. `submit_mode` and `set_submit_mode` read and override that mode, and `measured_submit_ns` and `measured_hop_ns` give the measurements it was set from. The submission thread looks for more work for 50 µs before it sleeps, and sleeps with no timeout.
 
@@ -487,15 +509,18 @@ Registered, it takes part in measured placement as any backend does: `bind_accel
 
 On OpenGL ES its buffers are GL buffers it makes itself, read with the driver's own `glMapBufferRange`, and a synchronous dispatch ends with `glFinish`. There wgpu's own wait can return before a compute dispatch finishes, and a read through wgpu's mapping waited about 170 ms whatever its size on a Mali-T820, against 0.1 ms through the driver's map.
 
-### `SharedMemoryChaseLevBackend` (feature `shared-memory-worker-reference`)
+### `SharedMemoryChaseLevBackend`
 
-Dispatch into one or more peer worker processes over a memory-mapped Chase-Lev work-stealing deque and a memory-mapped latch arena. Its one dependency is `memmap2`, which is Rust.
+This backend sends work to one or more worker processes. Its Cargo feature is `shared-memory-worker-reference`. The processes share two files that are mapped into memory: a queue of jobs, and a table that shows which jobs are done.
 
-The wire format is `RemoteJobSlot { closure_id, args_inline[48], latch_offset }`. Each peer process registers `closure_id -> handler` at startup through `pass_registry::register`, so no closure code crosses between address spaces. `register_kernel(name, _)` derives the wire id from `hash_name(name)`, so every peer computes the same one.
+- A job contains the number of a function, 48 bytes of arguments and the place in the table where its end is recorded.
+- Each worker process registers its functions with `pass_registry::register` when it starts. The number of a function is calculated from its name with `hash_name`, so every process gets the same number for the same name. No code is sent from one process to another.
+- `dispatch_kernel` sends a job. Several worker processes can take jobs from the same queue.
+- `dispatch_one` panics, and `dispatch_parallel_for` runs nothing, because a Rust closure cannot be sent to another process.
 
-A call costs 342 to 881 ns on Zen+ depending on the coherence tier, faster than `std::sync::mpsc` in every measured pinning tier and 25 to 60 times faster than pipe-based IPC.
+On an AMD Ryzen 7 2700, one call took 342 to 881 ns, depending on which two processor cores the processes ran on.
 
-`dispatch_one` panics on this backend, because a Rust closure cannot cross a process boundary; route through `register_kernel` and `dispatch_kernel`. `dispatch_parallel_for` runs nothing for the same reason: fan-out across processes comes from attaching several peers to one deque. See [Shared-Memory Worker Backend](Shared-Memory-Worker-Backend.md) for the design and the [how-to](How-To-Use-The-Shared-Memory-Worker-Backend.md) for a worker and an originator.
+[How To Use Worker Processes](How-To-Use-Worker-Processes.md) shows a worker process and a main program. [Worker Processes](Shared-Memory-Worker-Backend.md) explains how the backend works inside.
 
 ## Writing a backend
 

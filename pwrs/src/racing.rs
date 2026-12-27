@@ -57,16 +57,15 @@
 //! answer unanimous, which would be a property of the binding rather
 //! than of the work. They carry census entries saying so.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use crate::slot::OnceSlot;
 
 use pwrs::prelude::*;
 
-use flynnel::kernels::{self, BlockError, Job};
-use flynnel::sched::par_iter::{for_each_chunk_indexed_min_leaf, last_background_stopped};
-use flynnel::{CancelToken, JobPlan, explore_select, race_any};
+use flynnel::kernels::{self, BlockError, BlockState, Job, Refusal};
+use flynnel::{CancelToken, JobPlan, explore_select, race_any, run_job};
 
 use crate::host::arg_err;
 use crate::kernels::{MapOp, MapOperands, check_operands, map_each};
@@ -611,14 +610,52 @@ fn arm_inputs(input: &[f64], n: usize) -> Vec<OnceSlot<Vec<f64>>> {
         .collect()
 }
 
-/// One arm: the declared map over `data`, the arm's own copy of the
-/// input, each phase's blocks dispatched under `plan`, the cancel token
-/// read before every block. `begun` is when the race or exploration
-/// began, which the arm's start is reported against.
+/// A map whose blocks read the cancel token before they start, and are
+/// counted once they finish.
 ///
-/// A block the token stopped is left unrun, so the kernel's phase cannot
-/// end and the job refuses; that refusal is the cancel, and the arm
-/// reports the blocks it ran.
+/// A block the token stopped is left unrun, so the map's phase cannot end
+/// and the map refuses. That refusal is the cancel.
+struct UntilCanceled<'a, J> {
+    map: J,
+    token: Option<&'a CancelToken>,
+    done: &'a AtomicU32,
+    stopped: &'a AtomicBool,
+}
+
+impl<J: Job> Job for UntilCanceled<'_, J> {
+    type Answer = J::Answer;
+
+    fn blocks(&self, phase: usize) -> Option<usize> {
+        self.map.blocks(phase)
+    }
+
+    fn state(&self, phase: usize, block: usize) -> Option<BlockState> {
+        self.map.state(phase, block)
+    }
+
+    fn run(&self, phase: usize, block: usize) -> Result<(), BlockError> {
+        if self.token.is_some_and(CancelToken::is_canceled) {
+            self.stopped.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+        self.map.run(phase, block)?;
+        self.done.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn end_phase(&mut self, phase: usize) -> Result<(), Refusal> {
+        self.map.end_phase(phase)
+    }
+
+    fn finish(self) -> Result<Self::Answer, Refusal> {
+        self.map.finish()
+    }
+}
+
+/// One arm: the declared map over `data`, the arm's own copy of the
+/// input, its blocks dispatched under `plan`, the cancel token read before
+/// every block. `begun` is when the race or exploration began, which the
+/// arm's start is reported against.
 fn plan_arm(
     plan: &JobPlan,
     begun: std::time::Instant,
@@ -630,51 +667,19 @@ fn plan_arm(
     let t0 = std::time::Instant::now();
     let started_ns = t0.saturating_duration_since(begun).as_nanos() as u64;
     let done = AtomicU32::new(0);
-    let blocks = AtomicU32::new(0);
-    let stopped = std::sync::atomic::AtomicBool::new(false);
-    let mut background_stopped = false;
-    let outcome = kernels::map(&mut data, op.to_kernel(), operands).and_then(|job| {
+    let stopped = AtomicBool::new(false);
+    let items = data.len();
+    let mut blocks = 0u32;
+    let outcome = kernels::map(&mut data, op.to_kernel(), operands).and_then(|map| {
         // A map is one phase, so its block count is phase zero's.
-        blocks.store(job.blocks(0).unwrap_or(0) as u32, Ordering::Relaxed);
-        kernels::drive(job, |n, body| {
-            let first: OnceSlot<BlockError> = OnceSlot::new();
-            let mut slots = vec![(); n];
-            for_each_chunk_indexed_min_leaf(plan, &mut slots, 1, |start, chunk| {
-                for b in start..start + chunk.len() {
-                    if let Some(t) = token
-                        && t.is_canceled()
-                    {
-                        stopped.store(true, Ordering::Relaxed);
-                        return;
-                    }
-                    match body(b) {
-                        Ok(()) => {
-                            done.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(e) => {
-                            first.put(e);
-                        }
-                    }
-                }
-            });
-            background_stopped |= plan.background && last_background_stopped();
-            match first.take() {
-                Some(e) => Err(e),
-                None => Ok(()),
-            }
-        })
+        if let Some(n) = map.blocks(0) {
+            blocks = n as u32;
+        }
+        run_job(plan, items, UntilCanceled { map, token, done: &done, stopped: &stopped })
     });
     let elapsed_ns = t0.elapsed().as_nanos() as u64;
     let canceled_early = stopped.load(Ordering::Relaxed);
-    // A plan in the background that stopped for a foreground dispatch
-    // leaves blocks unrun as the cancel does, and is reported as that
-    // stop, with the job's own refusal after it.
     let refused = match (&outcome, canceled_early) {
-        (Err(r), false) if background_stopped => Some(format!(
-            "the arm's plan is in the background and a foreground dispatch began before every \
-             block had run ({})",
-            r.message
-        )),
         (Err(r), false) => Some(r.message.clone()),
         _ => None,
     };
@@ -682,7 +687,7 @@ fn plan_arm(
         started_ns,
         elapsed_ns,
         blocks_done: done.load(Ordering::Relaxed),
-        blocks: blocks.load(Ordering::Relaxed),
+        blocks,
         canceled_early,
         output: (outcome.is_ok() && !canceled_early).then_some(data),
         refused,

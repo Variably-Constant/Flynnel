@@ -40,7 +40,7 @@ def test_the_map_descriptor_says_what_its_cmdlet_takes_and_answers():
     data, op = params[0], params[1]
     assert (data.ty.kind, data.ty.clr(), data.mandatory, data.position, data.from_pipeline) == (
         "Doubles",
-        "double[]",
+        "object",
         True,
         0,
         True,

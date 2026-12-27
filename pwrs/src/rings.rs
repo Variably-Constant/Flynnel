@@ -29,18 +29,16 @@
 //!
 //! # Many items in one call
 //!
-//! One Push or Pop per item costs 4848 ns on PowerShell 7.6 and 2013 ns
-//! on Windows PowerShell, where 256 items passed in one call cost 39 ns
-//! and 22 ns each. So `PushMany` and `PopMany` are the primary forms
-//! and the single-item ones exist for the case where a script genuinely
-//! has one item.
+//! `PushMany` and `PopMany` take less time for each item than one `Push`
+//! or `Pop` for each, but PowerShell still makes an object for every item.
+//! Many numbers in one array, sent as one item, take far less.
+//! `bench/CallShapes.ps1` measures these forms. For 16 bytes on a Ryzen 9
+//! 7900X with PowerShell 7.7:
 //!
-//! Those four figures were measured in the sibling SubEtha module's
-//! `bench/CallShapes.ps1`, over the rings that module binds, and they
-//! are quoted here because the boundary is the same one and the shapes
-//! are the same shapes. They are not a measurement of these rings, and
-//! nothing has yet measured these. `bench/KernelShapes.ps1` is where
-//! that goes.
+//! - `Push`: about 1.3 us. `PushMany`: about 0.9 us.
+//! - `Pop`: about 1.2 us. `PopMany`: about 0.4 us.
+//! - As a part of an array of 16,000 bytes: about 0.02 us for `Push` and
+//!   `Pop` together.
 //!
 //! # Where the Rust handle lives
 //!
@@ -99,9 +97,11 @@ use flynnel::sched::notify_ring::{
     NotifyTrySendResult,
 };
 
+use crate::numbers::{bytes_of, bytes_of_each};
 use crate::validate::{a_handle_count, a_pop_count, a_ring_capacity};
 
-/// What every ring in this module carries.
+/// What every ring in this module stores: the bytes of an array of numbers of
+/// one type, unchanged. A pop returns them as a byte[].
 ///
 /// Named Payload rather than Item because `pwrs::prelude` exports an
 /// `Item` of its own, for the provider surface.
@@ -661,14 +661,14 @@ impl Ring {
     ///
     /// Costs a boundary crossing per item. Use PushMany for more than a
     /// handful.
-    pub fn push(&mut self, item: Vec<u8>) -> PsResult<PushOutcome> {
-        self.state.push_one(self.id, item)
+    pub fn push(&mut self, item: PsObject) -> PsResult<PushOutcome> {
+        self.state.push_one(self.id, bytes_of(&item, "The item")?)
     }
 
     /// Pushes every item in one crossing, stopping at the first the
     /// ring refuses so the ring's order is kept.
-    pub fn push_many(&mut self, items: Vec<Vec<u8>>) -> PsResult<Vec<PushOutcome>> {
-        self.state.push_batch(self.id, items)
+    pub fn push_many(&mut self, items: Vec<PsObject>) -> PsResult<Vec<PushOutcome>> {
+        self.state.push_batch(self.id, bytes_of_each(&items, "Each item")?)
     }
 
     /// Pops one item.
@@ -773,13 +773,13 @@ pub struct SpscProducer {
 #[psmethods]
 impl SpscProducer {
     /// Pushes one item.
-    pub fn push(&mut self, item: Vec<u8>) -> PsResult<PushOutcome> {
-        self.state.push_one(self.id, item)
+    pub fn push(&mut self, item: PsObject) -> PsResult<PushOutcome> {
+        self.state.push_one(self.id, bytes_of(&item, "The item")?)
     }
 
     /// Pushes every item in one crossing, stopping at the first refusal.
-    pub fn push_many(&mut self, items: Vec<Vec<u8>>) -> PsResult<Vec<PushOutcome>> {
-        self.state.push_batch(self.id, items)
+    pub fn push_many(&mut self, items: Vec<PsObject>) -> PsResult<Vec<PushOutcome>> {
+        self.state.push_batch(self.id, bytes_of_each(&items, "Each item")?)
     }
 
     /// This handle's counters. An SPSC producer exposes no reader for
@@ -916,8 +916,8 @@ pub struct MpscProducerHandle {
 #[psmethods]
 impl MpscProducerHandle {
     /// Pushes one item.
-    pub fn push(&mut self, item: Vec<u8>) -> PsResult<PushOutcome> {
-        self.state.push_one(self.id, item)
+    pub fn push(&mut self, item: PsObject) -> PsResult<PushOutcome> {
+        self.state.push_one(self.id, bytes_of(&item, "The item")?)
     }
 
     /// Pushes every item in one crossing, stopping at the first refusal.
@@ -925,8 +925,8 @@ impl MpscProducerHandle {
     /// Only this producer's items are ordered against each other. Two
     /// producers interleave in whatever order they reach the ring,
     /// which is what multi-producer means.
-    pub fn push_many(&mut self, items: Vec<Vec<u8>>) -> PsResult<Vec<PushOutcome>> {
-        self.state.push_batch(self.id, items)
+    pub fn push_many(&mut self, items: Vec<PsObject>) -> PsResult<Vec<PushOutcome>> {
+        self.state.push_batch(self.id, bytes_of_each(&items, "Each item")?)
     }
 
     /// This handle's counters.
@@ -1218,8 +1218,8 @@ impl GridProducerHandle {
     ///
     /// Full means every column this producer probed was full, so the
     /// whole grid is backed up rather than one consumer being slow.
-    pub fn push(&mut self, item: Vec<u8>) -> PsResult<PushOutcome> {
-        self.state.push_one(self.id, item)
+    pub fn push(&mut self, item: PsObject) -> PsResult<PushOutcome> {
+        self.state.push_one(self.id, bytes_of(&item, "The item")?)
     }
 
     /// Pushes every item in one crossing, stopping at the first refusal.
@@ -1227,8 +1227,8 @@ impl GridProducerHandle {
     /// Successive items land on different consumers by the round-robin,
     /// so a batch is spread across the grid rather than delivered in
     /// order to one consumer.
-    pub fn push_many(&mut self, items: Vec<Vec<u8>>) -> PsResult<Vec<PushOutcome>> {
-        self.state.push_batch(self.id, items)
+    pub fn push_many(&mut self, items: Vec<PsObject>) -> PsResult<Vec<PushOutcome>> {
+        self.state.push_batch(self.id, bytes_of_each(&items, "Each item")?)
     }
 
     /// This handle's counters.
@@ -1433,13 +1433,13 @@ impl Injector {
     /// This is the crate's `try_push`. Its `push` is not bound: that one
     /// spins until a slot frees, which on a queue nobody is draining
     /// never returns and cannot be interrupted from a script.
-    pub fn push(&mut self, item: Vec<u8>) -> PsResult<PushOutcome> {
-        self.state.push_one(self.id, item)
+    pub fn push(&mut self, item: PsObject) -> PsResult<PushOutcome> {
+        self.state.push_one(self.id, bytes_of(&item, "The item")?)
     }
 
     /// Pushes every item in one crossing, stopping at the first refusal.
-    pub fn push_many(&mut self, items: Vec<Vec<u8>>) -> PsResult<Vec<PushOutcome>> {
-        self.state.push_batch(self.id, items)
+    pub fn push_many(&mut self, items: Vec<PsObject>) -> PsResult<Vec<PushOutcome>> {
+        self.state.push_batch(self.id, bytes_of_each(&items, "Each item")?)
     }
 
     /// Takes one item, under the steal protocol's three-way answer.
@@ -1548,16 +1548,16 @@ impl NotifySender {
     /// spins while the ring is full and returns only when a consumer
     /// drains or the hub shuts down, neither of which a script waiting
     /// inside it could bring about.
-    pub fn push(&mut self, item: Vec<u8>) -> PsResult<PushOutcome> {
-        self.state.push_one(self.id, item)
+    pub fn push(&mut self, item: PsObject) -> PsResult<PushOutcome> {
+        self.state.push_one(self.id, bytes_of(&item, "The item")?)
     }
 
     /// Sends every item in one crossing, stopping at the first refusal.
     ///
     /// A Closed outcome means every later item would be refused too, so
     /// the stop is not merely about ordering: it is the terminal state.
-    pub fn push_many(&mut self, items: Vec<Vec<u8>>) -> PsResult<Vec<PushOutcome>> {
-        self.state.push_batch(self.id, items)
+    pub fn push_many(&mut self, items: Vec<PsObject>) -> PsResult<Vec<PushOutcome>> {
+        self.state.push_batch(self.id, bytes_of_each(&items, "Each item")?)
     }
 
     /// Items in the hub's ring now. A hint.
@@ -1880,11 +1880,11 @@ fn with_ring<R>(
 /// full ring costs a retry and never costs data: collect the output and
 /// pass it in again.
 ///
-/// One pipeline record costs 1712 ns on PowerShell 7.6 and 7955 ns on
-/// Windows PowerShell before anything here runs, against about 40 ns
-/// for the ring's own push. So this form is for interleaving with other
-/// pipeline stages; PushMany on the object is the form for throughput,
-/// at 39 ns an item against 4848.
+/// Each record takes about 1.5 us in PowerShell 7.7 and 2 us in Windows
+/// PowerShell on a Ryzen 9 7900X. Use this command when the items come from
+/// other commands of the pipeline. When you have many numbers already, put
+/// them into one array and send the array as one item, which is much
+/// faster.
 ///
 /// # Examples
 ///
@@ -1903,9 +1903,10 @@ pub struct SendFlynnelItem {
     /// The ring, producer, injector or sender to push into.
     #[param(mandatory, position = 0)]
     pub to: PsObject,
-    /// One item, from the pipeline.
+    /// One item, from the pipeline: an array of numbers of one type, whose
+    /// bytes go into the ring unchanged.
     #[param(mandatory, value_from_pipeline)]
-    pub input_object: Vec<u8>,
+    pub input_object: PsObject,
     /// Which ring object `-To` is, read on the first record.
     ///
     /// Reading a property is a call into the managed side, and `-To`
@@ -1936,7 +1937,7 @@ impl Cmdlet for SendFlynnelItem {
                 kind
             }
         };
-        let item = std::mem::take(&mut self.input_object);
+        let item = bytes_of(&self.input_object, "-InputObject")?;
         let outcome = with_ring(&self.to, kind, |id, state| state.push_one(id, item))?;
         if outcome.accepted {
             return Ok(());
@@ -1954,9 +1955,8 @@ impl Cmdlet for SendFlynnelItem {
 /// in this module: a script that wants to wait writes the loop, where
 /// its own Start-Sleep and Ctrl-C both work.
 ///
-/// One pipeline record costs 1712 ns on PowerShell 7.6 and 7955 ns on
-/// Windows PowerShell. PopMany on the object returns the same items in
-/// one crossing.
+/// PowerShell takes time for each record. The PopMany method of the object
+/// returns the same items in one call and takes less time for each.
 ///
 /// # Examples
 ///

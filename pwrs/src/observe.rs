@@ -70,8 +70,8 @@ pub enum ReducePath {
     Flat,
     /// A bisecting tree.
     Bisect,
-    /// One fold on the calling thread, because the plan capped the
-    /// dispatch at one worker.
+    /// One fold on the calling thread, because the plan caps the call at
+    /// one worker or because the pool would not make the call shorter.
     Caller,
 }
 
@@ -680,16 +680,17 @@ fn occupancy_of(sample: OccupancySample) -> Occupancy {
     }
 }
 
-/// Measures what share of a window the calling thread holds a core.
+/// Measures how much of a period of time a busy thread runs on a processor
+/// core.
 ///
-/// This times a window on the pipeline thread, so it measures the
-/// shell, not the pool; under -AsJob the window runs on the job's
-/// thread and measures that thread. It is the instrument the scheduler
-/// judges its own draws with, and a caller wanting to know whether this
-/// box is quiet enough to measure on can ask it the same question.
+/// The command keeps one thread busy for the whole period: the pipeline's
+/// thread, or the job's thread with -AsJob. On a quiet computer that thread
+/// runs all the time and Percent is near 100. A lower Percent means that
+/// other threads had the core for the rest of the period, and a time that
+/// you measure then includes their work.
 ///
-/// A percentage outside 0 to 100 would be the instrument rather than
-/// the box; the crate saturates at 100.
+/// Flynnel measures its own calibration the same way. Percent is never
+/// above 100.
 ///
 /// # Examples
 ///
@@ -704,7 +705,7 @@ fn occupancy_of(sample: OccupancySample) -> Occupancy {
 )]
 #[derive(Default, Clone)]
 pub struct MeasureFlynnelOccupancy {
-    /// How long a window to measure, in seconds: above zero and no more
+    /// How long to keep the thread busy, in seconds: above zero and no more
     /// than 600. One when unset.
     #[param(position = 0, validate_with = window_seconds)]
     pub seconds: Option<f64>,
@@ -723,13 +724,25 @@ impl CmdletJob for MeasureFlynnelOccupancy {
 }
 
 impl MeasureFlynnelOccupancy {
-    /// Times the window on the calling thread and writes the reading to
-    /// `out`: the pipeline, or the command's job under -AsJob.
+    /// Keeps the calling thread busy for the window and writes the reading to
+    /// `out`: the pipeline, or the command's job under -AsJob. Writes nothing
+    /// once the command is stopped.
     fn work(&mut self, out: &impl Streams) -> PsResult<()> {
+        /// Pauses between two reads of the clock: some microseconds.
+        const PAUSES: u32 = 256;
         let _said = crate::notes::say(out)?;
         let seconds = self.seconds.unwrap_or(1.0);
+        let length = std::time::Duration::from_secs_f64(seconds);
+        let begun = std::time::Instant::now();
         let window = OccupancyWindow::start();
-        std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
+        while begun.elapsed() < length {
+            if out.stopping() {
+                return Ok(());
+            }
+            for _ in 0..PAUSES {
+                std::hint::spin_loop();
+            }
+        }
         out.write(occupancy_of(window.sample()))
     }
 }
@@ -1091,8 +1104,8 @@ pub struct CallSite {
     /// that the answer was steady.
     pub seed_depth_flips: u32,
     /// Whether a body that ran inline here overran the threshold that
-    /// admitted it. While true, this site dispatches whatever the
-    /// caller estimates.
+    /// admitted it. While true, the calling thread measures the first
+    /// items of a call that is short by the caller's estimate.
     pub collapse_overran: bool,
     /// Wall time of the execution-policy arms, in nanoseconds, as an
     /// exponential moving average. Zero means the arm has no samples.
@@ -1108,8 +1121,9 @@ pub struct CallSite {
     /// The share of a split this site sends to the CPU, in parts per
     /// thousand.
     pub split_cpu_share_per_mille: u32,
-    /// Average cost of one reduce merge here, in cycles, null until the
-    /// observer has timed any.
+    /// Average cost of one reduce merge here, in cycles. Calls time it only
+    /// while the variable FLYNNEL_ENABLE_FLAT_FANOUT is set, so it is null
+    /// without that variable.
     pub reduce_cost_avg_cycles: Option<u64>,
 }
 

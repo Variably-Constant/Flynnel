@@ -6,17 +6,14 @@
 //! the [`JobPlan`] + cached NUMA topology and runs the work on the
 //! corresponding execution path.
 //!
-//! ## Tier status
+//! ## Tiers
 //!
 //! - **Inline**: serial in caller, K <= 4.
 //! - **Local**: work-stealing across the worker pool (unpinned by
 //!   default; see `FLYNNEL_SCHED_PIN` below) with cooperative wait
 //!   (parent steals while child runs). K = 5..7.
-//! - **Hierarchical**: per-NUMA arenas with leader-driven cross-
-//!   NUMA steal. Currently routes through the same Local
-//!   dispatch path.
-//! - **Federated**: FLINT-style pull pool. Currently routes
-//!   through the same Local dispatch path.
+//! - **Hierarchical** (K = 8..10) and **Federated** (K >= 11) run in
+//!   the same way as **Local**.
 //!
 //! ## Worker count
 //!
@@ -46,6 +43,7 @@ use crate::sched::arena_local::{WorkerCtx, current_worker_ctx};
 use crate::sched::arena_numa::NumaArena;
 use crate::sched::job::{JobRef, NUMA_HINT_ANY, StackJob};
 use crate::sched::latch::{JoinLatch, LockLatch, SpinLatch};
+use crate::sched::par_iter::read_tsc;
 use crate::sched::sleep::Parker;
 use crate::sched::plan::{JobPlan, SchedTier, pick_tier};
 use crate::sched::set_once::SetOnce;
@@ -118,6 +116,40 @@ where
         SchedTier::Local => local_join_context(plan, a, b),
         SchedTier::Hierarchical | SchedTier::Federated => local_join_context(plan, a, b),
     }
+}
+
+/// Whether a call under `plan` has to move to a worker before it runs an
+/// item: the plan turns off [`JobPlan::caller_runs`], and the calling thread
+/// is outside the pool. A plan capped at one worker runs on the calling
+/// thread and never moves.
+#[inline]
+pub(crate) fn moves_to_a_worker(plan: &JobPlan) -> bool {
+    !plan.caller_runs && !plan.capped_to_caller() && current_worker_ctx().is_null()
+}
+
+/// Runs `call` on this thread, or on a worker while this thread waits, when
+/// `plan` has to move it there ([`moves_to_a_worker`]).
+#[inline]
+pub(crate) fn run_here_or_on_a_worker<R, F>(plan: &JobPlan, call: F) -> R
+where
+    R: Send,
+    F: FnOnce() -> R + Send,
+{
+    if !moves_to_a_worker(plan) {
+        return call();
+    }
+    let mut call = Some(call);
+    let mut result = None;
+    run_on_a_worker(plan, &mut || result = call.take().map(|call| call()));
+    result.expect("the worker ran the call before the dispatch returned")
+}
+
+/// Runs `call` once on a worker, while the calling thread outside the pool
+/// waits. It is compiled once for every call that moves.
+#[cold]
+#[inline(never)]
+fn run_on_a_worker(plan: &JobPlan, call: &mut (dyn FnMut() + Send)) {
+    external_dispatch(plan, |_| call(), |_| ());
 }
 
 /// Lazily-initialized process-global NUMA-aware arena. On single-
@@ -409,23 +441,11 @@ fn dispatch_trace_enabled() -> bool {
     })
 }
 
-#[inline(always)]
-fn dispatch_tsc() -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        // SAFETY: _rdtsc has no preconditions on x86_64.
-        std::arch::x86_64::_rdtsc()
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        std::time::Instant::now().elapsed().as_nanos() as u64
-    }
-}
-
 /// Snapshot + reset the dispatch trace counters. Returns
 /// `(calls, a_body_cycles_total, wait_cycles_total)`. Useful as a
 /// per-bench-group accessor that prints the cumulative state then
-/// clears it for the next bench group.
+/// clears it for the next bench group. The times are ticks of the
+/// timestamp counter, and nanoseconds off x86-64.
 pub fn dispatch_trace_snapshot() -> (u64, u64, u64) {
     (
         JOIN_CALL_COUNT.swap(0, Relaxed),
@@ -609,9 +629,9 @@ where
     crate::sched::trace::emit(crate::sched::trace::TraceEvent::JoinPush, 0);
 
     let traced = dispatch_trace_enabled();
-    let t_a_start = if traced { dispatch_tsc() } else { 0 };
+    let t_a_start = if traced { read_tsc() } else { 0 };
     let a_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a(a_injected)));
-    let t_a_end = if traced { dispatch_tsc() } else { 0 };
+    let t_a_end = if traced { read_tsc() } else { 0 };
     crate::sched::trace::emit(crate::sched::trace::TraceEvent::JoinWaitBegin, 0);
 
     // Wait loop. The most likely outcome (LIFO, no thief): the
@@ -632,7 +652,7 @@ where
             }
             crate::sched::trace::emit(crate::sched::trace::TraceEvent::JoinWaitEnd, 1);
             if traced {
-                let t_wait_end = dispatch_tsc();
+                let t_wait_end = read_tsc();
                 JOIN_CALL_COUNT.fetch_add(1, Relaxed);
                 JOIN_A_BODY_NS.fetch_add(t_a_end.wrapping_sub(t_a_start), Relaxed);
                 JOIN_WAIT_NS.fetch_add(t_wait_end.wrapping_sub(t_a_end), Relaxed);
@@ -656,7 +676,7 @@ where
                 }
                 crate::sched::trace::emit(crate::sched::trace::TraceEvent::JoinWaitEnd, 0);
                 if traced {
-                    let t_wait_end = dispatch_tsc();
+                    let t_wait_end = read_tsc();
                     JOIN_CALL_COUNT.fetch_add(1, Relaxed);
                     JOIN_A_BODY_NS.fetch_add(t_a_end.wrapping_sub(t_a_start), Relaxed);
                     JOIN_WAIT_NS.fetch_add(t_wait_end.wrapping_sub(t_a_end), Relaxed);
@@ -679,14 +699,14 @@ where
             // Productive stealing: bracket the execute call so
             // dispatch_trace_wait_snapshot() can attribute cycles
             // to JOIN_WAIT_STEAL_NS.
-            let t_steal_start = if traced { dispatch_tsc() } else { 0 };
+            let t_steal_start = if traced { read_tsc() } else { 0 };
             // SAFETY: JobRef contract; execute the popped job
             // exactly once.
             // SAFETY: JobRef contract; execute the popped job
             unsafe { job.execute() };
             if traced {
                 JOIN_WAIT_STEAL_NS.fetch_add(
-                    dispatch_tsc().wrapping_sub(t_steal_start),
+                    read_tsc().wrapping_sub(t_steal_start),
                     Relaxed,
                 );
             }
@@ -696,7 +716,7 @@ where
             // go to JOIN_WAIT_IDLE_NS so the breakdown
             // distinguishes productive stealing from worker
             // starvation.
-            let t_idle_start = if traced { dispatch_tsc() } else { 0 };
+            let t_idle_start = if traced { read_tsc() } else { 0 };
             // Poll the latch in a spin for the plan's budget, the
             // span a stolen half of a dispatch this size completes
             // within, then yield each round so a thief the OS
@@ -714,7 +734,7 @@ where
             }
             if traced {
                 JOIN_WAIT_IDLE_NS.fetch_add(
-                    dispatch_tsc().wrapping_sub(t_idle_start),
+                    read_tsc().wrapping_sub(t_idle_start),
                     Relaxed,
                 );
             }
@@ -1255,6 +1275,8 @@ mod tests {
         let order_a = Arc::clone(&order);
         let order_b = Arc::clone(&order);
         let plan = JobPlan::new(2, 1).with_estimated_per_item_ns(10);
+        // Until the threshold is measured, every estimate is above it.
+        assert!(crate::sched::par_iter::inline_collapse_threshold_ns() > 10);
         assert_eq!(pick_tier(&plan, numa_topology()), SchedTier::Inline);
         let (ra, rb) = join(
             &plan,

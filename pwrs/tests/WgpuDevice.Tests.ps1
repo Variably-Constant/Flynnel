@@ -122,8 +122,10 @@ Describe 'the types this family exports' {
 }
 
 Describe 'refusals with no device open' {
-    It 'refuses an adapter the host does not list, and -Verbose says why' {
+    It 'refuses an adapter the host does not list, and gives the reason in the error and with -Verbose' {
         { New-FlynnelWgpuDevice -DeviceId 99999 } | Should -Throw -ErrorId 'FlynnelWgpu*'
+        { New-FlynnelWgpuDevice -DeviceId 99999 } |
+            Should -Throw -ExpectedMessage 'opening wgpu adapter 99999: adapter 99999: the process lists * adapters (*'
         $said = @(try { New-FlynnelWgpuDevice -DeviceId 99999 -Verbose 4>&1 } catch { $_ })
         ($said | Out-String) | Should -Match 'adapter 99999: the process lists \d+ adapters'
     }
@@ -267,6 +269,42 @@ Describe 'buffers' {
 
             Write-FlynnelWgpuBuffer -Buffer $buffer -Data (ConvertTo-WordBytes ([uint32[]](7))) -WhatIf
             ConvertFrom-WordBytes (Read-FlynnelWgpuBuffer -Buffer $buffer -Length 4) | Should -Be 1
+        }
+    }
+
+    It 'copies numbers unchanged and returns them as the type -As names' {
+        if (-not $script:Devices) { Set-ItResult -Skipped -Because $script:NoDevice; return }
+        foreach ($d in $script:Devices) {
+            $numbers = [float[]](1.5, 2.5, 300)
+            $buffer = New-FlynnelWgpuBuffer -Device $d -Data $numbers | Hold
+            $buffer.Bytes | Should -Be 12
+            $back = Read-FlynnelWgpuBuffer -Buffer $buffer -As Single
+            $back.GetType() | Should -Be ([float[]])
+            $back | Should -Be $numbers
+
+            Write-FlynnelWgpuBuffer -Buffer $buffer -Data ([int[]](-1, 70000)) -Offset 4
+            $integers = Read-FlynnelWgpuBuffer -Buffer $buffer -As Int32 -Offset 4
+            $integers | Should -Be @(-1, 70000)
+            $first = Read-FlynnelWgpuBuffer -Buffer $buffer -As ([Flynnel.NumberType]::Single) -Length 4
+            $first.Count | Should -Be 1
+            $first[0] | Should -Be 1.5
+            { Read-FlynnelWgpuBuffer -Buffer $buffer -As Double } | Should -Throw -ExpectedMessage '*12 bytes*8 bytes*'
+        }
+    }
+
+    It 'takes the bytes a function returns, and refuses an untyped array of other numbers' {
+        if (-not $script:Devices) { Set-ItResult -Skipped -Because $script:NoDevice; return }
+        foreach ($d in $script:Devices) {
+            $buffer = New-FlynnelWgpuBuffer -Device $d -Bytes 16 | Hold
+            $unrolled = & { [byte[]](1, 2, 3, 4) }
+            $unrolled.GetType() | Should -Be ([object[]])
+            Write-FlynnelWgpuBuffer -Buffer $buffer -Data $unrolled
+            $back = Read-FlynnelWgpuBuffer -Buffer $buffer -Length 4
+            $back.GetType() | Should -Be ([byte[]])
+            $back | Should -Be @(1, 2, 3, 4)
+            { Write-FlynnelWgpuBuffer -Buffer $buffer -Data (1, 2, 3, 4) } |
+                Should -Throw -ExpectedMessage '*-Data takes an array of numbers of one type*'
+            { New-FlynnelWgpuBuffer -Device $d -Data (1.5, 2.5) } | Should -Throw -ExpectedMessage '*System.Object*'
         }
     }
 

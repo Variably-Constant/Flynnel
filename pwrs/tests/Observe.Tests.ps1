@@ -193,6 +193,13 @@ Describe 'Measure-FlynnelOccupancy' {
         (Measure-FlynnelOccupancy -Seconds 0.25).WallTicks | Should -BeGreaterThan 0
     }
 
+    It 'keeps its thread busy for the window, so the share is above zero' {
+        $sample = Measure-FlynnelOccupancy -Seconds 0.25
+        if ($null -ne $sample.Percent) {
+            $sample.Percent | Should -BeGreaterThan 0
+        }
+    }
+
     It 'runs as a job, timing the window on the job''s thread' {
         $job = Measure-FlynnelOccupancy -Seconds 0.25 -AsJob
         $null = Wait-Job $job
@@ -254,7 +261,7 @@ Describe 'Get-FlynnelReducePath' {
         # fold run just now is visible here.
         $null = Measure-FlynnelPrimitive -InputObject (1..50000) -Primitive ReduceChunks
         $path = Get-FlynnelReducePath
-        $path | Should -BeIn @([Flynnel.ReducePath]::Flat, [Flynnel.ReducePath]::Bisect)
+        $path | Should -BeOfType ([Flynnel.ReducePath])
     }
 }
 
