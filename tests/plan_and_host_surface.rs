@@ -1,6 +1,6 @@
 //! The plan builders, the host probes and the process-global knobs.
 //!
-//! These are the inputs every dispatch decision reads. A builder that
+//! These are the inputs every dispatch reads. A builder that
 //! silently drops a setting, a topology that reports a node no CPU
 //! belongs to, or a knob that does not round-trip would all be
 //! invisible at the call site and would move scheduling underneath
@@ -113,7 +113,7 @@ fn the_numa_snapshot_is_internally_consistent() {
 }
 
 #[test]
-fn the_cat_probe_answers_on_a_host_without_it() {
+fn the_cat_probe_reports_on_a_host_without_it() {
     // Windows and any Linux without resctrl have no L3 CAT. The probe
     // must report that rather than panic, and a reservation attempt
     // must fail cleanly.
@@ -186,7 +186,7 @@ fn a_worker_cap_of_zero_is_raised_to_one_rather_than_meaning_none() {
 }
 
 /// Each leaf shape selects the profile its class implies, and the
-/// difference between them is the SMT decision.
+/// difference between them is the SMT setting.
 ///
 /// `PortCompute` was the only shape any test used, while consumers pass
 /// the other two: a device-offload consumer gives `LatencyCompute` as
@@ -196,7 +196,7 @@ fn a_worker_cap_of_zero_is_raised_to_one_rather_than_meaning_none() {
 /// routing and the deque tier from the shape, testing one variant said
 /// nothing about the two being relied on.
 #[test]
-fn every_leaf_shape_carries_the_smt_decision_of_its_class() {
+fn every_leaf_shape_has_the_smt_setting_of_its_class() {
     // 65536 items, large enough that the inherited per-item estimate
     // cannot put the total under the fine-grain budget. See
     // an_inherited_estimate_discards_the_shape_hint for what happens
@@ -227,7 +227,7 @@ fn every_leaf_shape_carries_the_smt_decision_of_its_class() {
         LeafShape::Gather,
     ] {
         let plan = shaped(s);
-        assert_eq!(plan.leaf_shape, s, "the plan carries the shape it was given");
+        assert_eq!(plan.leaf_shape, s, "the plan has the shape it was given");
         assert!(
             plan.oversubscription_log2.is_some(),
             "{s:?} must resolve an oversubscription factor, not leave it unset"
@@ -255,7 +255,7 @@ fn a_named_shape_outranks_an_estimate_the_caller_never_supplied() {
         let plan = JobPlan::new(0, n).with_leaf_shape(LeafShape::LatencyCompute);
         assert!(
             plan.use_smt,
-            "at {n} items the named shape decides the routing, whatever the \
+            "at {n} items the named shape sets the routing, whatever the \
              inherited default would have totaled"
         );
         assert_eq!(plan.leaf_shape, LeafShape::LatencyCompute);
@@ -263,7 +263,7 @@ fn a_named_shape_outranks_an_estimate_the_caller_never_supplied() {
 
     // An estimate the caller does supply still governs, which is the
     // guard's intended use: 1 ns x 8192 is genuinely too small to
-    // dispatch, and saying so is the caller's business.
+    // dispatch, and reporting it is the caller's business.
     let explicit = JobPlan::new(0, 8192)
         .with_leaf_shape(LeafShape::LatencyCompute)
         .with_estimated_per_item_ns(1);
@@ -273,8 +273,8 @@ fn a_named_shape_outranks_an_estimate_the_caller_never_supplied() {
          act on, and 1 ns x 8192 is under the budget"
     );
 
-    // Order-independent: naming the shape after the estimate must reach
-    // the same decision, or the contract depends on builder order.
+    // Order-independent: naming the shape after the estimate must give
+    // the same result, or the contract depends on builder order.
     let reversed = JobPlan::new(0, 8192)
         .with_estimated_per_item_ns(1)
         .with_leaf_shape(LeafShape::LatencyCompute);
@@ -285,7 +285,7 @@ fn a_named_shape_outranks_an_estimate_the_caller_never_supplied() {
 }
 
 #[test]
-fn an_explicit_profile_is_what_the_plan_carries() {
+fn an_explicit_profile_is_what_the_plan_has() {
     let port = JobPlan::set_profile(6, 16, DispatchProfile::PortBound);
     assert!(!port.use_smt, "PortBound keeps the siblings parked");
     let latency = JobPlan::set_profile(6, 16, DispatchProfile::LatencyBound);
@@ -293,7 +293,7 @@ fn an_explicit_profile_is_what_the_plan_carries() {
 }
 
 #[test]
-fn a_leaf_shape_hint_reaches_the_pool_even_at_a_micro_k() {
+fn a_leaf_shape_hint_gets_to_the_pool_even_at_a_micro_k() {
     // The documented reason the hint exists: a caller whose workload
     // has no precision tier supplies K=0, and without the hint that
     // routes to inline serial and defeats the plan.
@@ -316,7 +316,7 @@ fn a_leaf_shape_hint_reaches_the_pool_even_at_a_micro_k() {
         },
     );
     assert_eq!((a, b), (1, 2));
-    assert_eq!(plan.leaf_shape, LeafShape::PortCompute, "the hint is carried on the plan");
+    assert_eq!(plan.leaf_shape, LeafShape::PortCompute, "the hint is stored on the plan");
 }
 
 #[test]
@@ -338,11 +338,11 @@ fn a_call_site_starts_empty_and_records_what_it_is_told() {
     static SITE: CallSiteState = CallSiteState::new();
     let site = SiteRef::new(&SITE);
     // Two handles to one static are the same site, which is what lets
-    // a plan carry one without breaking its equality derives.
+    // a plan store one without breaking its equality derives.
     assert_eq!(site, SiteRef::new(&SITE));
     assert!(!site.get().collapse_overran(), "a fresh site has not overrun");
     let plan = JobPlan::new(8, 1024).with_site(site);
-    assert_eq!(plan.site, Some(site), "the plan carries the site it was given");
+    assert_eq!(plan.site, Some(site), "the plan has the site it was given");
 }
 
 /// Resolves to the location of whoever called it, which is how a
@@ -356,7 +356,7 @@ fn site_of_my_caller() -> SiteRef {
 fn caller_site_is_stable_per_location_and_distinct_between_them() {
     // The identity is the source location, so one line must resolve to
     // one site however often it runs, and two lines must differ. That
-    // is what keeps one call site's learned state out of another's.
+    // is what keeps one call site's measured state out of another's.
     let mut first: Option<SiteRef> = None;
     for _ in 0..4 {
         let s = caller_site();
@@ -392,7 +392,7 @@ fn site_for_location_attributes_to_the_caller_not_the_helper() {
 }
 
 #[test]
-fn a_placement_is_one_of_the_three_documented_decisions() {
+fn a_placement_is_one_of_the_three_documented_placements() {
     // Exhaustive by construction: the match fails to compile if a
     // variant is added without this test being updated.
     for p in [Placement::Cpu, Placement::Backend, Placement::Race] {

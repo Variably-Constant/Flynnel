@@ -163,7 +163,8 @@ mod tests {
 
     #[test]
     fn a_job_on_the_pool_returns_what_it_returns_on_one_thread() {
-        for count in [0, 1, 2_048, 100_000, 1_000_000] {
+        let counts = [0, 1, 2_048, 100_000, 1_000_000];
+        for count in counts.into_iter().filter(|count| !cfg!(miri) || *count <= 2_048) {
             let input = numbers(count);
             let plan = JobPlan::new(0, count as u32);
 

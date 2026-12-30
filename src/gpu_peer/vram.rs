@@ -1,4 +1,4 @@
-//! The device-resident block pool: VRAM the scheduler OWNS by index.
+//! The device-resident block pool: VRAM the scheduler owns by index.
 //!
 //! The CPU never dereferences this memory - it addresses blocks by
 //! index exactly like the host-side region addresses slots, and the
@@ -7,21 +7,21 @@
 //! re-read the same device-resident block while each task moves only
 //! an 8-byte param header across the bus.
 //!
-//! Placement stays a scheduler decision, so the free list and block
-//! states live CPU-side only; nothing here is shared memory.
+//! The scheduler sets placement, so the free list and block
+//! states are CPU-side only; nothing here is shared memory.
 
 use std::sync::Arc;
 
 use cudarc::driver::sys as cu;
 use cudarc::driver::{CudaContext, CudaStream};
 
-use super::GpuPeerError;
+use super::{GpuPeerError, note_teardown};
 
 /// `CU_MEM_ALLOCATION_COMP_GENERIC`: an allocation's compression type
 /// (cuda.h value).
 const COMP_GENERIC: u8 = 0x1;
 
-/// Largest pool allocated compressible unless asked. A larger
+/// Largest pool allocated compressible unless requested. A larger
 /// compressible pool reads random contents up to 6.5 percent slower.
 pub const COMPRESSIBLE_POOL_MAX_BYTES: usize = 256 << 20;
 
@@ -35,7 +35,7 @@ pub struct VramPool {
     allocation: Allocation,
 }
 
-/// How the pool's memory was allocated, which decides how it is freed.
+/// How the pool's memory was allocated, which sets how it is freed.
 enum Allocation {
     /// `cuMemAlloc`, freed by `cuMemFree`.
     Plain,
@@ -121,7 +121,7 @@ impl VramPool {
     }
 
     /// Claim a block index, or `None` when the pool is exhausted
-    /// (the caller decides eviction policy; the pool never evicts
+    /// (the caller sets eviction policy; the pool never evicts
     /// silently).
     pub fn alloc(&mut self) -> Option<u32> {
         self.free.pop()
@@ -129,7 +129,7 @@ impl VramPool {
 
     /// Claim `need` consecutive block indices and return the first,
     /// or `None` when no free run that long exists. Searches the
-    /// free set in index order, so release order never decides
+    /// free set in index order, so release order never affects
     /// whether a span is available; the lowest-indexed fitting run
     /// wins.
     pub fn alloc_span(&mut self, need: u32) -> Option<u32> {
@@ -174,18 +174,17 @@ impl Drop for VramPool {
             match self.allocation {
                 // SAFETY: `base` came from a leaked device allocation
                 // owned solely by this pool; freeing once at drop with
-                // the context bound is the paired release. Teardown
-                // failure is unactionable.
+                // the context bound is the paired release.
                 Allocation::Plain => {
-                    let _rc: cu::CUresult = unsafe { cu::cuMemFree_v2(self.base) };
+                    note_teardown("cuMemFree of the pool", unsafe { cu::cuMemFree_v2(self.base) });
                 }
                 // SAFETY: `base..base + size` is the reservation this
                 // pool mapped `handle` into; unmap, free the range and
                 // release the handle once, in that order.
                 Allocation::Compressible { handle, size } => unsafe {
-                    let _unmap: cu::CUresult = cu::cuMemUnmap(self.base, size);
-                    let _free: cu::CUresult = cu::cuMemAddressFree(self.base, size);
-                    let _release: cu::CUresult = cu::cuMemRelease(handle);
+                    note_teardown("cuMemUnmap", cu::cuMemUnmap(self.base, size));
+                    note_teardown("cuMemAddressFree", cu::cuMemAddressFree(self.base, size));
+                    note_teardown("cuMemRelease", cu::cuMemRelease(handle));
                 },
             }
         }
@@ -301,7 +300,7 @@ fn compressible(
     if !zeroed {
         refuse("access or zeroing", rc);
         // SAFETY: mapped above; unmapped once before the range is freed.
-        let _unmap: cu::CUresult = unsafe { cu::cuMemUnmap(base, size) };
+        note_teardown("cuMemUnmap", unsafe { cu::cuMemUnmap(base, size) });
         unreserve(base);
         release(handle);
         return None;

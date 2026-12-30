@@ -1,16 +1,16 @@
-//! Learned hybrid placement demo: `hybrid_auto` races CPU vs
-//! backend once per size bucket (racing IS the calibration), then
+//! Measured hybrid placement demo: `hybrid_auto` races CPU vs
+//! backend once per size bucket (racing is the calibration), then
 //! routes subsequent calls to whichever side measured faster.
 //!
 //! Run with:
 //!   cargo run --release --example hybrid_auto_demo
 //!
 //! A deliberately-slow stub backend (3 ms sleep per dispatch,
-//! standing in for a device whose launch latency dwarfs this
+//! acting as a device whose launch latency dwarfs this
 //! workload) is registered under `Backend::Custom(9001)`. The first
 //! call races both sides; every later call in the same size bucket
-//! goes straight to the CPU because the model learned the backend
-//! loses at this batch size.
+//! goes straight to the CPU because the model measured that the
+//! backend loses at this batch size.
 
 use std::sync::Arc;
 
@@ -74,11 +74,11 @@ fn main() {
     assert_eq!(
         *placements.last().expect("6 calls recorded"),
         Placement::Cpu,
-        "model must learn the CPU wins against a 3ms-launch stub"
+        "the model must measure that the CPU wins against a 3ms-launch stub"
     );
     println!("    VERIFIED: raced once, then exploited the faster side.\n");
 
-    println!("[2] hybrid_auto_split: learned split ratio drifts toward the CPU");
+    println!("[2] hybrid_auto_split: measured split ratio drifts toward the CPU");
     for call in 1..=4u32 {
         let mut items = vec![1u64; 64 * 1024];
         let report = hybrid_auto_split(

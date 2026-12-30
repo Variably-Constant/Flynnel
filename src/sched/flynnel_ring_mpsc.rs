@@ -37,7 +37,8 @@
 
 #![allow(clippy::missing_errors_doc)]
 
-use core::cell::UnsafeCell;
+use core::cell::{Cell, UnsafeCell};
+use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -47,7 +48,7 @@ use std::sync::Arc;
 pub enum MpscPushResult<T> {
     /// Item enqueued.
     Ok,
-    /// Ring is at capacity; caller decides whether to retry or drop.
+    /// Ring is at capacity; it is up to the caller whether to retry or drop.
     Full(T),
 }
 
@@ -98,16 +99,14 @@ impl<T> Clone for MpscProducer<T> {
     }
 }
 
-/// Single-consumer handle. NOT Clone (cloning would create a
-/// second consumer and violate the single-owner invariant).
+/// Single-consumer handle. It is `Send` and not `Sync`: it can move to
+/// another thread, and the compiler refuses to share it between two. It
+/// is not `Clone` either, so a ring has one consumer.
 pub struct MpscConsumer<T> {
     inner: Arc<MpscHeader<T>>,
+    /// Keeps the handle from being `Sync`.
+    _one_thread: PhantomData<Cell<()>>,
 }
-
-// Send so the consumer can be moved to a different thread.
-// !Sync because sharing &MpscConsumer across threads would mean
-// multiple consumers.
-unsafe impl<T: Send> Send for MpscConsumer<T> {}
 
 /// Construct a new MPSC ring with `capacity` slots (rounded up
 /// to next power of two; minimum 2). Returns one consumer + one
@@ -135,7 +134,7 @@ pub fn new_mpsc<T: Send>(capacity: usize) -> (MpscProducer<T>, MpscConsumer<T>) 
         MpscProducer {
             inner: Arc::clone(&inner),
         },
-        MpscConsumer { inner },
+        MpscConsumer { inner, _one_thread: PhantomData },
     )
 }
 
@@ -185,7 +184,7 @@ impl<T: Send> MpscProducer<T> {
 
 impl<T: Send> MpscConsumer<T> {
     /// Pop an item. Returns `Ok(item)` on success, `Empty` when
-    /// the ring is empty. NO CAS on head - the consumer is sole
+    /// the ring is empty. No CAS on head - the consumer is sole
     /// owner. One Acquire-load on the slot's seq + one Release-
     /// store after read.
     #[inline]

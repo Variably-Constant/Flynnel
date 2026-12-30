@@ -65,7 +65,7 @@
 // Module-level docs in this crate intentionally reference private
 // implementation details (algorithm constants like MIN_LEAF_ITEMS,
 // HEARTBEAT_CYCLES; impl-detail state like the SET / UNSET latch
-// constants) when explaining the WHY of a design. Allow rustdoc to
+// constants) when explaining the reason for a design. Allow rustdoc to
 // link to them without warning.
 #![allow(rustdoc::private_intra_doc_links)]
 // A link to an item behind a feature resolves with that feature on and

@@ -103,7 +103,7 @@ impl Drop for Entry {
         let text = *self.poison.get_mut();
         if !text.is_null() {
             // SAFETY: it came from Box::into_raw in `poison`, and the entry
-            // is being dropped, so nothing else reaches it.
+            // is being dropped, so nothing else gets to it.
             drop(unsafe { Box::from_raw(text) });
         }
     }

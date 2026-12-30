@@ -174,7 +174,7 @@ impl TopologyLatencyTable {
 /// alternately by the two threads. Thread A writes odd values
 /// `1, 3, 5, ...`; thread B writes the responding even values
 /// `2, 4, 6, ...`. After A stores its odd value, A waits for the
-/// counter to reach the next-higher even value (B's response).
+/// counter to get to the next-higher even value (B's response).
 /// After B sees an odd value, B writes the next even value. The
 /// total transitions is `iters * 2` (one write per side per iter).
 ///
@@ -269,7 +269,7 @@ fn measure_pair(core_a: CoreId, core_b: CoreId, iters: u32) -> u64 {
 /// between two named cores. Unpinned, the two threads may share one
 /// core or migrate mid-run, and the number then describes neither
 /// core. That is a reading worth distrusting, so a host that refuses
-/// the bind says so rather than returning a plausible number from an
+/// the bind reports it rather than returning a plausible number from an
 /// unpinned run.
 fn pin_or_say(core: CoreId) {
     if core_affinity::set_for_current(core) {
@@ -279,7 +279,7 @@ fn pin_or_say(core: CoreId) {
     if !SAID.swap(true, Ordering::Relaxed) {
         notice!(
             "flynnel: this host refused to bind a thread to cpu {:?}; the latency table \
-             measures whatever cores the scheduler chose and its figures name a pair they \
+             measures whatever cores the operating system ran it on, and its figures name a pair they \
              may not have run on",
             core.id
         );
@@ -365,7 +365,7 @@ pub fn topology_latency_table() -> Option<&'static TopologyLatencyTable> {
         return Some(t);
     }
     let table = calibrate_table(DEFAULT_PING_PONG_ITERS)?;
-    // A table another caller published meanwhile stands, and this one is
+    // A table another caller published meanwhile is the one used, and this one is
     // dropped unused.
     Some(GLOBAL_TABLE.get_or_build(|| table))
 }

@@ -1,7 +1,7 @@
 //! The enums more than one family names.
 //!
 //! Each is the crate's own enum under the same variant names, so a reader of
-//! Flynnel's documentation finds what they expect, and each sits where the
+//! Flynnel's documentation finds what they expect, and each is where the
 //! crate puts it: at the package root when the crate re-exports it there,
 //! otherwise in the submodule named for its crate module. One macro declares
 //! each with a conversion each way that matches every variant by name, so a
@@ -12,14 +12,16 @@ use pyo3::types::PyModule;
 
 use crate::module_at;
 
-/// Declares a Python enum mirroring a crate enum, variant for variant, with
-/// a `From` each way and the dotted path it registers at. The module name
-/// and path arrive as single tokens, so the class attribute sees a plain
-/// string. The crate's path arrives as identifiers joined by `::`, which may
-/// be followed by `in` where a `path` fragment may not, and the conversions
-/// reach it through a local alias, so the variants' repetition never
-/// repeats it. A variant may carry the crate's discriminant (`Name = 3`),
-/// which the Python enum's integer value then is.
+/// Declares a Python enum that copies a crate enum, variant for variant,
+/// with a `From` conversion each way and the dotted path it is registered
+/// at. The module name and path are passed as single tokens, so the class
+/// attribute gets a plain string. The crate's path is passed as identifiers
+/// joined by `::`, because a `path` fragment cannot be followed by `in` and
+/// an identifier can. The conversions refer to the crate's enum through a
+/// local alias, because the path is a repetition of its own and cannot be
+/// used inside the repetition over the variants. A variant may give the
+/// crate's discriminant (`Name = 3`); the Python enum's integer value is
+/// then that number.
 macro_rules! mirror_enum {
     (
         $(#[$doc:meta])*
@@ -35,7 +37,7 @@ macro_rules! mirror_enum {
         }
 
         impl $name {
-            /// Where the class sits under the package root, dotted; empty
+            /// The class's dotted path under the package root; empty
             /// for the root itself.
             pub(crate) const AT: &'static str = $at;
         }
@@ -63,7 +65,7 @@ macro_rules! mirror_enum {
 pub(crate) use mirror_enum;
 
 mirror_enum! {
-    /// How the scheduler classifies a dispatch, which picks SMT activation
+    /// How the scheduler classifies a dispatch, which sets SMT activation
     /// and the per-element cost estimate together.
     DispatchProfile mirrors flynnel::DispatchProfile in "flynnel" at "" {
         /// Long dependency chains, where an SMT sibling fills the bubbles
@@ -117,7 +119,7 @@ mirror_enum! {
 
 mirror_enum! {
     /// The kernel target a plan selects. A class is a code path, not a
-    /// device: what this host can reach is what the backend family reports.
+    /// device: the backend family reports which classes this host can use.
     HwClass mirrors flynnel::HwClass in "flynnel" at "" {
         /// Plain scalar, available everywhere.
         Scalar,
@@ -213,11 +215,11 @@ mirror_enum! {
 }
 
 mirror_enum! {
-    /// The class a site's observer learns from what it measured, or that a
+    /// The class a site's observer derives from what it measured, or that a
     /// caller states outright.
     WorkloadClass mirrors flynnel::WorkloadClass in "flynnel" at "" {
-        /// Tiny per-item cost, under about fifty nanoseconds, where the
-        /// dispatch decision dominates the work.
+        /// Tiny per-item cost, under about fifty nanoseconds, where
+        /// dispatching costs more than the work.
         FineGrain,
         /// Fifty to five hundred nanoseconds an item, port saturated.
         PortBound,
@@ -263,7 +265,7 @@ mirror_enum! {
     }
 }
 
-/// The defaults each dispatch profile carries, read from the crate's own
+/// The defaults each dispatch profile has, read from the crate's own
 /// table.
 #[pymethods]
 impl DispatchProfile {

@@ -39,7 +39,7 @@ pub(crate) struct RingBlock {
     taken: AtomicUsize,
 }
 
-// SAFETY: the block owns its allocation, and each ring it hands out is
+// SAFETY: the block owns its allocation, and each ring it gives out is
 // disjoint from the others, so sharing the block shares nothing but the
 // `taken` atomic.
 unsafe impl Send for RingBlock {}
@@ -50,7 +50,7 @@ impl RingBlock {
     /// A block of `bytes` zeroed bytes aligned to a cache line.
     pub(crate) fn new(bytes: usize) -> Arc<Self> {
         // The allocators take their zero-page path only at their own
-        // alignment, so the cache line is reached by offset.
+        // alignment, so the cache line is addressed by offset.
         let layout = match Layout::from_size_align(bytes + RING_ALIGN, 16) {
             Ok(layout) => layout,
             Err(error) => panic!("a ring block of {bytes} bytes has no layout: {error}"),
@@ -62,7 +62,7 @@ impl RingBlock {
         };
         let lead = raw.align_offset(RING_ALIGN);
         // SAFETY: the lead is under RING_ALIGN, which the allocation
-        // carries past `bytes`, so the offset stays inside it.
+        // adds past `bytes`, so the offset stays inside it.
         let start = unsafe { allocation.add(lead) };
         Arc::new(Self { allocation, layout, start, bytes, taken: AtomicUsize::new(0) })
     }
@@ -75,7 +75,7 @@ impl RingBlock {
         let offset = self.taken.fetch_add(bytes, Ordering::Relaxed);
         assert!(offset + bytes <= self.bytes, "a ring block was sized short of its rings");
         // SAFETY: the check above keeps the ring inside the block, and
-        // `taken` hands each offset out once.
+        // `taken` gives each offset out once.
         unsafe { self.start.add(offset).cast() }
     }
 }

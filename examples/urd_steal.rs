@@ -7,7 +7,7 @@
 //! so always mailbox 0); the child process drains mailbox 0 and
 //! publishes results through the MMF latch arena.
 //!
-//! Reports which wait strategy URD picked at startup
+//! Reports which wait strategy URD set at startup
 //! (PauseSpin / WAITPKG) per CPUID.
 
 #![allow(clippy::missing_docs_in_private_items)]
@@ -59,7 +59,7 @@ fn run_originator() -> std::io::Result<()> {
         .expect("create latch arena");
 
     println!(
-        "originator: WAITPKG reported = {}, runs = {} (chosen strategy: {:?})",
+        "originator: WAITPKG reported = {}, runs = {} (strategy: {:?})",
         has_waitpkg(),
         waitpkg_runs(),
         UrdWaitStrategy::pick(),
@@ -92,7 +92,7 @@ fn run_originator() -> std::io::Result<()> {
         let a = i as u32;
         let b = (i as u32) * 7 + 1;
         expected.push(a.wrapping_add(b));
-        let latch_off = latches.alloc();
+        let latch_off = latches.alloc().expect("a free reply cell");
         latch_offsets.push(latch_off);
         let args = raw_pair(a, b);
         items_buf.push(LineItem::new(add_id, latch_off, &args).expect("build item"));
@@ -159,7 +159,7 @@ fn run_originator() -> std::io::Result<()> {
     }
 
     // Tell the worker to exit: one item published.
-    let exit_latch = latches.alloc();
+    let exit_latch = latches.alloc().expect("a free reply cell");
     let exit_item = LineItem::new(exit_id, exit_latch, &[]).expect("build exit");
     deque
         .publish_round_robin(&[exit_item])

@@ -77,6 +77,10 @@ gives the item back instead.
 After `shutdown`, `recv` still returns the items that are waiting. It
 returns `None` when the queue is empty.
 
+Register at most as many receivers as you named in `NotifyHub::new`. The
+hub wakes only these. An additional receiver also gets items, but it looks
+for them only once every 10 ms.
+
 ## Do other work while the queue is empty
 
 With the other queues, a call never waits. A full queue does not take the
@@ -159,6 +163,12 @@ $consumer.Dispose()
 ```text {filename="Output"}
 sum 5050
 ```
+
+In Rust, `producer` and `consumer` are each for one thread at a time. You
+can move them to another thread, as this program does with `producer`. The
+compiler rejects a program in which two threads use the same one. This is
+also true for the receiver of `new_mpsc`. Its sender can be cloned, and
+each sending thread then uses its own copy.
 
 In PowerShell, an item is an array of numbers of one type, for example
 `[byte[]]` or `[double[]]`. The queue stores the bytes of the numbers, and

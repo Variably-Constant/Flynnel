@@ -4,7 +4,7 @@
 //! Shared substrate: [`latch_mmf::MmfLatchArena`] (64 B latch
 //! cells; the peer publishes result bytes inline and Release-stores
 //! `SET`, no response ring), [`pass_registry`] (process-local
-//! `closure_id -> handler` table; the wire carries `(closure_id,
+//! `closure_id -> handler` table; the wire sends `(closure_id,
 //! args)`, never closure code), [`wire`] (`KernelArg`
 //! encode / decode).
 //!
@@ -30,7 +30,7 @@
 //! Versus the CPU backend this buys sandboxing (peer crash cannot
 //! corrupt the originator), language interop (any mmap-capable
 //! peer), and process-isolated runtimes. Measured per-call latency
-//! by coherence tier lives on
+//! by coherence tier is listed on
 //! [`crate::backend::shared_mem::chase_lev_backend`];
 //! `examples/chase_lev_mmf_steal.rs` is the cross-process steal
 //! end-to-end.
@@ -48,15 +48,17 @@ pub mod urd;
 pub mod urd_backend;
 pub mod lcrq_lifo;
 pub mod loh_backend;
+mod map;
 pub mod pass_registry;
 pub mod stager;
 pub mod variant_dispatch;
 pub mod wire;
+mod words;
 
 pub use chase_lev_backend::{DispatchHandle, SharedMemoryChaseLevBackend};
 pub use chase_lev_mmf::{
-    ARGS_INLINE_BYTES, MmfChaseLevDeque, PushError as ChaseLevPushError, RemoteJobSlot,
-    Steal as ChaseLevSteal,
+    ARGS_INLINE_BYTES, MmfChaseLevDeque, MmfChaseLevStealer, PushError as ChaseLevPushError,
+    RemoteJobSlot, Steal as ChaseLevSteal,
 };
 pub use latch_mmf::{ERR as LATCH_ERR, MmfLatchArena, RESULT_BYTES, SET as LATCH_SET, UNSET as LATCH_UNSET, LatchError};
 pub use khpd::{
@@ -64,7 +66,7 @@ pub use khpd::{
     Steal as KhpdSteal, StealResult as KhpdStealResult,
 };
 pub use khl_mmf::{
-    KHL_MMF_LINE_ITEMS, MmfKhlDeque, PublishError as KhlMmfPublishError,
+    KHL_MMF_LINE_ITEMS, MmfKhlDeque, MmfKhlStealer, PublishError as KhlMmfPublishError,
     Steal as KhlMmfSteal, StealResult as KhlMmfStealResult,
     movdir64b, movdir64b_available,
 };

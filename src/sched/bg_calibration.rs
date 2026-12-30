@@ -104,7 +104,7 @@ mod tests {
     #[test]
     fn spawn_calibration_with_disabled_pool_is_noop() {
         // Without FLYNNEL_SCHED_SMT_AS_IO=on, the pool is disabled
-        // and submit is a no-op. Closure must NOT run.
+        // and submit is a no-op. Closure must not run.
         let counter = Arc::new(AtomicU32::new(0));
         let c = Arc::clone(&counter);
         spawn_calibration(vec![Box::new(move || {

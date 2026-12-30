@@ -28,7 +28,7 @@ fn text(module: &str, name: &str, value: &str) -> Constant {
     Constant { name: name.to_string(), module: module.to_string(), value: None, text: Some(value.to_string()) }
 }
 
-/// Every constant this cmdlet answers, in module order.
+/// Every constant this cmdlet writes, in module order.
 fn constants() -> Vec<Constant> {
     use flynnel::gpu_peer::linalg;
     use flynnel::sched::calibration_store as store;
@@ -99,7 +99,7 @@ impl Cmdlet for GetFlynnelConstant {
                 return Err(PsError::new(
                     ErrorCategory::ObjectNotFound,
                     "FlynnelNoConstant",
-                    format!("Get-FlynnelConstant answers no constant named '{name}'"),
+                    format!("Get-FlynnelConstant has no constant named '{name}'"),
                 )
                 .terminating());
             }

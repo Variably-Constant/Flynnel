@@ -2,10 +2,10 @@
 //!
 //! # What a chain is for
 //!
-//! A chain absorbs a sequence of chunks and answers a 32-byte root.
+//! A chain absorbs a sequence of chunks and returns a 32-byte root.
 //! Two chains fed the same bytes in the same order root the same, and
 //! that is the whole claim: it is how a CPU trace and a device trace
-//! are checked for being bit-exact without holding both in memory.
+//! are checked for being bit-exact without storing both in memory.
 //!
 //! The order is the load-bearing part. `Add` and `AddMany` submit in
 //! the order given, and the crate folds them in that order however the
@@ -13,10 +13,10 @@
 //!
 //! # Why Compare can name the index
 //!
-//! The crate's chain answers a root and nothing else, so a root that
-//! disagrees says only that something differs. This module keeps a
+//! The crate's chain returns a root and nothing else, so a root that
+//! disagrees says only that something differs. This module stores a
 //! digest of each chunk beside the chain, so `Compare-FlynnelVerifyChain`
-//! can say WHERE: the first index whose chunks differ, which is the
+//! can say where: the first index whose chunks differ, which is the
 //! thing a caller then goes and looks at.
 //!
 //! The digests are BLAKE3 over each chunk, so the index is exact
@@ -60,8 +60,8 @@ pub enum VerifyHasherKind {
 // A chain's state
 // ---------------------------------------------------------------------
 
-/// One chain: the crate's, the per-chunk digests this module keeps so a
-/// comparison can name an index, and the root once taken. Held inside
+/// One chain: the crate's, the per-chunk digests this module stores so a
+/// comparison can name an index, and the root once taken. Stored inside
 /// its `Flynnel.VerifyChain` object, whose gate admits one call into it
 /// at a time.
 struct ChainState {
@@ -69,9 +69,9 @@ struct ChainState {
     /// consumes the chain.
     chain: Option<CrateChain>,
     digests: Vec<[u8; 32]>,
-    /// The root as hex once finalized. A chain answers its root once
-    /// and holds it: the crate's finalize consumes the hasher and a
-    /// second call would answer thirty-two zero bytes, which reads as
+    /// The root as hex once finalized. A chain computes its root once
+    /// and stores it: the crate's finalize consumes the hasher, and a
+    /// second call would return thirty-two zero bytes, which reads as
     /// a root and is not one.
     root: Option<String>,
 }
@@ -112,7 +112,7 @@ impl ChainState {
                 ErrorCategory::InvalidOperation,
                 "FlynnelChainClosed",
                 format!(
-                    "verify chain {id} has answered its root and takes no more chunks; a \
+                    "verify chain {id} has returned its root and takes no more chunks; a \
                      root is the end of a chain"
                 ),
             ));
@@ -150,7 +150,7 @@ fn hex32(bytes: &[u8; 32]) -> String {
     out
 }
 
-/// A chain that absorbs chunks and answers one root.
+/// A chain that absorbs chunks and returns one root.
 #[psclass(name = "Flynnel.VerifyChain", mode = proxy)]
 pub struct VerifyChainHandle {
     /// Names this chain for its session.
@@ -171,7 +171,7 @@ impl VerifyChainHandle {
     /// A chain that roots with Hasher, or with BLAKE3 when Hasher is
     /// omitted.
     ///
-    /// A script reaches this as `[Flynnel.VerifyChain]::new()` or
+    /// A script gets to this as `[Flynnel.VerifyChain]::new()` or
     /// `[Flynnel.VerifyChain]::new('FxFallback')`. New-FlynnelVerifyChain
     /// builds its chain here as well, so the two routes make the same
     /// object.
@@ -188,7 +188,7 @@ impl VerifyChainHandle {
         Ok(VerifyChainHandle { id, hasher: kind, state })
     }
 
-    /// Adds one chunk, answering how many the chain now holds.
+    /// Adds one chunk and returns how many the chain now has.
     ///
     /// A chunk is an array of numbers of one type, and the chain takes its
     /// bytes unchanged. An untyped array of anything but [byte] values is
@@ -223,8 +223,8 @@ impl VerifyChainHandle {
 
     /// The root as hex, waiting for every submitted chunk first.
     ///
-    /// A chain answers its root once and then holds it: the crate's
-    /// finalize consumes the hasher, and asking twice would answer
+    /// A chain computes its root once and then stores it: the crate's
+    /// finalize consumes the hasher, and finalizing twice would return
     /// thirty-two zero bytes, which reads as a root and is not one.
     /// Calling this again returns the same string, and Add after it is
     /// refused.
@@ -235,7 +235,7 @@ impl VerifyChainHandle {
 
 /// Makes a verify chain.
 ///
-/// A chain absorbs chunks and answers one 32-byte root. Two chains fed
+/// A chain absorbs chunks and returns one 32-byte root. Two chains fed
 /// the same bytes in the same order root the same, which is how a CPU
 /// trace and a device trace are checked for being bit-exact.
 ///
@@ -316,7 +316,7 @@ pub struct VerifyComparison {
     /// The index where the shorter chain ran out, when one is a
     /// prefix of the other. Meaningful only when LengthsDiffer.
     pub first_extra_index: u64,
-    /// Whether the chains hold different numbers of chunks. Two
+    /// Whether the chains have different numbers of chunks. Two
     /// chains of different lengths can still share every chunk they
     /// both have, and that is a different finding from a chunk that
     /// differs.
@@ -325,7 +325,7 @@ pub struct VerifyComparison {
     /// do, the roots are not comparable and RootsAgree is false for
     /// that reason rather than because the traces differ - but the
     /// index columns still hold, because the per-chunk digests this
-    /// module keeps are the same whatever the chain roots with.
+    /// module stores are the same whatever the chain roots with.
     pub hashers_differ: bool,
 }
 
@@ -333,11 +333,11 @@ pub struct VerifyComparison {
 ///
 /// A root that disagrees says only that something differs. This says
 /// which chunk: the first index whose contents differ, found from a
-/// BLAKE3 digest of each chunk kept beside the chain, so the index is
+/// BLAKE3 digest of each chunk stored beside the chain, so the index is
 /// exact rather than a fingerprint that could name the wrong one.
 ///
 /// Two chains of different lengths that agree on every chunk they both
-/// hold is a different finding from a chunk that differs, and the row
+/// have is a different finding from a chunk that differs, and the row
 /// separates them: LengthsDiffer with no diverging index means one is
 /// a prefix of the other, and FirstExtraIndex is where the shorter one
 /// ran out.
@@ -452,10 +452,9 @@ pub struct MatrixBackend {
 /// Reads every matrix-mode backend a region can be entered in.
 ///
 /// There is exactly one today and it is the scalar fallback. The crate
-/// carries the substrate - the trait, the guard that pairs exit to
-/// enter, and `run_in_region` - and no tile backend implements it yet,
-/// so a host with AMX or SME has nothing here to select and the row
-/// says so.
+/// has the substrate - the trait, the guard that pairs exit to enter,
+/// and `run_in_region` - and no tile backend implements it, so a host
+/// with AMX or SME has nothing here to select and the row reports it.
 ///
 /// That is a row rather than an empty listing on purpose. An empty
 /// listing reads as a family that failed to enumerate; a row saying

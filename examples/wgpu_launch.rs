@@ -1,9 +1,9 @@
 //! What a launch costs on each GPU wgpu opens here: the submit and cold hop
-//! the backend measured, the mode it chose, then a stream of launches that do
+//! the backend measured, the mode it set, then a stream of launches that do
 //! not wait in each mode, timed at the caller and to the last launch's end,
 //! with the words they leave checked against the same work on the CPU, one
 //! launch that waits, with the device's own time for its pass, and placement
-//! learning racing the device against the CPU.
+//! measured by racing the device against the CPU.
 //!
 //! A row per adapter opened, in order. An adapter that does not open writes
 //! why and the run goes on.
@@ -139,9 +139,9 @@ fn hash_host_words(_count: u32, args: &[KernelArg<'_>]) {
     }
 }
 
-/// Placement learning against the CPU: one op with this device's kernel
+/// Placement measured against the CPU: one op with this device's kernel
 /// bound, dispatched from one line, and the words of whichever side ran
-/// checked after every call. Answers whether they all matched.
+/// checked after every call. Returns whether they all matched.
 fn route(backend: &Arc<WgpuBackend>) -> bool {
     const CALLS: u32 = 24;
     const ROUTE_WORDS: u32 = 1 << 16;

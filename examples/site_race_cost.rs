@@ -1,14 +1,14 @@
 //! What a process that makes one call pays to leave its race behind.
 //!
 //! A command-line consumer scanning one file makes one call a process,
-//! so whether its race reaches the next process decides whether it races
-//! on every run. One process, one line: the placement its first choice
+//! so whether its race gets to the next process sets whether it races
+//! on every run. One process, one line: the placement its first call
 //! gave a bucket, and how long recording that call took on this thread,
 //! which is where a stored race writes the site file.
 //!
 //! Run it several times in a row against one directory that starts empty
 //! and read the lines in order. A stored race shows as a dearer record,
-//! and a bucket warmed across runs shows as a first choice of `Cpu`, the
+//! and a bucket warmed across runs shows as a first placement of `Cpu`, the
 //! cheaper side, with nothing raced.
 //!
 //! ```sh
@@ -20,7 +20,7 @@ use std::time::Instant;
 use flynnel::Placement;
 use flynnel::sched::call_site::site_for_key;
 
-/// The site every run of this example reaches.
+/// The site every run of this example uses.
 const KEY: u64 = 0x0224_C01D_0000_0001;
 
 /// The bucket's batch size.

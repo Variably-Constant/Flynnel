@@ -8,7 +8,7 @@
 //!
 //! A fixed serial body, which touches no pool and no allocator, runs on
 //! this thread before the start and after the second dispatch. It is the
-//! same-process control for contention: a figure over it holds where the
+//! same-process control for contention: a figure over it stays valid where the
 //! absolute figure moves with what else the box is running.
 //!
 //! One start per process, so a spread needs the process run repeatedly.

@@ -1,5 +1,5 @@
 //! Checks the binder runs on one parameter's value as it binds it, through
-//! `validate_with`, so a refused value never reaches a command's body or
+//! `validate_with`, so a refused value never gets to a command's body or
 //! its job. PowerShell reports a refusal as ParameterArgumentValidationError
 //! naming the parameter, with the message here after it.
 
@@ -27,11 +27,11 @@ pub(crate) fn window_seconds(value: &PsObject) -> PsResult<()> {
 }
 
 /// Refuses a workload-shape field past one byte, which is all the shape
-/// carries for it.
+/// stores for it.
 pub(crate) fn fits_a_byte(value: &PsObject) -> PsResult<()> {
     if u32::from_ps(value)? > u32::from(u8::MAX) {
         return Err(refuse(
-            "The workload shape carries this in one byte, so it must be at most 255.",
+            "The workload shape stores this in one byte, so it must be at most 255.",
         ));
     }
     Ok(())
@@ -110,12 +110,12 @@ pub(crate) fn a_handle_count(value: &PsObject) -> PsResult<()> {
     Ok(())
 }
 
-/// Refuses a pop count below one, which asks the ring for nothing.
+/// Refuses a pop count below one, which requests nothing from the ring.
 pub(crate) fn a_pop_count(value: &PsObject) -> PsResult<()> {
     let count = i64::from_ps(value)?;
     if count < 1 {
         return Err(refuse(&format!(
-            "Count must be at least one; {count} asks the ring for nothing."
+            "Count must be at least one; {count} requests nothing from the ring."
         )));
     }
     Ok(())

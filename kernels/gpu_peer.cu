@@ -11,7 +11,7 @@
 // compute_75 (Turing) is the oldest target the supported CUDA driver
 // line JIT-compiles; every newer GPU accepts the same PTX.
 //
-// Shared-layout contract: byte offsets below MUST stay in lockstep with
+// Shared-layout contract: byte offsets below must stay in lockstep with
 // src/gpu_peer/layout.rs (LAYOUT_* constants). The layout unit tests on
 // the Rust side pin these values.
 //
@@ -30,7 +30,7 @@
 //     ranks take each slot from rank 0's hand-off and report their
 //     arrival there, and write to host memory only what their op writes.
 
-// No standard-header includes: this source is ALSO compiled by NVRTC
+// No standard-header includes: this source is also compiled by NVRTC
 // at runtime (header-less) when user opcodes are registered.
 typedef unsigned int u32;
 typedef int i32;
@@ -88,7 +88,7 @@ typedef unsigned long long u64;
 #define OP_SUM_U32   2u
 // Resident-block ops: the slot payload starts with an 8-byte param
 // header (u32 vram block index, u32 byte count); bulk data - when the
-// op moves any - follows at payload+8. Compute ops touch ONLY the
+// op moves any - follows at payload+8. Compute ops touch only the
 // 8-byte params per task; the data stays in the VRAM pool.
 #define OP_H2V         3u
 #define OP_V2H         4u
@@ -114,12 +114,12 @@ typedef unsigned long long u64;
 // User opcodes start here. When the host registers user CUDA source,
 // this file is NVRTC-compiled together with it (-DFLYNNEL_USER_OPS)
 // and the poller routes op >= OP_USER_BASE through the hook below.
-// The hook is called by ALL threads of the lane's block
+// The hook is called by all threads of the lane's block
 // (cooperative; __syncthreads is allowed inside). `block` is the
 // resident VRAM block, or the imported buffer when the params name
 // EXTERNAL_BLOCK (0 when the descriptor named no valid block),
 // `count` the param-declared byte count, `payload` the slot payload
-// AFTER the 8-byte param header (user argument/result space).
+// after the 8-byte param header (user argument/result space).
 // Return 0 for success, nonzero to mark the slot STATUS_ERR.
 #define OP_USER_BASE 100u
 
@@ -127,7 +127,7 @@ typedef unsigned long long u64;
 // retiring it. The poller runs the same slot again on its next pass,
 // after the stop, generation and quantum checks at the top of its loop,
 // so an op can pace itself across passes and across quanta while its
-// state stays in VRAM. Rank 0's thread 0 decides for the whole team; an
+// state stays in VRAM. Rank 0's thread 0 sets the outcome for the team; an
 // op that fails, or a team that does not assemble, retires as before.
 #define FLYNNEL_USER_YIELD 0x59494C44u
 
@@ -137,7 +137,7 @@ extern "C" __device__ unsigned flynnel_user_op(
     volatile unsigned char* payload,
     unsigned team_rank, unsigned team_size);
 // Flynnel's own wave calibration op, defined in gpu_peer_wave.cu and
-// dispatched ahead of the user hook. The opcode lies in the user range so
+// dispatched ahead of the user hook. The opcode is in the user range so
 // every rank of a team runs it, and a user op must not take this value.
 #define FLW_OP_CALIBRATE 0xFFFFFF00u
 __device__ unsigned flw_calibration_op(
@@ -264,10 +264,10 @@ extern "C" __global__ void flynnel_peer_poller(
     __shared__ u32 s_desc[4];  // the slot's op, length, param0 and param1
     __shared__ u64 s_ext[2];   // address and byte count of an imported target
     __shared__ u32 s_solo;     // 1 when rank 0 runs the slot without its team
-    __shared__ u64 s_handoff;  // the hand-off that carried the slot to the team
+    __shared__ u64 s_handoff;  // the hand-off that passed the slot to the team
     __shared__ u32 s_expired;  // rank 0's wait for its team passed the deadline
     // The pause cutoff for rank 0's team wait, read from shared memory so
-    // the wait holds no register for it across the poll loop.
+    // the wait uses no register for it across the poll loop.
     __shared__ u64 s_pause_cutoff;
     if (threadIdx.x == 0) s_pause_cutoff = pause_cutoff_ns;
     const u64 t_start = gtimer();
@@ -275,7 +275,7 @@ extern "C" __global__ void flynnel_peer_poller(
     // Thread 0 of rank 0 is the only writer of tail while this launch
     // runs, so it reads tail once and counts from there.
     u32 ring_tail = (team_rank == 0u && threadIdx.x == 0) ? ld_vol(tail) : 0u;
-    u32 handoffs = 0u;         // rank 0: slots handed to the team in this launch
+    u32 handoffs = 0u;         // rank 0: slots passed to the team in this launch
     u64 last_handoff = 0ULL;   // ranks above 0: the last hand-off taken
     u32 wait_reported = 0u;    // rank 0: the longest barrier wait it has published
     // The other ranks end their quantum a barrier deadline after rank 0
@@ -291,10 +291,10 @@ extern "C" __global__ void flynnel_peer_poller(
             const u64 now = gtimer();
             // Every rank ends its own quantum. The host counts a lane's
             // quantum complete only when that lane's exit counter
-            // reaches its team size (Poller::completed_launches divides
+            // gets to its team size (Poller::completed_launches divides
             // HDR_LANE_EXITS_OFF[lane] by blocks_per_lane), and it will
             // not relaunch the lane until then, so a rank that outlives
-            // its quantum holds up its own lane and no other.
+            // its quantum delays its own lane and no other.
             const bool quantum_spent = now - t_start > my_quantum_ns;
             if (team_rank == 0u) {
                 // The three words are loaded before any is tested, so a
@@ -518,7 +518,7 @@ extern "C" __global__ void flynnel_peer_poller(
             }
         }
         else if (op >= OP_USER_BASE && op != ~0u) {
-            // User opcode: params name an OPTIONAL resident block
+            // User opcode: params name an optional resident block
             // (index ~0u = none), or EXTERNAL_BLOCK for an imported
             // buffer, plus a byte count; payload+8 is the user's
             // argument/result space.
@@ -584,7 +584,7 @@ extern "C" __global__ void flynnel_peer_poller(
         u32 whole_team = 1u;
         if (team_rank != 0u) {
             // This rank's writes are fenced; rank 0 retires the slot once
-            // every rank's arrival word carries the hand-off. The next
+            // every rank's arrival word records the hand-off. The next
             // slot comes only from rank 0's next hand-off, so this rank
             // cannot take the same slot twice.
             if (threadIdx.x == 0) arrive[team_rank] = my_handoff;
@@ -593,7 +593,7 @@ extern "C" __global__ void flynnel_peer_poller(
                 // Every thread of rank 0 reads a share of the arrival
                 // words. Bounded: a rank the driver never scheduled, or
                 // one that left on its quantum, must degrade this call to
-                // an error rather than hold the lane forever. The deadline
+                // an error rather than block the lane forever. The deadline
                 // is spent in rank 0's own running time, so a pause of the
                 // whole context does not retire a slot its team is still
                 // running.
@@ -646,7 +646,7 @@ extern "C" __global__ void flynnel_peer_poller(
             // A failing op outranks an incomplete team: the op ran and
             // reported, which is the more specific fact. A yielding op
             // keeps its slot: no status and no tail advance, so rank 0
-            // takes and hands off the same slot on its next pass.
+            // takes and passes on the same slot on its next pass.
             if (threadIdx.x == 0 && !(yielded && op != ~0u && whole_team)) {
                 st_vol(d_status,
                        (op == ~0u)   ? STATUS_ERR :
@@ -673,7 +673,7 @@ extern "C" __global__ void flynnel_peer_poller(
 // ------------------------------------------------------------- calibration
 
 // Doorbell ping-pong + globaltimer sampling. Round i: wait ping == i,
-// record globaltimer into gts[i], answer pong = i. Spin-capped so a
+// record globaltimer into gts[i], reply pong = i. Spin-capped so a
 // broken handshake exits long before any watchdog fires.
 extern "C" __global__ void flynnel_peer_calib_pong(unsigned char* base, u32 rounds)
 {
@@ -695,7 +695,7 @@ extern "C" __global__ void flynnel_peer_calib_pong(unsigned char* base, u32 roun
 // working set (the same addresses each time, which a persisting
 // access-policy window can pin in the set-aside L2) and then streams a
 // POLLUTER buffer sized at or above L2, which evicts HOT unless it is
-// pinned. The kernel is identical whether or not the stream carries an
+// pinned. The kernel is identical whether or not the stream has an
 // access-policy window; the window is the only variable, so the two
 // timings are a fair A/B on L2 persistence. atomicAdd keeps the reads
 // from being optimized away.

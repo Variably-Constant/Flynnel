@@ -29,7 +29,7 @@ fn main() {
     println!("    one-way visibility {} ns | clock error +-{} ns",
              cal.one_way_ns, cal.clock_err_ns);
     println!("    launch baseline    {} ns (the cost the doorbell path avoids)", cal.launch_ns);
-    println!("    doorbell answered: {}\n", cal.doorbell_ok);
+    println!("    doorbell replied: {}\n", cal.doorbell_ok);
 
     // [2] Verified ADD1 streaming: payload of f32s, GPU adds 1.0 to
     // each in place, CPU verifies every element of every block.
@@ -62,7 +62,7 @@ fn main() {
              total as f64 / dt.as_secs_f64(),
              dt.as_micros() as f64 / total as f64);
 
-    // [2b] The same traffic with a submission WINDOW: latency hides
+    // [2b] The same traffic with a submission window: latency hides
     // behind the pipeline once the in-flight depth exceeds the
     // bandwidth-delay product, which is the whole point of feeding
     // the peer continuously instead of round-tripping per block.

@@ -3,12 +3,12 @@
 #
 # Every assertion here is about provenance or about physical bounds.
 # None is about the size of a measured number, because the suite runs
-# on two hosts under whatever load they carry and a threshold on a
+# on two hosts at whatever load they have and a threshold on a
 # timing figure would fail for the box rather than for the code.
 #
 # The defect this family exists to avoid has been found nine times in
 # this campaign: a figure nobody measured arriving as a zero that a
-# reader takes for an answer. So the checks that matter most are the
+# reader takes for a measurement. So the checks that matter most are the
 # ones asserting a property is nullable and is null when unmeasured.
 
 BeforeAll {
@@ -118,11 +118,11 @@ Describe 'Clear-FlynnelTrace and Request-FlynnelTraceFlush' {
         Clear-FlynnelTrace
     }
 
-    It 'asks no worker and answers nothing under WhatIf' {
+    It 'requests no flush and writes nothing under WhatIf' {
         @(Request-FlynnelTraceFlush -WhatIf).Count | Should -Be 0
     }
 
-    It 'answers the flush count that stood before the request' {
+    It 'writes the flush count from before the request' {
         $before = (Get-FlynnelTraceState).WorkerFlushesDone
         $answered = Request-FlynnelTraceFlush
         $answered | Should -Be $before
@@ -177,7 +177,7 @@ Describe 'Get-FlynnelLeafStat' {
 }
 
 Describe 'Measure-FlynnelOccupancy' {
-    It 'answers a share inside physical bounds, or none at all' {
+    It 'reports a share inside physical bounds, or none at all' {
         # A percentage outside 0 to 100 is the instrument, not the box.
         $sample = Measure-FlynnelOccupancy -Seconds 0.25
         if ($null -eq $sample.Percent) {
@@ -210,7 +210,7 @@ Describe 'Measure-FlynnelOccupancy' {
     }
 
     It 'names what a thread tick counts on this platform' {
-        # Windows answers cycles and the others nanoseconds, so a
+        # Windows counts cycles and the others nanoseconds, so a
         # figure without its unit cannot be compared across hosts.
         (Measure-FlynnelOccupancy -Seconds 0.1).ThreadTickUnit |
             Should -BeIn @('cycles', 'nanoseconds', 'none')
@@ -229,7 +229,7 @@ Describe 'Measure-FlynnelOccupancy' {
 }
 
 Describe 'Get-FlynnelThreadTick' {
-    It 'answers a tick count or says why it cannot' {
+    It 'reports a tick count or says why it cannot' {
         $row = Get-FlynnelThreadTick
         if ($null -eq $row.ThreadTicks) {
             $row.NoReading | Should -BeIn @([Flynnel.NoReading]::NoClock,
@@ -255,7 +255,7 @@ Describe 'Get-FlynnelThreadTick' {
 Describe 'Get-FlynnelReducePath' {
     It 'names the path after reduce_chunks has run on this thread' {
         # The declared kernels run on blocks they cut themselves and do
-        # not reach reduce_chunks; Measure-FlynnelPrimitive is the
+        # not call reduce_chunks; Measure-FlynnelPrimitive is the
         # cmdlet that does. The crate records the path per thread, and
         # the cmdlet starts reduce_chunks from the pipeline thread, so a
         # fold run just now is visible here.
@@ -292,10 +292,10 @@ Describe 'Get-FlynnelSpread' {
     }
 
     It 'separates a steady run with one stall from an unsteady one' {
-        # The reason both statistics ride the row. A single outlier
+        # The reason both statistics are on the row. A single outlier
         # moves the spread, which reads the extremes, and leaves the
         # interquartile range alone, which reads the middle half. A row
-        # carrying only the spread cannot tell those apart, and they
+        # with only the spread cannot tell those apart, and they
         # are different findings about the box.
         $steady = Get-FlynnelSpread -Sample @(100, 101, 100, 102, 101, 100, 101, 100)
         $stalled = Get-FlynnelSpread -Sample @(100, 101, 100, 102, 101, 100, 101, 9000)
@@ -340,7 +340,7 @@ Describe 'Set-FlynnelTraceState' {
         (Get-FlynnelTraceState).IsEnabled | Should -BeFalse
     }
 
-    It 'stops naming the variable once a cmdlet has decided it' {
+    It 'stops naming the variable once a cmdlet has set it' {
         # EnabledBy is a provenance column. After a setter has moved
         # the flag, naming the environment variable would assert a
         # provenance that is no longer true.
@@ -377,7 +377,7 @@ Describe 'Get-FlynnelTraceEvent' {
         $first.Count | Should -BeGreaterThan 0
         $first[0].Event | Should -BeOfType ([Flynnel.TraceEventKind])
         # Reading does not empty the ring, and with the trace off nothing
-        # new arrives, so a second read answers the same rows in the same
+        # new arrives, so a second read returns the same rows in the same
         # order.
         $second = @(Get-FlynnelTraceEvent)
         $second.Count | Should -Be $first.Count
@@ -417,16 +417,16 @@ Describe 'Get-FlynnelTraceEvent' {
 
 Describe 'Get-FlynnelCallSite' {
     BeforeAll {
-        # A site exists only once a dispatch has reached that source
+        # A site exists only once a dispatch has gotten to that source
         # location, so the suite has to make one before it can read any.
         $script:Work = [double[]](1..4000)
         $null = Invoke-FlynnelMap -InputObject $script:Work -Operation Square
     }
 
-    It 'answers a row per site, each saying where it is or which key named it' {
-        # A site at a source location carries its file and line and no
+    It 'writes a row per site, each saying where it is or which key named it' {
+        # A site at a source location has its file and line and no
         # key; one another native library keyed through the chunk runner
-        # carries its key and no location. Never both, never neither.
+        # has its key and no location. Never both, never neither.
         $sites = @(Get-FlynnelCallSite -WarningVariable ignored)
         $sites.Count | Should -BeGreaterThan 0
         foreach ($s in $sites) {
@@ -443,7 +443,7 @@ Describe 'Get-FlynnelCallSite' {
     }
 
     It 'reports an unmeasured figure as nothing rather than zero' {
-        # The convention this whole family keeps. A spread of zero is a
+        # The convention this whole family follows. A spread of zero is a
         # perfectly uniform workload, which is a reading; no reading at
         # all has to look different from it.
         foreach ($s in @(Get-FlynnelCallSite -WarningVariable ignored)) {
@@ -475,11 +475,11 @@ Describe 'Get-FlynnelCallSite' {
         }
     }
 
-    It 'carries the range beside the single window reading' {
+    It 'has the range beside the single window reading' {
         # WindowCv2PerMille is one classifier tick out of thousands and
         # spans the whole range within a run, so a reader judging a run
         # by it alone is reading noise. The extremes are what the row
-        # exists to carry.
+        # exists to report.
         foreach ($s in @(Get-FlynnelCallSite -WarningVariable ignored)) {
             if ($null -ne $s.WindowCv2MinPerMille) {
                 $s.WindowCv2MaxPerMille | Should -Not -BeNullOrEmpty
@@ -506,15 +506,15 @@ Describe 'Reset-FlynnelCallSite' {
         @(Get-FlynnelCallSite -WarningVariable ignored).Count | Should -Be $before
     }
 
-    It 'answers how many sites it reset' {
+    It 'writes how many sites it reset' {
         $held = @(Get-FlynnelCallSite -WarningVariable ignored).Count
         Reset-FlynnelCallSite -Confirm:$false | Should -Be $held
     }
 
-    It 'leaves the sites registered and forgetful, not gone' {
-        # A reset clears what a site learned; it must not unregister it.
+    It 'leaves the sites registered and cleared, not gone' {
+        # A reset clears what a site measured; it must not unregister it.
         # A missing row would read as a location no dispatch ever
-        # reached, which is a different fact from one that has been
+        # got to, which is a different fact from one that has been
         # cleared.
         $null = Reset-FlynnelCallSite -Confirm:$false
         $after = @(Get-FlynnelCallSite -WarningVariable ignored)

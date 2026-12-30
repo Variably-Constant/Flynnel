@@ -1,10 +1,10 @@
 """Flynnel's scheduler, bound to the Rust directly.
 
 The package mirrors the crate's modules: an item the crate re-exports at
-its root sits here (``flynnel.JobPlan``), and every other item sits in the
+its root is here (``flynnel.JobPlan``), and every other item is in the
 submodule named for its crate module (``flynnel.sched.plan.kband_for``).
 ``__binds__`` maps every exported name, dotted from here, to the crate
-paths it reaches.
+paths it exposes.
 
 Flynnel's own kernels run on its pool, whose threads never take the GIL. A
 kernel holds the GIL while it uses the caller's array, and releases it

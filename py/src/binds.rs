@@ -1,9 +1,9 @@
-//! What each exported name binds: the crate items it reaches, written as
+//! What each exported name binds: the crate items it exposes, written as
 //! the census writes them (`crate::module::item`, with a method under its
 //! type). An item the crate defines in a private module and re-exports is
 //! named by the path a caller writes, such as `crate::kernels::map`.
 //!
-//! A name is dotted from the package root, as Python reaches it:
+//! A name is dotted from the package root, as Python imports it:
 //! `JobPlan` at the root, `kernels.map` in its submodule. The extension
 //! exposes the table as `__binds__`. The census reads it to prove the
 //! package covers the crate, and the suite checks it against what the
@@ -13,7 +13,7 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyModule};
 
-/// Every exported name with the crate items it reaches.
+/// Every exported name with the crate items it exposes.
 pub const BINDS: &[(&str, &[&str])] = &[
     ("BackendError", &["crate::backend::BackendError"]),
     (
@@ -657,7 +657,7 @@ pub const BINDS: &[(&str, &[&str])] = &[
 ];
 
 /// Adds `__binds__`, the table as a dictionary from each exported name to
-/// the list of crate items it reaches.
+/// the list of crate items it exposes.
 pub fn register(root: &Bound<'_, PyModule>) -> PyResult<()> {
     let table = PyDict::new(root.py());
     for (name, paths) in BINDS {

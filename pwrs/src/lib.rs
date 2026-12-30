@@ -2,7 +2,7 @@
 //!
 //! The module has two layers. Cmdlets obtain or read something: the
 //! host's topology, a job plan, the worker pool, a calibration, a
-//! trace. Objects carry the operations their Rust type offers as
+//! trace. Objects have the operations their Rust type offers as
 //! methods, one method per operation, so a plan is built by chaining
 //! the same builders the crate has and a ring is filled by calling the
 //! ring.
@@ -30,7 +30,7 @@
 //! It never runs a PowerShell script block on a Flynnel worker. A
 //! script block runs only on the thread that owns the pipeline: the
 //! binding framework's pipeline token is `!Send` and the managed side
-//! refuses a stream call reached from another thread. Work that runs on
+//! refuses a stream call made from another thread. Work that runs on
 //! the pool is therefore work this module declares - the kernels over
 //! arrays, files and text, the accelerator ops, and the bodies the
 //! racing and hybrid cmdlets take by name - or a WebAssembly function
@@ -452,7 +452,7 @@ pwrs::export_module! {
 /// Sends the crate's notes to the verbose stream of the module's
 /// commands rather than stderr, then starts the pool, whose start runs
 /// the dispatch calibration on a thread of its own so no command's first
-/// dispatch carries it. Runs when the module is first imported into any
+/// dispatch pays for it. Runs when the module is first imported into any
 /// runspace of the process. The sink stays installed after the last
 /// removal, so a note raised then waits for the next import.
 #[pwrs::on_load]

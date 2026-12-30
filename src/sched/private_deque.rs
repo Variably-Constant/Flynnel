@@ -19,9 +19,9 @@
 //!
 //! The production worker loop (arena_local `find_work`) uses the
 //! adaptive Chase-Lev deque directly. This module is compiled only
-//! under `cfg(test)`, so the mutex above reaches no shipped binary:
-//! what it holds is the measurement that rejected the design, and
-//! `arena_local` carries the numbers that rejected it.
+//! under `cfg(test)`, so the mutex above gets to no shipped binary:
+//! the module is the record of the measurement that rejected the
+//! design, and `arena_local` has the numbers that rejected it.
 //!
 
 use crate::sched::job::JobRef;
@@ -104,8 +104,8 @@ impl PrivateLifoDeque {
             return 0;
         }
         // Lock the source first (peer-owned); failure to acquire
-        // means the owner is busy. Receiver doesn't spin - caller
-        // picks a different victim.
+        // means the owner is busy. Receiver doesn't spin - the caller
+        // tries a different victim.
         let mut src = match source.inner.try_lock() {
             Ok(g) => g,
             Err(_) => return 0,

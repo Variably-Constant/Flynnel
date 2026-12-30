@@ -2,16 +2,16 @@
 //! `kernels/gpu_peer_wave.cu`.
 //!
 //! A wave runs a set of segments in generations on every block of a lane's
-//! team. Its state lives in one resident span: a header, a table with one
+//! team. Its state is in one resident span: a header, a table with one
 //! entry per block, an id array, a staging array that a partition
 //! rebalance deals through, and an arena for segment state created on the
 //! device. [`WaveSpec`] describes a wave, [`GpuPeer::create_wave`] lays out
 //! and pins its span, [`GpuPeer::submit_wave`] runs a slice of it through
 //! the consumer's user op, and [`GpuPeer::wave_stats`] reads its state back.
 //! [`GpuPeer::calibrate_waves`] measures what waves cost on the device, and
-//! [`plan`] turns those costs and a wave's stats into a frontier choice.
+//! [`plan`] turns those costs and a wave's stats into a frontier.
 //!
-//! A wave can keep a reorder buffer ([`RobSpec`]): a record per segment id
+//! A wave can have a reorder buffer ([`RobSpec`]): a record per segment id
 //! and a row per root. Segments link their children and report themselves
 //! expanded, refused or retired, and block 0 commits each row in pre-order.
 //! [`GpuPeer::wave_rows`] reads the rows, and between slices
@@ -32,7 +32,7 @@ use super::{GpuPeer, GpuPeerError, ResidentHandle, STATUS_DONE, Ticket, layout};
 pub mod plan;
 pub mod span;
 
-// The span's byte layout reaches every path it always did. It moved
+// The span's byte layout gets to every path it always did. It moved
 // into a module of its own because a contract with one .cu file is
 // one thing, and ninety-seven constants loose among the operations
 // that read them made both harder to see.
@@ -111,12 +111,12 @@ pub struct WaveSpec {
     pub done_deadline: Option<Duration>,
     /// Longest generation to assume before one has been measured.
     pub longest_generation_seed: Duration,
-    /// The wave's reorder buffer, or `None` for a wave that keeps none.
+    /// The wave's reorder buffer, or `None` for a wave that has none.
     /// Each root starts one row.
     pub rob: Option<RobSpec>,
 }
 
-/// Where each part of a wave span sits, in bytes from the span start.
+/// Where each part of a wave span is, in bytes from the span start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WaveLayout {
     /// Blocks in the wave.
@@ -127,7 +127,7 @@ pub struct WaveLayout {
     pub table_off: u32,
     /// Start of the row table, right after the per-block table.
     pub rows_off: u32,
-    /// Rows: one per root when the wave keeps a ROB, and 0 otherwise.
+    /// Rows: one per root when the wave has a ROB, and 0 otherwise.
     pub row_count: u32,
     /// Start of the id array.
     pub ids_off: u32,
@@ -138,7 +138,7 @@ pub struct WaveLayout {
     pub staging_ids: u32,
     /// Start of the ROB table.
     pub rob_off: u32,
-    /// Records the ROB table holds; 0 when the wave keeps none.
+    /// Records the ROB table holds; 0 when the wave has none.
     pub rob_capacity: u32,
     /// Start of the arena.
     pub arena_off: u32,
@@ -473,7 +473,7 @@ pub struct WaveStats {
     /// over the team. Every block of a partition has a region of its own,
     /// so there the two are the same. A global frontier is dealt in runs
     /// of one block's threads from rank 0, so a generation of n ids
-    /// reaches only its first `ceil(n / threads per block)` blocks, and a
+    /// covers only its first `ceil(n / threads per block)` blocks, and a
     /// block holding everything when it was the only block dealt anything
     /// is an even share rather than the worst imbalance there is. The
     /// kernel divides by the block dimension it was launched with, which
@@ -538,7 +538,7 @@ impl WaveStats {
         };
         let table = get_u32(bytes, TABLE_OFF_OFF) as usize;
         if table + width as usize * TABLE_STRIDE > bytes.len() {
-            return Err(GpuPeerError::Unavailable("the wave's table lies past the bytes read"));
+            return Err(GpuPeerError::Unavailable("the wave's table runs past the bytes read"));
         }
         let blocks = (0..width as usize)
             .map(|b| {
@@ -643,7 +643,7 @@ impl Wave {
         &self.handle
     }
 
-    /// Where each part of the span sits.
+    /// Where each part of the span is.
     pub fn layout(&self) -> WaveLayout {
         self.layout
     }
@@ -675,7 +675,7 @@ pub struct WaveCosts {
     pub rebalance_fixed_ns: u64,
     /// Rebalance cost of moving one pending id, ps.
     pub copy_ps_per_id: u64,
-    /// First-barrier wait of a coupled slice as its blocks pick up the
+    /// First-barrier wait of a coupled slice as its blocks claim the
     /// slot, ns; paid once per slice, and 0 for a team of one, which
     /// enters no barrier there.
     pub start_skew_ns: u64,
@@ -814,7 +814,7 @@ impl GpuPeer {
     /// span whose width differs from the team running it, so this serves
     /// a peer whose lanes all run the same team. A peer built with
     /// [`GpuPeerConfig::lane_teams`](super::GpuPeerConfig::lane_teams) is
-    /// refused here, because the lane the pool would pick may not run the width
+    /// refused here, because the lane the pool would assign may not run the width
     /// the wave was laid out for; such a peer creates each wave with
     /// [`Self::create_wave_on_lane`], naming the lane whose team fits it.
     pub fn create_wave(&mut self, spec: &WaveSpec) -> Result<Wave, GpuPeerError> {
@@ -870,7 +870,7 @@ impl GpuPeer {
     }
 
     /// Run a slice of `wave` through the user opcode `op`, whose source
-    /// follows the `flw_` loop. `args` reach the op at its payload. The wave
+    /// follows the `flw_` loop. `args` get to the op at its payload. The wave
     /// keeps the ticket, so host pushes and reports wait until it retires.
     pub fn submit_wave(&mut self, wave: &Wave, op: u32, args: &[u8]) -> Result<Ticket, GpuPeerError> {
         let ticket = self.submit_user(op, Some(&wave.handle), args)?;
@@ -896,7 +896,7 @@ impl GpuPeer {
     pub fn wave_rows(&mut self, wave: &Wave) -> Result<Vec<RowState>, GpuPeerError> {
         let layout = wave.layout;
         if layout.rob_capacity == 0 {
-            return Err(GpuPeerError::Unavailable("the wave keeps no ROB"));
+            return Err(GpuPeerError::Unavailable("the wave has no ROB"));
         }
         let mut bytes = vec![0u8; layout.row_count as usize * ROW_STRIDE];
         self.fetch_bulk_at(&wave.handle, layout.rows_off as usize, &mut bytes)?;
@@ -918,7 +918,7 @@ impl GpuPeer {
         self.wave_idle(wave)?;
         let layout = wave.layout;
         if layout.rob_capacity == 0 {
-            return Err(GpuPeerError::Unavailable("the wave keeps no ROB"));
+            return Err(GpuPeerError::Unavailable("the wave has no ROB"));
         }
         let mut prefix = vec![0u8; layout.rows_off as usize];
         self.fetch_bulk(&wave.handle, &mut prefix)?;
@@ -1025,7 +1025,7 @@ impl GpuPeer {
         self.wave_idle(wave)?;
         let layout = wave.layout;
         if layout.rob_capacity == 0 {
-            return Err(GpuPeerError::Unavailable("the wave keeps no ROB"));
+            return Err(GpuPeerError::Unavailable("the wave has no ROB"));
         }
         let mut rows = vec![0u8; layout.row_count as usize * ROW_STRIDE];
         self.fetch_bulk_at(&wave.handle, layout.rows_off as usize, &mut rows)?;
@@ -1081,7 +1081,7 @@ impl GpuPeer {
         id: u32,
     ) -> Result<&'a mut [u8; ROB_STRIDE], GpuPeerError> {
         if id >= wave.layout.rob_capacity {
-            return Err(GpuPeerError::Unavailable("a segment id lies outside the wave's ROB"));
+            return Err(GpuPeerError::Unavailable("a segment id is outside the wave's ROB"));
         }
         match records.entry(id) {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
@@ -1299,7 +1299,7 @@ pub(crate) fn stored_wave_costs(_ordinal: usize, _width: u32) -> Option<WaveCost
 }
 
 /// Write `costs` to device `ordinal`'s stored record. A table that cannot be
-/// written leaves the costs on the peer only, and says so.
+/// written leaves the costs on the peer only, and reports it.
 #[cfg(feature = "persisted-calibration")]
 fn persist_wave_costs(ordinal: usize, costs: WaveCosts) {
     use crate::sched::calibration_store::{
@@ -1345,7 +1345,7 @@ fn persist_wave_costs(ordinal: usize, costs: WaveCosts) {
     };
     let Some(i) = devices.iter().position(|d| d.ordinal as usize == ordinal) else {
         notice!(
-            "flynnel gpu_peer: device {ordinal} has no stored record to carry the wave costs, \
+            "flynnel gpu_peer: device {ordinal} has no stored record for the wave costs, \
              so they stay on this peer"
         );
         return;

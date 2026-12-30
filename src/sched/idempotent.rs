@@ -10,9 +10,9 @@
 //! brief multiplicity windows for one fewer Acquire fence per
 //! local pop.
 //!
-//! Most op bodies are NOT idempotent; they mutate a
+//! Most op bodies are not idempotent; they mutate a
 //! Vec output, increment a counter, or read+write a shared
-//! accumulator. The few that ARE idempotent (pure indexed-collect
+//! accumulator. The few that are idempotent (pure indexed-collect
 //! over a `MaybeUninit` buffer where each slot is written once;
 //! pure read-only fold) can opt in via this trait.
 //!
@@ -39,17 +39,17 @@
 /// - The body is a pure function of the input range (no side
 ///   effects that depend on call count).
 /// - Writes go through `MaybeUninit` slots that each closure call
-///   would write to the same value, OR the writes never observe
+///   would write to the same value, or the writes never observe
 ///   their own prior state.
 ///
 /// Examples:
-/// - Pure `Fn(usize) -> R` indexed-collect - idempotent IF the
+/// - Pure `Fn(usize) -> R` indexed-collect - idempotent if the
 ///   closure has no captured mutable state.
 /// - Read-only fold like `sum`, `max`, `count` - idempotent.
 /// - Per-tile matmul that writes into a fresh accumulator buffer -
-///   idempotent IF the buffer is zeroed before each call attempt.
+///   idempotent if the buffer is zeroed before each call attempt.
 ///
-/// Counter-examples (NOT idempotent):
+/// Counter-examples (not idempotent):
 /// - Anything that `fetch_add`s an atomic counter - running twice
 ///   double-counts.
 /// - Pushing onto a shared `Vec` - running twice double-pushes.
@@ -61,8 +61,8 @@ pub trait IdempotentJob: Send + Sync {
 
     /// Execute the job body over the given index range. May be
     /// called multiple times with the same range; implementations
-    /// MUST return the same output for the same input each time
-    /// AND MUST NOT depend on previous calls' side effects.
+    /// must return the same output for the same input each time
+    /// and must not depend on previous calls' side effects.
     fn run(&self, start: usize, end: usize) -> Self::Output;
 }
 

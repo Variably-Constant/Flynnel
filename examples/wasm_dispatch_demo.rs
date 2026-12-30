@@ -62,7 +62,7 @@ fn main() {
     register_backend(Arc::new(backend));
     println!("    registered.");
 
-    println!("\n[4] JobPlan with WASM hint -> picks the WASM backend:");
+    println!("\n[4] JobPlan with WASM hint -> routes to the WASM backend:");
     let plan = JobPlan::new(0, 1)
         .with_backend(Backend::Wasm { device_id: 0 });
     let resolved = plan.pick_backend();

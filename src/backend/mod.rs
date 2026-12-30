@@ -90,7 +90,7 @@ pub enum Backend {
     Ane,
     /// WebAssembly runtime (wasmtime by default in the reference
     /// impl). Executes registered `.wasm` modules in a sandbox.
-    /// Single-threaded scalar execution; NOT SIMT. Used for
+    /// Single-threaded scalar execution; not SIMT. Used for
     /// portable kernels that need to run inside browser-class
     /// hosts or sandboxed serverless runtimes.
     Wasm {
@@ -107,7 +107,7 @@ pub enum Backend {
     /// pre-registers `closure_id -> handler` in its local
     /// `shared_mem::pass_registry` at startup. Single-threaded per
     /// peer; pool fan-out happens by attaching N peers to the same
-    /// deque. NOT SIMT.
+    /// deque. Not SIMT.
     SharedMemoryWorker {
         /// Identifies which deque/arena pair to attach to (0 = primary).
         backend_id: u32,
@@ -157,7 +157,7 @@ impl Backend {
 }
 
 /// Descriptor reported by each backend so [`crate::sched::JobPlan`]
-/// can make routing decisions (small jobs stay on CPU; large
+/// can route work (small jobs stay on CPU; large
 /// data-parallel jobs go to the GPU). All fields are nominal: a
 /// host without a GPU still returns sensible CPU values.
 #[derive(Copy, Clone, Debug)]
@@ -168,7 +168,7 @@ pub struct BackendCapabilities {
     pub simt_width: u32,
     /// Upper bound on threads (CPU) or work-items (GPU) the backend
     /// can hold in flight simultaneously. Used by the breakeven
-    /// heuristic to decide whether a job is large enough to amortize
+    /// heuristic to check whether a job is large enough to amortize
     /// the launch cost.
     pub max_threads_in_flight: u32,
     /// Wall-clock cost of a single empty dispatch in nanoseconds.
@@ -230,17 +230,17 @@ pub enum KernelArg<'a> {
     /// memory as part of the launch (synchronous H2D copy).
     HostSlice(&'a [u8]),
     /// Device memory one backend allocated, passed by reference; on
-    /// CUDA it reaches the kernel as a 64-bit pointer to its first
+    /// CUDA it gets to the kernel as a 64-bit pointer to its first
     /// element. The borrow lasts for the launch call, and the backend
     /// that allocated it orders its free after every launch that used
-    /// it. A backend handed memory it did not allocate refuses it.
+    /// it. A backend given memory it did not allocate refuses it.
     Buffer(&'a dyn DeviceArg),
 }
 
 /// Device memory a backend can pass to one of its kernels as a
 /// [`KernelArg::Buffer`]. Each backend implements it for its own buffer
 /// type and finds that type again through [`Self::as_any`]; a backend
-/// that owns no such memory answers [`BackendError::NotSupported`] to a
+/// that owns no such memory returns [`BackendError::NotSupported`] for a
 /// buffer argument.
 pub trait DeviceArg: Send + Sync + std::fmt::Debug {
     /// The buffer as `Any`, which is how the backend that made it
@@ -356,7 +356,7 @@ pub trait DispatchBackend: Send + Sync + 'static {
         Err(BackendError::NotSupported)
     }
 
-    /// Launch a registered kernel and block until it has COMPLETED,
+    /// Launch a registered kernel and block until it has completed,
     /// not merely queued: after `Ok`, the kernel's writes are
     /// host-visible. What [`accel_op::dispatch_accel`] times.
     /// Default forwards to [`Self::dispatch_kernel`] (correct for

@@ -40,7 +40,7 @@
 //! via the cached [`crate::numa_topology::NumaTopology`].
 
 use core::ptr::NonNull;
-use std::alloc::{Layout, alloc as std_alloc, dealloc as std_dealloc};
+use std::alloc::{Layout, alloc_zeroed, dealloc};
 
 use crate::numa_topology::numa_topology;
 
@@ -48,6 +48,10 @@ use crate::numa_topology::numa_topology;
 /// and aarch64 system; over-allocation by at most one page is the
 /// cost of the assumption when the platform uses larger pages.
 const PAGE_SIZE: usize = 4096;
+
+/// The largest power of two that an allocation can have: Rust allows at
+/// most `isize::MAX` bytes.
+const LARGEST_ALLOC: usize = 1 << (usize::BITS - 2);
 
 /// Sentinel meaning "place on the caller-thread's current node."
 pub const NUMA_NODE_LOCAL: u32 = u32::MAX;
@@ -66,7 +70,7 @@ fn round_alloc_size(bytes: usize) -> usize {
 }
 
 /// NUMA-aware allocator handle. Stateless: the node hint is
-/// carried on each call.
+/// passed on each call.
 #[derive(Copy, Clone, Debug)]
 pub struct NumaAlloc;
 
@@ -87,11 +91,16 @@ impl NumaAlloc {
     /// [`Self::dealloc_bytes`] exactly once with the same
     /// `bytes` value to avoid leaking the allocation.
     pub fn alloc_bytes(node: u32, bytes: usize) -> Option<NonNull<u8>> {
-        if bytes == 0 {
+        if bytes == 0 || bytes > LARGEST_ALLOC {
             return None;
         }
         let size = round_alloc_size(bytes);
         let node = resolve_node(node);
+        // Miri has no page allocation.
+        if cfg!(miri) {
+            // SAFETY: `size` is a whole number of pages and not zero.
+            return unsafe { std_alloc_fallback(size) };
+        }
 
         #[cfg(target_os = "windows")]
         {
@@ -141,10 +150,14 @@ impl NumaAlloc {
             return;
         }
         let size = round_alloc_size(bytes);
+        if cfg!(miri) {
+            // SAFETY: `alloc_bytes` took it from `std_alloc_fallback` with
+            // the same size, by this function's contract.
+            return unsafe { std_dealloc_fallback(ptr, size) };
+        }
 
         #[cfg(target_os = "windows")]
         {
-            let _ = size;
             // SAFETY: `ptr` came from `Self::alloc_bytes` per the
             // outer function's `# Safety` clause, which means
             // it was returned by `VirtualAllocExNuma`. That makes
@@ -201,6 +214,10 @@ pub(crate) fn current_thread_cpu() -> usize {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcessorNumber() -> u32;
+    }
+    // Miri has no processor numbers.
+    if cfg!(miri) {
+        return 0;
     }
     // SAFETY: `GetCurrentProcessorNumber` takes no arguments,
     // reads no caller memory, and returns the index of the CPU
@@ -276,8 +293,8 @@ unsafe fn windows_alloc(size: usize, node: u32) -> Option<core::ptr::NonNull<u8>
     let h = unsafe { GetCurrentProcess() };
     // SAFETY: `VirtualAllocExNuma` requires `h` to be a valid
     // process handle (the pseudo-handle from `GetCurrentProcess`
-    // qualifies). Passing `NULL` for `lpAddress` requests a
-    // system-chosen address; `size` is page-rounded; `flAlloc /
+    // qualifies). Passing `NULL` for `lpAddress` lets the system
+    // assign the address; `size` is page-rounded; `flAlloc /
     // flProtect` are documented valid bit-flag combinations;
     // `node` was resolved into the host's known node range.
     let p = unsafe {
@@ -364,38 +381,30 @@ unsafe fn linux_munmap(ptr: core::ptr::NonNull<u8>, size: usize) {
 // Fallback: std::alloc with page-rounded layout
 // ---------------------------------------------------------------------------
 
-#[cfg(not(any(
-    target_os = "windows",
-    all(target_os = "linux", target_arch = "x86_64"),
-)))]
+/// The layout of a region of `size` bytes, a whole number of pages.
+fn page_layout(size: usize) -> Layout {
+    Layout::from_size_align(size, PAGE_SIZE).expect("`alloc_bytes` refuses larger sizes")
+}
+
+/// Zeroed pages from the standard allocator.
+///
+/// # Safety
+///
+/// `size` is not zero.
 unsafe fn std_alloc_fallback(size: usize) -> Option<core::ptr::NonNull<u8>> {
-    let layout = Layout::from_size_align(size, PAGE_SIZE).ok()?;
-    let p = unsafe { std_alloc(layout) };
-    core::ptr::NonNull::new(p)
+    // SAFETY: the size is not zero, by this function's contract.
+    core::ptr::NonNull::new(unsafe { alloc_zeroed(page_layout(size)) })
 }
 
-#[cfg(not(any(
-    target_os = "windows",
-    all(target_os = "linux", target_arch = "x86_64"),
-)))]
+/// Frees a region from [`std_alloc_fallback`].
+///
+/// # Safety
+///
+/// `ptr` came from `std_alloc_fallback(size)` and was not freed.
 unsafe fn std_dealloc_fallback(ptr: core::ptr::NonNull<u8>, size: usize) {
-    if let Ok(layout) = Layout::from_size_align(size, PAGE_SIZE) {
-        unsafe { std_dealloc(ptr.as_ptr(), layout) };
-    }
+    // SAFETY: this function's contract.
+    unsafe { dealloc(ptr.as_ptr(), page_layout(size)) };
 }
-
-// Silence the unused-import warning on platforms that take the
-// non-fallback path. `std_alloc` and `std_dealloc` are referenced
-// only inside the cfg-gated fallback functions.
-#[cfg(any(
-    target_os = "windows",
-    all(target_os = "linux", target_arch = "x86_64"),
-))]
-const _: fn() = || {
-    let _ = std_alloc;
-    let _ = std_dealloc;
-    let _ = Layout::from_size_align(0, 0);
-};
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -422,9 +431,40 @@ mod tests {
         assert_eq!(round_alloc_size(17 * PAGE_SIZE), (PAGE_SIZE << 5));
     }
 
+    /// Sizes that round up past the largest allocation are refused, also
+    /// those whose rounding would start again at zero.
+    #[test]
+    fn a_size_that_no_allocation_has_returns_none() {
+        for bytes in [LARGEST_ALLOC + 1, isize::MAX as usize, usize::MAX - 1, usize::MAX] {
+            assert!(NumaAlloc::alloc_bytes(NUMA_NODE_LOCAL, bytes).is_none(), "{bytes}");
+        }
+    }
+
     #[test]
     fn alloc_zero_bytes_returns_none() {
         assert!(NumaAlloc::alloc_bytes(0, 0).is_none());
+    }
+
+    /// A freed region is dirty when the allocator gives it out again.
+    #[test]
+    fn every_byte_is_zero_from_the_system_and_from_the_standard_allocator() {
+        const SIZE: usize = 4 * PAGE_SIZE;
+        for _ in 0..4 {
+            let system = NumaAlloc::alloc_bytes(NUMA_NODE_LOCAL, SIZE).expect("pages");
+            // SAFETY: the size is not zero.
+            let standard = unsafe { std_alloc_fallback(SIZE) }.expect("pages");
+            for region in [system, standard] {
+                // SAFETY: the region has `SIZE` bytes, used here alone.
+                let bytes = unsafe { core::slice::from_raw_parts_mut(region.as_ptr(), SIZE) };
+                assert!(bytes.iter().all(|byte| *byte == 0));
+                bytes.fill(0xAB);
+            }
+            // SAFETY: each region goes back once, with its size.
+            unsafe {
+                NumaAlloc::dealloc_bytes(system, SIZE);
+                std_dealloc_fallback(standard, SIZE);
+            }
+        }
     }
 
     #[test]
@@ -478,7 +518,7 @@ mod tests {
     fn resolve_node_local_returns_current_thread_node() {
         // NUMA_NODE_LOCAL resolves to whichever node the running
         // thread's CPU belongs to. On a single-NUMA host this is
-        // always 0; on multi-NUMA hosts the answer depends on the
+        // always 0; on multi-NUMA hosts the result depends on the
         // OS scheduler's current placement. Either way it must
         // be < num_nodes.
         let n = resolve_node(NUMA_NODE_LOCAL);

@@ -1,4 +1,4 @@
-//! Async prefetch: warm cache for the NEXT chunk while the compute
+//! Async prefetch: warm cache for the next chunk while the compute
 //! pool processes the current one.
 //!
 //! ## Why
@@ -39,18 +39,15 @@ use crate::sched::io_pool::global_io_pool;
 const PREFETCH_LINE_BYTES: usize = 64;
 
 /// Issue a single prefetch hint targeting the L3 (NTA on Intel,
-/// PREFETCHT2 on most x86). For data the consumer will use ONCE
+/// PREFETCHT2 on most x86). For data the consumer will use once
 /// soon (the streaming-NTT case); not displacing useful L1/L2
 /// content.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn prefetch_hint_l3(ptr: *const u8) {
+fn prefetch_hint_l3(ptr: *const u8) {
     use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T2};
-    // SAFETY: `_mm_prefetch` is a no-side-effect hint intrinsic.
-    // It accepts any pointer value (including dangling) without
-    // architectural fault on x86_64; the CPU may ignore the hint
-    // but never produces UB. The caller has marked this function
-    // `unsafe` for ABI symmetry with the non-x86_64 stub.
+    // SAFETY: a prefetch takes any address, also one of freed memory,
+    // and has no effect that a program can observe.
     unsafe {
         _mm_prefetch(ptr as *const i8, _MM_HINT_T2);
     }
@@ -58,14 +55,13 @@ unsafe fn prefetch_hint_l3(ptr: *const u8) {
 
 /// Issue a single prefetch hint targeting L2 + L1 (PREFETCHT1).
 /// For data the consumer will reuse multiple times in the near
-/// future.
+/// future. It takes the address alone, so other threads may be
+/// writing to the memory.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn prefetch_hint_l2(ptr: *const u8) {
+pub(crate) fn prefetch_hint_l2(ptr: *const u8) {
     use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T1};
-    // SAFETY: same reasoning as `prefetch_hint_l3` above.
-    // `_mm_prefetch` is a no-side-effect CPU hint that accepts
-    // any pointer value without architectural fault.
+    // SAFETY: as in `prefetch_hint_l3`.
     unsafe {
         _mm_prefetch(ptr as *const i8, _MM_HINT_T1);
     }
@@ -73,7 +69,7 @@ unsafe fn prefetch_hint_l2(ptr: *const u8) {
 
 #[cfg(not(target_arch = "x86_64"))]
 #[inline(always)]
-unsafe fn prefetch_hint_l3(_ptr: *const u8) {
+fn prefetch_hint_l3(_ptr: *const u8) {
     // No-op on non-x86_64. ARM has PRFM but it's not exposed
     // through stable intrinsics; can be added under cfg(target_arch
     // = "aarch64") if a host-specific micro-bench shows it matters.
@@ -81,7 +77,17 @@ unsafe fn prefetch_hint_l3(_ptr: *const u8) {
 
 #[cfg(not(target_arch = "x86_64"))]
 #[inline(always)]
-unsafe fn prefetch_hint_l2(_ptr: *const u8) {
+pub(crate) fn prefetch_hint_l2(_ptr: *const u8) {}
+
+/// Calls `hint` with the address of each cache line in `bytes` bytes from
+/// `base`.
+#[inline(always)]
+fn each_line(base: *const u8, bytes: usize, hint: impl Fn(*const u8)) {
+    let mut off = 0usize;
+    while off < bytes {
+        hint(base.wrapping_add(off));
+        off = off.saturating_add(PREFETCH_LINE_BYTES);
+    }
 }
 
 /// Submit a prefetch-into-L3 task for the byte range covering
@@ -95,30 +101,14 @@ unsafe fn prefetch_hint_l2(_ptr: *const u8) {
 /// not set). Prefetch is best-effort; missing it is a perf miss
 /// only.
 ///
-/// # Safety
-///
-/// The pointer / length captured by the closure must remain valid
-/// for the duration of the prefetch task. Since prefetch is a
-/// no-side-effect hint, the worst case if the pointer is dangling
-/// is a bogus prefetch that the CPU may or may not honor - no
-/// memory safety violation. We document this with the API but
-/// don't require unsafe.
+/// The slice may be freed before the task runs. The hints then go to
+/// addresses that the caller no longer uses, which has no effect.
 pub fn prefetch_into_l3<T>(slice: &[T]) {
     let Some(pool) = global_io_pool() else { return };
-    let addr = slice.as_ptr() as usize;
+    let addr = slice.as_ptr().addr();
     let bytes = std::mem::size_of_val(slice);
     pool.submit(move || {
-        let base = addr as *const u8;
-        // SAFETY: caller-API doc requires the slice to remain
-        // valid for the duration of the prefetch. Even if it
-        // doesn't, prefetch hints are no-side-effect.
-        unsafe {
-            let mut off = 0usize;
-            while off < bytes {
-                prefetch_hint_l3(base.add(off));
-                off = off.saturating_add(PREFETCH_LINE_BYTES);
-            }
-        }
+        each_line(std::ptr::without_provenance(addr), bytes, prefetch_hint_l3);
     });
 }
 
@@ -130,22 +120,10 @@ pub fn prefetch_into_l3<T>(slice: &[T]) {
 /// No-op when the IoPool is disabled.
 pub fn prefetch_into_l2<T>(slice: &[T]) {
     let Some(pool) = global_io_pool() else { return };
-    let addr = slice.as_ptr() as usize;
+    let addr = slice.as_ptr().addr();
     let bytes = std::mem::size_of_val(slice);
     pool.submit(move || {
-        let base = addr as *const u8;
-        // SAFETY: same reasoning as the `prefetch_into_l3`
-        // closure above. The pointer / length pair was captured
-        // from a live slice; prefetch hints are no-side-effect
-        // even if the caller invalidates the slice before this
-        // task runs.
-        unsafe {
-            let mut off = 0usize;
-            while off < bytes {
-                prefetch_hint_l2(base.add(off));
-                off = off.saturating_add(PREFETCH_LINE_BYTES);
-            }
-        }
+        each_line(std::ptr::without_provenance(addr), bytes, prefetch_hint_l2);
     });
 }
 
@@ -159,34 +137,13 @@ pub fn prefetch_into_l2<T>(slice: &[T]) {
 /// channel-submit overhead would dominate the prefetch cost.
 #[inline]
 pub fn prefetch_into_l3_inline<T>(slice: &[T]) {
-    let base = slice.as_ptr() as *const u8;
-    let bytes = std::mem::size_of_val(slice);
-    // SAFETY: `base` and `bytes` describe the live `slice`
-    // passed in, so every `base.add(off)` for `off < bytes`
-    // points inside the slice. `prefetch_hint_l3` is itself a
-    // no-side-effect hint intrinsic.
-    unsafe {
-        let mut off = 0usize;
-        while off < bytes {
-            prefetch_hint_l3(base.add(off));
-            off = off.saturating_add(PREFETCH_LINE_BYTES);
-        }
-    }
+    each_line(slice.as_ptr().cast(), std::mem::size_of_val(slice), prefetch_hint_l3);
 }
 
 /// Inline form of [`prefetch_into_l2`].
 #[inline]
 pub fn prefetch_into_l2_inline<T>(slice: &[T]) {
-    let base = slice.as_ptr() as *const u8;
-    let bytes = std::mem::size_of_val(slice);
-    // SAFETY: same reasoning as `prefetch_into_l3_inline`.
-    unsafe {
-        let mut off = 0usize;
-        while off < bytes {
-            prefetch_hint_l2(base.add(off));
-            off = off.saturating_add(PREFETCH_LINE_BYTES);
-        }
-    }
+    each_line(slice.as_ptr().cast(), std::mem::size_of_val(slice), prefetch_hint_l2);
 }
 
 // ---------------------------------------------------------------------------

@@ -2,10 +2,10 @@
 //! search, and line and byte counts. A block reads one file. A long file that
 //! is hashed is cut into parts, with a block for each.
 //!
-//! A file that cannot be read is a row of the answer carrying its
+//! A file that cannot be read is a row of the result with its
 //! refusal, in the path's own position, so a run over a thousand files
 //! reports the nine it could not open rather than stopping at the first
-//! or answering 991 rows with nothing to say which are missing.
+//! or returning 991 rows with nothing to say which are missing.
 
 use super::{BlockError, Job, OneCopy, Refusal, Slots, Tracker};
 
@@ -102,7 +102,7 @@ fn matching_lines(hay: &[u8], needle: &[u8], ignore_case: bool) -> Vec<(u64, Str
     out
 }
 
-/// A job of one phase with one block per path, each block answering one
+/// A job of one phase with one block per path, each block giving one
 /// row: what the file gave, or the refusal naming it.
 struct PerFile<'a, R> {
     paths: &'a [String],
@@ -265,7 +265,7 @@ pub struct FileByteJob<'a> {
 }
 
 /// The byte length of each file in `paths`, from its metadata rather
-/// than its contents, so it answers for a file too large to hold. The
+/// than its contents, so it works for a file too large to hold. The
 /// line count is zero because no line was counted.
 pub fn file_byte(paths: &[String]) -> FileByteJob<'_> {
     FileByteJob {
@@ -473,7 +473,7 @@ mod hashing {
 
     /// The BLAKE3 root of one file streamed through one hasher, as a
     /// [`file_hash`] row, for a caller that runs its own reads, such as on
-    /// an IO pool. The root is the one [`file_hash`] answers for the same
+    /// an IO pool. The root is the one [`file_hash`] returns for the same
     /// file.
     pub fn file_hash_streamed(path: &str) -> Result<FileHash, Refusal> {
         match open(path).and_then(hash_whole) {
@@ -651,7 +651,7 @@ mod hashing {
         }
 
         fn run(&self, phase: usize, block: usize) -> Result<(), BlockError> {
-            // One copy at every level: BLAKE3 picks its own instructions.
+            // One copy at every level: BLAKE3 detects the CPU's instructions itself.
             self.tracker.run(
                 phase,
                 block,
@@ -916,7 +916,7 @@ mod hashing {
         }
 
         #[test]
-        fn a_hash_answers_the_same_at_every_level() {
+        fn a_hash_returns_the_same_at_every_level() {
             let bytes: Vec<u8> = (0..3_000_000u32).map(|i| (i * 31 % 251) as u8).collect();
             let paths = vec![scratch("levels", &bytes)];
             simd::assert_every_level_agrees("hash", || {
@@ -987,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn every_kernel_answers_the_baseline_s_bits_at_every_level() {
+    fn every_kernel_returns_the_baseline_s_bits_at_every_level() {
         let mut text = String::new();
         let mut i = 0u64;
         while text.len() < 400_000 {

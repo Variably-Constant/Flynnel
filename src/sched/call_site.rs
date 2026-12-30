@@ -16,7 +16,7 @@
 //! [`site_for_key`] resolves a caller-chosen u64 to a site of its own,
 //! in a table apart from the locations'.
 //!
-//! A site holds: a learned
+//! A site stores: a measured
 //! [`crate::sched::adaptive_profile::WorkloadClass`] (delta-window
 //! classifier, hysteresis 2 adjacent, fast-adapt at bucket
 //! distance 2+ with 64+ samples), leaf-time statistics for
@@ -126,14 +126,14 @@ const FULL_WEIGHT: u64 = 1000;
 /// 100.
 ///
 /// Capped at [`FULL_WEIGHT`]. The two counts are read one after the
-/// other rather than at one instant, so a batch whose worker held its
-/// core throughout can read slightly over one, and a batch cannot count
-/// for more than one batch.
+/// other rather than at one instant, so a batch whose worker stayed on
+/// its core throughout can read slightly over one, and a batch cannot
+/// count for more than one batch.
 ///
 /// `None` where the pair describes no interval: a batch whose ends did
-/// not both carry an on-core count, or one whose elapsed count is zero.
-/// A caller decides what an unweighted batch means to it, at the point
-/// where it knows. Zero is not that answer: it is the weight of a batch
+/// not both have an on-core count, or one whose elapsed count is zero.
+/// What an unweighted batch means is left to each caller, at the point
+/// where it knows. Zero would not say that: it is the weight of a batch
 /// that never got a core, which is a reading rather than the absence of
 /// one.
 pub(crate) fn batch_weight_per_mille(on_core_ticks: u64, wall_ticks: u64) -> Option<u64> {
@@ -215,7 +215,7 @@ const EWMA_ALPHA_RECIP: u64 = 8;
 /// the exponential it keeps seven eighths of its weight in the
 /// second average and half in the sixth, and a tandem split reading
 /// the ratio of two such averages spent six rounds of the gemm
-/// parity test short of the balance the eighth sample reaches.
+/// parity test short of the balance the eighth sample gives.
 const EWMA_WARM_SAMPLES: u64 = EWMA_ALPHA_RECIP;
 
 /// Averaged-cell update: the running mean while fewer than
@@ -269,7 +269,7 @@ const PLACEMENT_SEED_SAMPLES: u64 = 2;
 /// two samples is the cheaper of them. A calibration draw, the pool's
 /// start, page faults and a device's first launch only add time, so of
 /// two readings a cold one is the dearer, and an average over it would
-/// carry it as the work's own cost.
+/// count it as the work's own cost.
 #[inline]
 fn placement_update(cell: &AtomicU64, sample_ns: u64) {
     let packed = cell.load(Ordering::Relaxed);
@@ -283,7 +283,7 @@ fn placement_update(cell: &AtomicU64, sample_ns: u64) {
 
 /// A split sample above this multiple of its side's estimate is held
 /// until the next sample confirms it. On a Ryzen 9 7900X no CPU-side
-/// sample of 2240 reached twice its run's median; 3 backend samples did,
+/// sample of 2240 was at least twice its run's median; 3 backend samples were,
 /// two of them 10 ms stalls inside 1-2 ms halves.
 const SPLIT_HOLD_RATIO: u64 = 2;
 
@@ -300,7 +300,7 @@ const EWMA_COUNT_MASK: u64 = 0x7F;
 /// enters, with the sample after it, only when that one is also that much
 /// dearer, and a next sample that is not drops it. A stall inside one
 /// call is time the side spent not running, which averaged in would be
-/// carried as the work's own cost for the calls after it; a side that has
+/// counted as the work's own cost for the calls after it; a side that has
 /// really become dearer is followed one call late. [`SPLIT_HELD_FLAG`] in
 /// the cell's word says `held` holds a sample, so a call with nothing held
 /// reads the one word and writes it back.
@@ -340,7 +340,7 @@ static COLD_EVENTS: AtomicU64 = AtomicU64::new(0);
 
 /// A cold event, in flight until dropped: a calibration draw or the
 /// pool's start, whose cost a placement sample timed across it would
-/// learn as the work's.
+/// record as the work's.
 pub(crate) struct ColdEvent(());
 
 impl ColdEvent {
@@ -358,7 +358,7 @@ impl Drop for ColdEvent {
     }
 }
 
-/// Taken before a placement sample's timed region. The sample is learned
+/// Taken before a placement sample's timed region. The sample is recorded
 /// only when no cold event was in flight then and none began or ended
 /// before it was recorded.
 #[derive(Copy, Clone, Debug)]
@@ -406,7 +406,7 @@ impl PolicyArm {
     }
 }
 
-/// Placement decision produced by the hybrid-dispatch model.
+/// Where the hybrid-dispatch model runs a dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
     /// Run only the CPU-side implementation.
@@ -464,13 +464,13 @@ fn active_device() -> u64 {
 /// All fields are atomics with a `const fn new`, so the type is
 /// directly usable in statics with zero lazy-init cost.
 pub struct CallSiteState {
-    // Classifier: learned class tag + adjacent-bucket hysteresis.
+    // Classifier: measured class tag + adjacent-bucket hysteresis.
     active_tag: AtomicU8,
     pending_tag: AtomicU8,
     pending_run: AtomicU32,
     // Cumulative leaf statistics for this site, and beside them the
     // items those leaves covered with the summed per-item squared time.
-    // The per-item pair is what a class can be decided from without the
+    // The per-item pair is what a class can be computed from without the
     // split moving it: leaf times change when the scheduler splits
     // differently, and how it splits follows from the class.
     leaf_count: AtomicU64,
@@ -479,22 +479,22 @@ pub struct CallSiteState {
     leaf_items: AtomicU64,
     leaf_sumsq_per_item: AtomicU64,
     // Summed weight of the batches those sums came from, in parts per
-    // mille of a batch. The sums above carry the same factor, so this is
+    // mille of a batch. The sums above include the same factor, so this is
     // the count they divide by; `leaf_count` counts leaves and is what
     // the sample guards and the tick quantum read.
     leaf_weight_sum: AtomicU64,
     // The same leaves timed on the thread's own clock, which advances
-    // only while the thread is on a core. Kept in raw counter ticks and
+    // only while the thread is on a core. Stored in raw counter ticks and
     // never converted: on Windows the thread clock counts executed
     // cycles against a fixed-rate elapsed counter, so a nanosecond
-    // conversion would carry the achieved-to-base clock ratio into every
+    // conversion would put the achieved-to-base clock ratio into every
     // figure. A cv^2 is a ratio and a common factor cancels out of it,
-    // so these feed the SPREAD only and the mean stays on wall time,
+    // so these feed the spread only and the mean stays on wall time,
     // where the classifier's nanosecond boundaries are stated.
     //
     // Populated on the sampled path, where the cost of two extra clock
     // reads is divided by the stride. A site whose leaves are all
-    // recorded off that path carries zero here and says so by its item
+    // recorded off that path has zero here and reports it by its item
     // count rather than by a spread of zero.
     leaf_oncore_items: AtomicU64,
     leaf_oncore_sum: AtomicU64,
@@ -514,11 +514,11 @@ pub struct CallSiteState {
     // classified, and how many windows have been classified; cv^2 per
     // mille of the latest window whose spread could be read, and how
     // many could. A window whose mean is under the unit its spread is
-    // kept in has a mean and no spread, and leaves `window_cv2` and its
+    // stored in has a mean and no spread, and leaves `window_cv2` and its
     // extremes where they were.
     //
     // The tick writes these and the fields below with plain loads and
-    // stores, as it keeps the snapshot above, and takes no locked
+    // stores, as it does the snapshot above, and takes no locked
     // read-modify-write. Two ticks that overlap can each store over the
     // other, so under overlap a count can miss a window and an extreme
     // can miss the window that set it, and each count misses its own, so
@@ -554,10 +554,10 @@ pub struct CallSiteState {
     arm_ewma_ns: [AtomicU64; 2],
     arm_samples: [AtomicU32; 2],
     arm_calls: AtomicU32,
-    // The same shape for the routing decision, kept apart from the
+    // The same shape for the routing arms, separate from the
     // execution-policy arms because the two consumers would otherwise
     // average each other's dispatches into one EWMA and neither could
-    // read its own effect. Default is the plan the learned class
+    // read its own effect. Default is the plan the measured class
     // re-derives; Alternative is the plan as the caller built it.
     routing_ewma_ns: [AtomicU64; 2],
     routing_samples: [AtomicU32; 2],
@@ -568,7 +568,7 @@ pub struct CallSiteState {
     place_cpu_ns: [AtomicU64; PLACEMENT_BUCKETS],
     place_backend_ns: [AtomicU64; PLACEMENT_BUCKETS],
     place_calls: [AtomicU32; PLACEMENT_BUCKETS],
-    // Split-throughput model: learned per-item cost on each side for
+    // Split-throughput model: measured per-item cost on each side for
     // proportional slice splitting, site-wide and per log2-size
     // bucket (a batch's per-item cost changes with its size on both
     // sides, so the share is measured per bucket and falls back to
@@ -579,14 +579,14 @@ pub struct CallSiteState {
     split_cpu_item_ps_by_size: [AtomicU64; PLACEMENT_BUCKETS],
     split_backend_item_ps_by_size: [AtomicU64; PLACEMENT_BUCKETS],
     // The sample each split cell holds back for confirmation, read only
-    // while the cell's word carries SPLIT_HELD_FLAG (see `split_update`).
+    // while the cell's word has SPLIT_HELD_FLAG set (see `split_update`).
     split_cpu_held: AtomicU64,
     split_backend_held: AtomicU64,
     split_cpu_held_by_size: [AtomicU64; PLACEMENT_BUCKETS],
     split_backend_held_by_size: [AtomicU64; PLACEMENT_BUCKETS],
     /// Reduce-merge cost observer for
     /// [`crate::sched::par_iter::reduce_chunks`]: TSC-cycle sum and
-    /// sample count of timed `reduce(a, b)` calls at THIS call
+    /// sample count of timed `reduce(a, b)` calls at this call
     /// site, so a cheap element-wise merge and a heavy
     /// collection-merge reducer each converge on their own average.
     reduce_cost_sum_cycles: AtomicU64,
@@ -600,8 +600,8 @@ pub struct CallSiteState {
     /// calling thread needs for it.
     pool_times: PoolTimes,
     /// Seed-depth hysteresis: the depth in force, the depth a recent
-    /// call asked for instead, and how many consecutive calls have
-    /// asked for it.
+    /// call requested instead, and how many consecutive calls have
+    /// requested it.
     active_depth: AtomicU32,
     pending_depth: AtomicU32,
     depth_run: AtomicU32,
@@ -609,8 +609,8 @@ pub struct CallSiteState {
     /// site spent on a core, in hundredths, or [`OCCUPANCY_UNREPORTED`]
     /// before any dispatch has said.
     ///
-    /// A site with no dispatches and a site whose pool held its cores
-    /// throughout are different findings, so they do not share a value.
+    /// A site with no dispatches and a site whose workers stayed on their
+    /// cores throughout are different findings, so they do not share a value.
     recent_occupancy_pct: AtomicU32,
     /// On-core ticks and elapsed ticks summed across every worker that
     /// has run a leaf for this site, in the same unit.
@@ -652,8 +652,8 @@ const OCCUPANCY_UNREPORTED: u32 = u32::MAX;
 /// it takes effect.
 ///
 /// The same value and the same reason as [`SITE_MIGRATION_HYSTERESIS`]:
-/// the seeded leaf count is a bucketed decision driven by a measured
-/// quantity, and one reading that lands the far side of a boundary
+/// the seeded leaf count is a bucketed value set from a measured
+/// quantity, and one reading that lands on the far side of a boundary
 /// must not move it alone.
 pub const SEED_DEPTH_HYSTERESIS: u32 = 2;
 
@@ -748,17 +748,17 @@ impl CallSiteState {
     }
 
     /// Returns the site to the state [`CallSiteState::new`] gives, so a
-    /// second arm in the same process does not inherit what the first
-    /// one taught the classifier. The one exception is the site file: a
+    /// second arm in the same process does not inherit the measurements
+    /// the first one gave the classifier. The one exception is the site file: a
     /// reset site never seeds from it again, since a second arm would
     /// otherwise seed from what the first arm stored.
     ///
     /// Site state is leaked for the life of the process, which is what
     /// makes a `SiteRef` `'static`. Without this, two arms measured in
-    /// one process share a learned class, an EWMA per policy arm and a
+    /// one process share a measured class, an EWMA per policy arm and a
     /// seed depth, and the second arm's numbers describe both. Measuring
-    /// them in separate processes instead carries whatever else differed
-    /// between those processes, which for a decision driven by a
+    /// them in separate processes instead adds whatever else differed
+    /// between those processes, which for a setting driven by a
     /// measured estimate is the thing being measured.
     ///
     /// Not atomic as a whole. A dispatch running at this site while the
@@ -947,11 +947,11 @@ impl CallSiteState {
     /// mechanism that costs throughput and does not lower this is
     /// paying for nothing.
     ///
-    /// Counts only dispatches that reach the adaptive seed depth, which
-    /// a plan carrying an explicit `bisect_variant` does not - such a
+    /// Counts only dispatches that get to the adaptive seed depth, which
+    /// a plan with an explicit `bisect_variant` does not - such a
     /// dispatch names its own shape and has no depth to flip. So zero
-    /// at a site whose callers all name a variant means the question
-    /// was never asked there, not that the answer was steady.
+    /// at a site whose callers all name a variant means no seed depth
+    /// was ever computed there, not that the depth was steady.
     pub fn seed_depth_flips(&self) -> u32 {
         self.seed_depth_flips.load(Ordering::Relaxed)
     }
@@ -998,10 +998,10 @@ impl CallSiteState {
     }
 
     /// The seed depth to dispatch with, given the depth this call's
-    /// estimate asks for.
+    /// estimate gives.
     ///
     /// The first call takes what it is given. After that a different
-    /// depth must be asked for by [`SEED_DEPTH_HYSTERESIS`] consecutive
+    /// depth must be requested by [`SEED_DEPTH_HYSTERESIS`] consecutive
     /// calls before it takes effect, so one estimate landing the far
     /// side of a power-of-two boundary does not halve or double the
     /// leaf count on its own.
@@ -1013,7 +1013,7 @@ impl CallSiteState {
             return observed;
         }
         if obs == active {
-            // The site is asking for what it already has; any run
+            // The site requests what it already has; any run
             // toward a change is broken.
             self.depth_run.store(0, Ordering::Relaxed);
             return observed;
@@ -1071,7 +1071,7 @@ impl CallSiteState {
     // Classifier surface
     // -----------------------------------------------------------------
 
-    /// The class this site has learned, or `None` while the site has
+    /// The class this site has measured, or `None` while the site has
     /// not accumulated enough evidence to classify (fresh site, or
     /// fewer than 4 leaves in every delta window so far).
     #[inline]
@@ -1105,7 +1105,7 @@ impl CallSiteState {
     }
 
     /// [`Self::record_batch`] without the process-global dual-write.
-    /// For samples that are meaningful to THIS site's statistics but
+    /// For samples that are meaningful to this site's statistics but
     /// would poison the global classifier: heartbeat serial-span
     /// durations are whole-span wall times (tens of microseconds and
     /// up), not per-leaf costs, and feeding them to the global
@@ -1126,15 +1126,15 @@ impl CallSiteState {
     /// interval its worker spent on a core, from
     /// [`batch_weight_per_mille`].
     ///
-    /// Every sum carries the weight as a factor and so does the count
+    /// Every sum includes the weight as a factor and so does the count
     /// they are divided by, so each statistic is a ratio of weighted
-    /// totals: a batch that held its cores counts for a whole batch and
-    /// one that got a third of them counts for a third. The means are
+    /// totals: a batch that stayed on its cores counts for a whole batch
+    /// and one that got a third of them counts for a third. The means are
     /// unchanged by the weighting and only the influence moves, which is
     /// what a sample of unknown extra spread is worth.
     ///
     /// `None` records the batch at full weight. That is what a platform
-    /// with no thread clock, and a batch whose ends did not both carry a
+    /// with no thread clock, and a batch whose ends did not both have a
     /// reading, must contribute: an unweighted sample rather than a
     /// suppressed one, because no reading is not evidence of contention.
     ///
@@ -1142,7 +1142,7 @@ impl CallSiteState {
     /// down, which keeps the ratios exact rather than truncating a small
     /// batch's items to zero. That costs ten bits of headroom on
     /// counters that already saturate, and `leaf_sumsq_scaled` is the
-    /// one close enough to its ceiling for that to be reachable.
+    /// one close enough to its ceiling for that to happen.
     ///
     /// `leaf_count` is left unweighted, because it is a count of leaves
     /// rather than a quantity the statistics divide: it drives the
@@ -1178,8 +1178,8 @@ impl CallSiteState {
     ///
     /// Separate from [`Self::record_batch_weighted`] because these are
     /// the same leaves measured against a different clock, not more
-    /// leaves: adding them to the leaf count would double it. They carry
-    /// their own item count, so a site that reaches this path for some
+    /// leaves: adding them to the leaf count would double it. They have
+    /// their own item count, so a site that gets to this path for some
     /// of its leaves and not others divides each figure by the items
     /// that figure actually covers.
     ///
@@ -1202,18 +1202,18 @@ impl CallSiteState {
     }
 
     /// cv^2 per mille of per-item cost measured on the thread's own
-    /// clock, or `None` where no leaf carried an on-core reading.
+    /// clock, or `None` where no leaf had an on-core reading.
     ///
     /// This is the figure a neighbor cannot move. Wall time rises both
     /// because the work is irregular and because the thread lost its
     /// core, and preemption lands on some leaves and not others, so it
-    /// reaches a wall-time spread as variance that is indistinguishable
+    /// gets to a wall-time spread as variance that is indistinguishable
     /// from the work's own. A thread's own clock does not advance while
     /// the thread is off a core, so a preempted leaf reports what it
     /// cost rather than what it waited.
     ///
     /// `None` rather than zero: zero is the spread of perfectly uniform
-    /// work, which is a reading, and a site whose leaves never reached
+    /// work, which is a reading, and a site whose leaves never got to
     /// the sampled path has no reading at all. `None` too where an item
     /// cost under one counter tick, as [`per_item_cv2`] says.
     pub fn per_item_oncore_cv2_per_mille(&self) -> Option<u64> {
@@ -1226,12 +1226,11 @@ impl CallSiteState {
         per_item_cv2(sumsq, mean, items)
     }
 
-    /// Leaves' worth of items that carried an on-core reading.
+    /// Leaves' worth of items that had an on-core reading.
     ///
-    /// Beside [`Self::per_item_oncore_cv2_per_mille`] so a reader can
-    /// weigh how much the spread rests on, and distinct from
-    /// [`Self::leaf_count`], which counts every leaf however it was
-    /// timed.
+    /// Read with [`Self::per_item_oncore_cv2_per_mille`] to see how many
+    /// items that spread is based on. [`Self::leaf_count`] is different:
+    /// it counts every leaf however it was timed.
     pub fn oncore_items(&self) -> u64 {
         self.leaf_oncore_items.load(Ordering::Relaxed)
     }
@@ -1241,7 +1240,7 @@ impl CallSiteState {
     /// Same fixed-point convention as the global
     /// [`crate::sched::split_observer::leaf_cv_squared_per_mille`], and
     /// `None` on the same further terms: a mean leaf under the 256 ns
-    /// unit the squares are kept in has no spread that can be read.
+    /// unit the squares are stored in has no spread that can be read.
     pub fn cv2_per_mille(&self) -> Option<u64> {
         let n = self.leaf_count.load(Ordering::Relaxed);
         if n < 4 {
@@ -1249,8 +1248,8 @@ impl CallSiteState {
         }
         let sum = self.leaf_sum_ns.load(Ordering::Relaxed);
         let sumsq = self.leaf_sumsq_scaled.load(Ordering::Relaxed);
-        // The sums carry each batch's weight as a factor, so the count
-        // they divide by has to carry it too. `n` above is leaves, which
+        // The sums include each batch's weight as a factor, so the count
+        // they divide by has to include it too. `n` above is leaves, which
         // is what the four-sample guard is about.
         let n = self.leaf_weight_sum.load(Ordering::Relaxed).max(1);
         let mean_scaled = (sum >> 8) / n;
@@ -1266,7 +1265,7 @@ impl CallSiteState {
     /// Whether the site has timed its 4 leaves and their mean is under
     /// the 256 ns unit [`Self::cv2_per_mille`] squares in, so that it has
     /// no spread to give for a measured reason rather than for want of
-    /// leaves. A router can then decide from the mean it did measure.
+    /// leaves. A router can then use the mean it did measure.
     pub(crate) fn leaves_under_spread_unit(&self) -> bool {
         if self.leaf_count.load(Ordering::Relaxed) < 4 {
             return false;
@@ -1285,7 +1284,7 @@ impl CallSiteState {
     /// nanoseconds, over its cumulative history: the batch-weighted
     /// mean leaf time times the leaf count, so a batch measured at
     /// partial occupancy counts for less. Zero while no batch has
-    /// carried weight.
+    /// had any weight.
     pub fn leaf_sum_ns(&self) -> u64 {
         let weight = self.leaf_weight_sum.load(Ordering::Relaxed);
         if weight == 0 {
@@ -1297,9 +1296,9 @@ impl CallSiteState {
 
     /// Mean cost of one item at this site, in nanoseconds, over its
     /// cumulative history. `None` below 4 leaves, and `None` while no
-    /// recorded leaf carried an item count.
+    /// recorded leaf had an item count.
     ///
-    /// This is the figure a class can be decided from without the split
+    /// This is the figure a class can be computed from without the split
     /// moving it. The mean leaf time doubles when the scheduler runs
     /// leaves twice the size, and how finely it splits follows from the
     /// class the leaf times produced.
@@ -1329,7 +1328,7 @@ impl CallSiteState {
     /// [`Self::per_item_ns`], and where the mean item cost under a
     /// nanosecond, which leaves no spread to read.
     ///
-    /// The recorder keeps each leaf's squared time over its item count,
+    /// The recorder sums each leaf's squared time over its item count,
     /// so the sum of those less the mean squared times the items is the
     /// item-weighted sum of squared deviations, and the variance is that
     /// over the items rather than over the leaves. Leaves of mixed sizes
@@ -1346,7 +1345,7 @@ impl CallSiteState {
         }
         // The mean squares in 128 bits and scales once, matching how the
         // recorder forms each leaf's term: scaling the mean first would
-        // subtract a smaller square than the terms carry and report the
+        // subtract a smaller square than the terms contain and report the
         // difference as spread.
         let mean_ns = self.leaf_sum_ns.load(Ordering::Relaxed) / items;
         let sumsq_per_item = self.leaf_sumsq_per_item.load(Ordering::Relaxed);
@@ -1355,8 +1354,8 @@ impl CallSiteState {
 
     /// Mean cost of one item, in nanoseconds, over the delta window the
     /// latest classifier tick classified: the mean
-    /// [`Self::learned_class`] was decided from. A window whose samples
-    /// carried no item count reports its mean leaf time instead.
+    /// [`Self::learned_class`] was computed from. A window whose samples
+    /// had no item count reports its mean leaf time instead.
     /// `None` until a tick has classified a window. While ticks run it
     /// may come from a different tick than
     /// [`Self::window_cv2_per_mille`].
@@ -1370,16 +1369,16 @@ impl CallSiteState {
 
     /// cv^2 per mille of per-item cost over the delta window the latest
     /// classifier tick classified, the variance [`Self::learned_class`]
-    /// was decided from, as opposed to [`Self::cv2_per_mille`] over the
+    /// was computed from, as opposed to [`Self::cv2_per_mille`] over the
     /// site's whole life and over leaf times rather than items. It is the
-    /// on-core clock's spread where the window carried one and wall
+    /// on-core clock's spread where the window had one and wall
     /// time's otherwise; [`Self::window_wall_cv2_per_mille`] and
     /// [`Self::window_oncore_cv2_per_mille`] give the two apart. A window
-    /// whose samples carried no item count reports the spread of its
+    /// whose samples had no item count reports the spread of its
     /// leaf times instead.
     ///
     /// It is the latest window whose spread could be read. A window whose
-    /// mean is under the unit its spread is kept in has none and does not
+    /// mean is under the unit its spread is stored in has none and does not
     /// replace it, so this can be older than [`Self::window_mean_ns`].
     /// `None` until a window with a readable spread has been classified;
     /// [`Self::window_spread_ticks`] counts them.
@@ -1416,7 +1415,7 @@ impl CallSiteState {
     /// so it cannot say which regimes a run passed through. The range
     /// can: a maximum below the uniform edge says a spread-driven
     /// mechanism was never consulted in its own regime, whatever the
-    /// last tick happened to hold. `None` until a window with a readable
+    /// last tick happened to read. `None` until a window with a readable
     /// spread has been classified.
     pub fn window_cv2_range_per_mille(&self) -> Option<(u64, u64)> {
         if self.window_spread_ticks.load(Ordering::Relaxed) == 0 {
@@ -1431,9 +1430,10 @@ impl CallSiteState {
 
     /// cv^2 per mille of per-item cost on wall time over the delta window
     /// the latest tick classified, whichever clock the classifier took its
-    /// spread from; a window whose samples carried no item count reports
+    /// spread from; a window whose samples had no item count reports
     /// its leaf times' spread. Where [`Self::window_oncore_cv2_per_mille`]
-    /// answers for the same tick, the two are one window on two clocks.
+    /// returns a value for the same tick, the two are one window on two
+    /// clocks.
     /// The latest window whose wall spread could be read, and `None`
     /// until one has been classified; [`Self::window_wall_ticks`] counts
     /// them.
@@ -1504,7 +1504,7 @@ impl CallSiteState {
     /// tick. Same algorithm as the process-global
     /// `tick_auto_classify`: hysteresis [`SITE_MIGRATION_HYSTERESIS`]
     /// for adjacent-bucket moves, immediate migration when the
-    /// observation sits at bucket distance >= 2 with >= 64 samples.
+    /// observation is at bucket distance >= 2 with >= 64 samples.
     fn tick(&self) {
         let count = self.leaf_count.load(Ordering::Relaxed);
         let sum = self.leaf_sum_ns.load(Ordering::Relaxed);
@@ -1535,17 +1535,17 @@ impl CallSiteState {
 
         // Per item, not per leaf. A leaf's time scales with the items in
         // it, and how many that is comes from the split, which follows
-        // from the class this decides: classifying leaf times lets the
-        // class hold itself in place. Dividing by the items the window
+        // from the class this sets: classifying leaf times would let the
+        // class confirm itself. Dividing by the items the window
         // covered leaves a figure the split cannot move.
         //
-        // A window whose samples carried no item count - the heartbeat's
+        // A window whose samples had no item count - the heartbeat's
         // serial spans - is classified on its leaf times, which is all
         // such a sample can say.
         // The window's on-core deltas, taken over the same leaves on the
         // thread's own clock. A spread computed from these is the work's
         // own irregularity; the same spread computed from wall time also
-        // carries every leaf that lost its core, because preemption
+        // includes every leaf that lost its core, because preemption
         // lands on some leaves and not others and so arrives as variance
         // rather than as a level shift.
         let oncore_items = self.leaf_oncore_items.load(Ordering::Relaxed);
@@ -1563,7 +1563,7 @@ impl CallSiteState {
             .store(oncore_sumsq, Ordering::Relaxed);
 
         // Ticks, not nanoseconds, and only ever a ratio is taken of
-        // them, so the clock's unit never reaches a threshold.
+        // them, so the clock's unit never gets to a threshold.
         let oncore_cv2 = d_oncore_sum
             .checked_div(d_oncore_items)
             .and_then(|mean| per_item_cv2(d_oncore_sumsq, mean, d_oncore_items));
@@ -1572,18 +1572,18 @@ impl CallSiteState {
         // The mean stays on wall time, where the classifier's nanosecond
         // boundaries are stated, and so does the first spread here. The
         // classifier then takes its spread from the on-core clock where
-        // the window carried one, and keeps the wall spread where it did
+        // the window had one, and uses the wall spread where it did
         // not, which is what a platform with no thread clock has always
         // had.
         let (mean_ns, wall_cv2) = if let Some(mean) = per_item {
             (mean, per_item_cv2(dsumsq_per_item, mean, ditems))
         } else {
             // Divided by the window's summed weight rather than its leaf
-            // count, because the sums carry each batch's weight as a
+            // count, because the sums include each batch's weight as a
             // factor and a leaf count does not.
             let mean = dsum / dweight;
             let scaled_mean = (dsum >> 8) / dweight;
-            // A mean leaf under the 256 ns unit the squares are kept in
+            // A mean leaf under the 256 ns unit the squares are stored in
             // leaves no spread to read.
             let spread = (scaled_mean > 0).then(|| {
                 let sumsq_per_n = dsumsq / dweight;
@@ -1615,8 +1615,8 @@ impl CallSiteState {
             publish_max(&self.window_oncore_cv2_max, oncore);
             publish_sub_count(&self.window_oncore_ticks);
         }
-        // A window whose class turns on a spread it could not show makes
-        // no decision, and the active class and any pending run stand.
+        // A window whose class depends on a spread it could not read sets
+        // no class, and the active class and any pending run stay as they are.
         let Some(observed) = classify_window(mean_ns, cv2) else {
             return;
         };
@@ -1677,9 +1677,9 @@ impl CallSiteState {
     /// and no trial fires.
     ///
     /// Selection order when the alternative is allowed:
-    /// 1. Either arm below [`ARM_MIN_SAMPLES`]: pick the
+    /// 1. Either arm below [`ARM_MIN_SAMPLES`]: run the
     ///    lesser-sampled arm (bounded exploration).
-    /// 2. Every [`ARM_TRIAL_CADENCE`]th call: pick the arm the EWMA
+    /// 2. Every [`ARM_TRIAL_CADENCE`]th call: run the arm the EWMA
     ///    comparison does not prefer (drift detection).
     /// 3. Otherwise: the arm with the lower EWMA wall time.
     pub fn choose_arm(&self, alternative_allowed: bool) -> PolicyArm {
@@ -1713,7 +1713,7 @@ impl CallSiteState {
         best
     }
 
-    /// Pick whether this dispatch runs the routing the learned class
+    /// Pick whether this dispatch runs the routing the measured class
     /// re-derives ([`PolicyArm::Default`]) or the plan as the caller
     /// built it ([`PolicyArm::Alternative`]).
     ///
@@ -1721,7 +1721,7 @@ impl CallSiteState {
     /// on its own counters: explore until both arms have
     /// [`ARM_MIN_SAMPLES`], then take the lower EWMA, and every
     /// [`ARM_TRIAL_CADENCE`]th call run the other one so a routing that
-    /// stopped being the better choice is found rather than assumed.
+    /// stopped being the faster one is found rather than assumed.
     ///
     /// A class is a description of the work and this is the check on
     /// what that description costs. Where the two disagree the
@@ -1761,7 +1761,7 @@ impl CallSiteState {
         self.routing_samples[i].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Current per-arm EWMA wall times for the routing decision,
+    /// Current per-arm EWMA wall times for the routing arms,
     /// `(class_derived_ns, caller_plan_ns)`; zero means no samples yet.
     /// Diagnostics and tests.
     pub fn routing_ewmas(&self) -> (u64, u64) {
@@ -1804,25 +1804,26 @@ impl CallSiteState {
             && ewma_count(&self.place_backend_ns[b]) >= PLACEMENT_SEED_SAMPLES
     }
 
-    /// Placement decision for a dispatch of `batch` items: `Race`
-    /// while the bucket is cold (either side has fewer than its two
-    /// seed samples) and on a warm bucket's re-probe calls, every
+    /// Placement for a dispatch of `batch` items: `Race` while the
+    /// bucket is cold (either side has fewer than its two seed
+    /// samples) and on a warm bucket's re-probe calls, every
     /// [`PLACEMENT_REPROBE_CADENCE`]th call times [`reprobe_rounds`] of
     /// its two estimates, otherwise whichever side has the lower
     /// end-to-end EWMA.
     ///
-    /// A bucket's first choice in a process seeds it from the host's site
-    /// file when that holds this site's times for the bucket on the
-    /// process's active backend. A reading of two races exploits from that
-    /// first choice; a reading of one races once more, which finishes the
-    /// bucket's estimate for this process and the next.
+    /// A bucket's first placement in a process seeds it from the host's
+    /// site file when that file has this site's times for the bucket on
+    /// the process's active backend. A stored reading of two races runs
+    /// the faster side from that first placement on; a reading of one
+    /// races once more, which completes the bucket's estimate for this
+    /// process and the next.
     pub fn choose_placement(&self, batch: u32) -> Placement {
         self.choose_placement_on(batch, active_device)
     }
 
     /// [`Self::choose_placement`] for a dispatch whose backend side runs
-    /// on `device`, a [`device_key`], asked only at a bucket's first
-    /// choice.
+    /// on `device`, a [`device_key`], called only at a bucket's first
+    /// placement.
     pub(crate) fn choose_placement_on(&self, batch: u32, device: impl FnOnce() -> u64) -> Placement {
         let b = Self::bucket(batch);
         let calls = self.place_calls[b].fetch_add(1, Ordering::Relaxed);
@@ -1860,7 +1861,7 @@ impl CallSiteState {
     }
 
     /// [`Self::record_placement`] for a dispatch whose backend side ran on
-    /// `device`, a [`device_key`], asked only when a race is stored.
+    /// `device`, a [`device_key`], called only when a race is stored.
     pub(crate) fn record_placement_on(
         &self,
         batch: u32,
@@ -1882,10 +1883,10 @@ impl CallSiteState {
         }
     }
 
-    /// [`Self::record_placement`] for a sample timed from `mark`, learned
+    /// [`Self::record_placement`] for a sample timed from `mark`, recorded
     /// only when no calibration draw or pool start overlapped it, since a
-    /// sample that carried one would teach the event's cost as the work's.
-    /// A race not learned is not stored either.
+    /// sample that included one would record the event's cost as the
+    /// work's. A race that is not recorded is not stored either.
     pub(crate) fn record_placement_warm(
         &self,
         mark: WarmMark,
@@ -1897,7 +1898,7 @@ impl CallSiteState {
     }
 
     /// [`Self::record_placement_warm`] for a dispatch whose backend side
-    /// ran on `device`, a [`device_key`], asked only when a race is stored.
+    /// ran on `device`, a [`device_key`], called only when a race is stored.
     pub(crate) fn record_placement_warm_on(
         &self,
         mark: WarmMark,
@@ -1912,7 +1913,7 @@ impl CallSiteState {
     }
 
     /// Seed bucket `b` from this site's stored times on `device`, at the
-    /// bucket's first choice in this process. A reset site never seeds.
+    /// bucket's first placement in this process. A reset site never seeds.
     #[cfg(feature = "persisted-calibration")]
     fn seed_from_store(&self, b: usize, device: impl FnOnce() -> u64) {
         let Some((kind, key)) = self.stored.name() else {
@@ -1933,7 +1934,7 @@ impl CallSiteState {
     #[cfg(not(feature = "persisted-calibration"))]
     fn seed_from_store(&self, _b: usize, _device: impl FnOnce() -> u64) {}
 
-    /// Store bucket `b`'s times after a learned race on `device`: written on
+    /// Store bucket `b`'s times after a recorded race on `device`: written on
     /// this thread while the race is one of the bucket's seed races, so a
     /// process that races once and ends leaves its race for the next process,
     /// and left for the writer thread when the bucket was warm before it or
@@ -1983,12 +1984,12 @@ impl CallSiteState {
     }
 
     /// Seed bucket `b` from a stored reading, which counts as the seed
-    /// samples of the `races` it holds. A reading of two lets the bucket
-    /// exploit from its first choice and keep its reprobe cadence; a reading
+    /// samples of its `races`. A reading of two lets the bucket
+    /// run the faster side from its first placement and keep its reprobe cadence; a reading
     /// of one leaves it cold, and this process's race takes the cheaper of
     /// the two. A side that already holds a sample keeps it, since a reading
-    /// this process learned outranks one an earlier process stored, and a
-    /// stored figure of zero seeds nothing. Answers whether the CPU side,
+    /// this process measured outranks one an earlier process stored, and a
+    /// stored figure of zero seeds nothing. Returns whether the CPU side,
     /// then the backend side, took its seed.
     #[cfg(any(feature = "persisted-calibration", test))]
     fn seed_bucket(&self, b: usize, cpu_ns: u64, backend_ns: u64, races: u64) -> (bool, bool) {
@@ -2018,7 +2019,7 @@ impl CallSiteState {
         )
     }
 
-    /// CPU share of a divisible workload per the learned per-item
+    /// CPU share of a divisible workload per the measured per-item
     /// throughputs, in parts-per-1000. 500 (an even split) until both
     /// sides have measurements. The CPU share is the backend's time for
     /// an item over the two sides' times for an item added up, so the
@@ -2143,8 +2144,8 @@ impl core::fmt::Debug for CallSiteState {
 }
 
 /// Copyable handle to a `'static` [`CallSiteState`], with
-/// pointer-identity equality/hash so [`crate::sched::JobPlan`] keeps
-/// its `PartialEq / Eq / Hash` derives (the state's atomics have no
+/// pointer-identity equality/hash so [`crate::sched::JobPlan`] can still
+/// derive `PartialEq / Eq / Hash` (the state's atomics have no
 /// value equality; two sites are "equal" only when they are the same
 /// static).
 #[derive(Clone, Copy)]
@@ -2188,10 +2189,10 @@ impl core::fmt::Debug for SiteRef {
 /// textual call site inside a generic caller can surface as
 /// distinct `Location` constants per instantiation, and the value
 /// key merges those back into one site.
-/// The location is kept beside the state so the registry can say where
+/// The location is stored beside the state so the registry can say where
 /// each site is. The key is a hash and cannot be turned back into a
-/// file and line, and `CallSiteState` holds no location of its own, so
-/// without this a walk of the registry answers a list of anonymous
+/// file and line, and `CallSiteState` has no location of its own, so
+/// without this a walk of the registry returns a list of anonymous
 /// counters. One pointer per site, stored once when the location is
 /// first seen; the dispatch path reads through a thread-local one-slot
 /// cache and does not touch this map at all.
@@ -2220,7 +2221,7 @@ static SITE_TABLE: [AtomicPtr<SiteNode>; SITE_SLOTS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; SITE_SLOTS];
 
 /// The number of sites the table failed to hold. Non-zero means
-/// [`SITE_SLOTS`] was reached and later sites are running on
+/// [`SITE_SLOTS`] was used up and later sites are running on
 /// unshared one-off state, which reads as every call being a first
 /// call. Silence here would make that look like ordinary behavior.
 static SITE_TABLE_OVERFLOW: AtomicU64 = AtomicU64::new(0);
@@ -2278,7 +2279,7 @@ fn table_insert<N: TableNode>(
     key: u64,
     build: impl Fn() -> N,
 ) -> Option<&'static CallSiteState> {
-    // Built at most once and only on reaching an empty slot, so a
+    // Built at most once and only on getting to an empty slot, so a
     // caller that finds the key already present allocates nothing. A
     // racer that loses its CAS and then finds its key further along
     // abandons the node it prepared; that is bounded by the number of
@@ -2365,7 +2366,7 @@ const KEY_SLOTS: usize = 4096;
 /// location table. The locations are fixed when the binary is built,
 /// so the code bounds that table's population; a caller's keys are
 /// bounded by nothing here, and a caller that mints many must not be
-/// able to fill the table the scheduler's own call sites live in.
+/// able to fill the table the scheduler's own call sites are in.
 static KEY_TABLE: [AtomicPtr<KeyNode>; KEY_SLOTS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; KEY_SLOTS];
 
@@ -2376,8 +2377,8 @@ static KEY_TABLE_OVERFLOW: AtomicU64 = AtomicU64::new(0);
 ///
 /// Shared rather than one per key, because a caller's keys are
 /// unbounded and a state per key past capacity would leak without
-/// limit. Those keys then learn together, as jobs with no key would,
-/// and the overflow count says so.
+/// limit. Those keys are then measured together, as jobs with no key
+/// would be, and the overflow count reports it.
 static KEY_OVERFLOW_SITE: CallSiteState = CallSiteState::new();
 
 /// Where a key's probe starts. A caller packs whatever it likes into
@@ -2392,12 +2393,12 @@ fn key_slot(key: u64) -> usize {
 /// allocating the state on first sight of the key.
 ///
 /// For work whose dispatch has no source location of its own: every job
-/// another native library hands to a chunk runner reaches the pool
+/// another native library passes to a chunk runner gets to the pool
 /// through that runner's one dispatch call, so without a key they would
-/// all learn at that call. Jobs passed the same key learn together and
-/// jobs passed different keys learn apart. A key never names a
-/// location's site, whatever its value, since the two live in separate
-/// tables.
+/// all record their measurements at that call. Jobs passed the same key
+/// are measured together and jobs passed different keys are measured
+/// separately. A key never names a location's site, whatever its value,
+/// since the two are in separate tables.
 pub fn site_for_key(key: u64) -> SiteRef {
     let slot = key_slot(key);
     if let Some(node) = table_lookup(&KEY_TABLE, slot, key) {
@@ -2416,15 +2417,15 @@ pub fn site_for_key(key: u64) -> SiteRef {
     }
 }
 
-/// How many keys the key table could not hold, each of which learned at
-/// the one shared overflow site. Zero until [`KEY_SLOTS`] distinct keys
+/// How many keys the key table could not hold, each of which recorded its
+/// measurements at the one shared overflow site. Zero until [`KEY_SLOTS`] distinct keys
 /// have been seen.
 pub fn keyed_site_table_overflow() -> u64 {
     KEY_TABLE_OVERFLOW.load(Ordering::Relaxed)
 }
 
 /// How many sites the table could not hold. Zero on every table that
-/// has not reached [`SITE_SLOTS`] distinct call sites.
+/// has fewer than [`SITE_SLOTS`] distinct call sites.
 pub fn site_table_overflow() -> u64 {
     SITE_TABLE_OVERFLOW.load(Ordering::Relaxed)
 }
@@ -2438,11 +2439,11 @@ fn location_key(loc: &'static std::panic::Location<'static>) -> u64 {
     h.finish()
 }
 
-/// The site handle for the CALLER's source location. Every
+/// The site handle for the caller's source location. Every
 /// dispatch entry uses this (via `#[track_caller]` chaining) to
 /// attach automatic per-call-site identity; user code normally
 /// never calls it directly, but it is the way to read back what a
-/// specific call site learned without switching that site to an
+/// specific call site measured without switching that site to an
 /// explicit [`crate::sched::JobPlan::with_site`] attachment.
 #[track_caller]
 #[inline]
@@ -2488,9 +2489,9 @@ pub(crate) fn registry_len() -> usize {
 
 /// Every node the table holds, in slot order.
 ///
-/// Slot order is the hash's and carries no meaning. A scan can see an
+/// Slot order is the hash's and has no meaning. A scan can see an
 /// insert that lands in an earlier slot after it has passed that slot,
-/// so a walk answers the sites present at some point during it rather
+/// so a walk returns the sites present at some point during it rather
 /// than an instant's snapshot. Nothing is ever removed, so a site the
 /// scan does report was really there.
 fn site_nodes() -> impl Iterator<Item = &'static SiteNode> {
@@ -2522,13 +2523,13 @@ pub struct RegisteredSite {
     /// them arrived first. They agree on file, line and column, which
     /// is what the entry is keyed on.
     pub location: &'static std::panic::Location<'static>,
-    /// What that site has learned.
+    /// What that site has measured.
     pub site: SiteRef,
 }
 
 /// Every call site the registry holds, each with where it is.
 ///
-/// Order is the table's and carries no meaning; sort on the location.
+/// Order is the table's and has no meaning; sort on the location.
 pub fn registered_sites() -> Vec<RegisteredSite> {
     site_nodes()
         .map(|node| RegisteredSite {
@@ -2543,13 +2544,13 @@ pub fn registered_sites() -> Vec<RegisteredSite> {
 pub struct RegisteredKeyedSite {
     /// The key its caller passed.
     pub key: u64,
-    /// What that site has learned.
+    /// What that site has measured.
     pub site: SiteRef,
 }
 
 /// Every keyed site the registry holds, each with its key.
 ///
-/// Order is the table's and carries no meaning; sort on the key. Keys
+/// Order is the table's and has no meaning; sort on the key. Keys
 /// past the table's capacity share one site that has no key and is not
 /// listed here; [`keyed_site_table_overflow`] counts them.
 pub fn registered_keyed_sites() -> Vec<RegisteredKeyedSite> {
@@ -2593,7 +2594,7 @@ pub(crate) fn store_waiting_sites() -> crate::sched::site_store::Stored {
 }
 
 /// Resets every site in the registry, the located and the keyed, and
-/// the keyed overflow site once a key has reached it, answering how
+/// the keyed overflow site once a key has gotten to it, and returns how
 /// many.
 ///
 /// For measuring two arms in one process: see [`CallSiteState::reset`]
@@ -2635,8 +2636,8 @@ mod tests {
         // The occupancy printed beside a dispatch is in hundredths, so a
         // weight taken from it would move in steps of ten per mille and
         // read both of these as zero. One percent of a batch is the
-        // difference between a pool that held its cores and one that did
-        // not, which is the distinction the weight exists to carry.
+        // difference between a pool that stayed on its cores and one that
+        // did not, which is the distinction the weight exists to record.
         assert_eq!(batch_weight_per_mille(1, 1_000), Some(1));
         assert_eq!(batch_weight_per_mille(999, 1_000), Some(999));
     }
@@ -2652,8 +2653,8 @@ mod tests {
 
     #[test]
     fn an_interval_that_never_elapsed_has_no_weight_rather_than_none_of_one() {
-        // Zero is the weight of a batch that got no core at all. Handing
-        // it back for a pair that measured nothing would make a platform
+        // Zero is the weight of a batch that got no core at all. Returning
+        // it for a pair that measured nothing would make a platform
         // without the clock read as permanently contended, which is the
         // defect the ThreadTicks type exists to prevent.
         assert_eq!(batch_weight_per_mille(0, 0), None);
@@ -2683,7 +2684,7 @@ mod tests {
             8 * per_item_sq(fast) + 8 * per_item_sq(slow),
         );
         let spread_tick = S.window_cv2_per_mille().expect("a window was classified");
-        assert!(spread_tick > 0, "the first window carries a spread");
+        assert!(spread_tick > 0, "the first window has a spread");
 
         // Flat: every leaf the same, so this window's cv^2 is zero.
         let flat = 1600u64 * ITEMS;
@@ -2730,7 +2731,7 @@ mod tests {
         assert_eq!(S.per_item_ns(), Some(1600));
         // An integer variance in between reads 25 here: one unit of
         // 1000 / (1600^2 >> 16), which is the wrong side of the 50 edge
-        // from the value the leaves carry.
+        // from the value the leaves have.
         assert_eq!(S.window_cv2_per_mille(), Some(40));
         assert_eq!(S.per_item_cv2_per_mille(), Some(40));
         let low = crate::sched::adaptive_profile::class_thresholds()
@@ -2890,7 +2891,7 @@ mod tests {
         // Two textually distinct calls resolve to two different
         // states; repeating a call site resolves to the same state.
         // This is the regression guard for the identity mechanism:
-        // a static inside a generic fn is SHARED across
+        // a static inside a generic fn is shared across
         // monomorphizations, so identity must come from
         // track_caller locations, never from entry-local statics.
         let a = caller_site();
@@ -2918,12 +2919,12 @@ mod tests {
     #[test]
     fn a_reset_site_reads_as_a_fresh_one() {
         static S: CallSiteState = CallSiteState::new();
-        // Teach it a depth flip, which is a counter with a reader, and
+        // Record a depth flip, which is a counter with a reader, and
         // a depth, whose fresh value is not zero. A reset that wrote
         // zeros everywhere would pass on the counter and fail here.
         S.record_seed_depth(3);
         S.record_seed_depth(5);
-        assert_eq!(S.seed_depth_flips(), 1, "the site must have learned something first");
+        assert_eq!(S.seed_depth_flips(), 1, "the site must have recorded something first");
 
         S.reset();
 
@@ -3005,7 +3006,7 @@ mod tests {
     fn one_key_is_one_site_and_two_keys_are_two() {
         let a = site_for_key(0x5EED_0001);
         assert_eq!(site_for_key(0x5EED_0001), a, "a key resolves to the site it made");
-        assert_ne!(site_for_key(0x5EED_0002), a, "two keys learn apart");
+        assert_ne!(site_for_key(0x5EED_0002), a, "two keys are measured separately");
     }
 
     #[test]
@@ -3048,8 +3049,8 @@ mod tests {
             // site_only: synthetic test samples must not leak into
             // the process-global stats other suite tests observe.
             // No item count: these samples assert on leaf-time
-            // behavior, which the classifier keeps for windows that
-            // carry none.
+            // behavior, which the classifier uses for windows that
+            // have none.
             S.record_batch_site_only(per * 16, scaled * scaled * 16, 16, 0, 0);
         }
         assert_eq!(S.learned_class(), Some(WorkloadClass::Streaming));
@@ -3096,7 +3097,7 @@ mod tests {
         assert_eq!(
             S.stabilize_seed_depth(5),
             5,
-            "the first dispatch takes the depth its estimate asks for"
+            "the first dispatch takes the depth its estimate gives"
         );
         assert_eq!(
             S.stabilize_seed_depth(6),
@@ -3106,7 +3107,7 @@ mod tests {
         assert_eq!(
             S.stabilize_seed_depth(6),
             6,
-            "a second consecutive call asking the same thing does"
+            "a second consecutive call requesting the same depth does"
         );
         assert_eq!(S.seeded_depth(), Some(6));
     }
@@ -3137,7 +3138,7 @@ mod tests {
         assert_eq!(
             S.stabilize_seed_depth(5),
             5,
-            "asking for what is already in force is not a change"
+            "requesting what is already in force is not a change"
         );
         assert_eq!(
             S.stabilize_seed_depth(6),
@@ -3187,7 +3188,7 @@ mod tests {
         assert_eq!(
             S.learned_class(),
             uniform,
-            "the same work in leaves of 1 to 512 items must hold the class the 1024-item \
+            "the same work in leaves of 1 to 512 items must stay in the class the 1024-item \
              leaves produced; per-item cost never changed"
         );
         assert_eq!(
@@ -3195,7 +3196,7 @@ mod tests {
             Some(PER_ITEM_NS),
             "per-item cost reads the same whatever the leaves came out at"
         );
-        // The scale that decides a class, not a comparison against
+        // The scale that sets a class, not a comparison against
         // another statistic: classify_observed calls a site uniform
         // below cv2_low_per_mille and high-variance at or above
         // cv2_high_per_mille, so per-item work that never varied has to
@@ -3538,7 +3539,7 @@ mod tests {
         }
 
         #[test]
-        fn a_reprobe_race_reaches_the_file_through_the_writer_thread() {
+        fn a_reprobe_race_gets_to_the_file_through_the_writer_thread() {
             let key = 0x0211_5EED_0000_0003;
             let batch = 1 << 12;
             let b = CallSiteState::bucket(batch) as u32;
@@ -3645,7 +3646,7 @@ mod tests {
             S.record_split(512, 512 * cpu, 512, 512 * dev);
         }
         // From the third round on the CPU side, four times faster per
-        // item, holds the larger share.
+        // item, has the larger share.
         assert!(shares[2..].iter().all(|&s| s > 500), "shares {shares:?}");
     }
 
@@ -3655,7 +3656,7 @@ mod tests {
         // Backend per item in nanoseconds from one run of the module's
         // split case on a Ryzen 9 7900X: 88, then 717 where the backend
         // half stalled for 10 ms, then 86, and 243 and 291 once it ran
-        // four times the work. The CPU side is held at 87 so only the
+        // four times the work. The CPU side stays at 87 so only the
         // backend estimate moves.
         let n = 16_384;
         S.record_split(n, 87 * n as u64, n, 88 * n as u64);

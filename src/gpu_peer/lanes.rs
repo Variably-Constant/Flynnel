@@ -6,13 +6,13 @@
 //! `wrapping_sub`); slot addressing is `seq % slots_per_lane`. Every
 //! shared word is a single-writer word the host reads and writes as a
 //! Relaxed atomic, with no read-modify-write on the hot path in either
-//! direction. Correctness rests on single-writer indices plus release
+//! direction. Correctness depends on single-writer indices plus release
 //! ordering (payload, fence, index) and an acquire fence once a
 //! completion is seen, which PCIe posted-write ordering and x86 store
 //! ordering both provide. This is the protocol shape the probe suite
 //! validated end-to-end with data verification.
 //!
-//! Backpressure/reuse: a slot is reusable only after the SUBMITTER has
+//! Backpressure/reuse: a slot is reusable only after the submitter has
 //! reaped its result ([`LaneSet::reap`]), not merely after the GPU
 //! consumed it - results are written in place, so `head - reaped <
 //! slots_per_lane` is the submit gate. Reaping is in-order per lane
@@ -140,7 +140,7 @@ impl LaneSet {
         Ok(None)
     }
 
-    /// Try to submit on a SPECIFIC lane (per-handle lane affinity:
+    /// Try to submit on a specific lane (per-handle lane affinity:
     /// same-lane FIFO order is the dependency order for tasks
     /// touching one resident block). `None` = that lane is full.
     pub(crate) fn try_submit_on<R: RegionWords>(
@@ -162,7 +162,7 @@ impl LaneSet {
         Ok(Some(self.submit_on(r, lane, op, payload, None)))
     }
 
-    /// [`Self::try_submit_on`] for a slot that reaches an imported
+    /// [`Self::try_submit_on`] for a slot that gets to an imported
     /// buffer: the slot's side entry receives the buffer's device
     /// address and length in the same publish, so the consumer reads
     /// them for this submission and no other.
@@ -304,7 +304,7 @@ pub(crate) mod tests {
         buf: UnsafeCell<Vec<u64>>,
         g: Geometry,
     }
-    // SAFETY: test-only; shared words are reached only as atomics, and
+    // SAFETY: test-only; shared words are accessed only as atomics, and
     // the SPSC discipline under test is the producer/consumer split that
     // makes the bulk payload copies sound.
     unsafe impl Sync for MemRegion {}
@@ -442,7 +442,7 @@ pub(crate) mod tests {
     /// entirely, and one byte more is refused instead of being served
     /// from the neighboring slot.
     ///
-    /// The two submissions are adjacent slots on one lane carrying
+    /// The two submissions are adjacent slots on one lane with
     /// distinguishable bytes, so the boundary the refusal protects is
     /// a real one: were the read unchecked, the extra byte would be
     /// the neighbor's, and a caller reading a status word alone could

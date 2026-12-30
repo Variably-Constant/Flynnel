@@ -6,11 +6,11 @@
 //! report that one of them was ignored, so a hint that stops working
 //! is invisible from the outside: the call compiles, the plan is
 //! returned, the work runs, and the routing is simply not what was
-//! asked for.
+//! requested.
 //!
 //! That is not hypothetical. `with_leaf_shape` set the field correctly
 //! while an inherited estimate overrode the classification it implied,
-//! so the plan reported carrying the shape and routed as though none
+//! so the plan reported having the shape and routed as though none
 //! had been given. Any test asserting only that the field reads back
 //! would have passed throughout.
 //!
@@ -18,7 +18,7 @@
 //!
 //! - Every builder sets the field it names. This catches a hint
 //!   dropped outright.
-//! - Every hint that changes a routing decision still changes it, and
+//! - Every hint that changes routing still changes it, and
 //!   the direction is asserted. This catches a hint that is stored and
 //!   then ignored, which is the failure that actually happened.
 //!
@@ -101,16 +101,16 @@ fn every_builder_sets_the_field_it_names() {
 }
 
 /// `with_cost_ns_per_elem` is the other name for the per-item cost, and
-/// it has to carry the same authority.
+/// it has to have the same authority.
 ///
-/// The two builders write the same field, but the field alone is not
-/// what decides anything - an estimate the caller supplied outranks the
+/// The two builders write the same field, but the field alone does not
+/// settle routing - an estimate the caller supplied outranks the
 /// classifier, and an estimate the plan inherited does not. If only one
 /// of the two set that flag, the other would look identical on
 /// inspection and be overridden in routing, which is the shape of the
 /// leaf-shape defect exactly.
 #[test]
-fn both_names_for_the_per_item_cost_carry_the_same_authority() {
+fn both_names_for_the_per_item_cost_have_the_same_authority() {
     for n in [8u32, 64, 512, 4096] {
         let by_estimate = JobPlan::new(0, n)
             .with_leaf_shape(LeafShape::LatencyCompute)
@@ -124,7 +124,7 @@ fn both_names_for_the_per_item_cost_carry_the_same_authority() {
         );
         assert_eq!(
             by_estimate.use_smt, by_cost.use_smt,
-            "n={n}: with_cost_ns_per_elem must reach routing the same way \
+            "n={n}: with_cost_ns_per_elem must affect routing the same way \
              with_estimated_per_item_ns does; a figure that is stored but \
              not marked as the caller's is silently outranked"
         );
@@ -139,7 +139,7 @@ fn both_names_for_the_per_item_cost_carry_the_same_authority() {
 ///
 /// The cost builders re-run the classifier so a caller's figure beats
 /// the guess `JobPlan::new` made from size alone. A profile the caller
-/// set is not that guess. Both are the caller speaking, and answering
+/// set is not that guess. Both are the caller speaking, and handling
 /// the second by discarding the first drops a hint that was accepted
 /// without complaint - the plan would report the profile it was given
 /// and route by the one inferred instead.
@@ -176,7 +176,7 @@ fn a_profile_the_caller_named_survives_a_later_cost_hint() {
 /// that resolved to nothing would be indistinguishable from one that
 /// was never given. What is asserted is that two different shapes
 /// produce two different plans, and that the burst size inside a shape
-/// reaches the split budget.
+/// gets to the split budget.
 #[test]
 fn a_declared_workload_shape_resolves_to_the_hints_it_names() {
     let streaming = base().with_workload_shape(WorkloadShape::Streaming);
@@ -190,7 +190,7 @@ fn a_declared_workload_shape_resolves_to_the_hints_it_names() {
     );
 
     // A shape is the caller describing the workload, so the factor it
-    // implies has to carry a caller's authority the same way an
+    // implies has to have a caller's authority the same way an
     // explicit oversubscription hint does.
     let bigger = base().with_workload_shape(WorkloadShape::ProducerFast { burst: 4096 });
     let (small, large) = (
@@ -203,7 +203,7 @@ fn a_declared_workload_shape_resolves_to_the_hints_it_names() {
     );
     assert!(
         large >= small,
-        "a larger burst must not ask for less steal headroom: {large} against {small}"
+        "a larger burst must not request less steal headroom: {large} against {small}"
     );
 }
 
@@ -237,7 +237,7 @@ fn attaching_a_site_only_when_absent_defers_to_one_already_there() {
 // Hints that steer routing still steer it.
 // ---------------------------------------------------------------------
 
-/// A leaf shape decides whether the SMT siblings are engaged, and must
+/// A leaf shape sets whether the SMT siblings are engaged, and must
 /// do so at every size a caller might pass.
 ///
 /// This is the case that failed: the field was set, and an estimate the
@@ -265,7 +265,7 @@ fn a_leaf_shape_steers_smt_at_every_size() {
     }
 }
 
-/// A serial span decides how coarsely the Tiny-Tasks model splits.
+/// A serial span sets how coarsely the Tiny-Tasks model splits.
 ///
 /// This hint shipped in 0.5.0 setting a field nothing read, and the
 /// round-trip assertion above passed throughout, which is the exact
@@ -288,7 +288,7 @@ fn a_task_span_steers_the_chunk_count() {
 }
 
 /// A K_inner width resolves to the cell count the matmul inner loop
-/// carries. Shipped in 0.5.0 setting a field nothing read, alongside a
+/// processes. Shipped in 0.5.0 setting a field nothing read, alongside a
 /// doc describing a kernel this crate does not contain.
 #[test]
 fn a_k_inner_width_resolves_to_a_cell_count() {
@@ -304,7 +304,7 @@ fn a_k_inner_width_resolves_to_a_cell_count() {
 
 /// The width steers the matmul's inner loop and moves none of its bits.
 ///
-/// The matmul lives behind `gpu-peer`; the width's resolution above
+/// The matmul is behind `gpu-peer`; the width's resolution above
 /// does not, so the hint is covered either way.
 #[cfg(feature = "gpu-peer")]
 #[test]
@@ -324,7 +324,7 @@ fn a_k_inner_width_steers_the_matmul_inner_loop_without_moving_a_bit() {
     }
 }
 
-/// An explicit profile decides the same knobs, and must not be undone
+/// An explicit profile sets the same knobs, and must not be undone
 /// by the batch size either.
 #[test]
 fn an_explicit_profile_steers_smt_at_every_size() {
@@ -350,7 +350,7 @@ fn an_explicit_profile_steers_smt_at_every_size() {
 ///
 /// Asserted behaviorally, by running a dispatch and observing which
 /// threads the body ran on, because the cap is honored at dispatch
-/// rather than in tier selection. Nothing public reports the decision,
+/// rather than in tier selection. Nothing public reports the outcome,
 /// so watching the work is the only way a consumer could check it
 /// either.
 #[test]
@@ -429,7 +429,7 @@ fn the_order_hints_are_given_does_not_change_the_plan() {
         .with_estimated_per_item_ns(900)
         .with_leaf_shape(LeafShape::LatencyCompute);
 
-    assert_eq!(a.use_smt, b.use_smt, "smt decision depends on builder order");
+    assert_eq!(a.use_smt, b.use_smt, "smt setting depends on builder order");
     assert_eq!(a.leaf_shape, b.leaf_shape);
     assert_eq!(a.estimated_per_item_ns, b.estimated_per_item_ns);
     assert_eq!(
@@ -477,7 +477,7 @@ fn indexed_walk(plan: &JobPlan, n: usize, min_leaf: usize) -> (usize, Vec<usize>
 fn a_task_overhead_steers_how_finely_an_in_place_walk_splits() {
     let n = 64usize;
     // Declare four times the host's measured collapse threshold across
-    // the run, so neither arm reaches one leaf by collapsing to the
+    // the run, so neither arm gets to one leaf by collapsing to the
     // caller instead. Read rather than assumed: the threshold is a
     // figure this host measures, not a constant.
     let per_item = declared_ns_per_item_above_collapse(n, 4);
@@ -492,7 +492,7 @@ fn a_task_overhead_steers_how_finely_an_in_place_walk_splits() {
     assert_eq!(coarse_seen, every_index, "the coarse walk must cover every index once");
     assert_eq!(
         coarse_leaves, 1,
-        "an overhead that swamps the work asks for one chunk, so the walk is one leaf"
+        "an overhead that swamps the work gives one chunk, so the walk is one leaf"
     );
 
     let (fine_leaves, fine_seen) = indexed_walk(&plan(1), n, 1);
@@ -512,7 +512,7 @@ fn a_task_overhead_steers_how_finely_an_in_place_walk_splits() {
 #[test]
 fn a_caller_floor_wins_over_a_finer_model_width() {
     let n = 4096usize;
-    // A negligible overhead asks for a chunk per item, which this
+    // A negligible overhead gives a chunk per item, which this
     // floor forbids. The declared cost clears the host's measured
     // collapse threshold so the unfloored arm dispatches.
     let plan = JobPlan::new(6, n as u32)
@@ -521,7 +521,7 @@ fn a_caller_floor_wins_over_a_finer_model_width() {
 
     let (floored, seen) = indexed_walk(&plan, n, n);
     assert_eq!(seen, (0..n).collect::<Vec<_>>(), "the walk must cover every index once");
-    assert_eq!(floored, 1, "a floor of the whole slice is one leaf whatever the model asks");
+    assert_eq!(floored, 1, "a floor of the whole slice is one leaf whatever the model gives");
 
     if plan.resolved_workers() > 1 {
         let (unfloored, _) = indexed_walk(&plan, n, 1);

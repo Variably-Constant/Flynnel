@@ -95,12 +95,16 @@ impl CpuInfo {
 /// displayed family equals `base_family + extended_family` when
 /// `base_family == 0xF`, otherwise just `base_family`. The displayed
 /// model equals `(extended_model << 4) | base_model` when
-/// `base_family` is exactly `0x6` (Intel Core) OR `0xF` (NetBurst /
+/// `base_family` is exactly `0x6` (Intel Core) or `0xF` (NetBurst /
 /// AMD Zen), otherwise just `base_model`. Both vendors follow the
 /// same encoding; the bit positions are stable across generations.
 #[cfg(target_arch = "x86_64")]
 fn detect_vendor_family_model() -> (Vendor, u32, u32, u8) {
     use std::arch::x86_64::__cpuid;
+    // Miri runs no CPUID.
+    if cfg!(miri) {
+        return (Vendor::Other, 0, 0, 0);
+    }
     let leaf0 = __cpuid(0);
     let mut vendor_bytes = [0u8; 12];
     vendor_bytes[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
@@ -178,7 +182,9 @@ pub(crate) fn dispatch_factor_for_cores(physical_cores: u32) -> u64 {
 /// thread each. The estimate is 2 when the bit is set and 1 when it is not.
 #[cfg(target_arch = "x86_64")]
 fn threads_per_core_from_cpuid() -> u8 {
-    let several_processors = (std::arch::x86_64::__cpuid(1).edx >> 28) & 1 == 1;
+    // Miri runs no CPUID.
+    let several_processors =
+        !cfg!(miri) && (std::arch::x86_64::__cpuid(1).edx >> 28) & 1 == 1;
     if several_processors { 2 } else { 1 }
 }
 
@@ -210,8 +216,8 @@ fn threads_per_core_from_cpuid() -> u8 {
 ///
 /// # The timeout is not the same quantity WAITPKG uses
 ///
-/// `MWAITX` takes a RELATIVE timeout in TSC cycles in `EBX`, enabled
-/// by `ECX` bit 1. `UMWAIT` takes an ABSOLUTE TSC deadline in
+/// `MWAITX` takes a relative timeout in TSC cycles in `EBX`, enabled
+/// by `ECX` bit 1. `UMWAIT` takes an absolute TSC deadline in
 /// `EDX:EAX`. Passing one where the other belongs returns at once or
 /// overshoots, and neither faults, so a park built on the wrong one
 /// looks like it works and simply is not fast.
@@ -219,7 +225,8 @@ fn threads_per_core_from_cpuid() -> u8 {
 /// Cached on first call via [`monitorx_available`].
 #[cfg(target_arch = "x86_64")]
 pub fn has_monitorx() -> bool {
-    monitorx_available()
+    // Miri runs no CPUID.
+    !cfg!(miri) && monitorx_available()
 }
 
 /// False: off x86-64 there is no `MONITORX` / `MWAITX`.
@@ -234,8 +241,8 @@ fn monitorx_available() -> bool {
     CACHE.get_or_find(|| {
         use std::arch::x86_64::__cpuid;
         // The extended leaves are a separate space with their own
-        // maximum, and a host that does not implement them at all
-        // answers this read with whatever the basic leaves return.
+        // maximum, and on a host that does not implement them at all
+        // this read returns whatever the basic leaves return.
         let max_ext = __cpuid(0x8000_0000).eax;
         if max_ext < 0x8000_0001 {
             return false;
@@ -255,7 +262,7 @@ fn monitorx_available() -> bool {
 ///
 /// A report does not prove the instructions run. A hypervisor can
 /// report the bit without enabling them for its guest, and each then
-/// raises `#UD`. [`waitpkg_runs`] answers that, and it is what the
+/// raises `#UD`. [`waitpkg_runs`] checks that, and it is what the
 /// scheduler reads before issuing any of them.
 ///
 /// Cached on first call via [`waitpkg_available`].
@@ -295,20 +302,21 @@ fn waitpkg_available() -> bool {
 /// The first call on a host where [`has_waitpkg`] is true tries the
 /// three where a fault cannot end the process: in a forked child on
 /// Linux and FreeBSD, under a vectored exception handler on Windows.
-/// Linux first asks `prctl(PR_GET_TSC)`, because `UMWAIT` and `TPAUSE`
+/// Linux first calls `prctl(PR_GET_TSC)`, because `UMWAIT` and `TPAUSE`
 /// raise `#GP` on a thread whose time-stamp counter reads fault. A
-/// fault, a trial that could not run, and every other target answer
+/// fault, a trial that could not run, and every other target return
 /// false, and the process then waits without WAITPKG. Later calls read
-/// the cached answer, and a host without the bit tries nothing. Callers
-/// whose first calls meet each try the three, the first answer stored
-/// stands, and each trial's state is its own thread's or child's.
+/// the cached result, and a host without the bit tries nothing. Callers
+/// whose first calls meet each try the three, the first result stored
+/// is kept, and each trial's state is its own thread's or child's.
 ///
 /// A fork costs more the more memory the process has mapped.
 #[cfg(target_arch = "x86_64")]
 pub fn waitpkg_runs() -> bool {
     static RUNS: FlagOnce = FlagOnce::new();
     RUNS.get_or_find(|| {
-        if !has_waitpkg() || !trial::time_stamp_counter_readable() {
+        // Miri runs no CPUID.
+        if cfg!(miri) || !has_waitpkg() || !trial::time_stamp_counter_readable() {
             return false;
         }
         #[cfg(test)]
@@ -422,7 +430,7 @@ mod trial {
         rc != 0 || state != ffi::PR_TSC_SIGSEGV
     }
 
-    /// True: off Linux nothing is asked, and the trial meets such a
+    /// True: off Linux nothing is queried, and the trial meets such a
     /// fault itself.
     #[cfg(not(target_os = "linux"))]
     pub(super) fn time_stamp_counter_readable() -> bool {
@@ -683,9 +691,9 @@ mod tests {
     #[test]
     fn the_monitor_wait_detections_are_cached_and_agree_with_themselves() {
         // Neither bit can be asserted to a value: this runs on hosts
-        // that have one, the other or neither, and a test pinning an
-        // answer would be pinning the machine. What can be asserted
-        // is that each answers the same thing twice, which is what a
+        // that have one, the other or neither, and a test pinning a
+        // value would be pinning the machine. What can be asserted
+        // is that each returns the same thing twice, which is what a
         // set-once flag is for and what a caller branching on it needs.
         assert_eq!(has_monitorx(), has_monitorx());
         assert_eq!(has_waitpkg(), has_waitpkg());
@@ -693,9 +701,9 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn monitorx_is_never_claimed_without_the_extended_leaf_that_carries_it() {
-        // The one relationship that holds on every x86-64 host: the
-        // bit lives in Fn8000_0001, so claiming it while the extended
+    fn monitorx_is_never_claimed_without_the_extended_leaf_that_has_it() {
+        // The one relationship that is true on every x86-64 host: the
+        // bit is in Fn8000_0001, so claiming it while the extended
         // leaves stop short of that would mean the detection read a
         // leaf the host does not implement and believed the result.
         use std::arch::x86_64::__cpuid;
@@ -712,7 +720,7 @@ mod tests {
     #[test]
     fn monitorx_matches_a_second_independent_read_of_the_bit() {
         // Reads the bit again here rather than trusting the cached
-        // answer, so a detection that looked at the wrong leaf or
+        // value, so a detection that looked at the wrong leaf or
         // shifted by the wrong amount fails rather than agreeing with
         // itself. Measured in a virtual machine on a Ryzen 7 5700G this catches nothing
         // because both are false; on a host that has the bit it is
@@ -756,8 +764,8 @@ mod tests {
         assert_eq!(info.cores_of(0), 1, "a node always gets one worker");
     }
 
-    /// A trial that faults answers false and the process carries on; one
-    /// that does not answers true. Twice, so a trial leaves nothing
+    /// A trial that faults returns false and the process goes on; one
+    /// that does not returns true. Twice, so a trial leaves nothing
     /// behind that changes the next: a handler still installed, or a
     /// cell still set.
     #[cfg(all(
@@ -765,7 +773,7 @@ mod tests {
         any(windows, target_os = "linux", target_os = "freebsd")
     ))]
     #[test]
-    fn a_trial_answers_whether_its_instructions_ran() {
+    fn a_trial_returns_whether_its_instructions_ran() {
         for _ in 0..2 {
             assert!(
                 !trial::runs(trial::Trial::Undefined),
@@ -775,18 +783,18 @@ mod tests {
         }
     }
 
-    /// The WAITPKG answer is cached, comes from a trial on a host whose
+    /// The WAITPKG result is cached, comes from a trial on a host whose
     /// CPUID reports WAITPKG and whose threads may read the time-stamp
     /// counter, and no trial runs on a host whose CPUID does not.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn waitpkg_is_tried_only_where_cpuid_reports_it() {
         let runs = waitpkg_runs();
-        assert_eq!(waitpkg_runs(), runs, "the answer is cached");
+        assert_eq!(waitpkg_runs(), runs, "the result is cached");
         let trials = WAITPKG_TRIALS.load(core::sync::atomic::Ordering::Relaxed);
         if has_waitpkg() {
             if trial::time_stamp_counter_readable() {
-                assert!(trials >= 1, "an answer for a host reporting WAITPKG came from no trial");
+                assert!(trials >= 1, "a result for a host reporting WAITPKG came from no trial");
             }
         } else {
             assert!(!runs, "WAITPKG runs on a host whose CPUID does not report it");

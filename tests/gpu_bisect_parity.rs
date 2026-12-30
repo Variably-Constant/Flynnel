@@ -198,7 +198,7 @@ fn syev_bisect_handles_diagonal_and_repeated_eigenvalues() {
 }
 
 /// The automatic helpers route by the measured rule and agree with
-/// the references whichever kernel they pick.
+/// the references whichever kernel they route to.
 #[test]
 fn auto_helpers_route_by_the_measured_rule() {
     assert_eq!(syev_method_for(16), LinalgMethod::Jacobi);

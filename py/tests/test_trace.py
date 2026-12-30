@@ -27,7 +27,7 @@ def dispatch():
     kernels.map(list(range(50_000)), MapOp.Square)
 
 
-def test_events_carry_the_numbers_a_dump_writes():
+def test_events_have_the_numbers_a_dump_writes():
     assert int(TraceEvent.DispatchEnter) == 1
     assert int(TraceEvent.ParkEnter) == 14
     assert int(TraceEvent.JoinLastYield) == 21
@@ -38,7 +38,7 @@ def test_the_timestamp_unit_is_cycles_on_x86_64_only():
     assert trace.TIMESTAMP_IS_CYCLES is on_x86_64
 
 
-def test_the_switch_answers_what_it_held_before():
+def test_the_switch_returns_its_previous_setting():
     before = trace.set_enabled(True)
     try:
         assert trace.is_enabled() is True

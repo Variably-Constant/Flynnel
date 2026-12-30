@@ -5,15 +5,15 @@
 //! x86-64 psABI level with `#[target_feature]`. A block whose `run_block`
 //! is `#[inline(always)]`, with each helper its loop calls marked the
 //! same, compiles inside every one of those functions, so it has a copy
-//! per level and the level a job holds picks the copy. Code that does not
+//! per level and the job's level sets which copy runs. Code that does not
 //! inline into them, which includes a closure's body larger than the
 //! compiler's inlining threshold, compiles once at the baseline, and every
-//! level runs that one copy. Every copy answers the same bits for every
+//! level runs that one copy. Every copy returns the same bits for every
 //! value but a NaN: no level contracts a multiply and an add or reorders
 //! floating-point arithmetic. A NaN comes out a NaN at every level, its
 //! sign and payload free to differ: the C runtime's rounding keeps a
 //! signaling NaN that the rounding instruction quiets, and an encoding
-//! free to swap an addition's operands picks which of two NaNs survives.
+//! free to swap an addition's operands determines which of two NaNs survives.
 //!
 //! The level is the highest one whose every extension the CPU reports,
 //! with the operating system enabling the state it needs, read once per
@@ -166,7 +166,7 @@ pub(crate) fn levels_offered() -> Vec<Level> {
     Level::ALL.into_iter().filter(|&l| l <= top).collect()
 }
 
-/// `f`'s answer, with every job `f` makes on this thread running its
+/// `f`'s result, with every job `f` makes on this thread running its
 /// blocks at `level`, which this CPU must offer.
 #[cfg(test)]
 pub(crate) fn with_level<R>(level: Level, f: impl FnOnce() -> R) -> R {
@@ -188,13 +188,13 @@ pub(crate) fn assert_every_level_agrees<T: PartialEq>(what: &str, answer: impl F
     for level in levels_offered() {
         assert!(
             with_level(level, &answer) == base,
-            "{what} at {level:?} answered other bits than at the baseline"
+            "{what} at {level:?} returned other bits than at the baseline"
         );
     }
 }
 
 /// Block `block` of `phase` of `work`, run through the function compiled
-/// for `level`, which must be one [`process_level`] handed out, or in a
+/// for `level`, which must be one [`process_level`] returned, or in a
 /// test one `with_level` forced.
 #[cfg(target_arch = "x86_64")]
 #[inline]
@@ -305,11 +305,11 @@ mod tests {
     }
 
     #[test]
-    fn a_panic_in_the_work_reaches_the_caller_at_every_level() {
+    fn a_panic_in_the_work_gets_to_the_caller_at_every_level() {
         for level in levels_offered() {
             let outcome = std::panic::catch_unwind(|| run_at(level, &Panics, 0, 0));
             match outcome {
-                Ok(()) => panic!("{level:?}: the work's panic did not reach the caller"),
+                Ok(()) => panic!("{level:?}: the work's panic did not get to the caller"),
                 Err(payload) => assert_eq!(payload.downcast_ref::<&str>(), Some(&"mid-block")),
             }
         }

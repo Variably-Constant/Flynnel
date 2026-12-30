@@ -11,7 +11,7 @@
 //! lane's relaunch behind it.
 //!
 //! A lane is never served by two teams at once, and that is the
-//! property the per-lane counter exists to hold. The ring tail
+//! property the per-lane counter exists to guarantee. The ring tail
 //! advances only when an op retires (`gpu_peer.cu`, at the end of the
 //! slot body), so a second team on the same lane would read the same
 //! unretired slot and run it a second time. The per-lane generation
@@ -28,13 +28,13 @@ use std::sync::Arc;
 use cudarc::driver::sys as cu;
 use cudarc::driver::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 
-use super::GpuPeerError;
+use super::{GpuPeerError, note_teardown};
 use super::layout::{HDR_STOP_OFF, lane_exits_off, lane_gen_off, team_stride};
 use super::region::PeerRegion;
 
 /// Device memory a lane's block team coordinates through: one record of
 /// `stride` bytes per lane (`TEAM_*` in `gpu_peer.cu`), zeroed before the
-/// first launch. Rank 0 hands each slot to the rest of its team here and
+/// first launch. Rank 0 passes each slot to the rest of its team here and
 /// the team reports its arrivals here, so only rank 0 reads host memory.
 pub struct TeamRecords {
     base: u64,
@@ -72,9 +72,8 @@ impl Drop for TeamRecords {
         if self.ctx.bind_to_thread().is_ok() {
             // SAFETY: `base` came from a leaked device allocation owned
             // solely by these records; freeing once at drop with the
-            // context bound is the paired release. Teardown failure is
-            // unactionable.
-            let _rc: cu::CUresult = unsafe { cu::cuMemFree_v2(self.base) };
+            // context bound is the paired release.
+            note_teardown("cuMemFree of the team records", unsafe { cu::cuMemFree_v2(self.base) });
         }
     }
 }
@@ -102,13 +101,13 @@ pub struct Poller {
     ///
     /// Each lane is launched as its own grid at its own width, and the
     /// kernel derives a block's lane and rank from the width it was
-    /// handed, so lanes of different widths coexist without the kernel
+    /// given, so lanes of different widths coexist without the kernel
     /// knowing there is more than one.
     lane_teams: Vec<u32>,
     /// How long rank 0 waits for its team before retiring the slot as
     /// incomplete. Separate from the quantum: a healthy team assembles
     /// in microseconds, so tying this to the quantum made a caller wait
-    /// a quarter second to learn a team was lost.
+    /// a quarter second before being told a team was lost.
     barrier_deadline_ns: u64,
     /// The gap in rank 0's team wait at and past which the deadline
     /// leaves the gap out as a pause of the whole context; 0 counts every
@@ -193,7 +192,7 @@ impl Poller {
         lane: u32,
     ) -> Result<(), GpuPeerError> {
         if self.paused {
-            return Ok(()); // held off so a wide op owns the device
+            return Ok(()); // paused so a wide op owns the device
         }
         let lane_count = region.geometry().lanes.max(1);
         if lane >= lane_count {
@@ -264,9 +263,11 @@ impl Poller {
         self.launches[lane as usize] = generation;
         // Push the buffered launch to the GPU now; the caller is
         // about to spin on results.
-        // SAFETY: valid stream; NOT_READY is the benign busy answer.
-        let _rc: cu::CUresult = unsafe { cu::cuStreamQuery(stream.cu_stream()) };
-        Ok(())
+        // SAFETY: valid stream.
+        match unsafe { cu::cuStreamQuery(stream.cu_stream()) } {
+            cu::CUresult::CUDA_SUCCESS | cu::CUresult::CUDA_ERROR_NOT_READY => Ok(()),
+            failed => Err(GpuPeerError::Driver(format!("cuStreamQuery after the poller launch: {failed:?}"))),
+        }
     }
 
     /// Ensure every lane has a resident quantum. For callers with no
@@ -282,7 +283,7 @@ impl Poller {
     /// Quiesce the poller: force any resident quantum to exit and hold
     /// off relaunches until [`Self::resume`]. The kernel busy-polls
     /// while resident, so a live poller steals SM occupancy and L2
-    /// bandwidth from a concurrent wide op; pausing it hands the whole
+    /// bandwidth from a concurrent wide op; pausing it gives the whole
     /// device to that op. Syncs the stream so the exit is observed
     /// (the SMs are actually free) before returning.
     pub fn pause(&mut self, region: &PeerRegion) -> Result<(), GpuPeerError> {
@@ -310,7 +311,7 @@ impl Poller {
         self.paused = false;
     }
 
-    /// Whether the poller is currently held off.
+    /// Whether the poller is currently paused.
     #[inline]
     pub fn is_paused(&self) -> bool {
         self.paused

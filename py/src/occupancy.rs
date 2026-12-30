@@ -1,9 +1,9 @@
-//! Whether a thread is getting its core, at `flynnel.sched.occupancy` as the
-//! crate keeps it: a window over an interval that reports what fraction of
-//! it the starting thread spent on a core, the samples and tick counts it
-//! answers, and why a count is absent where there is none. An absent count
-//! is carried as a reason, never as a zero, since zero is a count a starved
-//! thread can genuinely have.
+//! The Python form of the crate's `sched::occupancy` module, imported as
+//! `flynnel.sched.occupancy`. It measures what fraction of an interval a
+//! thread spent running on a core. A window covers the interval, and a
+//! sample reports the result. Where the platform cannot count a thread's
+//! time, the result gives the reason instead of a count. It is never zero,
+//! because zero is a real count for a thread that got no time on a core.
 
 use std::thread::{self, ThreadId};
 
@@ -124,8 +124,8 @@ impl OccupancySample {
         self.inner.percent()
     }
 
-    /// Occupancy in parts per mille, formed from the two counts rather than
-    /// by scaling the hundredths, on the same terms as percent.
+    /// Occupancy in parts per thousand, computed from the two counts rather
+    /// than by scaling the percentage, and None when percent is None.
     fn per_mille(&self) -> Option<u32> {
         self.inner.per_mille()
     }
@@ -171,14 +171,14 @@ impl OccupancyWindow {
         }
     }
 
-    /// The interval since start: measured only when both ends carried a
-    /// count, and unmeasured with the reason otherwise. The window stays
-    /// open, so a later sample covers a longer interval. Raises RuntimeError
-    /// on a thread other than the one that started it.
+    /// Returns the interval since start: Measured when both ends have a
+    /// count, and Unmeasured with the reason otherwise. The window stays
+    /// open, so each sample covers the whole time since start. Raises
+    /// RuntimeError on a thread other than the one that started it.
     fn sample(&self) -> PyResult<OccupancySample> {
         if thread::current().id() != self.owner {
             return Err(PyRuntimeError::new_err(
-                "sample runs on the thread that started the window, whose clock its start read",
+                "sample must run on the thread that started the window, because the window reads that thread's clock",
             ));
         }
         Ok(OccupancySample {

@@ -5,7 +5,7 @@
 //! Vulkan device memory as an opaque Win32 handle or file descriptor.
 //! [`GpuPeer::import_external_buffer`] maps a range of it as device
 //! memory and returns a [`ResidentHandle`] that user ops, wide kernels
-//! and the bulk copies reach as they reach a pinned span, that
+//! and the bulk copies use the way they use a pinned span, that
 //! [`GpuPeer::submit_copy`] fills from one, and that [`GpuPeer::unpin`]
 //! releases. A D3D12 fence or a Vulkan timeline semaphore arrives the
 //! same way, and [`GpuPeer::signal_external`] sets it to a value.
@@ -36,7 +36,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 
-use super::GpuPeerError;
+use super::{GpuPeerError, note_teardown};
 
 /// `CUDA_EXTERNAL_MEMORY_DEDICATED` in cuda.h.
 const DEDICATED: u32 = 0x1;
@@ -82,8 +82,8 @@ pub struct ExternalBufferDesc<'a> {
     /// Byte offset of the buffer in the object.
     pub offset: u64,
     /// Bytes of the buffer. A user op receives this as its 32-bit
-    /// `count`, so a buffer a doorbell op reaches is at most `u32::MAX`
-    /// bytes; wide kernels and the bulk copies reach any length.
+    /// `count`, so a buffer a doorbell op uses is at most `u32::MAX`
+    /// bytes; wide kernels and the bulk copies get to any length.
     pub len: u64,
     /// The lane every task on the buffer rides, taken modulo the lane
     /// count. `None` leaves it to the peer.
@@ -231,12 +231,12 @@ pub(crate) fn import_memory(
         reserved: [0; 16],
     };
     let mut addr: cu::CUdeviceptr = 0;
-    // SAFETY: `memory` was imported above and the range lies inside the
+    // SAFETY: `memory` was imported above and the range is inside the
     // object; the driver writes `addr` only on success.
     let r = unsafe { cu::cuExternalMemoryGetMappedBuffer(&mut addr, memory, &buffer) };
     if r != cu::CUresult::CUDA_SUCCESS {
         // SAFETY: imported above and mapped nowhere.
-        let _destroyed: cu::CUresult = unsafe { cu::cuDestroyExternalMemory(memory) };
+        note_teardown("cuDestroyExternalMemory", unsafe { cu::cuDestroyExternalMemory(memory) });
         return Err(GpuPeerError::Driver(format!("cuExternalMemoryGetMappedBuffer: {r:?}")));
     }
     Ok((memory, addr))
@@ -382,12 +382,12 @@ pub(crate) struct Import {
     /// Bytes of the mapped buffer.
     pub(crate) len: u64,
     id: u32,
-    /// The newest submission on each lane that reaches the buffer.
+    /// The newest submission on each lane that gets to the buffer.
     newest: Vec<Option<u32>>,
 }
 
 impl Import {
-    /// The newest submission on each lane that reaches the buffer, as
+    /// The newest submission on each lane that gets to the buffer, as
     /// `(lane, seq)`.
     pub(crate) fn newest(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         self.newest
@@ -439,7 +439,7 @@ impl Imports {
         (entry, id)
     }
 
-    /// The live import at `entry` carrying `id`.
+    /// The live import at `entry` with `id`.
     pub(crate) fn get(&self, entry: u32, id: u32) -> Result<&Import, GpuPeerError> {
         match self.entries.get(entry as usize) {
             Some(Some(import)) if import.id == id => Ok(import),
@@ -449,7 +449,7 @@ impl Imports {
         }
     }
 
-    /// Record `seq` on `lane` as the newest submission reaching `entry`.
+    /// Record `seq` on `lane` as the newest submission that uses `entry`.
     pub(crate) fn note_submission(&mut self, entry: u32, lane: u32, seq: u32) {
         if let Some(Some(import)) = self.entries.get_mut(entry as usize)
             && let Some(newest) = import.newest.get_mut(lane as usize)
@@ -458,8 +458,8 @@ impl Imports {
         }
     }
 
-    /// Unmap and destroy the import at `entry` carrying `id`. The caller
-    /// has made sure nothing still reaches it.
+    /// Unmap and destroy the import at `entry` with `id`. The caller
+    /// has made sure nothing still gets to it.
     pub(crate) fn release(&mut self, entry: u32, id: u32) -> Result<(), GpuPeerError> {
         self.get(entry, id)?;
         let import = self.entries[entry as usize].take().expect("checked live above");

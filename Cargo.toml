@@ -1,6 +1,6 @@
 [package]
 name = "flynnel"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.98"
 description = "Runs your own Rust code, and built-in operations on arrays, text and files, on all the processors of a computer. It can share the work with a graphics card."
@@ -22,9 +22,9 @@ autoexamples = false
 # package that declares `links`.
 links = "flynnel"
 
-# Files kept OUT of the crates.io tarball. The wiki lives on GitHub
+# Files kept out of the crates.io tarball. The wiki lives on GitHub
 # Wiki; agent-instruction docs are for local tooling; hidden
-# directories carry issue-tracker / IDE state that has no place in a
+# directories contain issue-tracker / IDE state that has no place in a
 # published package. `assets/*.psd` drops the ~9 MiB Photoshop
 # source; the .png logos ship so consumers can render the README's
 # branding without a network fetch.
@@ -63,7 +63,7 @@ psm = "0.1.32"
 blake3 = { version = "1.8.9", optional = true }
 # Cross-platform dlopen wrapper used by `crate::backend::detect` to
 # probe whether GPU runtimes (libcuda, libamdhip64) are loadable on
-# the host WITHOUT linking the SDK at build time. ~50 KB no-deps
+# the host without linking the SDK at build time. ~50 KB no-deps
 # crate; non-optional because detection is a stable surface and the
 # binary cost is trivial.
 libloading = "0.9.1"
@@ -118,7 +118,7 @@ criterion = { version = "0.8.2", features = ["html_reports"] }
 
 # Sets the process affinity mask in tests/affinity_follows_process_mask.rs.
 # Linux takes sched_setaffinity and FreeBSD cpuset_setaffinity, which
-# differ in name, arguments and set type, so the binding crate carries
+# differ in name, arguments and set type, so the binding crate covers
 # both. Windows needs no dependency: that arm declares the two kernel32
 # symbols it calls.
 [target.'cfg(unix)'.dev-dependencies]
@@ -130,15 +130,14 @@ libc = "0.2.192"
 libc = "0.2.192"
 
 [features]
-# Every feature is on by default. A release
-# build ships the whole substrate - the CUDA backend and the GPU-peer
-# MMF among it - because a capability that is compiled out is a
-# capability nobody can use, and "default = []" quietly meant no
-# consumer had the GPU at all. None of these need a toolkit at BUILD
-# time: cudarc dlopens libcuda at runtime and degrades when it is
-# absent, and the same is true of the JAX and WASM backends.
+# Everything is on by default. A release build ships the whole
+# substrate - the CUDA backend and the GPU-peer MMF among it - because a
+# capability that is compiled out is a capability nobody can use. None
+# of these need a toolkit at build time: cudarc dlopens libcuda at
+# runtime and degrades when it is absent, and the same is true of the
+# JAX and WASM backends.
 #
-# Opt OUT with --no-default-features (plus whatever subset you do
+# Opt out with --no-default-features (plus whatever subset you do
 # want) for a lean CPU-only build.
 default = [
     "verify-chain",
@@ -163,8 +162,8 @@ link-markers = []
 # and device capabilities live in a memory-mapped file keyed by a host
 # stamp, so a process that finds its host's table reads it instead of
 # measuring. Pulls in memmap2 for the mapping. Without it every process
-# measures for itself, and two processes on one host can disagree by
-# more than the decisions those numbers drive.
+# measures for itself, and two processes on one host can measure
+# numbers different enough to route the same work differently.
 #
 # Scheduler surface, not a reference backend. A build that turns the
 # default set off to drop the CUDA, JAX, WASM and GPU-peer backends
@@ -212,9 +211,10 @@ gpu-peer = ["dep:cudarc", "dep:memmap2", "dep:xxhash-rust"]
 # in memmap2 for the memory-mapped Chase-Lev work-stealing deque +
 # memory-mapped latch arena that back cross-process dispatch. Each
 # peer process pre-registers `closure_id -> handler` via
-# `shared_mem::pass_registry::register` at startup so the wire only
-# carries `(closure_id, args_inline)`. Per-call cost is 342-881 ns on
-# Zen+ depending on the coherence tier vs ~20-50 us for pipe-based IPC.
+# `shared_mem::pass_registry::register` at startup so only
+# `(closure_id, args_inline)` crosses between processes. Per-call cost
+# is 342-881 ns on Zen+ depending on the coherence tier vs ~20-50 us for
+# pipe-based IPC.
 shared-memory-worker-reference = ["dep:memmap2"]
 
 [[example]]

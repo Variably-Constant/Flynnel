@@ -1,5 +1,5 @@
 """Whether a thread is getting its core: a window over an interval, the
-samples and tick counts it answers, and why a count is absent where there is
+samples and tick counts it returns, and why a count is absent where there is
 none."""
 
 import sys
@@ -11,7 +11,7 @@ from flynnel.sched.occupancy import NoReading, OccupancySample, OccupancyWindow,
 
 
 def spin(seconds):
-    """Keeps the calling thread on its core for about ``seconds``."""
+    """Spins for about ``seconds``, so the calling thread stays on its core."""
     end = time.perf_counter() + seconds
     while time.perf_counter() < end:
         pass

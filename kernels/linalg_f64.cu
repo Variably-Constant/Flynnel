@@ -249,7 +249,7 @@ __device__ __forceinline__ void tournament_step(int* top, int* bot, int half)
 // computed from the current matrix, columns are rotated, then rows,
 // then the pair entries are re-symmetrized, matching the CPU
 // reference's per-rotation update. Sweeps stop when the off-diagonal
-// Frobenius mass reaches zero or stops decreasing, or at max_sweeps.
+// Frobenius mass gets to zero or stops decreasing, or at max_sweeps.
 extern "C" __global__ void flynnel_syev_jacobi_f64_blk(
     const double* __restrict__ a_batch,
     double* __restrict__ w_batch,
@@ -373,7 +373,7 @@ extern "C" __global__ void flynnel_syev_jacobi_f64_blk(
 
 // ------------------------------------------------------------ syev (thread per matrix)
 
-// Batched symmetric eigendecomposition, one THREAD per matrix,
+// Batched symmetric eigendecomposition, one thread per matrix,
 // n <= LINALG_THR_MAX_N: the CPU reference's cyclic sweep
 // transliterated, matrix in local memory. Same layout and outputs
 // as the block variant. Matrices with n above the limit are left
@@ -448,7 +448,7 @@ extern "C" __global__ void flynnel_syev_jacobi_f64_thr(
 // Batched one-sided Jacobi SVD (Drmac-Veselic style), one block of
 // LINALG_BLOCK threads per matrix, m >= n, m and n <= LINALG_MAX_N.
 // Matrix i is m x n row-major at a_batch + i * m * n and is
-// OVERWRITTEN with U (orthonormal columns); singular values (unsorted,
+// overwritten with U (orthonormal columns); singular values (unsorted,
 // column order) land at sigma_batch + i * n; with want_v != 0, V
 // (n x n) lands at v_batch + i * n * n. Column pairs rotate in
 // tournament order; a sweep with no rotation applied ends the loop.
@@ -566,7 +566,7 @@ extern "C" __global__ void flynnel_gesvd_jacobi_f64_blk(
 
 // ------------------------------------------------------------ gesvd (thread per matrix)
 
-// Batched one-sided Jacobi SVD, one THREAD per matrix, m and n <=
+// Batched one-sided Jacobi SVD, one thread per matrix, m and n <=
 // LINALG_THR_MAX_N: the CPU reference's cyclic sweep transliterated,
 // matrix in local memory. Same layout and outputs as the block
 // variant. Larger matrices are left untouched; the host routes those

@@ -29,7 +29,7 @@
 //! completes in eight of eight attempts on an idle sixteen-worker
 //! host. The reproducer is benches/simc_cooperative, whose census
 //! instrument reports the same mailbox state this prints, at the one
-//! place the stall appears. Reach for this example to ask what a
+//! place the stall appears. Use this example to ask what a
 //! fan-out does, not to catch that stall.
 //!
 //! The repeat count exists because a single call is the one thing this
@@ -43,7 +43,7 @@
 //! Every closure emits two rows, so a large repeat count with the trace
 //! switch on buffers `2 * n * repeats` of them before anything is
 //! written. Find whether it stalls with the switch off, then re-run
-//! with tracing at a count near the iteration it reached.
+//! with tracing at a count near the iteration it got to.
 //!
 //! # What the rows say
 //!
@@ -61,8 +61,8 @@
 //! # Why the wake loop after a stall
 //!
 //! A worker dumps its buffer at the top of its next loop pass, and a
-//! parked worker reaches that only when woken. After a stall the
-//! workers holding the answer are exactly the ones that are not
+//! parked worker gets to that only when woken. After a stall the
+//! workers that have the record are exactly the ones that are not
 //! running, so the dump is preceded by wide dispatches to wake them.
 
 use std::str::FromStr;
@@ -85,7 +85,7 @@ enum Progress {
 
 /// Which fan-out entry point one block of iterations calls.
 ///
-/// Both reach the same wait path and differ in how a pushed job is made
+/// Both get to the same wait path and differ in how a pushed job is made
 /// visible to a worker, so a stall in one and completion in the other
 /// separates the wait from the push.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -145,7 +145,7 @@ where
     }
 }
 
-/// Wake every worker repeatedly so each reaches the top of its loop and
+/// Wake every worker repeatedly so each gets to the top of its loop and
 /// dumps, returning how many dumps completed.
 fn drain_worker_dumps(expected: u64) -> u64 {
     trace::request_worker_flush();
@@ -268,26 +268,26 @@ fn main() {
             println!("completed {steps} x {count} closures in {wall:?}", steps = total);
         }
         Err(RecvTimeoutError::Timeout) => {
-            // Which shape it stalled in is the whole answer when a
+            // Which shape it stalled in is the whole finding when a
             // sequence runs: the arm that stops is not necessarily the
             // one that caused it to.
             println!(
                 "STALLED: no progress in {STALL_AFTER:?} at fan-out {n}, \
                  in shape {shape} on iteration {iteration} of {repeats}"
             );
-            // Where the work that is left is sitting. A mailbox is
+            // Where the remaining work is. A mailbox is
             // drained only by its own worker, so an index here while
             // the fan-out is stopped names work peer-steal cannot
-            // reach. An empty list says the opposite: whatever holds
+            // see. An empty list says the opposite: whatever stops
             // this is not work stranded in a mailbox, and a latch that
-            // never reached zero with nothing left to run is the other
+            // never got to zero with nothing left to run is the other
             // thing that looks like this from outside.
             //
             // Every node, not the calling thread's: the fan-out runs on
             // the thread spawned above and this reads from main, so the
             // two resolve independently and a census of one node while
-            // the work sits on another would print an empty list that
-            // reads as an answer.
+            // the work is on another would print an empty list that
+            // reads as a finding.
             let by_node = global_local_arena().mailbox_census_by_node();
             let total: usize = by_node.iter().map(Vec::len).sum();
             if total == 0 {

@@ -117,7 +117,7 @@ fn bench_all(c: &mut Criterion) {
                 b.iter_batched_ref(
                     || x.clone(),
                     |data| {
-                        drive_serial(map(data, op, operands).expect("the operands hold"))
+                        drive_serial(map(data, op, operands).expect("valid operands"))
                             .expect("the map finishes")
                     },
                     BatchSize::LargeInput,

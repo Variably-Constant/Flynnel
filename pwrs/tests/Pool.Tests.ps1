@@ -1,6 +1,6 @@
 # The pool family: that the arena reports a consistent shape, that
 # every dial reads back what it took, and that a counter which has
-# measured nothing says so.
+# measured nothing reports it.
 
 BeforeAll {
     . (Join-Path $PSScriptRoot 'Common.ps1')
@@ -27,12 +27,12 @@ Describe 'Start-FlynnelPool and Get-FlynnelPool' {
         $script:pool.IsSingleNode | Should -Be ($script:pool.NodeCount -eq 1)
     }
 
-    It 'is safe to call twice and answers the same' {
+    It 'is safe to call twice and writes the same row' {
         (Start-FlynnelPool).TotalWorkers | Should -Be $script:pool.TotalWorkers
         (Get-FlynnelPool).TotalWorkers | Should -Be $script:pool.TotalWorkers
     }
 
-    It 'answers nothing under WhatIf' {
+    It 'writes nothing under WhatIf' {
         @(Start-FlynnelPool -WhatIf).Count | Should -Be 0
     }
 
@@ -53,7 +53,7 @@ Describe 'Start-FlynnelPool and Get-FlynnelPool' {
         (Get-FlynnelPool).ForegroundWaiting | Should -BeOfType [bool]
     }
 
-    It 'answers to its Fly alias' {
+    It 'runs under its Fly alias' {
         (Get-FlyPool).TotalWorkers | Should -Be $script:pool.TotalWorkers
     }
 }
@@ -62,7 +62,7 @@ Describe 'the types this family exports' {
     It 'shapes each type the way its cmdlet documents' {
         foreach ($type in 'Flynnel.WorkerStat', 'Flynnel.SpinState', 'Flynnel.SplitState') {
             @(Get-FlynnelTypeProperty -TypeName $type).Count |
-                Should -BeGreaterThan 0 -Because "$type must carry something"
+                Should -BeGreaterThan 0 -Because "$type must have something"
         }
     }
 }
@@ -129,15 +129,15 @@ Describe 'the spin dials' {
         (Get-FlynnelSpinWindow).WindowRounds | Should -Be 64
     }
 
-    It 'keeps the window and answers nothing under WhatIf' {
-        # The adaptive controller moves the window, so it is held off.
+    It 'keeps the window and writes nothing under WhatIf' {
+        # The adaptive controller moves the window, so it is turned off.
         Set-FlynnelSpinAdaptive -Off | Out-Null
         $null = Set-FlynnelSpinWindow -Rounds 64
         @(Set-FlynnelSpinWindow -Rounds 32 -WhatIf).Count | Should -Be 0
         (Get-FlynnelSpinWindow).WindowRounds | Should -Be 64
     }
 
-    It 'keeps the controller as it was and answers nothing under WhatIf' {
+    It 'keeps the controller as it was and writes nothing under WhatIf' {
         Set-FlynnelSpinAdaptive -Off | Out-Null
         @(Set-FlynnelSpinAdaptive -On -WhatIf).Count | Should -Be 0
         (Get-FlynnelSpinWindow).Adaptive | Should -BeFalse
@@ -160,7 +160,7 @@ Describe 'the spin dials' {
         (Reset-FlynnelSpinStats).TotalIdleYields | Should -Be 0
     }
 
-    It 'resets nothing and answers nothing under WhatIf' {
+    It 'resets nothing and writes nothing under WhatIf' {
         @(Reset-FlynnelSpinStats -WhatIf).Count | Should -Be 0
     }
 
@@ -174,11 +174,11 @@ Describe 'the spin dials' {
         (Get-FlynnelSpinWindow).Adaptive | Should -BeTrue
     }
 
-    It 'counts controller decisions from process start, through a reset' {
-        # Reset-FlynnelSpinStats zeroes the yield counter. The decision
+    It 'counts the controller recomputing the spin window from process start, through a reset' {
+        # Reset-FlynnelSpinStats zeroes the yield counter. The recompute
         # count is not that counter and must survive it, or a caller
-        # cannot tell "the controller never decided" from "someone reset
-        # the other dial".
+        # cannot tell "the controller never recomputed the window" from
+        # "someone reset the other dial".
         $before = (Get-FlynnelSpinWindow).AdaptDecisions
         $null = Reset-FlynnelSpinStats
         (Get-FlynnelSpinWindow).AdaptDecisions | Should -BeGreaterOrEqual $before
@@ -204,7 +204,7 @@ Describe 'the spin dials' {
 
     It 'reports how waiting workers end their waits, the park and rescue counts from the last reset' {
         # ParkEvents and RescueEvents count from the last reset, as
-        # TotalIdleYields does, and an adaptive decision restarts them, so
+        # TotalIdleYields does, and each recompute of the spin window restarts them, so
         # the controller is off here. SelfRescues, SleeplessBackoffs and
         # MonitorRounds count from process start and only grow, and a
         # monitor-wait round is counted only under the spin_monitor lever.
@@ -231,13 +231,13 @@ Describe 'the split dials' {
         (Get-FlynnelSplitMultiplier).Multiplier | Should -Be 4
     }
 
-    It 'keeps the multiplier and answers nothing under WhatIf' {
+    It 'keeps the multiplier and writes nothing under WhatIf' {
         $null = Set-FlynnelSplitMultiplier -Value 4
         @(Set-FlynnelSplitMultiplier -Value 2 -WhatIf).Count | Should -Be 0
         (Get-FlynnelSplitMultiplier).Multiplier | Should -Be 4
     }
 
-    It 'clamps out of range and says so rather than accepting it' {
+    It 'clamps out of range and reports it rather than accepting it' {
         $warnings = @()
         $set = Set-FlynnelSplitMultiplier -Value 99 -WarningVariable warnings
         $set.Multiplier | Should -BeLessOrEqual 8
@@ -256,7 +256,7 @@ Describe 'the split dials' {
         $s.LeafCv2PerMille | Should -BeNullOrEmpty
     }
 
-    It 'resets nothing and answers nothing under WhatIf' {
+    It 'resets nothing and writes nothing under WhatIf' {
         @(Reset-FlynnelSplitStats -WhatIf).Count | Should -Be 0
     }
 
@@ -265,7 +265,7 @@ Describe 'the split dials' {
         { Start-FlynnelSplitObserver } | Should -Not -Throw
     }
 
-    It 'starts nothing, warns of nothing and answers nothing under WhatIf' {
+    It 'starts nothing, warns of nothing and writes nothing under WhatIf' {
         $warnings = @()
         @(Start-FlynnelSplitObserver -WhatIf -WarningVariable warnings).Count | Should -Be 0
         $warnings.Count | Should -Be 0
@@ -299,11 +299,11 @@ Describe 'the IO pool' {
             Should -Throw -ExpectedMessage '*at least one*'
     }
 
-    It 'makes no pool and answers nothing under WhatIf' {
+    It 'makes no pool and writes nothing under WhatIf' {
         @(New-FlynnelIoPool -WorkerCount 2 -WhatIf).Count | Should -Be 0
     }
 
-    It 'refuses a pool with no workers while binding, before WhatIf is asked' {
+    It 'refuses a pool with no workers while binding, before ShouldProcess' {
         $err = $null
         try { New-FlynnelIoPool -WorkerCount 0 -WhatIf -ErrorAction Stop } catch { $err = $_ }
         $err | Should -Not -BeNullOrEmpty
@@ -314,7 +314,7 @@ Describe 'the IO pool' {
     It 'makes through its constructor the pool New-FlynnelIoPool makes' {
         # New-FlynnelIoPool builds its pool through this constructor, so
         # the two routes are one piece of code; this checks the route a
-        # script reaches directly.
+        # script calls directly.
         $made = [Flynnel.IoPool]::new(2)
         $cmdlet = New-FlynnelIoPool -WorkerCount 2
         try {

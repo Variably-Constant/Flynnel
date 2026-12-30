@@ -4,7 +4,7 @@
 //! The original `mimt_cpu_or_gpu_pair` bench in `flynn_axes.rs`
 //! measured trivial concurrency (CPU FNV hash + GPU Newton sqrt
 //! run side-by-side with no data dependency between them). That
-//! is NOT the algorithmically meaningful MIMT shape. The shape
+//! is not the algorithmically meaningful MIMT shape. The shape
 //! that benefits from a pipelined CPU+GPU primitive is one where
 //! the GPU half consumes outputs the CPU half produced and feeds
 //! the next CPU stage, iterated.
@@ -70,7 +70,7 @@ const CYCLES_PER_SAMPLE: usize = 64;
 /// roughly 2-4 ms - the regime where pipelining a CPU+GPU+CPU
 /// chain meaningfully wins. Real coupled algorithms (CG with
 /// large RHS, MCMC with leapfrog HMC integration, MCTS with
-/// deep tree expansion) routinely sit in this regime.
+/// deep tree expansion) routinely fall in this regime.
 const CPU_WORK_SCALE: usize = 3000;
 
 // ===========================================================================
@@ -416,12 +416,12 @@ fn bench_cg(c: &mut Criterion) {
 // MCTS: CPU expand → GPU NN-eval → CPU backprop (AlphaZero shape)
 // ===========================================================================
 
-/// CPU stage 1: tree-expansion stand-in shaped like AlphaZero
+/// CPU stage 1: a tree-expansion model shaped like AlphaZero
 /// MCTS leaf selection. Builds a batch of `CPU_WORK_SCALE / 4`
 /// "leaf states" each represented as a 1024-dim feature vector.
 /// Each leaf walks a depth-32 tree path running UCB1 across
 /// 32 children per node - the kind of branchy, irregular work
-/// real MCTS does to pick a leaf batch.
+/// real MCTS does to find a leaf batch.
 fn mcts_expand(iter: u64) -> Vec<Vec<f32>> {
     let batch = (CPU_WORK_SCALE / 4).max(64);
     const FEAT: usize = 1024;
@@ -433,7 +433,7 @@ fn mcts_expand(iter: u64) -> Vec<Vec<f32>> {
     let mut x: u64 = iter | 1;
     let mut leaves = Vec::with_capacity(batch);
     for _ in 0..batch {
-        // UCB1 traversal down a synthetic tree to pick the leaf
+        // UCB1 traversal down a synthetic tree to get to the leaf
         // seed. Branchy + irregular, like real MCTS selection.
         let mut node_seed = x;
         for _ in 0..TREE_DEPTH {

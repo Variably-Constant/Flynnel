@@ -2,14 +2,14 @@
 //! device, the poller, L2 persistence and the device's memory.
 //!
 //! Everything here acts on the one peer New-FlynnelGpuPeer started. A
-//! ticket and a resident buffer carry the epoch of the peer that made
+//! ticket and a resident buffer have the epoch of the peer that made
 //! them, and a call naming one from a peer since removed is refused,
-//! because the crate's handles carry no peer of their own and a block
+//! because the crate's handles have no peer of their own and a block
 //! index read against another peer's pool is another caller's memory.
 //!
 //! Tickets on a lane are reaped in the order they were submitted, which
 //! is the crate's rule, so Wait-FlynnelGpuOp waits on a lane's oldest
-//! ticket and names it when asked for another. The slot-path copies
+//! ticket and names it when given another. The slot-path copies
 //! (-ThroughSlot) submit and reap a ticket of their own, so they are
 //! refused while any ticket is outstanding or the poller is paused,
 //! either of which would leave that ticket unreaped and the lane unable
@@ -65,7 +65,7 @@ impl GpuOpKind {
     }
 }
 
-/// The built-in ops that work on a resident buffer where it lies.
+/// The built-in ops that work on a resident buffer in place.
 #[psenum(name = "Flynnel.GpuResidentOp")]
 #[derive(Clone, Copy, Default)]
 pub enum GpuResidentOpKind {
@@ -101,7 +101,7 @@ pub enum GpuOpStatusKind {
     /// The op ran and wrote its result.
     #[default]
     Done,
-    /// The op refused its payload or failed; its result is not an answer.
+    /// The op refused its payload or failed; its result is not valid.
     Failed,
     /// A lane served by a team of blocks did not assemble the whole team
     /// at its barrier before the deadline.
@@ -115,7 +115,7 @@ pub struct GpuTicket {
     /// The peer it belongs to. A ticket from a peer since removed is
     /// refused.
     pub epoch: u64,
-    /// The lane it rides.
+    /// The lane it is on.
     pub lane: u32,
     /// Its place on that lane, in submission order.
     pub seq: u32,
@@ -125,15 +125,15 @@ pub struct GpuTicket {
 #[psclass(name = "Flynnel.GpuOpResult")]
 #[derive(Clone, Default)]
 pub struct GpuOpResult {
-    /// The lane it rode.
+    /// The lane it ran on.
     pub lane: u32,
     /// Its place on that lane.
     pub seq: u32,
     /// How its slot ended.
     pub status: GpuOpStatusKind,
     /// The first ResultBytes of the slot's payload as the op left it,
-    /// empty when none were asked for. Not an answer unless Status is
-    /// Done.
+    /// empty when none were asked for. Not a valid result unless Status
+    /// is Done.
     pub result: Vec<u8>,
 }
 
@@ -161,7 +161,7 @@ fn resident_for_op(
     let handle = run.resident(id)?;
     if handle.len() > run.block_bytes() {
         return Err(arg_err(format!(
-            "a resident op works on one block of {} bytes and this buffer holds {}; the device \
+            "a resident op works on one block of {} bytes and this buffer has {}; the device \
              kernel refuses a longer one",
             run.block_bytes(),
             handle.len()
@@ -181,7 +181,7 @@ pub(crate) fn resident_of(run: &Running, id: u64, epoch: u64) -> PsResult<Reside
 /// op to a resident buffer, and returns the ticket a wait names.
 ///
 /// Only the built-in ops that read nothing but their own payload are
-/// offered. The copy ops reach any block of the resident pool by index,
+/// offered. The copy ops get to any block of the resident pool by index,
 /// so they are what New-, Write- and Read-FlynnelGpuResident do, under
 /// the checks those make.
 ///
@@ -192,7 +192,7 @@ pub(crate) fn resident_of(run: &Running, id: u64, epoch: u64) -> PsResult<Reside
 ///
 /// -UserOp runs an op from the source or PTX the peer's config gave it, with
 /// the payload as its arguments. With -Resident the op receives that buffer
-/// as its block and its length as its count, and rides its lane unless -Lane
+/// as its block and its length as its count, and runs on its lane unless -Lane
 /// names another; with neither, it takes the next free lane and no block. A
 /// result the op writes at its payload's byte 0 is at byte 8 of what
 /// Wait-FlynnelGpuOp -ResultBytes reads.
@@ -234,7 +234,7 @@ pub struct SubmitFlynnelGpuOp {
     /// payload as its arguments.
     #[param]
     pub user_op: Option<u32>,
-    /// The lane a user op rides, in place of its buffer's lane or the next
+    /// The lane a user op runs on, in place of its buffer's lane or the next
     /// free one, taken modulo the lane count.
     #[param]
     pub lane: Option<u32>,
@@ -320,7 +320,7 @@ impl Cmdlet for SubmitFlynnelGpuOp {
                 })?;
                 (
                     format!("resident buffer {id}"),
-                    format!("run {} on it where it lies", rop.name()),
+                    format!("run {} on it in place", rop.name()),
                 )
             }
             None => {
@@ -517,7 +517,7 @@ impl Cmdlet for GetFlynnelGpuLane {
 // Memory resident on the device
 // ---------------------------------------------------------------------
 
-/// A buffer held in the peer's resident pool.
+/// A buffer stored in the peer's resident pool.
 #[psclass(name = "Flynnel.GpuResident")]
 #[derive(Clone, Default)]
 pub struct GpuResident {
@@ -525,10 +525,10 @@ pub struct GpuResident {
     pub epoch: u64,
     /// Its name in this module's registry.
     pub id: u64,
-    /// The lane every op on it rides, so ops on one buffer run in the
+    /// The lane every op on it runs on, so ops on one buffer run in the
     /// order they were submitted.
     pub lane: u32,
-    /// Bytes held.
+    /// Bytes stored.
     pub bytes: u64,
     /// Whether it was copied in through a slot, one block at most, or in
     /// bulk.
@@ -571,7 +571,7 @@ fn check_slot_path(run: &Running, len: usize) -> PsResult<()> {
     let cap = run.slot_copy_max();
     if len > cap {
         return Err(arg_err(format!(
-            "a slot copy holds at most {cap} bytes, the smaller of one block and a slot's \
+            "a slot copy takes at most {cap} bytes, the smaller of one block and a slot's \
              payload less its eight-byte header; leave out -ThroughSlot for a bulk copy"
         ))
         .terminating());
@@ -648,7 +648,7 @@ impl Cmdlet for NewFlynnelGpuResident {
         let shared = self.shared;
         if shared && (no_wait || lane.is_some()) {
             return Err(arg_err(
-                "a shared buffer copies before it returns and rides the lane its first copy took, \
+                "a shared buffer copies before it returns and runs on the lane its first copy used, \
                  so -NoWait and -Lane do not go with -Shared",
             )
             .terminating());
@@ -677,7 +677,7 @@ impl Cmdlet for NewFlynnelGpuResident {
             "in bulk"
         };
         let action = if shared {
-            format!("share {} bytes, copying them {how} unless a shared buffer holds them", data.len())
+            format!("share {} bytes, copying them {how} unless a shared buffer already has them", data.len())
         } else {
             format!("copy {} bytes into it {how}", data.len())
         };
@@ -951,7 +951,7 @@ pub struct GpuRecipe {
     pub op: u32,
     /// Bytes its device output differed from its host script's on its first
     /// call. Null before that call. Zero is the op admitted; anything else
-    /// is the op refused until Remove-FlynnelGpuRecipe forgets it.
+    /// is the op refused until Remove-FlynnelGpuRecipe clears it.
     pub residual_bytes: Option<u64>,
     /// The output length asked about, and any other in its power of two.
     /// Null when none was asked about or no such call has run.
@@ -1018,22 +1018,22 @@ fn write_recipe_pin(ps: &Pipeline<'_>, pin: RecipePin, op: u32, epoch: u64) -> P
 /// count of params, then for each input an i64 offset from the block and a
 /// u64 length, then the params. Every input must have finished, so a pin must
 /// have returned and a ticket been waited on, and an imported buffer is
-/// refused. The output rides the first input's lane, so that lane's team runs
+/// refused. The output is on the first input's lane, so that lane's team runs
 /// the op.
 ///
 /// An op's first call runs the op, then the script, and compares every byte,
 /// so make it a small one. On any difference the op is refused until
-/// Remove-FlynnelGpuRecipe forgets it, and Get-FlynnelGpuRecipe says how many
+/// Remove-FlynnelGpuRecipe clears it, and Get-FlynnelGpuRecipe says how many
 /// bytes differed; later calls are not compared. That call waits for its own
 /// ticket, so it is refused while its lane has one outstanding.
 ///
 /// Later calls route per op and per power of two of Bytes. The first three of
 /// a size wait for the device and time it, and so does every 256th. A device
-/// at the bus rate or better keeps the calls. Below that the script is timed
-/// once, fetch and ship included, and the faster route takes them. When the
-/// op has not finished as the call returns, its ticket is written after the
-/// buffer and has to be waited on before reading the buffer. A caller already
-/// holding the bytes uses New-FlynnelGpuResident.
+/// at the bus rate or better continues to take the calls. Below that the script
+/// is timed once, fetch and ship included, and the faster route takes them.
+/// When the op has not finished as the call returns, its ticket is written after
+/// the buffer and has to be waited on before reading the buffer. A caller that
+/// already has the bytes uses New-FlynnelGpuResident.
 ///
 /// # Examples
 ///
@@ -1099,7 +1099,7 @@ impl Cmdlet for NewFlynnelGpuRecipe {
             RecipeStep::NeedsHost(work) => work,
         };
         // The script runs here, with the peer free for other calls: only the
-        // pipeline thread can run it, and it may reach the peer itself.
+        // pipeline thread can run it, and it may get to the peer itself.
         match run_host_script(ps, &self.host_script, &mut work, &params) {
             Ok(output) => {
                 let pin = with_running(|run| {
@@ -1168,7 +1168,7 @@ impl Cmdlet for GetFlynnelGpuRecipe {
     }
 }
 
-/// Forgets a recipe's op and everything measured for it, a refusal included,
+/// Clears a recipe's op and everything measured for it, a refusal included,
 /// so its next New-FlynnelGpuRecipe compares its bytes afresh. The buffers it
 /// computed stay.
 ///
@@ -1196,7 +1196,7 @@ impl Cmdlet for RemoveFlynnelGpuRecipe {
         let _said = crate::notes::say(ps)?;
         let op = self.op;
         with_running(|_run| Ok(()))?;
-        if !ps.should_process(&format!("recipe op {op}"), "forget what was measured for it")? {
+        if !ps.should_process(&format!("recipe op {op}"), "clear what was measured for it")? {
             return Ok(());
         }
         with_running(|run| {
@@ -1210,7 +1210,7 @@ impl Cmdlet for RemoveFlynnelGpuRecipe {
 // Buffers and semaphores another API exported
 // ---------------------------------------------------------------------
 
-/// How an exported memory object reaches this process.
+/// How an exported memory object gets to this process.
 #[psenum(name = "Flynnel.GpuMemoryHandle")]
 #[derive(Clone, Copy, Default)]
 pub enum GpuMemoryHandleKind {
@@ -1225,7 +1225,7 @@ pub enum GpuMemoryHandleKind {
     OpaqueFd,
 }
 
-/// How an exported semaphore reaches this process.
+/// How an exported semaphore gets to this process.
 #[psenum(name = "Flynnel.GpuSemaphoreHandle")]
 #[derive(Clone, Copy, Default)]
 pub enum GpuSemaphoreHandleKind {
@@ -1424,7 +1424,7 @@ fn import_semaphore(
 /// The buffer is a Flynnel.GpuResident with Imported set. Write- and
 /// Read-FlynnelGpuResident copy into and out of it in bulk,
 /// Copy-FlynnelGpuResident moves a pool buffer's bytes into it, and
-/// Remove-FlynnelGpuResident releases it. The slot path does not reach it.
+/// Remove-FlynnelGpuResident releases it. The slot path does not get to it.
 ///
 /// # Examples
 ///
@@ -1458,7 +1458,7 @@ pub struct ImportFlynnelGpuBuffer {
     /// The memory is a dedicated allocation.
     #[param]
     pub dedicated: bool,
-    /// The lane ops on the buffer ride. The peer chooses when unset.
+    /// The lane ops on the buffer run on. The peer assigns one when unset.
     #[param]
     pub lane: Option<u32>,
 }
@@ -2012,7 +2012,7 @@ pub enum WaveSegmentReportKind {
     Retired,
 }
 
-/// A wave held on the running peer.
+/// A wave on the running peer.
 #[psclass(name = "Flynnel.GpuWave")]
 #[derive(Clone, Default)]
 pub struct GpuWave {
@@ -2020,13 +2020,13 @@ pub struct GpuWave {
     pub epoch: u64,
     /// Its name in this module's registry.
     pub id: u64,
-    /// The lane its span rides.
+    /// The lane its span is on.
     pub lane: u32,
     /// Blocks in its team.
     pub width: u32,
-    /// Segment ids it can hold over its run, as laid out.
+    /// Segment ids it has room for over its run, as laid out.
     pub id_capacity: u32,
-    /// Records in its reorder buffer; zero for a wave that keeps none.
+    /// Records in its reorder buffer; zero for a wave that has none.
     pub rob_capacity: u32,
     /// Bytes of arena for segment state created on the device.
     pub arena_bytes: u32,
@@ -2067,7 +2067,7 @@ pub struct NewFlynnelGpuWave {
     /// Segment ids of the first generation.
     #[param(mandatory, position = 0)]
     pub roots: Vec<u32>,
-    /// Segment ids the wave can hold over its whole run, roots included.
+    /// Segment ids the wave has room for over its whole run, roots included.
     #[param(mandatory, position = 1)]
     pub id_capacity: u32,
     /// How long a block waits at a barrier before the wave fails.
@@ -2080,7 +2080,7 @@ pub struct NewFlynnelGpuWave {
     /// unset.
     #[param]
     pub arena_bytes: Option<u32>,
-    /// How the frontier is kept across blocks. Global when unset.
+    /// How the frontier is maintained across blocks. Global when unset.
     #[param]
     pub frontier: FrontierKindParam,
     /// With a Partition frontier, the generations between rebalances.
@@ -2199,7 +2199,7 @@ pub struct GpuWaveStats {
     pub generations: u32,
     /// Longest wait at a generation barrier, nanoseconds.
     pub barrier_wait_max_ns: u32,
-    /// Every barrier wait summed, nanoseconds, kept in 1024 ns units.
+    /// Every barrier wait summed, nanoseconds, recorded in 1024 ns units.
     pub barrier_wait_sum_ns: u64,
     /// Barriers whose deadline passed.
     pub barrier_timeouts: u32,
@@ -2660,7 +2660,7 @@ impl Cmdlet for SubmitFlynnelGpuWave {
     }
 }
 
-/// Measures what waves cost on this device at lane zero's team, keeps the
+/// Measures what waves cost on this device at lane zero's team, stores the
 /// costs on the peer and writes them to the device's stored record, where
 /// Get-FlynnelGpuWaveCost and the next peer on the device read them.
 ///
@@ -2770,7 +2770,7 @@ pub enum MirrorStateKind {
     Both,
 }
 
-/// A buffer the module keeps on whichever side last worked on it.
+/// A buffer the module stores on whichever side last worked on it.
 #[psclass(name = "Flynnel.GpuMirror")]
 #[derive(Clone, Default)]
 pub struct GpuMirror {
@@ -2778,7 +2778,7 @@ pub struct GpuMirror {
     pub epoch: u64,
     /// Its name in this module's registry.
     pub id: u64,
-    /// Bytes held.
+    /// Bytes stored.
     pub bytes: u64,
     /// Where its current bytes are.
     pub state: MirrorStateKind,
@@ -2786,8 +2786,8 @@ pub struct GpuMirror {
 
 /// Makes a mirrored buffer from an array of numbers.
 ///
-/// A mirror moves between host and device through a slot, so it holds
-/// one block at most, in whole 32-bit words, and its moves are refused
+/// A mirror moves between host and device through a slot, so it has room
+/// for one block at most, in whole 32-bit words, and its moves are refused
 /// while a ticket is outstanding or the poller is paused.
 ///
 /// # Examples
@@ -2828,7 +2828,7 @@ impl Cmdlet for NewFlynnelGpuMirror {
     }
 }
 
-/// What one learned step over a mirror chose.
+/// What one adaptive step over a mirror used.
 #[psclass(name = "Flynnel.GpuMirrorStep")]
 #[derive(Clone, Default)]
 pub struct GpuMirrorStep {
@@ -2839,10 +2839,10 @@ pub struct GpuMirrorStep {
 }
 
 /// Adds one to every 32-bit float of a mirror, on the host or the device
-/// as this call site has learned is cheaper, data movement included.
+/// as this call site has measured to be cheaper, data movement included.
 ///
 /// The host side and the device side are the same operation, so the
-/// answer is the same wherever it ran; a race runs both on equal inputs
+/// result is the same wherever it ran; a race runs both on equal inputs
 /// and keeps the host's.
 ///
 /// # Examples
@@ -2861,8 +2861,8 @@ pub struct InvokeFlynnelGpuMirror {
     /// The mirror to work on.
     #[param(mandatory, position = 0, value_from_pipeline)]
     pub mirror: GpuMirror,
-    /// The plan whose site learns the placement. A bare plan at the
-    /// mirror's size when unset.
+    /// The plan whose site records the placement measurements. A bare
+    /// plan at the mirror's size when unset.
     #[param]
     pub plan: Option<crate::plan::Plan>,
 }
@@ -2880,7 +2880,7 @@ impl CmdletJob for InvokeFlynnelGpuMirror {
 }
 
 impl InvokeFlynnelGpuMirror {
-    /// Runs one learned step over the mirror and writes it to `out`: the
+    /// Runs one adaptive step over the mirror and writes it to `out`: the
     /// pipeline, or the command's job under -AsJob.
     fn work(&mut self, out: &impl Streams) -> PsResult<()> {
         let _said = crate::notes::say(out)?;

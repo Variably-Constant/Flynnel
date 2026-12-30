@@ -3,25 +3,25 @@
 //! The cross-process KHPD architecture maps one publication line
 //! per topology distance: SMT-sibling, intra-CCX, cross-CCX,
 //! cross-NUMA. The in-process scheduler mirrors that shape:
-//! each worker carries N deques, one per [`DequeTier`]. The push site
-//! picks a tier based on the most-likely-thief distance; the peer-
-//! steal site walks tiers in distance order, never reaching CLOSER
+//! each worker has N deques, one per [`DequeTier`]. The push site
+//! sets a tier from the most-likely-thief distance; the peer-
+//! steal site walks tiers in distance order, never going to closer
 //! tiers than the topological distance to the victim.
 //!
 //! ## Asymmetric steal discipline
 //!
 //! A thief at distance `D` from the owner is allowed to steal from
-//! the owner's tiers `[D..N_TIERS]` - that is, the tier MATCHING the
-//! thief's distance, plus any wider tiers. The thief is NOT allowed
-//! to steal from CLOSER tiers. This keeps SmtLocal deques exclusive
+//! the owner's tiers `[D..N_TIERS]` - that is, the tier matching the
+//! thief's distance, plus any wider tiers. The thief is not allowed
+//! to steal from closer tiers. This keeps SmtLocal deques exclusive
 //! to SMT-sibling pairs (no cross-CCX thief invalidates the SMT
 //! sibling's L1d copy) and reserves Public deques for genuinely
 //! cross-class work.
 //!
-//! ## Default tier picks
+//! ## Default tiers
 //!
 //! - **Producer-side push default**: [`DequeTier::Public`]. The
-//!   Public tier is reachable by every thief regardless of
+//!   Public tier is open to every thief regardless of
 //!   coherence distance, so a hot producer pushing at the default
 //!   does not pin its work to one physical-core pair. See the
 //!   doc-comment on [`DequeTier::default`] for the measured
@@ -29,13 +29,13 @@
 //!   Heavy/100k 35x because peer-steal is blocked from the
 //!   SMT-sibling deque).
 //! - **Narrower tiers**: a caller with grounds to expect a locality
-//!   win (recursive splits handing off to the SMT sibling; SLAW-style
+//!   win (recursive splits passing work to the SMT sibling; SLAW-style
 //!   bisection leaves) calls `WorkerCtx::push_tier_burst` with a
 //!   narrower tier to keep the cache line on the closest core. That
 //!   type is crate-internal, so the path is written here as code
 //!   rather than as a link nothing outside the crate could follow.
 //!
-//! Tier hinting through the dispatcher-level routing layer lives in
+//! Tier hinting through the dispatcher-level routing layer is in
 //! the unified [`crate::sched::plan::JobPlan`] surface.
 //!
 //! ## Number of tiers
@@ -112,12 +112,12 @@ impl Default for DequeTier {
     /// **The default is Public, not SmtLocal, despite SmtLocal being
     /// the tightest cache.** Reason: any peer at any distance must
     /// be able to steal from the default-pushed deque. SmtLocal-tier
-    /// pushes reach SMT-sibling thieves and nobody else (the steal
+    /// pushes go to SMT-sibling thieves and nobody else (the steal
     /// discipline enforced by [`thief_may_steal`]), so a single hot
     /// producer pushing to SmtLocal pins all its work to one physical
     /// core pair - catastrophic regression on workloads that need
     /// cross-CCX parallelism. A producer with grounds to expect the
-    /// locality benefit (e.g. recursive splits that hand off to the
+    /// locality benefit (e.g. recursive splits that pass work to the
     /// SMT sibling) calls `WorkerCtx::push_tier_burst` explicitly with
     /// a narrower tier; that type is crate-internal, so the path is
     /// written as code rather than as a link.
@@ -134,7 +134,7 @@ impl Default for DequeTier {
 /// - [`DequeTier::SmtLocal`] when the two indices share the same
 ///   physical core (their indices/2 are equal).
 /// - [`DequeTier::IntraCcx`] when they share the same CCX (their
-///   indices/ccx_size are equal) but are NOT SMT siblings.
+///   indices/ccx_size are equal) but are not SMT siblings.
 /// - [`DequeTier::Public`] otherwise (cross-CCX / cross-NUMA;
 ///   collapsed to Public on hosts without finer topology probing).
 ///
@@ -194,7 +194,7 @@ mod tests {
 
     #[test]
     fn default_is_public_for_steal_compatibility() {
-        // The default tier MUST be Public so any peer at any
+        // The default tier must be Public so any peer at any
         // distance is allowed to steal the default-pushed work.
         // Narrower defaults pin work to physical-core pairs and
         // wreck cross-CCX parallelism (verified empirically:
@@ -230,7 +230,7 @@ mod tests {
     #[test]
     fn peer_distance_zero_ccx_size_returns_public() {
         // Defensive: ccx_size=0 means no CCX detection; treat all
-        // peers as Public-tier reachable.
+        // peers as able to steal from the Public tier.
         assert_eq!(peer_distance(0, 1, 0), DequeTier::Public);
         assert_eq!(peer_distance(5, 99, 0), DequeTier::Public);
     }
@@ -240,7 +240,7 @@ mod tests {
         // SMT-sibling thief (distance 0): allowed everywhere.
         for tier in DequeTier::all() {
             assert!(thief_may_steal(DequeTier::SmtLocal, tier),
-                "SMT-sibling thief must reach {tier:?}");
+                "SMT-sibling thief must see {tier:?}");
         }
     }
 

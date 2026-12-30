@@ -33,7 +33,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::variant_dispatch::{DequeVariant, DispatcherRoutingTable, WorkloadShape};
@@ -43,11 +43,15 @@ use super::{
 };
 use crate::backend::BackendError;
 
+/// Reports an error that ends a measurement, which then returns `None`.
+fn note_error(error: BackendError) {
+    notice!("calib: backend error: {error}");
+}
+
 /// Convert the `wait_handle` result shape into `Option<()>` so the
 /// calibration helpers can use `?` for early exit on failure. Both
 /// failure modes (backend-level `BackendError`, handler-reported
-/// `String` error) are logged before they are collapsed - silently
-/// swallowing them was the bug pattern this helper replaces. Returns
+/// `String` error) are reported first. Returns
 /// `Some(())` only when the handler completed without error.
 fn calib_wait(r: Result<Result<Vec<u8>, String>, BackendError>) -> Option<()> {
     match r {
@@ -144,10 +148,12 @@ pub fn measure_variant_ns_per_call(
         return None;
     }
     let payload = adder_payload(3, 4);
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
+    // Two measurements can start within one step of the clock, so a count
+    // of this process is part of the number as well. With a clock set
+    // before 1970 the number is the count.
+    static MEASURED: AtomicU64 = AtomicU64::new(0);
+    let started = std::time::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_nanos() as u64);
+    let nonce = started.wrapping_add(MEASURED.fetch_add(1, Ordering::Relaxed));
 
     // Per-(variant, nonce) handler isolates this measurement from any
     // other calibration measurement running in parallel - critical
@@ -184,7 +190,7 @@ fn measure_chase_lev(
 ) -> Option<f64> {
     let (dp, lp) = temp_pair(DequeVariant::ChaseLev, nonce);
     let be = Arc::new(
-        SharedMemoryChaseLevBackend::create(0, &dp, &lp, 256, 1024).ok()?,
+        SharedMemoryChaseLevBackend::create(0, &dp, &lp, 256, 1024).map_err(note_error).ok()?,
     );
     let stop = Arc::new(AtomicBool::new(false));
     let wbe = Arc::clone(&be);
@@ -205,7 +211,7 @@ fn measure_chase_lev(
 
     // Warm-up.
     for _ in 0..64 {
-        let h = be.dispatch_marshal(id, payload).ok()?;
+        let h = be.dispatch_marshal(id, payload).map_err(note_error).ok()?;
         calib_wait(be.wait_handle(h, 1024))?;
     }
     // Measure: for batch shapes, dispatch `expected_burst_size` items
@@ -215,7 +221,7 @@ fn measure_chase_lev(
     for _ in 0..iters {
         let mut last = None;
         for _ in 0..burst {
-            last = Some(be.dispatch_marshal(id, payload).ok()?);
+            last = Some(be.dispatch_marshal(id, payload).map_err(note_error).ok()?);
         }
         if let Some(h) = last {
             calib_wait(be.wait_handle(h, 1024))?;
@@ -240,7 +246,7 @@ fn measure_loh(
     let burst = shape.expected_burst_size.max(1) as usize;
     let (dp, lp) = temp_pair(DequeVariant::Loh, nonce);
     let be = Arc::new(
-        SharedMemoryLohBackend::create(0, &dp, &lp, 1024, 2048, burst).ok()?,
+        SharedMemoryLohBackend::create(0, &dp, &lp, 1024, 2048, burst).map_err(note_error).ok()?,
     );
     let stop = Arc::new(AtomicBool::new(false));
     let wbe = Arc::clone(&be);
@@ -260,14 +266,14 @@ fn measure_loh(
     });
     let items: Vec<(u32, &[u8])> = (0..burst).map(|_| (id, payload.as_slice())).collect();
     for _ in 0..8 {
-        let handles = be.dispatch_marshal_batch(&items).ok()?;
+        let handles = be.dispatch_marshal_batch(&items).map_err(note_error).ok()?;
         if let Some(last) = handles.last() {
             calib_wait(be.wait_handle(*last, 1024))?;
         }
     }
     let t0 = Instant::now();
     for _ in 0..iters {
-        let handles = be.dispatch_marshal_batch(&items).ok()?;
+        let handles = be.dispatch_marshal_batch(&items).map_err(note_error).ok()?;
         if let Some(last) = handles.last() {
             calib_wait(be.wait_handle(*last, 1024))?;
         }
@@ -291,7 +297,7 @@ fn measure_khpd(
     let burst = shape.expected_burst_size.max(1) as usize;
     let (dp, lp) = temp_pair(DequeVariant::Khpd, nonce);
     let be = Arc::new(
-        SharedMemoryKhpdBackend::create(0, &dp, &lp, 256, 2048).ok()?,
+        SharedMemoryKhpdBackend::create(0, &dp, &lp, 256, 2048).map_err(note_error).ok()?,
     );
     let stop = Arc::new(AtomicBool::new(false));
     let wbe = Arc::clone(&be);
@@ -311,14 +317,14 @@ fn measure_khpd(
     });
     let items: Vec<(u32, &[u8])> = (0..burst).map(|_| (id, payload.as_slice())).collect();
     for _ in 0..8 {
-        let handles = be.dispatch_marshal_batch(&items).ok()?;
+        let handles = be.dispatch_marshal_batch(&items).map_err(note_error).ok()?;
         if let Some(last) = handles.last() {
             calib_wait(be.wait_handle(*last, 1024))?;
         }
     }
     let t0 = Instant::now();
     for _ in 0..iters {
-        let handles = be.dispatch_marshal_batch(&items).ok()?;
+        let handles = be.dispatch_marshal_batch(&items).map_err(note_error).ok()?;
         if let Some(last) = handles.last() {
             calib_wait(be.wait_handle(*last, 1024))?;
         }
@@ -343,7 +349,7 @@ fn measure_urd(
     let burst = shape.expected_burst_size.max(1) as usize;
     let (dp, lp) = temp_pair(DequeVariant::Urd, nonce);
     let be = Arc::new(
-        SharedMemoryUrdBackend::create(0, &dp, &lp, n_thieves, 2048).ok()?,
+        SharedMemoryUrdBackend::create(0, &dp, &lp, n_thieves, 2048).map_err(note_error).ok()?,
     );
     let stop = Arc::new(AtomicBool::new(false));
     let mut workers = Vec::with_capacity(n_thieves);
@@ -365,14 +371,14 @@ fn measure_urd(
     }
     let items: Vec<(u32, &[u8])> = (0..burst).map(|_| (id, payload.as_slice())).collect();
     for _ in 0..8 {
-        let handles = be.dispatch_marshal_batch(&items).ok()?;
+        let handles = be.dispatch_marshal_batch(&items).map_err(note_error).ok()?;
         if let Some(last) = handles.last() {
             calib_wait(be.wait_handle(*last, 1024))?;
         }
     }
     let t0 = Instant::now();
     for _ in 0..iters {
-        let handles = be.dispatch_marshal_batch(&items).ok()?;
+        let handles = be.dispatch_marshal_batch(&items).map_err(note_error).ok()?;
         if let Some(last) = handles.last() {
             calib_wait(be.wait_handle(*last, 1024))?;
         }
@@ -390,7 +396,7 @@ fn measure_urd(
 
 /// Calibrate one cell: measure each candidate variant on `shape` and
 /// write the winner into `table`. Returns the per-variant measurements
-/// + the chosen winner.
+/// + the winner.
 pub fn calibrate_cell(
     table: &mut DispatcherRoutingTable,
     shape: WorkloadShape,
@@ -509,7 +515,7 @@ mod tests {
             &[DequeVariant::ChaseLev],
             32,
         );
-        assert!(report.winner.is_some(), "must pick a winner");
+        assert!(report.winner.is_some(), "the report must have a winner");
         // After calibration the table cell is set to the winner.
         assert_eq!(
             table.pick(&shape),

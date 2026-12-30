@@ -190,10 +190,10 @@ fn main() {
 }
 
 /// Feed the global leaf-stats accumulator per-leaf timing samples that
-/// look LIKE a LatencyBound workload (mean_ns ~ 1500 ns, well above
+/// look like a LatencyBound workload (mean_ns ~ 1500 ns, well above
 /// the 500-ns LatencyBound threshold in `classify_observed`), then
 /// call `tick_auto_classify()` and assert that the active class
-/// migrated AUTOMATICALLY based on what the observer SAW, not what
+/// migrated automatically based on what the observer saw, not what
 /// the test directly set.
 ///
 /// `active_workload_class()` is derived from

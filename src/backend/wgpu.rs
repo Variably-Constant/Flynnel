@@ -3,9 +3,9 @@
 //! [`Backend::Wgpu`].
 //!
 //! [`adapters`] lists the process's adapters once, on the first thread
-//! that asks. A thread that asks while that list is being made is answered
-//! at once with [`BackendError::DeviceUnavailable`], never with a second
-//! list and never by waiting: NVIDIA's Vulkan driver faults when two
+//! that calls it. A thread that calls it while that list is being made gets
+//! [`BackendError::DeviceUnavailable`] at once, never a second list and
+//! never a wait: NVIDIA's Vulkan driver faults when two
 //! threads query one instance's adapters at once, and libglvnd's EGL
 //! initializer is not safe on two threads at once. Without `WGPU_BACKEND`
 //! the list covers Vulkan and Direct3D 12 on Windows, where a thread that
@@ -42,16 +42,16 @@
 //! [`WgpuBackend::launch`] and [`WgpuBackend::launch_sync`] take them by
 //! name: a [`Launch`] gives each binding's resource by variable name or
 //! `group:binding`, a workgroup count in up to three dimensions
-//! ([`LaunchSize`]) and the immediate data as bytes, and can ask how long
-//! the device spent. [`WgpuBackend::binding_info`] lists what a kernel
+//! ([`LaunchSize`]) and the immediate data as bytes, and can request the
+//! time the device spent. [`WgpuBackend::binding_info`] lists what a kernel
 //! declares. Every buffer binds with an explicit size, so `arrayLength`
 //! counts what was given.
 //!
 //! [`DispatchBackend::dispatch_kernel`] and [`WgpuBackend::launch`] return
 //! once the work is on its way. They submit on the calling thread, or, when
-//! the device's measured submit cost is above a cold thread hop, hand the
+//! the device's measured submit cost is above a cold thread hop, pass the
 //! work to a submission thread of the backend's ([`SubmitMode`]); either way
-//! launches reach the queue in the order they were made.
+//! launches get to the queue in the order they were made.
 //! [`DispatchBackend::dispatch_kernel_sync`] and [`WgpuBackend::launch_sync`]
 //! submit on the calling thread and wait, with no timeout, for the work to
 //! finish. On an OpenGL ES device wgpu's own wait
@@ -79,6 +79,7 @@ use crate::backend::{
 };
 use crate::sched::set_once::ClaimOnce;
 use crate::sched::spare_threads;
+use crate::sched::take_all::TakeAll;
 
 /// Kernels one backend can register, as [`crate::backend::cuda`] holds
 /// them: a registration is a startup act per distinct kernel source, and
@@ -99,7 +100,7 @@ const UPLOAD_PROBE_BYTES: usize = 1 << 20;
 /// submission thread would add.
 const HOP_SAMPLES: usize = 8;
 
-/// How long a parked thread sits before each sample of its wake.
+/// How long a parked thread stays parked before each sample of its wake.
 const HOP_PARKED: Duration = Duration::from_millis(1);
 
 /// How long either side of a handover keeps looking for the other before it
@@ -148,8 +149,8 @@ fn is_warp(info: &::wgpu::AdapterInfo) -> bool {
 }
 
 /// The process's wgpu adapters, in the order [`WgpuBackend::open`] takes a
-/// position in. Listed once, on the first thread that asks; a thread that
-/// asks while the list is being made gets
+/// position in. Listed once, on the first thread that calls it; a thread
+/// that calls it while the list is being made gets
 /// [`BackendError::DeviceUnavailable`] at once.
 pub fn adapters() -> Result<&'static [::wgpu::Adapter], BackendError> {
     match ADAPTERS.get_or_claim(list_adapters) {
@@ -233,58 +234,12 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-struct Raised {
-    message: String,
-    next: *mut Raised,
-}
-
-/// Errors the device raised outside any call, taken whole by the next
-/// call.
-#[derive(Default)]
-struct RaisedErrors {
-    head: AtomicPtr<Raised>,
-}
-
-impl RaisedErrors {
-    fn push(&self, message: String) {
-        let node = Box::into_raw(Box::new(Raised { message, next: std::ptr::null_mut() }));
-        let mut head = self.head.load(Ordering::Acquire);
-        loop {
-            // SAFETY: `node` is this thread's until the exchange publishes it.
-            unsafe { (*node).next = head };
-            match self.head.compare_exchange_weak(head, node, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_published) => return,
-                Err(current) => head = current,
-            }
-        }
-    }
-
-    /// Every error raised since the last take, oldest first.
-    fn take(&self) -> Vec<String> {
-        let mut node = self.head.swap(std::ptr::null_mut(), Ordering::AcqRel);
-        let mut out = Vec::new();
-        while !node.is_null() {
-            // SAFETY: the swap made this chain this thread's alone.
-            let raised = unsafe { Box::from_raw(node) };
-            node = raised.next;
-            out.push(raised.message);
-        }
-        out.reverse();
-        out
-    }
-}
-
-impl Drop for RaisedErrors {
-    fn drop(&mut self) {
-        drop(self.take());
-    }
-}
-
 /// What the device's callbacks report: errors raised outside a call, and
 /// whether the device is lost.
 #[derive(Default)]
 struct Health {
-    raised: RaisedErrors,
+    /// Taken whole by the next call.
+    raised: TakeAll<String>,
     lost: AtomicBool,
 }
 
@@ -407,7 +362,7 @@ pub struct LaunchReport {
     /// The workgroups dispatched in x, y and z; all 0 for an indirect
     /// dispatch.
     pub workgroups: [u32; 3],
-    /// Nanoseconds the device spent in the pass, when the launch asked and
+    /// Nanoseconds the device spent in the pass, when the launch requested it and
     /// the device has [`::wgpu::Features::TIMESTAMP_QUERY`].
     pub device_ns: Option<f64>,
 }
@@ -465,7 +420,7 @@ impl Drop for MapOutcome {
     }
 }
 
-/// How launches that do not wait reach the device's queue:
+/// How launches that do not wait get to the device's queue:
 /// [`DispatchBackend::dispatch_kernel`] and [`WgpuBackend::launch`]. Launches
 /// that wait always submit on their own thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -477,38 +432,31 @@ pub enum SubmitMode {
     Thread,
 }
 
-/// One launch handed to the submission thread.
+/// One launch passed to the submission thread.
 struct HandedLaunch {
     commands: ::wgpu::CommandBuffer,
     host_copies: Vec<::wgpu::Buffer>,
-    next: *mut HandedLaunch,
-}
-
-/// A thread waiting until the submission thread has submitted what was handed
-/// to it.
-struct DrainWaiter {
-    thread: std::thread::Thread,
-    next: *mut DrainWaiter,
 }
 
 /// What a backend's submission thread and its callers share.
 struct SubmitShared {
     queue: ::wgpu::Queue,
     health: Arc<Health>,
-    /// Handed launches, newest first.
-    handed_head: AtomicPtr<HandedLaunch>,
+    launches: TakeAll<HandedLaunch>,
     /// Launches handed over, counted before each joins the stack, so a drain
     /// that reads this waits for every launch that came before it.
     handed: AtomicU64,
     submitted: AtomicU64,
-    waiters: AtomicPtr<DrainWaiter>,
+    /// Threads waiting until the submission thread has submitted what was
+    /// handed to it.
+    waiters: TakeAll<std::thread::Thread>,
     sleeping: AtomicBool,
     stop: AtomicBool,
 }
 
 impl SubmitShared {
-    /// Waits, with no timeout, until every launch handed over before this
-    /// call has been submitted.
+    /// Waits, with no timeout, until every launch passed to the submission
+    /// thread before this call has been submitted.
     fn wait_submitted(&self) {
         let target = self.handed.load(Ordering::SeqCst);
         let done = || self.submitted.load(Ordering::SeqCst) >= target;
@@ -516,21 +464,9 @@ impl SubmitShared {
             return;
         }
         loop {
-            let waiter = Box::into_raw(Box::new(DrainWaiter {
-                thread: std::thread::current(),
-                next: std::ptr::null_mut(),
-            }));
-            let mut head = self.waiters.load(Ordering::Relaxed);
-            loop {
-                // SAFETY: `waiter` is this thread's until the exchange publishes it.
-                unsafe { (*waiter).next = head };
-                match self.waiters.compare_exchange_weak(head, waiter, Ordering::SeqCst, Ordering::Relaxed) {
-                    Ok(_published) => break,
-                    Err(current) => head = current,
-                }
-            }
+            self.waiters.push(std::thread::current());
             // Either this read sees the count or the submission thread's
-            // swap, which follows its store, sees the waiter.
+            // take, which follows its store, sees the waiter.
             if done() {
                 return;
             }
@@ -542,17 +478,12 @@ impl SubmitShared {
     }
 
     fn wake_waiters(&self) {
-        let mut node = self.waiters.swap(std::ptr::null_mut(), Ordering::SeqCst);
-        while !node.is_null() {
-            // SAFETY: the swap made this chain this thread's alone, and each
-            // node is a box `wait_submitted` published.
-            let waiter = unsafe { Box::from_raw(node) };
-            node = waiter.next;
-            waiter.thread.unpark();
+        for waiter in self.waiters.take() {
+            waiter.unpark();
         }
     }
 
-    /// Submits one handed launch. A panic in the submit becomes an error the
+    /// Submits one queued launch. A panic in the submit becomes an error the
     /// backend's next call returns, so the launches behind it still go and
     /// nobody's drain waits for ever.
     fn run(&self, commands: ::wgpu::CommandBuffer, host_copies: Vec<::wgpu::Buffer>) {
@@ -568,25 +499,24 @@ impl SubmitShared {
                     None => "a panic with no message".to_owned(),
                 },
             };
-            self.health.raised.push(format!("a handed launch's submit panicked: {why}"));
+            self.health.raised.push(format!("a queued launch's submit panicked: {why}"));
         }
         drop(host_copies);
     }
 }
 
-/// The submission thread's life: submits handed launches in the order they
-/// were handed, looks for more for [`LOOK`], and otherwise sleeps with no
+/// The submission thread's life: submits queued launches in the order they
+/// were queued, looks for more for [`LOOK`], and otherwise sleeps with no
 /// timeout. Ends once `stop` is set and nothing is left.
 fn run_submissions(shared: &SubmitShared) {
     loop {
-        let mut newest = shared.handed_head.swap(std::ptr::null_mut(), Ordering::SeqCst);
-        if newest.is_null() {
-            if shared.stop.load(Ordering::SeqCst) {
+        if shared.launches.is_empty() {
+            // The launches are read again after the flag, since one can come
+            // between the two.
+            if shared.stop.load(Ordering::SeqCst) && shared.launches.is_empty() {
                 return;
             }
-            let arrived = || {
-                !shared.handed_head.load(Ordering::SeqCst).is_null() || shared.stop.load(Ordering::SeqCst)
-            };
+            let arrived = || !shared.launches.is_empty() || shared.stop.load(Ordering::SeqCst);
             if !look_for(&arrived) {
                 shared.sleeping.store(true, Ordering::SeqCst);
                 if !arrived() {
@@ -596,19 +526,7 @@ fn run_submissions(shared: &SubmitShared) {
             }
             continue;
         }
-        let mut oldest: *mut HandedLaunch = std::ptr::null_mut();
-        while !newest.is_null() {
-            // SAFETY: the swap made this chain this thread's alone.
-            let next = unsafe { (*newest).next };
-            unsafe { (*newest).next = oldest };
-            oldest = newest;
-            newest = next;
-        }
-        while !oldest.is_null() {
-            // SAFETY: as above, and each node is a box `hand_over` published.
-            let handed = unsafe { Box::from_raw(oldest) };
-            oldest = handed.next;
-            let HandedLaunch { commands, host_copies, next: _next } = *handed;
+        for HandedLaunch { commands, host_copies } in shared.launches.take().oldest_first() {
             shared.run(commands, host_copies);
             shared.submitted.fetch_add(1, Ordering::SeqCst);
             shared.wake_waiters();
@@ -617,7 +535,7 @@ fn run_submissions(shared: &SubmitShared) {
 }
 
 /// A backend's submission thread, stopped and joined when dropped once it has
-/// submitted everything handed to it.
+/// submitted everything passed to it.
 struct SubmitThread {
     shared: Arc<SubmitShared>,
     thread: std::thread::Thread,
@@ -630,10 +548,10 @@ impl SubmitThread {
         let shared = Arc::new(SubmitShared {
             queue: queue.clone(),
             health: Arc::clone(health),
-            handed_head: AtomicPtr::new(std::ptr::null_mut()),
+            launches: TakeAll::new(),
             handed: AtomicU64::new(0),
             submitted: AtomicU64::new(0),
-            waiters: AtomicPtr::new(std::ptr::null_mut()),
+            waiters: TakeAll::new(),
             sleeping: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
@@ -653,16 +571,7 @@ impl SubmitThread {
     fn hand_over(&self, commands: ::wgpu::CommandBuffer, host_copies: Vec<::wgpu::Buffer>) {
         let shared = &*self.shared;
         shared.handed.fetch_add(1, Ordering::SeqCst);
-        let node = Box::into_raw(Box::new(HandedLaunch { commands, host_copies, next: std::ptr::null_mut() }));
-        let mut head = shared.handed_head.load(Ordering::Relaxed);
-        loop {
-            // SAFETY: `node` is this thread's until the exchange publishes it.
-            unsafe { (*node).next = head };
-            match shared.handed_head.compare_exchange_weak(head, node, Ordering::SeqCst, Ordering::Relaxed) {
-                Ok(_published) => break,
-                Err(current) => head = current,
-            }
-        }
+        shared.launches.push(HandedLaunch { commands, host_copies });
         // Either this read sees it asleep or its read of the stack, which
         // follows its store, sees this launch.
         if shared.sleeping.load(Ordering::SeqCst) {
@@ -685,7 +594,7 @@ impl Drop for SubmitThread {
 
 /// Looks for `ready` for [`LOOK`] without sleeping: spinning, and every
 /// sixteenth turn yielding, which runs the other side where both share a
-/// processor. Answers whether it came.
+/// processor. Returns whether it came.
 fn look_for(ready: &impl Fn() -> bool) -> bool {
     let start = Instant::now();
     let mut turns = 0u32;
@@ -748,7 +657,7 @@ fn measure_cold_hop() -> Option<Duration> {
     Some(median(&mut samples))
 }
 
-/// The mode a device's measured submit cost and cold hop choose.
+/// The mode set by a device's measured submit cost and cold hop.
 fn mode_for(submit: Duration, hop: Option<Duration>) -> SubmitMode {
     match hop {
         Some(hop) if submit > hop => SubmitMode::Thread,
@@ -876,7 +785,7 @@ impl WgpuBackend {
         &self.limits
     }
 
-    /// How launches that do not wait reach the queue: [`SubmitMode::Thread`]
+    /// How launches that do not wait get to the queue: [`SubmitMode::Thread`]
     /// after [`Self::open`] when [`Self::measured_submit_ns`] is above
     /// [`Self::measured_hop_ns`], until [`Self::set_submit_mode`] says
     /// otherwise.
@@ -884,8 +793,8 @@ impl WgpuBackend {
         if self.hands_over.load(Ordering::Acquire) { SubmitMode::Thread } else { SubmitMode::Inline }
     }
 
-    /// Sets how launches that do not wait reach the queue, in place of what
-    /// [`Self::open`] measured. Launches already handed over are submitted
+    /// Sets how launches that do not wait get to the queue, in place of what
+    /// [`Self::open`] measured. Launches already queued are submitted
     /// first. [`SubmitMode::Thread`] stays [`SubmitMode::Inline`] when the
     /// thread cannot start.
     pub fn set_submit_mode(&self, mode: SubmitMode) {
@@ -916,7 +825,7 @@ impl WgpuBackend {
         }
     }
 
-    /// Waits, with no timeout, until every launch handed to the submission
+    /// Waits, with no timeout, until every launch passed to the submission
     /// thread before this call is on the queue, which direct use of the queue
     /// must follow.
     fn drain(&self) {
@@ -998,7 +907,7 @@ impl WgpuBackend {
 
     /// As [`Self::launch`], submitting on the calling thread, then waits, with
     /// no timeout, for the work to finish, and reads how long the device spent
-    /// when the launch asked.
+    /// when the launch requested it.
     pub fn launch_sync(&self, handle: KernelHandle, launch: &Launch<'_>) -> Result<LaunchReport, BackendError> {
         let program = self.program(handle)?;
         let resources = named_resources(&program.bindings, launch.bindings)?;
@@ -1125,7 +1034,7 @@ impl WgpuBackend {
             }
         });
         // A wait can return while another thread's poll runs this map's
-        // callback, so the callback's own word decides when the map is done.
+        // callback, so the callback's own word says when the map is done.
         loop {
             self.wait_done()?;
             match outcome.state.load(Ordering::Acquire) {
@@ -1155,7 +1064,7 @@ impl WgpuBackend {
     }
 
     /// Waits, with no timeout, until the work submitted so far has finished,
-    /// launches handed to the submission thread included, then fails with
+    /// launches passed to the submission thread included, then fails with
     /// anything the device raised meanwhile.
     pub fn wait(&self) -> Result<(), BackendError> {
         self.wait_done()?;
@@ -1186,15 +1095,18 @@ impl WgpuBackend {
         if self.health.lost.load(Ordering::Acquire) {
             return Err(BackendError::DeviceUnavailable(self.id()));
         }
-        let raised = self.health.raised.take();
-        if raised.is_empty() {
-            Ok(())
-        } else {
-            Err(BackendError::Launch(format!(
-                "the device raised outside a call: {}",
-                raised.join("; ")
-            )))
+        if self.health.raised.is_empty() {
+            return Ok(());
         }
+        let raised: Vec<String> = self.health.raised.take().oldest_first().collect();
+        if raised.is_empty() {
+            // Another call took them.
+            return Ok(());
+        }
+        Err(BackendError::Launch(format!(
+            "the device raised outside a call: {}",
+            raised.join("; ")
+        )))
     }
 
     /// Refuses a buffer another backend allocated.
@@ -1229,10 +1141,10 @@ impl WgpuBackend {
         Ok(())
     }
 
-    /// Encodes and submits one launch under a validation scope, answering
+    /// Encodes and submits one launch under a validation scope, returning
     /// its workgroups. `resources` holds one resource per binding in the
     /// program's order, and `immediates` the program's whole immediate data.
-    /// A launch that `waits` submits here, after any handed over before it;
+    /// A launch that `waits` submits here, after any queued before it;
     /// one that does not goes by the backend's [`SubmitMode`].
     fn submit(
         &self,
@@ -1880,7 +1792,7 @@ impl DispatchBackend for WgpuBackend {
 }
 
 /// A GL buffer of `bytes` bytes made on `device`'s own GL context and
-/// handed to wgpu with the backend's usages and `extra`, which binds it like
+/// passed to wgpu with the backend's usages and `extra`, which binds it like
 /// any other buffer; its name is what [`gl_map_read`] maps.
 fn gl_buffer(
     device: &::wgpu::Device,
@@ -2006,7 +1918,7 @@ fn hash(@builtin(global_invocation_id) id: vec3<u32>) {
 
     /// The adapter list, once whichever test claimed it has published it:
     /// the tests run on parallel threads, and while one lists, the others
-    /// are answered `DeviceUnavailable` at once.
+    /// get `DeviceUnavailable` at once.
     fn listed() -> &'static [::wgpu::Adapter] {
         match adapters() {
             Ok(list) => list,
@@ -2616,7 +2528,7 @@ fn fold() { state[0] = state[0] * 31u + args.value; }
     }
 
     #[test]
-    fn launches_reach_the_queue_in_order_in_either_mode() {
+    fn launches_get_to_the_queue_in_order_in_either_mode() {
         let Some(backend) = software_backend() else { return };
         let kernel = backend.register_kernel("fold", FOLD.as_bytes()).expect("compiles");
         for mode in [SubmitMode::Thread, SubmitMode::Inline, SubmitMode::Thread] {
@@ -2744,7 +2656,7 @@ fn fold() { state[0] = state[0] * 31u + args.value; }
     fn the_backend_never_waits_with_a_timeout() {
         let source = include_str!("wgpu.rs");
         let timed = ["timeout", ": Some"].concat();
-        assert!(!source.contains(&timed), "a wait in the backend carries a timeout");
+        assert!(!source.contains(&timed), "a wait in the backend has a timeout");
         let waits = source.matches(&["PollType::", "wait_indefinitely"].concat()).count();
         assert_eq!(waits, 1, "wait_done is the backend's only wait");
     }

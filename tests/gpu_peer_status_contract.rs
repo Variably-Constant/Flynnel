@@ -1,9 +1,9 @@
-//! A slot that fails reaches the caller as an error, and one that
+//! A slot that fails gets to the caller as an error, and one that
 //! succeeds does not.
 //!
 //! `wait` converts a completed-but-failed slot into `Err`, so a caller
-//! testing only for an error cannot read an unfilled payload as an
-//! answer; `wait_status` hands back the raw word for a caller that
+//! testing only for an error cannot read an unfilled payload as a
+//! result; `wait_status` returns the raw word for a caller that
 //! wants to tell a lost rank from a timeout itself. Both are exercised
 //! here against a slot that genuinely fails on the device rather than
 //! a constructed status, because a counter or a branch that has never
@@ -28,7 +28,7 @@ fn peer() -> GpuPeer {
 }
 
 #[test]
-fn a_failed_slot_reaches_the_caller_as_an_error() {
+fn a_failed_slot_gets_to_the_caller_as_an_error() {
     let _device = common::device();
     let mut peer = peer();
 
@@ -38,14 +38,14 @@ fn a_failed_slot_reaches_the_caller_as_an_error() {
     assert_eq!(
         peer.wait(ok, Duration::from_secs(5)).expect("a nop completes"),
         STATUS_DONE,
-        "a slot that did its work answers Ok"
+        "a slot that did its work returns Ok"
     );
     peer.reap(ok).expect("reap the nop");
 
     let bad = peer.submit(OP_UNKNOWN, &[]).expect("submit an unknown op");
     let err = peer
         .wait(bad, Duration::from_secs(5))
-        .expect_err("an unknown opcode fails on the device and must not answer Ok");
+        .expect_err("an unknown opcode fails on the device and must not return Ok");
     assert!(
         !matches!(err, flynnel::gpu_peer::GpuPeerError::Timeout),
         "the slot completed; the error must say it failed, not that it never finished: {err}"
@@ -54,14 +54,14 @@ fn a_failed_slot_reaches_the_caller_as_an_error() {
 }
 
 #[test]
-fn wait_status_hands_back_the_failed_word_instead_of_an_error() {
+fn wait_status_returns_the_failed_word_instead_of_an_error() {
     let _device = common::device();
     let mut peer = peer();
 
     let bad = peer.submit(OP_UNKNOWN, &[]).expect("submit an unknown op");
     assert_eq!(
         peer.wait_status(bad, Duration::from_secs(5))
-            .expect("wait_status answers Ok for any slot that finished"),
+            .expect("wait_status returns Ok for any slot that finished"),
         STATUS_ERR,
         "the raw word is what lets a caller tell a failed slot from a timeout"
     );

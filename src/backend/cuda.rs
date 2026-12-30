@@ -27,11 +27,11 @@
 //! - Device memory: a [`DeviceBuffer`] is made by
 //!   [`CudaBackend::alloc_zeroed`] or [`CudaBackend::upload`], written
 //!   by [`CudaBackend::copy_in`], read by [`CudaBackend::copy_out`] or
-//!   [`CudaBackend::copy_out_range`], handed to a kernel by
+//!   [`CudaBackend::copy_out_range`], passed to a kernel by
 //!   [`DeviceBuffer::arg`], and freed when dropped.
 //! - Mapped memory: a [`MappedBuffer`] is page-locked host memory the
 //!   device reads and writes directly, made by [`CudaBackend::map_host`],
-//!   written and read through its host slices with no copy, handed to a
+//!   written and read through its host slices with no copy, passed to a
 //!   kernel by [`MappedBuffer::arg`], and freed when dropped.
 //! - [`CudaBackend::device_name`] and [`CudaBackend::mem_info`], so a
 //!   caller can refuse or cut a block before allocating it.
@@ -98,7 +98,7 @@ type WorkItem = Box<dyn FnOnce() + Send + 'static>;
 
 mod sealed {
     /// What a [`super::DeviceElement`] needs from cudarc, kept off the
-    /// public trait so no cudarc name reaches a caller's signature.
+    /// public trait so no cudarc name gets to a caller's signature.
     pub trait Sealed:
         cudarc::driver::DeviceRepr + cudarc::driver::ValidAsZeroBits + Copy + Send + Sync + 'static
     {
@@ -148,7 +148,7 @@ impl<T: DeviceElement> DeviceBuffer<T> {
         self.slice.is_empty()
     }
 
-    /// The buffer as a kernel argument. It reaches the kernel as a 64-bit
+    /// The buffer as a kernel argument. It gets to the kernel as a 64-bit
     /// device pointer to its first element.
     pub fn arg(&self) -> KernelArg<'_> {
         KernelArg::Buffer(self)
@@ -174,7 +174,7 @@ impl<T: DeviceElement> std::fmt::Debug for DeviceBuffer<T> {
 /// Page-locked host memory holding a run of `T` that one CUDA device
 /// reads and writes directly, made by [`CudaBackend::map_host`].
 ///
-/// A kernel reaches it over the bus through [`Self::arg`], so what the
+/// A kernel gets to it over the bus through [`Self::arg`], so what the
 /// host writes into [`Self::as_mut_slice`] needs no copy in and what a
 /// kernel writes is read from [`Self::as_slice`] with no copy out. Every
 /// device access crosses the bus, so a buffer a kernel reads many times,
@@ -203,7 +203,7 @@ impl<T: DeviceElement> MappedBuffer<T> {
         self.len == 0
     }
 
-    /// The buffer as a kernel argument. It reaches the kernel as the
+    /// The buffer as a kernel argument. It gets to the kernel as the
     /// 64-bit device address of its first element.
     pub fn arg(&self) -> KernelArg<'_> {
         KernelArg::Buffer(&self.memory)
@@ -367,7 +367,7 @@ impl Drop for MappedMemory {
     }
 }
 
-/// A launch's view of one [`KernelArg::Buffer`]: the typed slice, handed
+/// A launch's view of one [`KernelArg::Buffer`]: the typed slice, passed
 /// to cudarc as it is, so cudarc orders the launch after the buffer's
 /// last write and its free after the launch.
 enum BufferRef<'a> {
@@ -440,12 +440,12 @@ pub struct CudaBackend {
     /// Independent of the default `stream` so two operations on
     /// different streams overlap on the GPU. Consumers that
     /// alternate device buffers across iterations use this stream
-    /// for the "pong" iteration while `stream` carries the "ping".
+    /// for the "pong" iteration while `stream` runs the "ping".
     secondary_stream: Arc<CudaStream>,
     caps: BackendCapabilities,
     next_handle: AtomicU64,
-    /// Loaded kernels indexed by the handle the registration handed
-    /// out. `next_handle` counts up from zero, so the handle IS the
+    /// Loaded kernels indexed by the handle the registration
+    /// returned. `next_handle` counts up from zero, so the handle is the
     /// index and there is nothing to hash. Nothing is ever removed:
     /// entries live until the backend drops, which is what keeps a
     /// module alive for as long as any function pointer taken from it.
@@ -548,7 +548,7 @@ impl DeviceInfo {
     ///
     /// [`BackendError::DeviceUnavailable`] when the driver is not loadable
     /// or has no device `ordinal`, and when it refuses any one fact, which
-    /// is named in a note beside the driver's answer rather than read as
+    /// is named in a note beside the driver's response rather than read as
     /// zero.
     pub fn of_ordinal(ordinal: u32) -> Result<Self, BackendError> {
         use sys::CUdevice_attribute as A;
@@ -569,7 +569,7 @@ impl DeviceInfo {
             let value = unsafe { result::device::get_attribute(device, attribute) }
                 .map_err(|e| unavailable(format!("reading {attribute:?}: {e:?}")))?;
             u32::try_from(value)
-                .map_err(|e| unavailable(format!("{attribute:?} answered {value}: {e}")))
+                .map_err(|e| unavailable(format!("{attribute:?} returned {value}: {e}")))
         };
         let flag = |attribute: A| fact(attribute).map(|value| value != 0);
         let name = result::device::get_name(device)
@@ -634,7 +634,7 @@ impl CudaBackend {
     /// first NVIDIA GPU).
     ///
     /// A driver refusal is [`BackendError::DeviceUnavailable`], which
-    /// carries no text, so the driver's own error is written as a note
+    /// has no text, so the driver's own error is written as a note
     /// beside it.
     pub fn with_device(device_id: u32) -> Result<Self, BackendError> {
         driver_loadable(device_id)?;
@@ -700,7 +700,7 @@ impl CudaBackend {
     /// Independent of [`Self::stream`]; operations queued on the
     /// two streams overlap on the GPU. Consumers alternating
     /// device-buffer pairs across iterations use this stream for
-    /// the "pong" iteration while [`Self::stream`] carries the
+    /// the "pong" iteration while [`Self::stream`] runs the
     /// "ping".
     pub fn secondary_stream(&self) -> &Arc<CudaStream> {
         &self.secondary_stream
@@ -787,7 +787,7 @@ impl CudaBackend {
             .map_err(|e| memory_error(what(), e))?;
         let Some(host) = NonNull::new(raw.cast::<u8>()) else {
             return Err(BackendError::Memory(format!(
-                "{}: the driver answered a null address",
+                "{}: the driver returned a null address",
                 what()
             )));
         };
@@ -807,7 +807,7 @@ impl CudaBackend {
             return Err(memory_error(format!("{}: no device address", what()), e));
         }
         // SAFETY: the allocation is `bytes` long and writable, and no launch
-        // can reach it before this returns.
+        // can get to it before this returns.
         unsafe { host.as_ptr().write_bytes(0, bytes) };
         Ok(MappedBuffer {
             memory: MappedMemory {
@@ -950,7 +950,7 @@ impl CudaBackend {
             Ok(())
         } else {
             Err(BackendError::Memory(format!(
-                "a buffer allocated by another CUDA backend was handed to device {}'s",
+                "a buffer allocated by another CUDA backend was passed to device {}'s",
                 self.device_id
             )))
         }
@@ -962,7 +962,7 @@ impl CudaBackend {
     /// The PTX is compiled for this device by the driver's own JIT, so
     /// loading needs no CUDA toolkit and never calls NVRTC: PTX written
     /// once for a target the driver supports loads on any machine with an
-    /// NVIDIA driver. A refusal is [`BackendError::KernelCompile`] carrying
+    /// NVIDIA driver. A refusal is [`BackendError::KernelCompile`] with
     /// the driver's error and the JIT's error and information logs.
     pub fn register_ptx(&self, name: &str, ptx: &str) -> Result<KernelHandle, BackendError> {
         if ptx.contains('\0') {
@@ -993,7 +993,7 @@ impl CudaBackend {
             _module: module,
             function,
         }));
-        // The counter handed this index to this call alone, so nothing
+        // The counter gave this index to this call alone, so nothing
         // else writes this slot, and the entry is complete before the
         // pointer that publishes it.
         self.kernels[index].store(entry, Ordering::Release);
@@ -1008,7 +1008,7 @@ impl CudaBackend {
     /// `stream_for_slot(iter & 1)` so adjacent iterations queue
     /// on independent streams and overlap on the GPU.
     ///
-    /// A count of zero launches nothing and answers `Ok`. A
+    /// A count of zero launches nothing and returns `Ok`. A
     /// [`KernelArg::HostSlice`] is copied to device memory of its own on
     /// `stream` before the launch and freed after it. A
     /// [`KernelArg::Buffer`] must be one this backend allocated.
@@ -1203,7 +1203,7 @@ impl DispatchBackend for CudaBackend {
     ) -> Result<(), BackendError> {
         // CUDA launches queue asynchronously on the stream; the
         // completion contract the auto-routing layer times against
-        // needs the launch AND a stream synchronize.
+        // needs the launch and a stream synchronize.
         self.dispatch_kernel(handle, count, args)?;
         self.stream
             .synchronize()
@@ -1256,7 +1256,7 @@ fn note_mapped(stream: &CudaStream, buffers: &[BufferRef<'_>]) -> Result<(), Bac
 /// `device_id`. Two gates before the first driver call: cudarc resolves
 /// its symbols lazily and panics when it cannot load libcuda, so the
 /// driver must be known loadable first. `cuda_available` is the cached
-/// probe, and `is_culib_present` answers against cudarc's own
+/// probe, and `is_culib_present` checks against cudarc's own
 /// library-name candidates.
 fn driver_loadable(device_id: u32) -> Result<(), BackendError> {
     if !crate::backend::detect::cuda_available() {
@@ -1270,22 +1270,22 @@ fn driver_loadable(device_id: u32) -> Result<(), BackendError> {
     Ok(())
 }
 
-/// `DeviceUnavailable` for a driver refusal. The variant carries no text,
+/// `DeviceUnavailable` for a driver refusal. The variant has no text,
 /// so the driver's own error is written as a note beside it rather than
 /// dropped.
 fn map_driver_error(device_id: u32, e: DriverError) -> BackendError {
     BackendError::DeviceUnavailable(Backend::Cuda { device_id }).map_io_context(format!("{e:?}"))
 }
 
-/// A memory call's failure with the driver's error beside what was asked.
+/// A memory call's failure with the driver's error beside what was requested.
 fn memory_error(what: String, e: DriverError) -> BackendError {
     BackendError::Memory(format!("{what}: {e:?}"))
 }
 
 /// The driver JIT's own account of why it refused `ptx`. The text is
 /// loaded a second time through `cuModuleLoadDataEx` with error and
-/// information log buffers, and the logs are what that answers; a second
-/// attempt that loads is unloaded at once and says so.
+/// information log buffers, and the logs are what that returns; a second
+/// attempt that loads is unloaded at once and reports it.
 fn jit_logs(context: &CudaContext, ptx: &str) -> String {
     let source = match std::ffi::CString::new(ptx) {
         Ok(source) => source,
@@ -1335,7 +1335,7 @@ fn jit_logs(context: &CudaContext, ptx: &str) -> String {
         // holds it.
         let unloaded = unsafe { cudarc::driver::result::module::unload(module) };
         text.push_str(&format!(
-            "; that load succeeded, and unloading it answered {unloaded:?}"
+            "; that load succeeded, and unloading it returned {unloaded:?}"
         ));
     }
     text
@@ -1362,7 +1362,7 @@ impl Drop for CudaBackend {
             && let Err(panicked) = handle.join()
         {
             // A worker that died of a panic took its work with it, and
-            // a drop cannot return that to anyone. Saying so is the
+            // a drop cannot return that to anyone. Reporting it is the
             // only thing left; dropping it reports a clean shutdown.
             notice!(
                 "flynnel: CUDA backend worker thread panicked: {}",
@@ -1380,7 +1380,7 @@ impl Drop for CudaBackend {
     }
 }
 
-/// Whatever a panicking thread carried, as text.
+/// A panicking thread's payload, as text.
 fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         return (*s).to_string();
@@ -1393,7 +1393,7 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
 
 /// Helper used in the constructor to attach a context note
 /// to a `DeviceUnavailable` error before returning. The
-/// `BackendError::DeviceUnavailable` variant carries no message
+/// `BackendError::DeviceUnavailable` variant has no message
 /// field; the trait-side context is preserved by writing it as a note.
 trait WithIoContext: Sized {
     fn map_io_context(self, msg: String) -> Self;
@@ -1420,7 +1420,7 @@ mod tests {
 
     /// The backend on device 0, or `None` on a host with no usable CUDA
     /// device, which is what these tests skip on. Any other refusal
-    /// fails the test that asked, rather than reading as no device.
+    /// fails the test that requested it, rather than reading as no device.
     fn backend() -> Option<CudaBackend> {
         match CudaBackend::new() {
             Ok(backend) => Some(backend),
@@ -1555,7 +1555,7 @@ mod tests {
     }
 
     #[test]
-    fn a_host_slice_reaches_the_kernel_as_device_memory() {
+    fn a_host_slice_gets_to_the_kernel_as_device_memory() {
         let Some(backend) = backend() else {
             return;
         };
@@ -1616,7 +1616,7 @@ mod tests {
     }
 
     #[test]
-    fn the_device_answers_its_name_and_memory() {
+    fn the_device_reports_its_name_and_memory() {
         let Some(backend) = backend() else {
             return;
         };
@@ -1808,7 +1808,7 @@ mod tests {
     }
 
     #[test]
-    fn the_device_answers_every_fact_and_agrees_with_the_context() {
+    fn the_device_reports_every_fact_and_agrees_with_the_context() {
         let Some(backend) = backend() else {
             return;
         };

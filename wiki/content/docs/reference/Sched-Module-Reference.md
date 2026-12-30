@@ -1268,7 +1268,7 @@ Construct a deque with `capacity` slots (rounded up to next power of two, minimu
 
 ### `Worker<T>`
 
-Owner half. Single-owner-writer: only one thread may hold a `Worker<T>` at a time.
+Owner half, for one thread at a time. It can move to another thread, and the compiler rejects a program that shares it between two threads.
 
 - `Worker::push(item) -> Result<(), T>`: LIFO push. Returns `Err(item)` on capacity overflow (the in-house deque is bounded).
 - `Worker::pop() -> Steal<T>`: LIFO pop with the SeqCst-fence + CAS-on-top single-item race resolution.
@@ -1329,7 +1329,7 @@ pub enum SpscPopResult<T> {
 }
 ```
 
-The producer Release-stores `tail` and the consumer Release-stores `head`, and the two counters are on separate cache lines. The Acquire/Release pair orders the producer's slot write before the consumer's slot read. It needs none of the per-slot CAS that the MPMC ring pays on every push and pop.
+The producer Release-stores `tail` and the consumer Release-stores `head`, and the two counters are on separate cache lines. The Acquire/Release pair orders the producer's slot write before the consumer's slot read. It needs none of the per-slot CAS that the MPMC ring pays on every push and pop. Each of the two handles is for one thread at a time. It can move to another thread, and the compiler rejects a program that shares it between two threads.
 
 ## `flynnel_ring_mpsc`
 
@@ -1349,7 +1349,7 @@ pub enum MpscPopResult<T> {
 }
 ```
 
-`MpscProducer<T>` is `Clone` and `Send`; any number of producer threads can hold one. The single consumer reads via `Release-store` on `head` with no contention.
+`MpscProducer<T>` is `Clone` and `Send`; any number of producer threads can hold one. `MpscConsumer<T>` is for one thread at a time. It can move to another thread, and the compiler rejects a program that shares it between two threads. The single consumer reads via `Release-store` on `head` with no contention.
 
 ## `flynnel_ring_composed`
 
@@ -1378,7 +1378,7 @@ pub struct ComposedMpmc<T: Send> {
 }
 ```
 
-The MPSC variant fits the per-worker mailbox shape (N producers -> 1 consumer); the MPMC grid fits the cross-process dispatch surface (N producers -> M consumers, each producer sends to a target consumer round-robin).
+The MPSC variant fits the per-worker mailbox shape (N producers -> 1 consumer); the MPMC grid fits the cross-process dispatch surface (N producers -> M consumers, each producer sends to a target consumer round-robin). Each handle is for one thread at a time, as those of the SPSC ring are.
 
 Measured on a 44-thread AMD EPYC Genoa machine in the Heavy/100k MPMC cell, the composed grid moved 21.08 M items/s against the Vyukov ring's 9.81 M/s, 2.15 times as many, and 19.44 M/s against 9.81 M/s, 1.98 times as many, with both given the same total buffer.
 
@@ -1426,7 +1426,7 @@ pub enum NotifyTrySendResult<T> {
 
 - `NotifyHub::new(capacity, n_consumers) -> Self`: allocates the ring + a fixed-size boxed slice of `n_consumers` set-once `Arc<Parker>` cells. The fixed-size pre-allocation means the wake path is Mutex-free.
 - `NotifyHub::sender() -> NotifySender`: clone a producer handle.
-- `NotifyHub::register_consumer() -> NotifyReceiver`: call from the consumer thread; allocates a `Parker` capturing `thread::current()`, claims the next parker slot, returns the receiver.
+- `NotifyHub::register_consumer() -> NotifyReceiver`: call from the consumer thread; allocates a `Parker` capturing `thread::current()`, claims the next parker slot, returns the receiver. A receiver that registers after `n_consumers` others gets no slot, so no sender wakes it, and it looks at the ring every 10 ms.
 - `NotifyHub::shutdown_on_drop() -> NotifyShutdownOnDrop`: RAII guard that calls `shutdown` on drop. Hold one inside each stage thread so a panic's unwind shuts the hub down.
 - `NotifySender::send(item) -> NotifySendResult`: Puts an item into the ring and wakes one consumer. When the ring is full, the sender polls it for the time in the [table of readers](#readers). Then it sleeps until a receiver takes an item.
 - `NotifyReceiver::recv() -> Option<T>`: Takes an item from the ring. When the ring is empty, the receiver looks at it up to eight times and yields its processor after each look. Then it sleeps until a sender wakes it. When the process has more threads that want to run than there are processors, the receiver polls the ring for the time in the same table and does not yield. The result is `None` when the hub is shut down and the ring is empty.

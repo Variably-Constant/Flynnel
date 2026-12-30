@@ -9,7 +9,7 @@ from flynnel.sched.plan import kband_for
 from flynnel.sched.workload_shape import WorkloadShape
 
 
-def test_a_plan_keeps_what_it_was_built_with():
+def test_a_plan_stores_what_it_was_built_with():
     plan = flynnel.JobPlan(8, 100_000, smt=True, workers=4, variant=flynnel.Variant.Faithful)
     assert (plan.k_outer, plan.batch_size, plan.smt, plan.workers) == (8, 100_000, True, 4)
     assert plan.variant == flynnel.Variant.Faithful
@@ -109,7 +109,7 @@ def test_plans_compare_by_value():
     assert flynnel.JobPlan(8, 1000, smt=True) != flynnel.JobPlan(8, 1000)
 
 
-def test_a_resolution_answers_for_this_host():
+def test_a_resolution_describes_this_host():
     resolved = flynnel.JobPlan(12, 1 << 20).resolve()
     assert (resolved.k_outer, resolved.batch_size) == (12, 1 << 20)
     assert resolved.resolved_workers >= 1
@@ -155,13 +155,13 @@ def test_the_leaf_width_model_solves_only_with_both_costs():
     assert one.optimal_chunk_count is None
 
 
-def test_kband_for_answers_a_tier_for_every_band():
+def test_kband_for_returns_a_tier_for_every_band():
     tiers = [kband_for(k) for k in range(15)]
     assert all(isinstance(tier, flynnel.SchedTier) for tier in tiers)
     assert tiers[0] == flynnel.SchedTier.Inline
 
 
-def test_each_dispatch_profile_carries_its_defaults():
+def test_each_dispatch_profile_has_its_defaults():
     profile = flynnel.DispatchProfile
     assert profile.LatencyBound.is_latency_bound() is True
     assert profile.PortBound.is_latency_bound() is False

@@ -43,14 +43,20 @@ impl SpareThreads {
             panicked: AtomicBool::new(false),
             caller: thread::current(),
         });
-        // SAFETY: only the lifetimes change. Each closure below is done with
-        // `body` before it takes itself off `left`, and this call neither
-        // returns nor unwinds before `left` has read zero.
-        let shared = unsafe { core::mem::transmute::<&Body<'_>, &'static Body<'static>>(body) };
+        // SAFETY: only the lifetime changes, and only of a raw pointer.
+        let body_address = unsafe {
+            core::mem::transmute::<*const Body<'_>, *const Body<'static>>(core::ptr::from_ref(body))
+        };
         for at in 1..=others {
             let parts = Arc::clone(&parts);
+            let body = BodyAddress(body_address);
             self.run(Box::new(move || {
-                parts.end(panic::catch_unwind(AssertUnwindSafe(|| run_part(shared, at))));
+                // SAFETY: the reference ends with `run_part`, before this
+                // closure takes itself off `left`, and the call that owns
+                // the body neither returns nor unwinds before `left` has
+                // read zero.
+                let run = AssertUnwindSafe(|| run_part(unsafe { body.get() }, at));
+                parts.end(panic::catch_unwind(run));
             }));
         }
         let mine = panic::catch_unwind(AssertUnwindSafe(|| run_part(body, 0)));
@@ -64,6 +70,25 @@ impl SpareThreads {
             !parts.panicked.load(Ordering::Relaxed),
             "the body of a parallel loop panicked on another thread"
         );
+    }
+}
+
+/// The address of a loop's body, for a closure that still runs when it has
+/// told the caller that its part is done. A reference in such a closure would
+/// have to stay valid until the closure returns, and the caller may free the
+/// body before that.
+struct BodyAddress(*const Body<'static>);
+
+// SAFETY: a `Body` is `Sync`, so any thread may use it.
+unsafe impl Send for BodyAddress {}
+
+impl BodyAddress {
+    /// # Safety
+    ///
+    /// The body lives as long as the reference is used.
+    unsafe fn get(&self) -> &Body<'static> {
+        // SAFETY: this function's contract.
+        unsafe { &*self.0 }
     }
 }
 

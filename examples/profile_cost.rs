@@ -2,7 +2,7 @@
 //!
 //! The three dispatch figures are measured once per host and persisted
 //! for every process after. A draw taken while a neighbor held half the
-//! machine is slow in all three, and the spread a record already carries
+//! machine is slow in all three, and the spread a record already has
 //! cannot see it: uniform contention makes every sample slow by about
 //! the same amount, so the samples agree with each other on the wrong
 //! number.
@@ -15,13 +15,13 @@
 //! # Why the pin is the arm rather than a switch inside one process
 //!
 //! The profile is read once per process and cached with the rest of the
-//! host profile, so one process carries one profile for its life. Two
-//! processes is the only shape available. The hazard that usually
-//! carries - that comparing across processes prices the calibration
-//! draw - does not apply here, because the draw is exactly what both
+//! host profile, so one process has one profile for its life. Two
+//! processes is the only shape available. The usual hazard, that
+//! comparing across processes prices the calibration draw, does not
+//! apply here, because the draw is exactly what both
 //! arms hold fixed by pinning rather than measuring.
 //!
-//! # Size the work where the profile decides something
+//! # Size the work where the profile changes something
 //!
 //! A dispatch far above the collapse threshold routes the same way
 //! under any profile, and a run there measures nothing however wrong
@@ -68,7 +68,7 @@ where
 /// The three cases are different findings and do not share a line. A
 /// pin that was never requested is the ordinary measured case. A pin
 /// that was requested and could not be read falls back to measuring
-/// SILENTLY inside the library, so a row from it looks exactly like a
+/// silently inside the library, so a row from it looks exactly like a
 /// pinned row while being nothing of the kind - which is the failure
 /// this whole harness exists to make visible, and it would be absurd to
 /// reproduce it here.
@@ -81,8 +81,8 @@ fn report_pin() {
         ),
         Err(env::VarError::NotUnicode(raw)) => eprintln!(
             "FLYNNEL_HOST_PROFILE_NS is set to something that is not UTF-8 ({raw:?}); the \
-             library cannot read it either and will MEASURE instead, so this row is not \
-             the pinned arm it was asked to be"
+             library cannot read it either and will measure instead, so this row is not \
+             the pinned arm it was set to be"
         ),
     }
 }

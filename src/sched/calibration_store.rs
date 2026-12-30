@@ -69,19 +69,20 @@ pub const CALIBRATION_MAGIC: u64 = 0x464C_4342_0000_0001;
 /// Raising this changes every host stamp, so the next start on any host
 /// measures again. Raise it whenever a stored field changes meaning.
 ///
-/// It is also what displaces a standing record that nothing else can. An
-/// unconfirmed record yields to a dearer draw drawn with more core time,
-/// and to a pair of later draws that agree with each other, but a
-/// confirmed record is the cheapest dispatch cost seen for its stamp, so
-/// a spuriously fast reading that a second one agreed with stands for the
-/// life of the stamp: nothing later can be cheaper than a wrong floor.
+/// It is also the only way to replace a confirmed record when no later
+/// draw is cheaper. An unconfirmed record is replaced by a costlier draw
+/// taken with more core time, and by a pair of later draws that agree
+/// with each other, but a confirmed record is the cheapest dispatch cost
+/// seen for its stamp, so a spuriously fast reading that a second one
+/// agreed with is kept for the life of the stamp: nothing later can be
+/// cheaper than a wrong floor.
 pub const LAYOUT_VERSION: u32 = 13;
 
 /// Devices a table records. A host with more reports the first
 /// [`MAX_ACCEL`] and the rest go unrecorded rather than overflowing.
 pub const MAX_ACCEL: usize = 8;
 
-/// How long a holder's last beat may lie in the past before another
+/// How old a holder's last beat may be before another
 /// writer takes the lease. A hold is a record's publish or a site-file
 /// rewrite, microseconds to milliseconds, so a live holder is never this
 /// stale. A beat later than now was taken before the host's monotonic
@@ -105,7 +106,7 @@ pub const PROVISIONAL_SPREAD_PER_MILLE: u32 = 250;
 pub const ACCEL_LAUNCH_AGREEMENT_RATIO: u64 = 27;
 
 /// Most two round-trip medians may differ, per mille of their mean, and
-/// still agree. Idle drift reaches 451.
+/// still agree. Idle drift is up to 451.
 pub const ACCEL_RTT_AGREEMENT_PER_MILLE: u64 = 500;
 
 /// FNV-1a over bytes. The stamp hashes a short canonical string, so the
@@ -185,6 +186,10 @@ impl HostStamp {
 #[cfg(target_arch = "x86_64")]
 fn cpuid_identity() -> (String, u32) {
     use std::arch::x86_64::__cpuid_count;
+    // Miri runs no CPUID.
+    if cfg!(miri) {
+        return (String::from("miri"), 0);
+    }
     // Leaves 0 and 1 are architectural on every x86_64 part, so both
     // reads are defined on any host this branch compiles for.
     let (leaf0, leaf1) = (__cpuid_count(0, 0), __cpuid_count(1, 0));
@@ -228,9 +233,9 @@ pub struct CpuCalibration {
     ///
     /// The spread says whether the samples agreed with each other. It
     /// cannot say whether they agreed on the wrong number, which is what
-    /// a draw taken while a neighbor held half the machine produces:
+    /// a draw taken while a neighbor was using half the machine produces:
     /// every sample slow, and slow by about the same amount. This is the
-    /// figure that separates those. It is compared, never held against a
+    /// figure that separates those. It is compared, never checked against a
     /// cutoff: an unconfirmed record refuses a dearer draw only when its
     /// own draw got at least as much core time.
     pub occupancy_per_mille: u32,
@@ -254,7 +259,7 @@ const GATING_COUNTER_ONLY: u32 = 2;
 
 /// No thread clock on this platform, so nothing was recorded.
 ///
-/// Distinct from zero, which is the share a thread that never reached a
+/// Distinct from zero, which is the share a thread that never got to a
 /// core genuinely reports. A record that could not be measured must not
 /// sort as the worst-drawn one.
 pub const OCCUPANCY_UNRECORDED: u32 = u32::MAX;
@@ -264,8 +269,8 @@ impl CpuCalibration {
     ///
     /// `spread_per_mille` comes from
     /// [`crate::sched::par_iter::sample_spread_per_mille`] over the
-    /// samples the median was taken from, and decides whether this
-    /// stands as the host's calibration or as one loaded reading of it.
+    /// samples the median was taken from, and sets whether this
+    /// is used as the host's calibration or as one loaded reading of it.
     ///
     /// `occupancy_per_mille` is `None` where the platform reports no
     /// thread clock, which is stored as [`OCCUPANCY_UNRECORDED`] rather
@@ -287,14 +292,14 @@ impl CpuCalibration {
             spread_per_mille,
             samples,
             occupancy_per_mille: occupancy_per_mille.unwrap_or(OCCUPANCY_UNRECORDED),
-            // Raised only where two records are in hand.
+            // Raised only where two records are present.
             confirmations: 0,
             gating: GATING_UNRECORDED,
             _pad: [0; 12],
         }
     }
 
-    /// This record carrying `gating` as the host's K_gating winner. An
+    /// This record with `gating` as the host's K_gating winner. An
     /// `Auto` has no winner to store and records none.
     pub fn with_gating(mut self, gating: KGating) -> Self {
         self.gating = match gating {
@@ -323,7 +328,7 @@ impl CpuCalibration {
         }
     }
 
-    /// Whether this record reproduces well enough to stand as the
+    /// Whether this record reproduces well enough to be used as the
     /// host's calibration rather than as one reading of it.
     ///
     /// Reproducibility is a property of two draws. No statistic over a
@@ -343,7 +348,7 @@ pub enum AccelKind {
     None = 0,
     /// A CUDA device.
     Cuda = 1,
-    /// A device reached through the GPU-peer shared region.
+    /// A device accessed through the GPU-peer shared region.
     GpuPeer = 2,
 }
 
@@ -413,8 +418,8 @@ pub struct AccelCalibration {
     pub one_way_ns: u64,
     /// Cross-device clock alignment error.
     pub clock_err_ns: u64,
-    /// Unassigned, written as zero; it holds the stored layout's offsets
-    /// where they are.
+    /// Unassigned, written as zero; it is there so the stored layout's
+    /// offsets do not move.
     _unassigned: u64,
     /// Kernel launch and synchronize baseline.
     pub launch_ns: u64,
@@ -540,7 +545,7 @@ impl AccelCalibration {
         self.flags & flag != 0
     }
 
-    /// This record carrying `wave` as its wave costs.
+    /// This record with `wave` as its wave costs.
     pub fn with_wave(mut self, wave: WaveCostRecord) -> Self {
         self.wave_width = wave.width;
         self.wave_barrier_ns = wave.barrier_ns;
@@ -553,7 +558,7 @@ impl AccelCalibration {
         self
     }
 
-    /// The wave costs this record carries, when any have been recorded.
+    /// The wave costs this record has, when any have been recorded.
     pub fn wave(&self) -> Option<WaveCostRecord> {
         if self.wave_width == 0 {
             return None;
@@ -607,7 +612,7 @@ const FILE_SIZE: usize = size_of::<Header>()
 const CHALLENGER_OFFSET: usize =
     size_of::<Header>() + size_of::<CpuCalibration>() + MAX_ACCEL * size_of::<AccelCalibration>();
 
-/// What went wrong reaching the table. Every variant leaves the caller
+/// What went wrong getting to the table. Every variant leaves the caller
 /// able to measure for itself, which is what it would have done without
 /// a table at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -642,6 +647,10 @@ impl From<io::Error> for StoreError {
 /// shared table, and the record it leaves behind is what that run
 /// routed on.
 pub fn calibration_dir() -> Option<PathBuf> {
+    // Miri creates no folders and maps no files.
+    if cfg!(miri) {
+        return None;
+    }
     if let Some(dir) = std::env::var_os("FLYNNEL_CALIBRATION_DIR") {
         return Some(PathBuf::from(dir));
     }
@@ -727,7 +736,7 @@ impl CalibrationStore {
     /// path does not yet exist.
     ///
     /// A file laid out by a build with a different record size, or
-    /// carrying another host's stamp, is refused rather than reused:
+    /// with another host's stamp, is refused rather than reused:
     /// the numbers in it describe something else.
     pub fn open_or_create(dir: &Path, stamp: &HostStamp) -> Result<Self, StoreError> {
         std::fs::create_dir_all(dir)?;
@@ -805,7 +814,7 @@ impl CalibrationStore {
     }
 
     fn header(&self) -> &Header {
-        // SAFETY: the mapping is FILE_SIZE bytes and the header sits at
+        // SAFETY: the mapping is FILE_SIZE bytes and the header is at
         // offset zero, laid out by `lay_out` before the magic was
         // published.
         unsafe { &*(self.mmap.as_ptr() as *const Header) }
@@ -855,8 +864,8 @@ impl CalibrationStore {
                 continue;
             }
             let n = (hdr.accel_count.load(Ordering::Acquire) as usize).min(MAX_ACCEL);
-            // SAFETY: both records sit inside the mapping and are plain
-            // data; the SeqLock check below decides whether what was
+            // SAFETY: both records are inside the mapping and are plain
+            // data; the SeqLock check below tells whether what was
             // read is a consistent snapshot.
             let cpu = unsafe { std::ptr::read_volatile(self.cpu_ptr()) };
             let challenger = unsafe { std::ptr::read_volatile(self.challenger_ptr()) };
@@ -869,8 +878,8 @@ impl CalibrationStore {
                 // An empty CPU record is returned rather than hidden: a
                 // table may hold devices and no host profile, and
                 // reporting nothing would lose them. Whether either
-                // half is worth using is `is_trustworthy`'s answer, not
-                // this one's.
+                // half is worth using is for `is_trustworthy` to say,
+                // not this function.
                 return Some((cpu, challenger, accel));
             }
         }
@@ -923,7 +932,7 @@ pub struct WriterGuard<'a> {
 /// the figure does not depend on which of the two is called the
 /// incumbent. A figure both draws report as zero disagrees by zero.
 ///
-/// [`draws_agree`] holds all three to one bound, and the publish site
+/// [`draws_agree`] applies one bound to all three, and the publish site
 /// reports all three, so a pair that agrees on dispatch and parts
 /// company on the thresholds derived from it stays visible.
 fn two_draw_disagreement_per_mille(a: &CpuCalibration, b: &CpuCalibration) -> [u64; 3] {
@@ -994,7 +1003,7 @@ fn draws_agree(a: &CpuCalibration, b: &CpuCalibration) -> bool {
         .all(|gap| *gap <= PROVISIONAL_SPREAD_PER_MILLE as u64)
 }
 
-/// Agreements the record that ends up stored should carry.
+/// Agreements the record that ends up stored should have.
 ///
 /// Agreement raises the count whichever record is kept. Otherwise a
 /// dearer offer leaves it alone, since load only adds time, and a
@@ -1012,7 +1021,7 @@ fn confirmations_after(incumbent: &CpuCalibration, offered: &CpuCalibration) -> 
     }
 }
 
-/// `record` carrying `confirmations` agreements.
+/// `record` with `confirmations` agreements.
 fn with_confirmations(mut record: CpuCalibration, confirmations: u32) -> CpuCalibration {
     record.confirmations = confirmations;
     record
@@ -1021,7 +1030,7 @@ fn with_confirmations(mut record: CpuCalibration, confirmations: u32) -> CpuCali
 /// What the table holds once a draw has been offered against it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct Settled {
-    /// The record that stands.
+    /// The record that is kept.
     record: CpuCalibration,
     /// The latest draw an unconfirmed record refused, or an empty record.
     challenger: CpuCalibration,
@@ -1033,7 +1042,7 @@ struct Settled {
 /// record `held` and `challenger`, the latest draw an unconfirmed `held`
 /// refused.
 ///
-/// A confirmed record stands while it is the cheaper of the two, keeping
+/// A confirmed record is kept while it is the cheaper of the two, with
 /// its agreements, and clears the challenger. Load only ever adds time,
 /// so the cheapest cost seen for a stamp is the quietest observation of
 /// that host: measured on a 12-core host, 16 draws at each level, the
@@ -1049,7 +1058,7 @@ struct Settled {
 /// got at least as much core time, never when either draw's core time
 /// went unrecorded, and the draw it refuses becomes the challenger.
 ///
-/// Separate from the write so the decision can be exercised without a
+/// Separate from the write so the comparison can be exercised without a
 /// mapped file, a writer lease, or the process-wide switch that gates
 /// it: a switch read once per process cannot be moved between tests, so
 /// a test that needed it on would fix the value for every test after it.
@@ -1120,12 +1129,12 @@ fn settle(held: &CpuCalibration, challenger: &CpuCalibration, offered: &CpuCalib
 pub enum PublishOutcome {
     /// The record was written.
     Published {
-        /// Agreements it carries. Zero is a provisional record: stored
+        /// Agreements it has. Zero is a provisional record: stored
         /// for the next draw to agree with, and not served.
         confirmations: u32,
     },
-    /// The table held a cheaper dispatch cost, and it stands. Both
-    /// figures are nanoseconds. A record with no agreements stands only
+    /// The table had a cheaper dispatch cost, and it is kept. Both
+    /// figures are nanoseconds. A record with no agreements is kept only
     /// when its draw got at least as much core time, and this draw is
     /// then kept as the challenger.
     KeptIncumbent {
@@ -1133,7 +1142,7 @@ pub enum PublishOutcome {
         incumbent: u64,
         /// This draw's dispatch cost.
         offered: u64,
-        /// Agreements the stored record carries once this draw is
+        /// Agreements the stored record has once this draw is
         /// counted. A draw that is refused on cost can still confirm.
         confirmations: u32,
     },
@@ -1144,7 +1153,7 @@ pub enum PublishOutcome {
         displaced: u64,
         /// The dispatch cost now stored.
         kept: u64,
-        /// Agreements the stored record carries.
+        /// Agreements the stored record has.
         confirmations: u32,
     },
 }
@@ -1157,8 +1166,8 @@ impl WriterGuard<'_> {
         self.store.header().beat_ns.store(host_clock_ns(), Ordering::Release);
     }
 
-    /// Publish unless the table's record stands against this draw, as
-    /// [`settle`] decides.
+    /// Publish unless the table's record is kept against this draw, by
+    /// the rules in [`settle`].
     ///
     /// Orderings between records, never a threshold on one. No cost is
     /// called good or bad and no cutoff separates a contended draw from
@@ -1174,12 +1183,12 @@ impl WriterGuard<'_> {
     /// median. Occupancy enters only as one record's figure against
     /// another's, when the cheaper record has not reproduced.
     ///
-    /// The table's device records stay as they stand whatever is settled:
-    /// this is a CPU draw, and carries none of its own.
+    /// The table's device records stay unchanged whatever is settled:
+    /// this is a CPU draw, and has none of its own.
     pub fn publish_if_better(&self, cpu: &CpuCalibration) -> PublishOutcome {
         // Reported whether or not the refusal is on, because this is the
         // only point in a running process where two draws of one host
-        // are both in hand. Reporting only when the refusal fires would
+        // are both available. Reporting only when the refusal fires would
         // sample the half where the incumbent already won.
         // `samples > 0` because a table that has never been published
         // reads back zeroed, and a zeroed incumbent is not a draw. The
@@ -1224,8 +1233,8 @@ impl WriterGuard<'_> {
             let settled = settle(held, challenger, cpu);
             // A draw refused on cost can still confirm or become the
             // challenger, so what moved is written back. Every write
-            // carries the stored devices: `write_payload` takes the device
-            // count from what it is handed.
+            // includes the stored devices: `write_payload` takes the device
+            // count from what it is passed.
             let moved = match settled.outcome {
                 PublishOutcome::KeptIncumbent { .. } => {
                     settled.record != *held || settled.challenger != *challenger
@@ -1237,9 +1246,9 @@ impl WriterGuard<'_> {
             }
             return settled.outcome;
         }
-        // Computed whether or not the refusal is on: that lever decides
-        // which record stands, this decides whether it has been seen to
-        // reproduce.
+        // Computed whether or not the refusal is on: that lever sets
+        // which record is kept, and this count shows whether it has been
+        // seen to reproduce.
         let mut record = *cpu;
         let devices: &[AccelCalibration] = match &stored {
             Some((held, _, held_accel)) => {
@@ -1256,7 +1265,7 @@ impl WriterGuard<'_> {
     }
 
     /// Publish a measurement under the SeqLock, leaving the challenger
-    /// as it stands.
+    /// unchanged.
     ///
     /// The version goes odd, the payload is written, then it goes to
     /// the next even value, so a concurrent reader either takes the
@@ -1286,7 +1295,7 @@ impl WriterGuard<'_> {
         hdr.seq_version.fetch_add(1, Ordering::AcqRel);
         fence(Ordering::Release);
         // SAFETY: the lease makes this the only writer, and every
-        // record sits inside the mapping. Readers are excluded by the
+        // record is inside the mapping. Readers are excluded by the
         // odd SeqLock version rather than by exclusion of the mapping.
         unsafe {
             let cpu_dst = self.store.cpu_ptr() as *mut CpuCalibration;
@@ -1312,7 +1321,7 @@ impl Drop for WriterGuard<'_> {
         let me = std::process::id();
         // Release only this process's own claim. A lease taken from us
         // as stale belongs to whoever took it, and clearing that would
-        // hand a third process the same table to write at the same
+        // let a third process write the same table at the same
         // time.
         if let Err(holder) =
             hdr.writer_pid
@@ -1351,7 +1360,7 @@ fn host_clock_ns() -> u64 {
 /// host reads alike and wall-clock changes do not move: milliseconds since
 /// boot on Windows, `CLOCK_MONOTONIC` on Linux and FreeBSD. It restarts
 /// when the host boots. Where the clock cannot be read, the wall clock
-/// stands in.
+/// is used instead.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn host_clock_ns() -> u64 {
     #[repr(C)]
@@ -1395,7 +1404,7 @@ fn wall_clock_ns() -> u64 {
 /// Write the header and a zeroed payload, then publish the magic.
 ///
 /// The magic goes last because it is what an attacher checks: a region
-/// carrying the magic with an unwritten payload is one another process
+/// with the magic and an unwritten payload is one another process
 /// would read as real.
 ///
 /// # Safety
@@ -1444,7 +1453,7 @@ pub fn now_unix_s() -> u64 {
 mod tests {
     use super::*;
 
-    /// Remove a test's directory, saying so when something other than
+    /// Remove a test's directory, reporting it when something other than
     /// its absence stopped it: a table left behind is one the next run
     /// of this test would attach to instead of creating.
     fn cleanup(dir: &Path) {
@@ -1495,7 +1504,7 @@ mod tests {
     }
 
     #[test]
-    fn a_record_answers_the_gating_winner_it_stored_and_none_otherwise() {
+    fn a_record_returns_the_gating_winner_it_stored_and_none_otherwise() {
         assert_eq!(sample_cpu().stored_gating(), None);
         assert_eq!(sample_cpu().with_gating(KGating::Auto).stored_gating(), None);
         for winner in [KGating::PerSlot, KGating::CounterOnly] {
@@ -1505,7 +1514,7 @@ mod tests {
 
     #[test]
     fn a_record_from_a_platform_with_no_thread_clock_reports_no_occupancy() {
-        // Zero is the share a thread that never reached a core reports,
+        // Zero is the share a thread that never got to a core reports,
         // so an unmeasured record storing zero would sort beneath one
         // drawn on a saturated host.
         let unmeasured =
@@ -1517,7 +1526,7 @@ mod tests {
         assert_eq!(starved.occupancy(), Some(0));
     }
 
-    /// The decision for a table holding `held` and no challenger.
+    /// The settled state for a table with `held` and no challenger.
     fn outcome(held: &CpuCalibration, offered: &CpuCalibration) -> PublishOutcome {
         settle(held, &CpuCalibration::default(), offered).outcome
     }
@@ -1525,7 +1534,7 @@ mod tests {
     const STORED_UNCONFIRMED: PublishOutcome = PublishOutcome::Published { confirmations: 0 };
 
     #[test]
-    fn occupancy_never_decides_trust() {
+    fn trust_does_not_depend_on_occupancy() {
         // The share of free cores is a continuous property of the host
         // rather than a state it is in, so no cutoff separates a
         // contended draw from a clean one. Trust is agreement between
@@ -1560,7 +1569,7 @@ mod tests {
         (outcome, held, dir)
     }
 
-    /// The decision alone, with no file, no lease and no process-wide
+    /// The comparison alone, with no file, no lease and no process-wide
     /// switch: those are the write, and this is what to write.
     #[test]
     fn a_cheaper_draw_displaces_a_more_expensive_one() {
@@ -1587,12 +1596,12 @@ mod tests {
     }
 
     #[test]
-    fn a_scattered_incumbent_stands_while_it_is_the_cheapest_seen() {
+    fn a_scattered_incumbent_is_kept_while_it_is_the_cheapest_seen() {
         // The spread does not participate. Measured across three load
         // levels it moves 1.3x between an idle host and a saturated one,
         // so it cannot order two records; the cost moves by thousands. A
         // record whose samples disagreed, drawn with more core time than
-        // the dearer offer, stands until something cheaper arrives.
+        // the dearer offer, is kept until something cheaper arrives.
         let scattered = CpuCalibration::new(
             1_000,
             70_000,
@@ -1670,7 +1679,7 @@ mod tests {
     fn a_trustworthy_record_is_served_rather_than_offered_against() {
         // The caller in par_iter returns the stored record whenever it
         // serves and measures only when it does not, so a confirmed record
-        // reaches `settle` only once an age bound has aged it out, which
+        // gets to `settle` only once an age bound has aged it out, which
         // `an_aged_incumbent_is_ordered_rather_than_dismissed` covers.
         let passes = confirmed(CpuCalibration::new(1_000, 70_000, 40_000, 41, 9, Some(990)));
         assert!(
@@ -1708,9 +1717,9 @@ mod tests {
     fn an_aged_incumbent_is_ordered_rather_than_dismissed() {
         // With `FLYNNEL_CALIBRATION_MAX_AGE_S` set, a record that clears
         // `is_trustworthy` but is older than the bound falls past the
-        // caller's early return, so the incumbent reaching the guard is
+        // caller's early return, so the incumbent getting to the guard is
         // trustworthy. The guard's first line stops discarding it and
-        // the ordering it implements decides.
+        // the ordering it implements sets which record is kept.
         //
         // Asserted against the same pair as the default case, so the
         // difference between the two tests is the incumbent's trust and
@@ -1726,7 +1735,7 @@ mod tests {
                 offered: 9_000,
                 confirmations: 1,
             },
-            "the cheaper of the two stands, keeping its agreement against a dearer offer"
+            "the cheaper of the two is kept, with its agreement, against a dearer offer"
         );
     }
 
@@ -1744,7 +1753,7 @@ mod tests {
     fn an_unconfirmed_record_drawn_with_less_core_time_yields_to_a_dearer_draw() {
         // Cheaper and starved of the machine at once is not the quiet
         // draw load-only-adds-time assumes, and nothing ever agreed with
-        // it, so it does not hold the table against a draw that ran.
+        // it, so a draw that ran replaces it.
         let settled = settle(&starved_cheap(), &CpuCalibration::default(), &well_drawn(1_200));
         assert_eq!(settled.outcome, STORED_UNCONFIRMED);
         assert_eq!(settled.record, well_drawn(1_200));
@@ -1756,7 +1765,7 @@ mod tests {
         let quiet = CpuCalibration::new(1_000, 70_000, 40_000, 41, 9, Some(990));
         let loaded = CpuCalibration::new(9_000, 70_000, 40_000, 41, 9, Some(210));
         let settled = settle(&quiet, &CpuCalibration::default(), &loaded);
-        assert_eq!(settled.record, quiet, "drawn with more core time, it stands");
+        assert_eq!(settled.record, quiet, "drawn with more core time, it is kept");
         assert_eq!(settled.challenger, loaded, "and what it refused waits beside it");
     }
 
@@ -1779,19 +1788,19 @@ mod tests {
     }
 
     #[test]
-    fn a_confirmed_record_stands_on_cost_whatever_its_core_time() {
+    fn a_confirmed_record_is_ordered_by_cost_whatever_its_core_time() {
         let settled = settle(&confirmed(starved_cheap()), &well_drawn(1_250), &well_drawn(1_200));
         assert_eq!(
             settled.outcome,
             PublishOutcome::KeptIncumbent { incumbent: 300, offered: 1_200, confirmations: 1 },
-            "a record that reproduced keeps the cheaper-wins rule"
+            "a record that reproduced follows the cheaper-wins rule"
         );
         assert_eq!(settled.challenger, CpuCalibration::default(), "and needs no challenger");
     }
 
     #[test]
     fn the_challenger_round_trips_through_the_table() {
-        // The decision above, through a mapped table and the switch that
+        // The comparison above, through a mapped table and the switch that
         // gates it: a refused draw is stored beside the record, and the
         // next draw that agrees with it replaces the record.
         let incumbent = CpuCalibration::new(300, 3_100, 4_420, 1_764, 9, Some(990));
@@ -1826,7 +1835,7 @@ mod tests {
 
     #[test]
     fn the_write_path_publishes_while_the_switch_is_off() {
-        // The shipped default. The decision above is exercised directly;
+        // The shipped default. The comparison above is exercised directly;
         // this checks the path that gates it, so a switch left on by a
         // careless edit fails a test rather than a release.
         let quiet = CpuCalibration::new(1_000, 70_000, 40_000, 41, 9, Some(990));
@@ -1849,7 +1858,7 @@ mod tests {
                 PublishOutcome::Published { confirmations: 0 },
                 "off publishes unconditionally, and the two costs did not agree"
             );
-            assert_eq!(held.dispatch_cost_ns, 9_000, "the offer is what stands");
+            assert_eq!(held.dispatch_cost_ns, 9_000, "the offer is the record kept");
         }
         cleanup(&dir);
     }
@@ -1945,11 +1954,11 @@ mod tests {
     }
 
     /// Measured probe medians against their stored ones: idle, and with
-    /// another process holding most launches.
+    /// another process delaying most launches.
     #[test]
     fn a_probe_whose_typical_launch_waited_out_a_time_slice_does_not_agree() {
         assert!(launch_agrees(7_200, 10_300), "an idle probe");
-        assert!(!launch_agrees(7_200, 1_586_900), "most launches held for a time slice");
+        assert!(!launch_agrees(7_200, 1_586_900), "most launches waited out a time slice");
         assert!(launch_agrees(1_000, 27_000) && !launch_agrees(1_000, 27_001));
         assert!(launch_agrees(0, 0) && !launch_agrees(0, 1));
         assert!(round_trip_agrees(1_200, 1_900), "draw-to-draw drift, 451 per mille");
@@ -2021,7 +2030,7 @@ mod tests {
         cleanup(&dir);
     }
 
-    /// A GPU peer's device record carrying wave costs, as the peer's
+    /// A GPU peer's device record with wave costs, as the peer's
     /// calibration and its wave costs leave it in the table.
     fn device_with_wave() -> AccelCalibration {
         AccelCalibration::new(
@@ -2288,7 +2297,7 @@ mod tests {
             sample_spread_per_mille(&[68_200, 69_600, 71_000]) < PROVISIONAL_SPREAD_PER_MILLE,
             "a four percent spread is a host whose numbers describe the machine"
         );
-        // The same sweep on a host carrying other work: 42400 to 68600.
+        // The same sweep on a host running other work: 42400 to 68600.
         assert!(
             sample_spread_per_mille(&[42_400, 55_000, 68_600]) > PROVISIONAL_SPREAD_PER_MILLE,
             "a forty-eight percent spread is a host describing its load"
@@ -2303,7 +2312,7 @@ mod tests {
         scattered.spread_per_mille = PROVISIONAL_SPREAD_PER_MILLE * 20;
         assert!(
             scattered.is_trustworthy(),
-            "a confirmed record stands however far its own nine samples scattered"
+            "a confirmed record is kept however far its own nine samples scattered"
         );
 
         let mut tight = sample_cpu();
@@ -2338,7 +2347,7 @@ mod tests {
         assert_eq!(
             confirmations_after(&held, &same_cost_far_collapse),
             0,
-            "dispatch within the bound does not carry a collapse outside it"
+            "dispatch within the bound does not confirm a collapse outside it"
         );
 
         let cheaper_and_apart = CpuCalibration::new(200, 70_000, 40_000, 41, 9, Some(990));

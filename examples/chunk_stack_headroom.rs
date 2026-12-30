@@ -4,10 +4,10 @@
 //! flynnel-pwrs's `flynnel_run_chunks_v1` runs a caller's body inside a
 //! `join` on a plan that is never routed inline, which puts the whole
 //! call on a pool worker, and then through
-//! `for_each_chunk_indexed_min_leaf` on a plan carrying the site the
+//! `for_each_chunk_indexed_min_leaf` on a plan with the site the
 //! caller's key names. `flynnel_run_chunks_plan_v1` does the same under a
 //! plan the caller chose. This runs that same dispatch with a body that
-//! asks the operating system where its own thread's stack ends and
+//! queries the operating system for where its own thread's stack ends and
 //! records the least room any body was left with. A caller whose body
 //! needs more than that can overflow, and an overflow ends the process
 //! with nothing able to catch it.
@@ -99,7 +99,7 @@ fn stack_left() -> usize {
 }
 
 /// Bytes of stack left below the caller's frame on this thread: on the
-/// stack a caller keeps for running its own job, from that stack's low
+/// stack a caller reserves for running its own job, from that stack's low
 /// end, which the thread's attributes do not describe; otherwise from
 /// the thread's own.
 #[cfg(unix)]
@@ -127,7 +127,7 @@ fn sized(n: usize) -> JobPlan {
     JobPlan::new(band_for(n), batch(n))
 }
 
-/// A caller plan asking for a task per item at 100 microseconds an item.
+/// A caller plan requesting a task per item at 100 microseconds an item.
 fn per_item(n: usize) -> JobPlan {
     JobPlan::new(10, batch(n))
         .with_effective_task_count(batch(n))
@@ -139,7 +139,7 @@ fn one_worker(n: usize) -> JobPlan {
     JobPlan::new(10, batch(n)).with_workers(1)
 }
 
-/// A caller plan asking for eight times the pool's workers.
+/// A caller plan requesting eight times the pool's workers.
 fn oversubscribed(n: usize) -> JobPlan {
     JobPlan::new(10, batch(n)).with_oversubscription_log2(3)
 }

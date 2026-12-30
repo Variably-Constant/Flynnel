@@ -10,8 +10,8 @@
 //! (primaries + SMT extensions), and on the 16-logical / 8-physical
 //! Zen+ R7 2700 host at N = 12 < 16 workers (under-populated).
 //!
-//! [`flynnel::sched::cooperative_join_n`] picks its dispatch shape
-//! against the host worker pool: `N < n_workers` routes through
+//! [`flynnel::sched::cooperative_join_n`] sets its dispatch shape
+//! from the host worker pool: `N < n_workers` routes through
 //! `cooperative_join_n_tree`, `N >= n_workers` routes through
 //! `cooperative_join_n_flat_mailbox`. The bisect bench keeps
 //! `n_closures = 12` fixed and the body identical to
@@ -21,7 +21,7 @@
 //! Flynn-axes bench output. The four flynnel variants exercised:
 //!
 //! - `flynnel_adaptive` - calls `cooperative_join_n` (the production
-//!   surface; picks per host: tree on Zen+ at N=12 < 16 workers,
+//!   surface; its shape differs per host: tree on Zen+ at N=12 < 16 workers,
 //!   mailbox on Xeon at N=12 == 12 workers).
 //! - `flynnel_tree` - calls `cooperative_join_n_tree` directly.
 //! - `flynnel_flat_deque` - calls `cooperative_join_n_flat` directly
@@ -35,7 +35,7 @@
 //! `rayon_scope_mutex_vec` contender so the comparison is apples-
 //! to-apples.
 //!
-//! ## Bench-audit (HARD RULE 3)
+//! ## Bench audit (rule 3)
 //!
 //! - **Does the bench invoke the primitive's named feature?** Yes -
 //!   each variant calls its own cooperative entry point with the

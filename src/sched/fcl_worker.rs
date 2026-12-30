@@ -7,7 +7,7 @@
 //! (smaller-store-buffer cores).
 //!
 //! The K_inner=3 batching benefit is identical between Fcl and
-//! KHL; the K_gating axis chooses how the publication signal is
+//! KHL; the K_gating axis sets how the publication signal is
 //! transported (one shared bottom counter for Fcl, distributed
 //! per-slot seq atomics for KHL).
 
@@ -103,7 +103,7 @@ unsafe impl Send for FclWorker {}
 
 impl FclWorker {
     /// Construct a new Fcl-backed owner adapter + paired stealer.
-    /// Capacity is in SLOTS; each slot carries up to 3 jobs.
+    /// Capacity is in slots; each slot holds up to 3 jobs.
     pub fn new(slot_capacity: usize) -> (Self, FclStealer) {
         Self::over(new_fcl(slot_capacity))
     }

@@ -11,6 +11,11 @@ use core::ffi::c_void;
 /// stack and resumed on the caller's. An error means no stack could be
 /// made, and `f` has not run.
 pub(crate) fn run<F: FnOnce()>(bytes: usize, f: F) -> Result<(), std::io::Error> {
+    // Miri cannot switch stacks.
+    if cfg!(miri) {
+        f();
+        return Ok(());
+    }
     struct Data<F> {
         f: Option<F>,
         panic: Option<Box<dyn core::any::Any + Send>>,
@@ -69,8 +74,8 @@ mod platform {
 
     /// Saves and restores the floating-point state across a switch.
     const FIBER_FLAG_FLOAT_SWITCH: u32 = 1;
-    /// Stack an overflow on the fiber keeps for its handler, as the
-    /// standard library keeps on a thread's own stack.
+    /// Stack the fiber reserves for its overflow handler, as the
+    /// standard library reserves on a thread's own stack.
     const OVERFLOW_GUARANTEE: u32 = 0x5000;
 
     /// One switch: the work, its data, and the fiber to switch back to.
@@ -220,7 +225,7 @@ mod platform {
 
     /// This thread's mapping: the stack's lowest usable address, its
     /// usable bytes and the page size, unmapped when the thread exits. A
-    /// guard page lies on each side of the usable bytes.
+    /// guard page is on each side of the usable bytes.
     struct Cached {
         base: Cell<*mut u8>,
         bytes: Cell<usize>,
@@ -280,7 +285,7 @@ mod platform {
         if whole == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error());
         }
-        // SAFETY: the range lies inside the mapping just made.
+        // SAFETY: the range is inside the mapping just made.
         let base = unsafe { whole.cast::<u8>().add(page) };
         // SAFETY: as above.
         if unsafe { libc::mprotect(base.cast(), usable, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
@@ -366,7 +371,7 @@ mod tests {
         let caught = std::panic::catch_unwind(|| {
             run(1024 * 1024, || panic!("raised on the kept stack")).expect("a stack was made");
         });
-        let payload = caught.expect_err("the panic reached the caller");
+        let payload = caught.expect_err("the panic got to the caller");
         assert_eq!(
             payload.downcast_ref::<&str>(),
             Some(&"raised on the kept stack")

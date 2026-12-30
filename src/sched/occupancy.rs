@@ -11,11 +11,11 @@
 //! and not others, so it enters the classifier as variance: a site whose
 //! leaves are uniform reads as irregular, and the class it migrates to
 //! selects a different fan-out shape and a different SMT setting. A busy
-//! machine therefore moves the scheduler's choice rather than only its
-//! speed, and the choice persists after the load has gone.
+//! machine therefore changes the scheduler's settings rather than only its
+//! speed, and the change persists after the load has gone.
 //!
-//! How much a wrong class costs is not measured. The gate rests on the
-//! decision being wrong, not on a figure for what it is worth.
+//! How much a wrong class costs is not measured. The reason for the gate
+//! is that the class is wrong, not a figure for what that costs.
 //!
 //! The separation is available directly. A thread's own CPU time
 //! advances only while it is on a core; wall time advances regardless.
@@ -24,7 +24,7 @@
 //!
 //! # What this is for, and what it is not for
 //!
-//! It reports, and nothing consumes it. No learner refuses a window on
+//! It reports, and nothing consumes it. No classifier refuses a window on
 //! it and no dispatch is routed on it, so the scheduler behaves exactly
 //! as it did without it. What a trustworthy figure is cannot be named
 //! until the distribution across quiet and loaded hosts is known, and a
@@ -38,18 +38,18 @@
 //!
 //! Not every platform reports a thread's own CPU time, and a read that
 //! should work can fail. Neither is reported as a number. Every count
-//! this module produces carries whether it was measured, because the
+//! this module produces records whether it was measured, because the
 //! figures it deals in - zero ticks on core, zero percent occupancy -
 //! are all values a genuinely starved thread can have, so any of them
-//! chosen to stand for "not measured" is a value a caller will read as
-//! a measurement.
+//! chosen to mean "not measured" is a value a caller will read as a
+//! measurement.
 //!
 //! That is not hypothetical here. A `0` returned from an unimplemented
 //! platform arm is what left occupancy silently dead on FreeBSD while
 //! the crate compiled, linted and passed its suite there.
 //!
-//! A consumer therefore decides for itself what an unmeasured interval
-//! means to it, at the point where it knows. The one thing none of them
+//! What an unmeasured interval means is therefore left to each consumer,
+//! at the point where it knows. The one thing none of them
 //! does is contribute an elapsed interval with no on-core time against
 //! it, which would read as a thread that never got a core.
 
@@ -59,7 +59,7 @@
 /// with no such clock is structural and permanent, so a caller that
 /// meets it will meet it on every call and there is nothing to report.
 /// A clock that exists here and failed to read is a fault, and a caller
-/// may want to say so.
+/// may want to report it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum NoReading {
     /// This platform reports no per-thread CPU time.
@@ -70,16 +70,16 @@ pub enum NoReading {
 
 /// A thread's on-core count, or why there is none.
 ///
-/// The absence is carried in the type rather than encoded as a zero.
+/// The absence is part of the type rather than encoded as a zero.
 /// Zero is a count a thread can genuinely have - a thread that got no
-/// core over the interval - so a zero standing for "no measurement" is
+/// core over the interval - so a zero used to mean "no measurement" is
 /// indistinguishable from a measurement, and a caller reading the number
-/// alone cannot tell which it holds. That ambiguity let a whole platform
-/// report plausible occupancy while measuring nothing at all.
+/// alone cannot tell which it has. With that ambiguity a whole platform
+/// can report plausible occupancy while measuring nothing at all.
 ///
 /// The unit differs by platform - cycles on Windows, nanoseconds
 /// elsewhere - so a count is only ever divided by the elapsed count
-/// [`clock_pair`] returns beside it, which carries the same unit.
+/// [`clock_pair`] returns beside it, which has the same unit.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ThreadTicks {
     /// Ticks this thread spent on a core.
@@ -129,7 +129,7 @@ impl OccupancySample {
     ///
     /// `None` rather than a number, because every number here is one a
     /// contended thread could genuinely report, so any value chosen to
-    /// stand for "not measured" is a value a caller will mistake for a
+    /// mean "not measured" is a value a caller will mistake for a
     /// measurement.
     ///
     /// Saturates at 100. A thread cannot be on a core for more of an
@@ -152,8 +152,8 @@ impl OccupancySample {
     /// [`percent`](Self::percent).
     ///
     /// Formed from the two counters rather than by scaling the
-    /// hundredths, which would carry that figure's step: ten per mille
-    /// is the whole distance between a pool that held its cores and one
+    /// hundredths, which would inherit that figure's step: ten per mille
+    /// is the whole distance between a pool that stayed on its cores and one
     /// that lost a hundredth of them, and a reader comparing two records
     /// drawn minutes apart is reading exactly that distance.
     pub fn per_mille(&self) -> Option<u32> {
@@ -175,7 +175,7 @@ impl OccupancySample {
 /// Both counters are read at construction and again at
 /// [`sample`](Self::sample), so the two cover the same interval by
 /// construction rather than by the caller pairing them correctly, and
-/// both come from [`clock_pair`] so they carry the same unit.
+/// both come from [`clock_pair`] so they have the same unit.
 #[derive(Debug)]
 pub struct OccupancyWindow {
     thread_at_start: ThreadTicks,
@@ -191,11 +191,11 @@ impl OccupancyWindow {
 
     /// Close the window and report the interval.
     ///
-    /// The interval is measured only when both ends of it carried a
+    /// The interval is measured only when both ends of it had a
     /// count. One end without one leaves the fraction unknowable, and
-    /// the sample says so rather than choosing a number for it: a
-    /// consumer decides what an unmeasured interval means to it, at the
-    /// point where it knows.
+    /// the sample reports it rather than putting a number in its place: what an
+    /// unmeasured interval means is left to the consumer, at the point
+    /// where it knows.
     pub fn sample(&self) -> OccupancySample {
         let (thread, wall) = clock_pair();
         let wall_ticks = wall.saturating_sub(self.wall_at_start);
@@ -226,13 +226,13 @@ impl OccupancyWindow {
 /// and both advance at its fixed rate whatever clock the core runs at.
 /// Linux reports thread time in nanoseconds, so both sides there are
 /// nanoseconds.
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(windows, target_arch = "x86_64", not(miri)))]
 pub(crate) fn clock_pair() -> (ThreadTicks, u64) {
     // SAFETY: `_rdtsc` reads a counter register and touches no memory.
     (thread_on_core_ticks(), unsafe { core::arch::x86_64::_rdtsc() })
 }
 
-#[cfg(not(all(windows, target_arch = "x86_64")))]
+#[cfg(not(all(windows, target_arch = "x86_64", not(miri))))]
 pub(crate) fn clock_pair() -> (ThreadTicks, u64) {
     // Nanoseconds since a fixed point in this process, from the
     // monotonic clock. A wall clock is the wrong instrument here twice
@@ -246,11 +246,11 @@ pub(crate) fn clock_pair() -> (ThreadTicks, u64) {
 }
 
 /// Ticks this thread has spent on a core, read from the thread's cycle
-/// time, which Windows keeps in timestamp-counter ticks.
+/// time, which Windows records in timestamp-counter ticks.
 ///
 /// The unit differs by platform - timestamp-counter ticks on Windows,
 /// nanoseconds elsewhere - so a count is only ever divided by the
-/// elapsed count [`clock_pair`] returns beside it, which carries the
+/// elapsed count [`clock_pair`] returns beside it, which has the
 /// same unit.
 #[cfg(windows)]
 pub fn thread_on_core_ticks() -> ThreadTicks {
@@ -258,6 +258,10 @@ pub fn thread_on_core_ticks() -> ThreadTicks {
     unsafe extern "system" {
         fn GetCurrentThread() -> isize;
         fn QueryThreadCycleTime(thread: isize, cycles: *mut u64) -> i32;
+    }
+    // Miri has no thread time.
+    if cfg!(miri) {
+        return ThreadTicks::Absent(NoReading::Unreadable);
     }
     let mut cycles: u64 = 0;
     // SAFETY: a pseudo-handle to the calling thread and an out
@@ -331,12 +335,12 @@ mod tests {
     fn a_spinning_thread_reads_more_of_its_core_than_a_sleeping_one() {
         // Two windows of the same length on the same thread, one spent
         // running and one spent asleep, and the assertion is their
-        // ORDER rather than a figure for either. A suite running in
+        // order rather than a figure for either. A suite running in
         // parallel on a guest with more vCPUs than its socket has cores
-        // hands a spinning thread well under half a core - 44 percent
+        // gives a spinning thread well under half a core - 44 percent
         // on a two-guest 5700G - so any absolute floor is a constant
         // chosen ahead of the distribution this module's own doc says
-        // cannot be named. The ordering holds under any load short of
+        // cannot be named. The ordering is true under any load short of
         // a thread that never ran at all, which would be its own
         // finding.
         let spinning = OccupancyWindow::start();
@@ -354,7 +358,7 @@ mod tests {
 
         let (Some(spin_pct), Some(sleep_pct)) = (spun.percent(), slept.percent()) else {
             // No thread clock on this platform: there is no figure to
-            // order, and the samples say so rather than inventing one.
+            // order, and the samples report it rather than inventing one.
             return;
         };
         assert!(
@@ -391,7 +395,7 @@ mod tests {
     }
 
     // The arms below are the ones no gated host compiles. They are
-    // reached here by building the values directly, so the behavior a
+    // run here by building the values directly, so the behavior a
     // clockless platform would get is checked on every host.
 
     #[test]

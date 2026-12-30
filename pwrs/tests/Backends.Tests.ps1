@@ -5,8 +5,8 @@
 # What this file does not cover, said first because it is the thing a
 # reader is most likely to get wrong. Most of it asserts about a host
 # with no accelerator, because that is the common case. The device
-# paths - a registered CUDA backend, a bound kernel, a routing decision
-# that picks one - are only exercised where a device exists. So the
+# paths - a registered CUDA backend, a bound kernel, a route
+# that sends work to one - are only exercised where a device exists. So the
 # suite prints what it found before it asserts anything, and the device
 # assertions are skipped by name rather than quietly absent: a passing
 # run on a deviceless box must never be read as covering them.
@@ -36,7 +36,7 @@ Describe 'the types and enums this family exports' {
         foreach ($type in 'Flynnel.Backend', 'Flynnel.BackendProbe', 'Flynnel.CudaDevice',
                           'Flynnel.WgpuAdapter', 'Flynnel.AccelOp', 'Flynnel.AccelTarget') {
             @(Get-FlynnelTypeProperty -TypeName $type).Count |
-                Should -BeGreaterThan 0 -Because "$type must carry something"
+                Should -BeGreaterThan 0 -Because "$type must have something"
         }
     }
 
@@ -51,7 +51,7 @@ Describe 'the types and enums this family exports' {
 
 Describe 'Get-FlynnelBackend' {
     It 'writes a row for every enumerable kind, on every host' {
-        # The point of the family: an absent device is a row saying so.
+        # The point of the family: an absent device is a row reporting it.
         # A missing row reads exactly like a capability nobody bound,
         # and this module compiles every backend in, so absence is
         # always a runtime fact rather than a build one.
@@ -85,7 +85,7 @@ Describe 'Get-FlynnelBackend' {
         # thing that tells those apart, and without it a script would
         # divide by a width that was never measured.
         foreach ($row in $script:Rows | Where-Object { -not $_.Registered }) {
-            $row.CapabilitiesKnown | Should -BeFalse -Because "$($row.Kind) has no implementation to ask"
+            $row.CapabilitiesKnown | Should -BeFalse -Because "$($row.Kind) has no implementation to read from"
             $row.SimtWidth | Should -Be 0
             $row.MaxThreadsInFlight | Should -Be 0
             $row.LaunchLatencyNs | Should -Be 0
@@ -108,7 +108,7 @@ Describe 'Get-FlynnelBackend' {
         }
     }
 
-    It 'keeps Registered, Available and Detected as three columns' {
+    It 'reports Registered, Available and Detected as three columns' {
         foreach ($row in $script:Rows) {
             $row.Registered | Should -BeOfType [bool]
             $row.Available | Should -BeOfType [bool]
@@ -120,17 +120,17 @@ Describe 'Get-FlynnelBackend' {
         # A false Available a caller cannot argue with is one they have
         # to take on faith.
         foreach ($row in $script:Rows) {
-            $row.Probe | Should -Not -BeNullOrEmpty -Because "$($row.Kind) must say how it was decided"
+            $row.Probe | Should -Not -BeNullOrEmpty -Because "$($row.Kind) must say how it was found"
         }
     }
 
-    It 'answers for one kind when asked' {
+    It 'writes one kind when given one' {
         $one = Get-FlynnelBackend -Kind Cuda
         @($one).Count | Should -Be 1
         $one.Kind | Should -Be 'Cuda'
     }
 
-    It 'answers to its Fly alias' {
+    It 'runs under its Fly alias' {
         @(Get-FlyBackend).Count | Should -Be $script:Rows.Count
     }
 
@@ -153,7 +153,7 @@ Describe 'Test-FlynnelBackend' {
     It 'agrees with the listing about what is available' {
         # Two cmdlets reading the same probe must not disagree. If they
         # ever do, one of them is caching and the caller cannot tell
-        # which answer is current.
+        # which result is current.
         foreach ($probe in Test-FlynnelBackend) {
             $row = $script:Rows | Where-Object Kind -eq $probe.Kind | Select-Object -First 1
             if ($row) {
@@ -202,7 +202,7 @@ Describe 'Get-FlynnelWgpuAdapter' {
         { Get-FlynnelWgpuAdapter -DeviceId 99999 } | Should -Throw -ErrorId 'FlynnelNoWgpuAdapter*'
     }
 
-    It 'answers to its alias and pages' {
+    It 'runs under its alias and pages' {
         @(Get-FlyWgpuAdapter).Count | Should -Be $script:Adapters.Count
         @(Get-FlynnelWgpuAdapter -Skip $script:Adapters.Count).Count | Should -Be 0
         $counted = @(Get-FlynnelWgpuAdapter -IncludeTotalCount -First 0)
@@ -232,13 +232,13 @@ Describe 'Get-FlynnelCudaDevice' {
     It 'agrees with the Cuda backend row about the multiprocessors' {
         $cuda = $script:Rows | Where-Object Kind -eq 'Cuda' | Select-Object -First 1
         if ($script:Devices.Count -eq 0 -or -not $cuda.SmCountKnown) {
-            Set-ItResult -Skipped -Because 'no CUDA device answered a multiprocessor count here'
+            Set-ItResult -Skipped -Because 'no CUDA device reported a multiprocessor count here'
             return
         }
         $script:Devices[0].Multiprocessors | Should -Be $cuda.SmCount
     }
 
-    It 'answers facts that agree with each other' {
+    It 'reports facts that agree with each other' {
         if ($script:Devices.Count -eq 0) {
             Set-ItResult -Skipped -Because 'no CUDA device on this host'
             return
@@ -254,7 +254,7 @@ Describe 'Get-FlynnelCudaDevice' {
         }
     }
 
-    It 'answers for one device, and refuses one past the count' {
+    It 'writes one device, and refuses one past the count' {
         if ($script:Devices.Count -eq 0) {
             Set-ItResult -Skipped -Because 'no CUDA device on this host'
             return
@@ -265,7 +265,7 @@ Describe 'Get-FlynnelCudaDevice' {
         { Get-FlynnelCudaDevice -DeviceId 9999 } | Should -Throw -ExpectedMessage '*no CUDA device 9999*'
     }
 
-    It 'answers to its Fly alias' {
+    It 'runs under its Fly alias' {
         @(Get-FlyCudaDevice -WarningAction SilentlyContinue).Count | Should -Be $script:Devices.Count
     }
 
@@ -283,10 +283,11 @@ Describe 'Get-FlynnelCudaDevice' {
 }
 
 Describe 'Get-FlynnelAccelOp' {
-    It 'answers without throwing, whether or not anything is registered' {
+    It 'runs without throwing, whether or not anything is registered' {
         # An empty list is the ordinary state: the crate registers its
-        # linear-algebra operations only when a caller asks, so nothing
-        # having asked is not the same as the build lacking them.
+        # linear-algebra operations only when a caller calls its register
+        # function, so nothing having called it is not the same as the
+        # build lacking them.
         { Get-FlynnelAccelOp } | Should -Not -Throw
     }
 
@@ -342,8 +343,8 @@ Describe 'Get-FlynnelAccelTarget' {
     }
 
     It 'resolves a registered operation without launching it' {
-        # The skip is decided HERE and not in a -Skip: expression.
-        # Pester evaluates -Skip: during DISCOVERY, before BeforeAll
+        # The skip is set here and not in a -Skip: expression.
+        # Pester evaluates -Skip: during discovery, before BeforeAll
         # has imported the module, so a -Skip: calling a cmdlet of the
         # module under test throws CommandNotFoundException and the
         # whole file fails discovery. The run then reports a higher
@@ -360,7 +361,7 @@ Describe 'Get-FlynnelAccelTarget' {
         $target.Name | Should -Be $op.Name
         $target.RoutedToBackend | Should -BeOfType [bool]
         if (-not $target.RoutedToBackend) {
-            # A false answer is a real one: the CPU implementation runs.
+            # A false result is a real one: the CPU implementation runs.
             $target.KernelHandle | Should -Be 0
         }
     }

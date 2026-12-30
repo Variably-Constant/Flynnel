@@ -1,5 +1,5 @@
 //! The racing zoo: one runnable tour of every racing primitive, each
-//! section self-verifying against a known-correct answer.
+//! section self-verifying against a known-correct result.
 //!
 //! Run with:
 //!   cargo run --release --example racing_zoo_demo
@@ -33,7 +33,7 @@ fn main() {
 
     // --- 0. race_variants (first tolerable wins, MISD) --------------
     // Fast meets tolerance instantly; the correct-tier safety net is
-    // slow, so the fast tolerable answer wins and correct is canceled.
+    // slow, so the fast tolerable result wins and correct is canceled.
     let (r, v) = race_variants::<u32, _, _, _>(
         &plan,
         |_t| Some(1u32),
@@ -82,7 +82,7 @@ fn main() {
     });
     let mut ids: Vec<usize> = winners.iter().map(|(i, _)| *i).collect();
     ids.sort_unstable();
-    println!("[race_quorum] first 3 of 8 to answer = {ids:?}");
+    println!("[race_quorum] first 3 of 8 to return = {ids:?}");
     assert_eq!(winners.len(), 3);
     assert_eq!(ids, vec![0, 1, 2], "the three fastest replicas");
 
@@ -94,7 +94,7 @@ fn main() {
         &plan,
         |_t| (2..n).find(|d| n.is_multiple_of(*d)).map(|d| (d, n / d)),
         |t| {
-            // Only certify prime after a FULL clean scan. Canceled or
+            // Only certify prime after a full clean scan. Canceled or
             // factor-found means no verdict from this side.
             for d in 2..n {
                 if t.is_canceled() || n.is_multiple_of(d) {
@@ -131,7 +131,7 @@ fn main() {
 
     // --- 6. race_deadline (anytime, best within a budget) -----------
     // Each explorer polishes toward its ceiling; take the best at the
-    // deadline. Explorer i can reach score i.
+    // deadline. Explorer i can get to score i.
     let out = race_deadline(&plan, Duration::from_millis(50), 8, |i, ctx| {
         let mut score = 0.0;
         while !ctx.is_expired() {
@@ -170,7 +170,7 @@ fn main() {
 
     // --- 8. race_statistical (Hoeffding races) ----------------------
     // Five noisy arms with true means 0,10,20,30,40. The race must
-    // pick arm 4 while cutting the rest early, under real noise.
+    // end on arm 4 while cutting the rest early, under real noise.
     let opts = StatOpts {
         value_range: 60.0,
         delta: 0.05,

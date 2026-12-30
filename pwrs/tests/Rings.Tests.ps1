@@ -38,14 +38,14 @@ Describe 'the types and enums this family exports' {
     It 'shapes each copied type the way its cmdlet documents' {
         foreach ($type in 'Flynnel.PushOutcome', 'Flynnel.PopOutcome', 'Flynnel.RingStat') {
             @(Get-FlynnelTypeProperty -TypeName $type).Count |
-                Should -BeGreaterThan 0 -Because "$type must carry something"
+                Should -BeGreaterThan 0 -Because "$type must have something"
         }
     }
 
-    It 'gives every handle class an Id that names it and a Kind that reaches its ring' {
+    It 'gives every handle class an Id that names it and a Kind that leads to its ring' {
         # Send-FlynnelItem and Receive-FlynnelItem read the object's Kind
         # to borrow the handle it holds, so a class that lost the property
-        # would be unreachable from the pipeline forms while every method
+        # would not be found by the pipeline forms while every method
         # on it still worked.
         $handles = @(
             'Flynnel.Ring'
@@ -61,18 +61,18 @@ Describe 'the types and enums this family exports' {
             'Flynnel.NotifyReceiver'
         )
         foreach ($type in $handles) {
-            # The helper answers "<clr type> <name>" per property, so
+            # The helper returns "<clr type> <name>" per property, so
             # the name is matched at the end rather than compared whole.
             $props = @(Get-FlynnelTypeProperty -TypeName $type)
             @($props | Where-Object { $_ -match '\bId$' }).Count |
                 Should -Be 1 -Because "$type names itself by its Id"
             @($props | Where-Object { $_ -match '\bKind$' }).Count |
-                Should -Be 1 -Because "$type is reached by its Kind"
+                Should -Be 1 -Because "$type is found by its Kind"
         }
         [enum]::GetNames([Flynnel.RingKind]).Count | Should -Be $handles.Count
     }
 
-    It 'reaches every kind of handle through the pipeline forms' {
+    It 'finds every kind of handle through the pipeline forms' {
         # One object per kind, each reporting its own Kind, and each push
         # side fed and each pop side read through Send-FlynnelItem and
         # Receive-FlynnelItem rather than its methods.
@@ -142,7 +142,7 @@ Describe 'the types and enums this family exports' {
 }
 
 Describe 'New-FlynnelRing' {
-    It 'rounds the capacity up to a power of two and says so' {
+    It 'rounds the capacity up to a power of two and reports it' {
         $ring = New-FlynnelRing -Capacity 1000
         # 1000 is not a power of two, so the ring has more slots than
         # were asked for and Capacity reports what it has.
@@ -157,7 +157,7 @@ Describe 'New-FlynnelRing' {
             Should -Throw -ErrorId 'ParameterArgumentValidationError*' -ExpectedMessage '*describes no ring*'
     }
 
-    It 'answers to its Fly alias' {
+    It 'runs under its Fly alias' {
         (New-FlyRing -Capacity 16).Capacity | Should -Be 16
     }
 
@@ -212,7 +212,7 @@ Describe 'what goes in comes out, in order and byte for byte' {
     }
 
     It 'keeps a zero-length item distinct from no item' {
-        # An empty byte[] is a real item. GotItem is what says so; the
+        # An empty byte[] is a real item. GotItem is what reports it; the
         # payload alone reads the same as an empty pop.
         $ring = New-FlynnelRing -Capacity 4
         $ring.Push([byte[]]::new(0)).Accepted | Should -BeTrue
@@ -227,7 +227,7 @@ Describe 'what goes in comes out, in order and byte for byte' {
     }
 }
 
-Describe 'a full ring refuses and hands the item back' {
+Describe 'a full ring refuses and returns the item' {
     It 'returns the refused item rather than dropping it' {
         $ring = New-FlynnelRing -Capacity 2
         $ring.Push((New-Payload -Seed 1 -Length 8)).Accepted | Should -BeTrue
@@ -267,7 +267,7 @@ Describe 'a full ring refuses and hands the item back' {
 }
 
 Describe 'an empty pop reports which nothing it found' {
-    It 'answers Empty rather than a null' {
+    It 'returns Empty rather than a null' {
         $ring = New-FlynnelRing -Capacity 4
         $pop = $ring.Pop()
         $pop | Should -Not -BeNullOrEmpty
@@ -281,7 +281,7 @@ Describe 'an empty pop reports which nothing it found' {
         @($ring.PopMany(10)).Count | Should -Be 1
     }
 
-    It 'refuses a Count that asks for nothing' {
+    It 'refuses a Count of zero' {
         # Zero is a bug in whatever expression computed the count, and
         # an empty array would hide it.
         $ring = New-FlynnelRing -Capacity 4
@@ -469,7 +469,7 @@ Describe 'New-FlynnelInjector' {
         Should-MatchBytes -Actual $pop.Item -Expected $sent -What 'the injected item'
     }
 
-    It 'answers Empty and never Retry, because its pop loops internally' {
+    It 'returns Empty and never Retry, because its pop loops internally' {
         $q = New-FlynnelInjector -Capacity 8
         $q.Pop().Kind | Should -Be 'Empty'
     }
@@ -558,7 +558,7 @@ Describe 'the Flynnel.Rings factory' {
     # through the same function as its static here. These check that a
     # static returns what its cmdlet writes, in the same order, and
     # refuses what the cmdlet refuses. An object's shape here is its
-    # type, role and capacity, which every handle class carries.
+    # type, role and capacity, which every handle class has.
     It 'returns the SPSC ends New-FlynnelSpscRing writes, producer first' {
         $made = @([Flynnel.Rings]::Spsc(8))
         $cmdlet = @(New-FlynnelSpscRing -Capacity 8)
@@ -660,7 +660,7 @@ Describe 'the Flynnel.Rings factory' {
         { [Flynnel.Rings]::Notify(8, 0) } | Should -Throw -ExpectedMessage '*Consumers must be at least one*'
     }
 
-    It 'has no public constructor, because it only carries statics' {
+    It 'has no public constructor, because it contains only statics' {
         @([Flynnel.Rings].GetConstructors()).Count | Should -Be 0
         { [Flynnel.Rings]::new() } | Should -Throw
     }
@@ -684,7 +684,7 @@ Describe 'New-FlynnelNotifyRing' {
         Should-MatchBytes -Actual $pop.Item -Expected $sent -What 'the notified item'
     }
 
-    It 'answers Closed on a send after shutdown, and hands the item back' {
+    It 'returns Closed on a send after shutdown, and gives the item back' {
         $s, $receivers = New-FlynnelNotifyRing -Capacity 16 -Consumers 1
         $s.Shutdown()
         $rejected = New-Payload -Seed 12 -Length 8
@@ -751,13 +751,13 @@ Describe 'Send-FlynnelItem and Receive-FlynnelItem' {
 
     It 'refuses a push at a pop side and says how much did not go in' {
         # A push refused at the wrong side is a per-item error, and so
-        # non-terminating like any one failed pipeline item; the test asks
-        # for it to stop rather than borrowing the runner's preference.
+        # non-terminating like any one failed pipeline item; the test
+        # requests a stop rather than borrowing the runner's preference.
         $p, $c = New-FlynnelSpscRing -Capacity 8
         { , (New-Payload -Seed 1 -Length 8) | Send-FlynnelItem -To $c -ErrorAction Stop } | Should -Throw
     }
 
-    It 'answers to its Fly aliases' {
+    It 'runs under its Fly aliases' {
         $ring = New-FlynnelRing -Capacity 8
         $null = , (New-Payload -Seed 1 -Length 4) | Send-FlyItem -To $ring
         @(Receive-FlyItem -From $ring).Count | Should -Be 1

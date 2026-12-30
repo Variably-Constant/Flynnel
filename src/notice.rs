@@ -100,7 +100,7 @@ pub fn set_sink(sink: Option<NoticeSink>) {
 
 /// Deliver one note to the installed sink, or to stderr when none is.
 ///
-/// A note that is a single literal reaches the sink without being
+/// A note that is a single literal gets to the sink without being
 /// copied; one with arguments is formatted into a string first.
 pub(crate) fn emit(args: core::fmt::Arguments<'_>) {
     let mut call = match RAISED.try_with(Cell::get) {
@@ -139,7 +139,7 @@ mod tests {
     use core::sync::atomic::AtomicBool;
 
     /// Which of this test's notes the sink received. Notes from tests
-    /// running beside this one can reach the sink while it is installed,
+    /// running beside this one can get to the sink while it is installed,
     /// so the sink marks only the three it knows and ignores the rest.
     static FORMATTED: AtomicBool = AtomicBool::new(false);
     static LITERAL: AtomicBool = AtomicBool::new(false);

@@ -1,8 +1,10 @@
-//! The per-thread trace ring, at `flynnel.sched.trace` as the crate keeps
-//! it: whether it records, the calling thread's events, the dump of them to
-//! the process's standard error, and the request that has the pool's
-//! workers dump theirs. The pool's recording hook, its workers' flush check
-//! and their registration are left to the pool, as the census records.
+//! The Python form of the crate's `sched::trace` module, imported as
+//! `flynnel.sched.trace`. While tracing is on, each thread records scheduler
+//! events in its own ring buffer. This module turns tracing on and off,
+//! reads the calling thread's events, writes them to the process's standard
+//! error, and sets the request that makes the pool's workers write theirs.
+//! The pool's recording hook, its workers' flush check and their
+//! registration are not bound; the census lists why.
 
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
@@ -123,16 +125,16 @@ fn is_enabled() -> bool {
     trace::is_enabled()
 }
 
-/// Turns the trace ring on or off and answers what it held before. Each
-/// thread records from its next event on.
+/// Turns tracing on or off and returns the previous setting. Each thread
+/// records from its next event on.
 #[pyfunction]
 fn set_enabled(on: bool) -> bool {
     trace::set_enabled(on)
 }
 
-/// A copy of every event the calling thread's ring holds, oldest first. The
-/// ring is left as it is, and keeps what it recorded after tracing is turned
-/// off.
+/// Returns a copy of every event in the calling thread's ring, oldest first.
+/// The ring is not changed, and it still has its events after tracing is
+/// turned off.
 #[pyfunction]
 fn snapshot_current_thread() -> Vec<TraceRecord> {
     trace::snapshot_current_thread()

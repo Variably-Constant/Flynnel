@@ -3,10 +3,10 @@
 //! ## The question
 //!
 //! Preemption lands on some leaves and not others, so a neighbor's load
-//! reaches the classifier as variance rather than as uniform slowdown. A
+//! gets to the classifier as variance rather than as uniform slowdown. A
 //! site whose leaves are uniform can therefore read as irregular on a
-//! loaded host and migrate class, and the class selects a fan-out shape
-//! and an SMT setting. The choice outlives the load that caused it.
+//! loaded host and migrate class, and the class sets a fan-out shape
+//! and an SMT setting. That setting outlives the load that caused it.
 //!
 //! A slowdown that ends when the load ends costs what it costs. A
 //! misclassification that persists goes on charging after the box is
@@ -23,13 +23,13 @@
 //!
 //! Which migration a loaded host actually produces is a separate
 //! measurement. Timing only the pair it produces would make this bench
-//! wait on that answer, and a guessed pair is likelier to be wrong than
+//! wait on that result, and a guessed pair is likelier to be wrong than
 //! right with five classes in the vocabulary. Every profile is timed
 //! against the same work instead, so the cost of any pair is a
 //! subtraction on one table.
 //!
 //! Arms are `DispatchProfile` rather than `WorkloadClass` because the
-//! profile is what reaches the plan. The class vocabulary has one more
+//! profile is what gets to the plan. The class vocabulary has one more
 //! variant than the profile: `FineGrain` and `PortBound` both map to
 //! `PortBound`, so confusing those two changes nothing the scheduler
 //! does, and that is a result rather than an omission.
@@ -37,7 +37,7 @@
 //! ## The arms are only comparable because the route is pinned
 //!
 //! `pin_one_route` runs before any arm is timed. Without it, on an AMD
-//! host the `PortBound` arm alone is handed a `bisect_variant` at
+//! host the `PortBound` arm alone is given a `bisect_variant` at
 //! construction and runs a different bisect from the other four, whose
 //! leaf count then follows a process-global multiplier the other arms
 //! retune as they go. Measured that way the five arms spread by 1.6x;
@@ -50,7 +50,7 @@
 //!
 //! ## Read each arm's interval, not only its estimate
 //!
-//! A neighbor arriving mid-run reaches arms unequally, and criterion's
+//! A neighbor arriving mid-run affects arms unequally, and criterion's
 //! confidence interval shows it before any process table does: two arms
 //! once came back varying by more than a factor of two internally while
 //! their neighbors held within one percent. A wide interval is a
@@ -67,7 +67,7 @@
 //! near one percent.
 //!
 //! Every arm owns a distinct `CallSiteState`, so the leaf statistics,
-//! policy arm and placement one arm learns never become another's
+//! policy arm and placement one arm measures never become another's
 //! starting condition.
 //!
 //! ## What the reported line says
@@ -97,7 +97,7 @@ use flynnel::sched::par_iter::for_each_chunk;
 ///
 /// On a host whose vendor resolves to `ComputeBatchAdaptive`, the CPUID
 /// default on AMD, a `PortBound` plan is given a `bisect_variant` at
-/// construction and every other profile is not. The arm carrying that
+/// construction and every other profile is not. The arm with that
 /// variant runs a split-budget bisect while the rest run the seed-depth
 /// one, so a comparison between them measures the route as much as the
 /// profile, and the budget route's leaf count reads a process-global
@@ -112,11 +112,11 @@ fn pin_one_route() {
     migrate_variant_routing(VariantRouting::Default);
 }
 
-/// One site per arm per ordering, so nothing a site learns crosses
+/// One site per arm per ordering, so nothing a site records crosses
 /// between them. Three shapes, five profiles, two orders.
 static SITES: [CallSiteState; 30] = [const { CallSiteState::new() }; 30];
 
-/// The profiles a plan can carry, in a fixed order. Reversed for the
+/// The profiles a plan can have, in a fixed order. Reversed for the
 /// second registration of each shape.
 const PROFILES: [(&str, DispatchProfile); 5] = [
     ("port", DispatchProfile::PortBound),
@@ -245,7 +245,7 @@ fn register(
         let state = &SITES[site_base + i];
         let site = SiteRef::new(state);
         // Built once, outside the timed loop. set_profile marks the
-        // profile explicit, which is what pins it: a site's own learning
+        // profile explicit, which is what pins it: a site's own measurement
         // cannot override a profile the caller supplied. Constructing it
         // per iteration would put the classifier's work inside the
         // measurement, where it is not what the arm is comparing.

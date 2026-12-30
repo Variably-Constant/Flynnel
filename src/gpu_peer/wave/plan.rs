@@ -24,7 +24,7 @@
 //!
 //! against `barrier` for a global frontier. A partition that never
 //! rebalances costs `generation * (1 - 1 / width) / 2` once its divergence
-//! reaches the width, and nothing when the program never diverges. With no
+//! gets to the width, and nothing when the program never diverges. With no
 //! imbalance observed yet the plan is a global frontier, which keeps load
 //! even while the wave records the imbalance the next plan needs.
 
@@ -44,7 +44,7 @@ pub struct Imbalance {
     pub over_generations: u32,
 }
 
-/// What a plan is chosen from.
+/// What a plan is computed from.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlanInputs {
     /// Blocks in the team.
@@ -63,12 +63,12 @@ pub struct PlanInputs {
     pub imbalance: Option<Imbalance>,
 }
 
-/// A chosen frontier and what the model expects it to cost.
+/// The frontier a plan sets and what the model expects it to cost.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Plan {
     /// How the frontier is kept.
     pub frontier: Frontier,
-    /// Modeled cost per generation of the chosen frontier, ns.
+    /// Modeled cost per generation of that frontier, ns.
     pub cost_per_generation_ns: f64,
     /// Modeled cost per generation of a global frontier, ns, for comparison.
     pub global_cost_ns: f64,
@@ -125,9 +125,9 @@ pub fn plan(inputs: &PlanInputs) -> Plan {
     };
 
     if g > 1.0 {
-        // Past the interval where divergence reaches the width, idling is
+        // Past the interval where divergence gets to the width, idling is
         // at its ceiling and a longer interval only spreads the rebalance
-        // thinner, so the best finite interval lies at or below it.
+        // thinner, so the best finite interval is at or below it.
         let reach = (width.ln() / g.ln()).max(1.0);
         let (mut lo, mut hi) = (1.0f64, reach);
         for _step in 0..100 {
@@ -214,7 +214,7 @@ mod tests {
         let g = growth(slow);
         let at = |k: f64| partition_cost(&inputs(200_000.0, 250_000.0, Some(slow)), g, k);
         let chosen = at(f64::from(n.get()));
-        assert!(chosen <= at(1.0), "the interval chosen is no worse than every generation");
+        assert!(chosen <= at(1.0), "the planned interval is no worse than every generation");
     }
 
     #[test]

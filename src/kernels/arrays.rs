@@ -25,9 +25,9 @@ pub enum MapOp {
     Abs,
     /// `-x`.
     Negate,
-    /// `1 / x`, which answers an infinity at zero.
+    /// `1 / x`, which gives an infinity at zero.
     Reciprocal,
-    /// The square root, which answers NaN below zero.
+    /// The square root, which gives NaN below zero.
     Sqrt,
     /// The natural logarithm, NaN below zero and negative infinity at
     /// zero.
@@ -42,7 +42,7 @@ pub enum MapOp {
     Floor,
     /// To the smallest integer at or above x.
     Ceiling,
-    /// Held within Min and Max, both of which are required.
+    /// Clamped to Min and Max, both of which are required.
     Clamp,
     /// Multiplied by Factor.
     Scale,
@@ -98,7 +98,7 @@ pub enum ZipOp {
     Subtract,
     /// `left * right`.
     Multiply,
-    /// `left / right`, which answers an infinity where right is zero.
+    /// `left / right`, which gives an infinity where right is zero.
     Divide,
     /// The smaller of the two.
     Min,
@@ -139,7 +139,7 @@ pub enum ReduceOp {
     Variance,
     /// The product of every element.
     Product,
-    /// How many elements sit within Min and Max inclusive.
+    /// How many elements are within Min and Max inclusive.
     CountMatching,
 }
 
@@ -207,7 +207,7 @@ pub enum Element {
     Floor,
     /// To the smallest integer at or above x.
     Ceiling,
-    /// Held within the two bounds.
+    /// Clamped to the two bounds.
     Clamp {
         /// The lower bound.
         lo: f64,
@@ -233,7 +233,7 @@ fn each(xs: &mut [f64], f: impl Fn(f64) -> f64) {
 
 impl Element {
     /// `op` with the operands it needs, refused in the module's words when
-    /// one is missing or the bounds cannot hold a value.
+    /// one is missing or no value fits between the bounds.
     pub fn new(op: MapOp, operands: MapOperands) -> Result<Self, Refusal> {
         Ok(match op {
             MapOp::Clamp => {
@@ -292,8 +292,8 @@ impl Element {
         }
     }
 
-    /// The operation applied to every element of `xs` in place, the
-    /// choice of operation made once for the slice.
+    /// The operation applied to every element of `xs` in place, with
+    /// the operation resolved once for the slice.
     #[inline(always)]
     pub fn apply_slice(self, xs: &mut [f64]) {
         match self {
@@ -330,7 +330,7 @@ pub struct MapJob<'a> {
 /// Apply `op` to every element of `data` in place.
 ///
 /// The module's Invoke-FlynnelMap runs it over its own copy of the input
-/// and answers that copy; Update-FlynnelArray runs it over the caller's
+/// and returns that copy; Update-FlynnelArray runs it over the caller's
 /// pinned buffer. A caller that must keep its input passes a copy.
 pub fn map(data: &mut [f64], op: MapOp, operands: MapOperands) -> Result<MapJob<'_>, Refusal> {
     let element = Element::new(op, operands)?;
@@ -415,7 +415,7 @@ impl Block for ZipJob<'_> {
             ZipOp::Multiply => pairwise(&mut part, right, |a, b| a * b),
             ZipOp::Divide => pairwise(&mut part, right, |a, b| a / b),
             // The right operand first. The compiler builds min and max from
-            // a compare that answers its second operand when either is NaN
+            // a compare that returns its second operand when either is NaN
             // and a select that repairs that case with the first operand.
             // Written `a.min(b)`, the repair value is the one already in the
             // slot, so at AVX2 the compiler writes the slot with a masked
@@ -423,8 +423,8 @@ impl Block for ZipJob<'_> {
             // than the baseline's blend: 1.4 to 1.6 times on a Ryzen 9
             // 7900X. Written `b.min(a)`, the repair value is the right
             // operand, so every level blends in registers and stores whole.
-            // The two orders answer alike but for which zero a +0 and -0
-            // pair gives and which of two NaNs survives.
+            // The two orders give the same result except for which zero a
+            // +0 and -0 pair gives and which of two NaNs survives.
             ZipOp::Min => pairwise(&mut part, right, |a, b| b.min(a)),
             ZipOp::Max => pairwise(&mut part, right, |a, b| b.max(a)),
         }
@@ -451,14 +451,14 @@ impl Job for ZipJob<'_> {
 // Reductions
 // ---------------------------------------------------------------------
 
-/// What a reduction answered.
+/// What a reduction returned.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reduction {
     /// The operation that produced it.
     pub operation: ReduceOp,
     /// How many elements it read.
     pub count: u64,
-    /// The answer. `None` for a reduction with no defined value over an
+    /// The result. `None` for a reduction with no defined value over an
     /// empty input, which is every one but Sum, Product and
     /// CountMatching.
     pub value: Option<f64>,
@@ -466,9 +466,9 @@ pub struct Reduction {
 
 /// The running state of a pairwise-combining mean and variance.
 ///
-/// Carried rather than a sum of squares because the sum-of-squares form
+/// Used rather than a sum of squares because the sum-of-squares form
 /// subtracts two large nearly equal numbers, and over a long array with a
-/// large mean that cancellation is the whole answer.
+/// large mean that cancellation is the whole result.
 #[derive(Clone, Copy, Debug, Default)]
 struct Moments {
     n: u64,
@@ -633,7 +633,7 @@ impl Job for ReduceJob<'_> {
                 Some(total as f64)
             }
             // No value over an empty input: a zero would read as a
-            // measured answer, so the value is absent and the count says
+            // measured result, so the value is absent and the count says
             // why.
             ReduceOp::Min | ReduceOp::Max | ReduceOp::Mean | ReduceOp::Variance if n == 0 => None,
             ReduceOp::Min => Some(
@@ -777,8 +777,8 @@ pub struct Histogram {
     /// How wide one bin is. Zero when every element has one value, which
     /// puts all of them in the first bin.
     pub width: f64,
-    /// How many elements landed in each bin, as long as the bins asked
-    /// for.
+    /// How many elements landed in each bin, one entry for each bin
+    /// requested.
     pub counts: Vec<u64>,
 }
 
@@ -871,7 +871,7 @@ pub fn histogram(
 fn scale_for(lo: f64, hi: f64, bins: usize) -> Result<(f64, f64, f64), Refusal> {
     if !(lo.is_finite() && hi.is_finite()) {
         return Err(Refusal::argument(
-            "the range is not finite; pass Min and Max when the data holds an infinity or a NaN",
+            "the range is not finite; pass Min and Max when the data has an infinity or a NaN",
         ));
     }
     if lo > hi {
@@ -1103,8 +1103,8 @@ mod tests {
     }
 
     /// `n` zeros, every third one negative counting from `shift`, so every
-    /// reduction's answer, and a histogram's range, is a zero whose sign
-    /// the order of the arithmetic decides.
+    /// reduction's result, and a histogram's range, is a zero whose sign
+    /// depends on the order of the arithmetic.
     fn signed_zeros(n: usize, shift: usize) -> Vec<f64> {
         (0..n)
             .map(|i| {
@@ -1117,7 +1117,7 @@ mod tests {
             .collect()
     }
 
-    /// Whether two words of an answer agree: the same bits, or two NaNs,
+    /// Whether two words of a result agree: the same bits, or two NaNs,
     /// whose sign and payload a kernel leaves unspecified at every level.
     fn same_word(a: u64, b: u64) -> bool {
         a == b || (f64::from_bits(a).is_nan() && f64::from_bits(b).is_nan())
@@ -1126,7 +1126,7 @@ mod tests {
     /// What `answer` gives at each level this CPU offers set against the
     /// baseline's, a NaN agreeing with any NaN: one line for each level
     /// that differs, naming the first element that does and, where
-    /// `inputs` line up with the answer element for element, the input
+    /// `inputs` line up with the result element for element, the input
     /// bits there.
     fn level_differences(
         what: &str,
@@ -1148,8 +1148,8 @@ mod tests {
                         .map(|x| format!("{:#018x}", x[i].to_bits()))
                         .collect();
                     format!(
-                        "{what} at {level:?}: element {i}, input [{}], answered {:#018x} where the \
-                         baseline answered {:#018x}",
+                        "{what} at {level:?}: element {i}, input [{}], returned {:#018x} where the \
+                         baseline returned {:#018x}",
                         at.join(", "),
                         got[i],
                         base[i]
@@ -1176,8 +1176,8 @@ mod tests {
     }
 
     /// Run every phase's blocks on four threads at once. Each worker
-    /// keeps running blocks after one fails and answers its own first
-    /// error; the first worker that has one decides the phase's.
+    /// keeps running blocks after one fails and returns its own first
+    /// error; the first worker that has one sets the phase's.
     fn drive_threaded<J: Job>(job: J) -> Result<J::Answer, Refusal> {
         drive(job, |n, body| {
             let next = std::sync::atomic::AtomicUsize::new(0);
@@ -1227,7 +1227,7 @@ mod tests {
         for op in MapOp::ALL {
             let element = Element::new(op, operands).expect("every operand is present");
             let mut data = input.clone();
-            drive_threaded(map(&mut data, op, operands).expect("the operands hold"))
+            drive_threaded(map(&mut data, op, operands).expect("valid operands"))
                 .expect("the map finishes");
             let want: Vec<f64> = input.iter().map(|x| element.apply(*x)).collect();
             assert!(same_bits(&data, &want), "{op:?}");
@@ -1324,7 +1324,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reduction_answers_the_same_bits_whatever_order_its_blocks_ran_in() {
+    fn a_reduction_returns_the_same_bits_whatever_order_its_blocks_ran_in() {
         let x = sample(300_001);
         for op in ReduceOp::ALL {
             let job = || reduce(&x, op, Some(-1.0e5), Some(1.0e5)).expect("bounds given");
@@ -1362,7 +1362,7 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_reduction_answers_what_each_operation_means_there() {
+    fn an_empty_reduction_returns_what_each_operation_means_there() {
         let answer = |op| {
             drive_serial(reduce(&[], op, Some(0.0), Some(1.0)).expect("bounds given"))
                 .expect("finishes")
@@ -1442,7 +1442,7 @@ mod tests {
         assert_eq!(
             message(&[1.0, f64::INFINITY], 4, None, None).as_deref(),
             Some(
-                "the range is not finite; pass Min and Max when the data holds an infinity or a NaN"
+                "the range is not finite; pass Min and Max when the data has an infinity or a NaN"
             )
         );
         assert_eq!(
@@ -1474,7 +1474,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sort_answers_the_standard_sort_in_either_direction() {
+    fn a_sort_returns_the_standard_sort_in_either_direction() {
         let mut x = sample(300_000);
         x.push(f64::NAN);
         x.push(-0.0);
@@ -1538,7 +1538,7 @@ mod tests {
     }
 
     #[test]
-    fn every_kernel_answers_the_baseline_s_bits_at_every_level() {
+    fn every_kernel_returns_the_baseline_s_bits_at_every_level() {
         let operands = MapOperands {
             min: Some(-10.0),
             max: Some(10.0),
@@ -1575,7 +1575,7 @@ mod tests {
                     &[x],
                     || {
                         let mut data = x.to_vec();
-                        drive_threaded(map(&mut data, op, operands).expect("the operands hold"))
+                        drive_threaded(map(&mut data, op, operands).expect("valid operands"))
                             .expect("the map finishes");
                         bits(&data)
                     },
@@ -1649,7 +1649,7 @@ mod tests {
         }
         assert!(
             found.is_empty(),
-            "{} kernel(s) answered other bits at some level than at the baseline, a NaN \
+            "{} kernel(s) returned other bits at some level than at the baseline, a NaN \
              agreeing with any NaN:\n{}",
             found.len(),
             found.join("\n")

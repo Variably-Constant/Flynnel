@@ -7,12 +7,12 @@
 //! - **Producer**: sleeps a fixed inter-arrival, then unparks owner.
 //!
 //! The bench measures wall-clock time from `unpark` to the owner's
-//! observable return from `park_until`. That captures BOTH the
+//! observable return from `park_until`. That captures both the
 //! syscall transition cost (StdPark) or the UMWAIT-return cost
 //! (`WAITPKG`) and the inter-thread coherence transfer on the
 //! wake_counter / permit cache line.
 //!
-//! ## Bench-audit (HARD RULE 3)
+//! ## Bench audit (rule 3)
 //!
 //! - **Same payload across A/B**: identical predicate closure
 //!   (`AtomicU32::load() == 1`), identical inter-arrival
@@ -21,7 +21,7 @@
 //!   path).
 //! - **Same scheduling shape**: two threads pinned to distinct cores;
 //!   one parks, one unparks; we measure the unpark-to-return delta.
-//! - **The primitive's named feature IS exercised**: WAITPKG path
+//! - **The primitive's named feature is exercised**: WAITPKG path
 //!   issues UMONITOR + UMWAIT against `wake_counter`; MONITORX path
 //!   issues MONITORX + MWAITX against the same line; StdPark path
 //!   issues `thread::park()` + permits.
@@ -39,7 +39,7 @@
 //! Each path is detected at runtime, WAITPKG via
 //! `crate::cpu_info::waitpkg_runs` and MONITORX via
 //! `crate::cpu_info::has_monitorx`, and a path the host does not
-//! carry is skipped with an explanatory eprintln rather than run.
+//! have is skipped with an explanatory eprintln rather than run.
 //!
 //! Which rows a host produces is itself the reading. No AMD part has
 //! WAITPKG, so on AMD only the MONITORX rows appear beside the
@@ -111,7 +111,7 @@ impl Drop for Load {
             // than dropped, because the run would otherwise look
             // like a clean A/B.
             if t.join().is_err() {
-                eprintln!("parker_wait_strategy: a load thread panicked, so this run's load arm carried less load than it reports");
+                eprintln!("parker_wait_strategy: a load thread panicked, so this run's load arm applied less load than it reports");
             }
         }
     }
@@ -140,7 +140,7 @@ fn bench_strategy(
     group.measurement_time(Duration::from_secs(3));
     group.bench_function("unpark_to_return", |b| {
         // For each measurement, spawn fresh owner thread + parker.
-        // park_until uses spin_rounds=0 so the bench measures ONLY
+        // park_until uses spin_rounds=0 so the bench measures only
         // the wait path (no spin-floor contribution).
         b.iter_custom(|iters| {
             let mut total = Duration::ZERO;
@@ -198,7 +198,7 @@ fn report_doubts(name: &str, doubts_before: u32) {
 
 /// Wake latency with other parkers alive and being unparked.
 ///
-/// A monitor wait watches the cache line its `wake_counter` sits in,
+/// A monitor wait watches the cache line its `wake_counter` is in,
 /// so what a neighboring parker does to its own counter matters if
 /// the two share a line. One parker has no neighbor, which is what
 /// every other group here measures, and a pool has twenty-odd: this
@@ -206,7 +206,7 @@ fn report_doubts(name: &str, doubts_before: u32) {
 /// live arena actually has.
 ///
 /// The noise thread unparks every parker except the one being timed.
-/// Nothing it does should reach that one, and any effect on the
+/// Nothing it does should get to that one, and any effect on the
 /// timing is the layout rather than the protocol.
 fn bench_neighbors(c: &mut Criterion, label: &str, strategy: WaitStrategy) {
     let name = format!("parker_neighbors_{label}");
@@ -284,8 +284,8 @@ fn bench_neighbors(c: &mut Criterion, label: &str, strategy: WaitStrategy) {
 /// to the scheduler and something else can have it. `MWAITX` halts
 /// the logical processor without a syscall, so the thread never
 /// leaves the CPU from the kernel's point of view, though the halt
-/// does hand a physical core's issue width to its SMT sibling. Which
-/// of those dominates is not something the instruction set answers.
+/// does give a physical core's issue width to its SMT sibling. Which
+/// of those dominates is not something the instruction set says.
 ///
 /// A pool holds one worker per logical CPU, so on a busy host this is
 /// the difference between a neighbor having the box and sharing it
@@ -329,7 +329,7 @@ fn bench_idle_neighbors(c: &mut Criterion, label: &str, parkers: Option<WaitStra
                 }));
                 waiting.push(rx.recv().expect("recv parker"));
             }
-            // Let them all reach their wait before timing anything,
+            // Let them all get to their wait before timing anything,
             // or the first iterations measure threads still starting.
             if n > 0 {
                 std::thread::sleep(Duration::from_millis(50));
@@ -382,15 +382,15 @@ fn bench_idle_neighbors(c: &mut Criterion, label: &str, parkers: Option<WaitStra
 /// only compare if they are measured the same way, and the adaptive
 /// arm cannot use the groups above: those build a parker per
 /// iteration, and the controller's cadence is per thread, so a
-/// thread that parks once never reaches a probe.
+/// thread that parks once never gets to a probe.
 ///
-/// Two things this answers. On a host with no second strategy the
+/// Two things this shows. On a host with no second strategy the
 /// adaptive arm is the overhead arm, differing from the pinned
 /// baseline beside it only by the controller being consulted, so the
 /// gap between them is what the controller costs a host that can
 /// never use it. On a host with both it has to end up at least as
-/// fast as the better pinned arm, because otherwise the choosing is
-/// worse than either choice.
+/// fast as the better pinned arm, because otherwise switching between
+/// the arms costs more than either arm alone.
 ///
 /// These are steady-state numbers and do not replace the groups
 /// above, which time a first park on a cold thread.
@@ -415,7 +415,7 @@ fn bench_repeat(
             //
             // The thread is long-lived because the controller's
             // cadence is per thread: a thread that parks once takes
-            // one step toward a probe it needs sixty-four to reach,
+            // one step toward a probe it needs sixty-four to get to,
             // so a thread per iteration leaves every park unsampled
             // and the controller at zero samples however long the
             // bench runs. It would report the baseline in use and
@@ -488,13 +488,13 @@ fn bench_repeat(
         // and declined would print. Every arm of this bench once
         // reported that on every host, because it built a parker per
         // iteration and the sampling cadence is per thread, so no
-        // thread lived long enough to reach a probe. Said out loud
+        // thread lived long enough to get to a probe. Said out loud
         // here so the next reader does not have to notice it.
         let could_race =
             flynnel::cpu_info::waitpkg_runs() || flynnel::cpu_info::has_monitorx();
         if could_race && r.challenger_samples == 0 {
             eprintln!(
-                "parker_wait_strategy: INSTRUMENT DID NOT ENGAGE in {name} - this host has a \
+                "parker_wait_strategy: the instrument did not engage in {name} - this host has a \
                  monitor wait to race and the controller took zero samples of it, so the row \
                  above says nothing about the controller and the line below is not a verdict"
             );
@@ -516,10 +516,10 @@ fn bench_repeat(
 }
 
 fn bench_all(c: &mut Criterion) {
-    // Which tree built this. Two hosts here carry a directory called
+    // Which tree built this. Two hosts here have a directory called
     // Flynnel-verify and they are different checkouts, so a run can
     // be against source from the wrong host with nothing in the
-    // output to say so. Baked in at compile time, so it describes the
+    // output to report it. Baked in at compile time, so it describes the
     // binary rather than wherever it ran.
     //
     // It names the tree and not the commit, and the difference bites:
@@ -558,19 +558,19 @@ fn bench_all(c: &mut Criterion) {
     }
 
     // Idle before load, and every arm present in both. The idle rows
-    // alone cannot carry a claim, because the case being argued for
+    // alone cannot support a claim, because the case being argued for
     // is a busy host; the load rows alone cannot either, because
     // "never slower" has to hold when the host is quiet too.
     for loaded in [false, true] {
         // StdPark is the control and runs whatever the host is: it is
-        // what the Parker does today on every part that reaches this
+        // what the Parker does today on every part that gets to this
         // code, so a run without it compares two treatments.
         for gap_us in [50, 500] {
             bench_strategy(c, "stdpark", WaitStrategy::StdPark, gap_us, loaded);
 
             // Each monitor wait is gated on its own bit rather than
-            // one being the other's else-arm. A host carrying both
-            // would otherwise report only the arm `pick` chooses,
+            // one being the other's else-arm. A host with both
+            // would otherwise report only the arm `pick` returns,
             // and on such a host the comparison worth having is the
             // three side by side.
             if waitpkg {
@@ -589,7 +589,7 @@ fn bench_all(c: &mut Criterion) {
     // different quantity and not this arm's comparison.
     //
     // The adaptive arm leads each cell. A pinned parker ignores the
-    // controller, so nothing the controller decides can reach the
+    // controller, so nothing the controller sets can get to the
     // arms beside it.
     for loaded in [false, true] {
         for gap_us in [50, 500] {
@@ -607,8 +607,8 @@ fn bench_all(c: &mut Criterion) {
     // What waiting parkers cost a thread that is not one of them. The
     // none row runs first because it is the control the others are
     // read against, and StdPark is included here unlike the group
-    // below: this asks what a waiting thread does to the machine, and
-    // leaving the run queue is as much an answer as halting on it.
+    // below: this measures what a waiting thread does to the machine, and
+    // leaving the run queue is as much a response as halting on it.
     bench_idle_neighbors(c, "none", None);
     bench_idle_neighbors(c, "stdpark", Some(WaitStrategy::StdPark));
     if waitpkg {
@@ -620,7 +620,7 @@ fn bench_all(c: &mut Criterion) {
 
     // Neighbors last, and only the two strategies a monitor wait can
     // take: StdPark has no monitor, so a neighboring store cannot
-    // reach it and the row would only restate the idle one.
+    // get to it and the row would only restate the idle one.
     if waitpkg {
         bench_neighbors(c, "waitpkg", WaitStrategy::Waitpkg);
     }

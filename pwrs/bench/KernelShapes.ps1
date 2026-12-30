@@ -2,7 +2,7 @@
 #
 # The arms, per kernel, all in this process and interleaved:
 #
-#   flynnel  the kernel as a script would call it, the pool deciding
+#   flynnel  the kernel as a script would call it, with the pool setting
 #            its own width.
 #   serial   the same kernel under a plan pinned to one worker. Flynnel
 #            running its own code down one lane, so the difference
@@ -23,15 +23,16 @@
 # when the arena has other work, so a quiet box is the one condition
 # that cannot test it.
 #
-# The control is a fixed arithmetic loop this module cannot reach,
+# The control is a fixed arithmetic loop this module does not use,
 # benched first and again last. Its drift across the run is the
-# position effect: how much of a row's difference is where the row sat
-# rather than what it did. On pwsh 7 that holds the run's effect on the
-# control as well as the box's. With the first reading after 100 calls,
-# past where the control alone stops speeding up, the last reading came
-# in under the first by a median of 7.6 to 15.8 percent per arm on
-# Ubuntu 24.04 and FreeBSD 15.0, each a 16-thread virtual machine on an
-# AMD Ryzen 7 5700G, 42 of 48 runs negative. The control alone holds within 2.6 percent from call 101, so
+# position effect: how much of a row's difference comes from where the
+# row was in the run rather than what it did. On pwsh 7 that includes
+# the run's effect on the control as well as the box's. With the first
+# reading after 100 calls, past where the control alone stops speeding
+# up, the last reading came in under the first by a median of 7.6 to
+# 15.8 percent per arm on Ubuntu 24.04 and FreeBSD 15.0, each a
+# 16-thread virtual machine on an AMD Ryzen 7 5700G, 42 of 48 runs
+# negative. The control alone stays within 2.6 percent from call 101, so
 # a drift of that size and sign comes from the run rather than the box,
 # and a row is read by its own BoundPct rather than by this figure.
 #
@@ -68,16 +69,16 @@ param(
     [double]$Cooldown = 0.75,
     # Where the per-commit anchor medians accumulate.
     #
-    # The default sits in the tree, which is right for a repository
+    # The default is in the tree, which is right for a repository
     # built in place and wrong for a per-commit clone: a fresh tree has
     # an empty store, so every run reports "no earlier build on this
     # host to compare with" and the cross-build drift the anchor exists
-    # to carry can never accumulate. A clone-per-commit workflow has to
+    # to record can never accumulate. A clone-per-commit workflow has to
     # pass a path outside the tree.
     [string]$AnchorStore = (Join-Path $PSScriptRoot 'anchor-medians.json'),
     # Where each run's per-kernel medians accumulate, so run-to-run
-    # spread can be read rather than the within-run spread standing in
-    # for it.
+    # spread can be read directly instead of being estimated from the
+    # within-run spread.
     [string]$RunStore = (Join-Path $PSScriptRoot 'run-medians.json'),
     # Where this run's table and raw cells land.
     [string]$OutDir = $PSScriptRoot,
@@ -124,22 +125,22 @@ $dirty = @(& git -C $repoRoot status --porcelain 2>&1).Count
 # It is a property of how the bench was launched rather than something
 # it can arrange. global_io_pool() is a set-once cell filled when the pool
 # starts, so a process that has already dispatched cannot gain one, and
-# New-FlynnelIoPool hands back its own object instead of installing the
+# New-FlynnelIoPool returns its own object instead of installing the
 # global. FLYNNEL_SCHED_SMT_AS_IO has to be set before this process
 # starts or there is nothing to route to.
 #
 # Read once here rather than at the cell that uses it, so every row in
-# a run has the same answer and the run says which answer it had.
+# a run has the same result and the run says which result it had.
 $ioPool = Get-FlynnelIoPool -WarningAction SilentlyContinue -ErrorAction SilentlyContinue
 $hasIoPool = $null -ne $ioPool
 if ($hasIoPool) {
     Write-Host ("io pool present with {0} worker(s); the pool arm runs" -f $ioPool.WorkerCount)
 } else {
-    Write-Host ('NO IO POOL in this process, so the pool arm is SKIPPED and its column ' +
+    Write-Host ('No io pool in this process, so the pool arm is skipped and its column ' +
                 'will read empty. Set FLYNNEL_SCHED_SMT_AS_IO=1 before launching to measure it.')
 }
 
-# The commit describes the tree this script sits in. It describes the
+# The commit describes the tree this script is in. It describes the
 # binary only when the module was built from that same tree, and
 # pointing -Module at another tree's build is easy and silent: the run's
 # anchor then goes into the store under the wrong commit, where a later
@@ -214,7 +215,7 @@ function Start-Cooldown {
 # ----------------------------------------------------------------------
 
 # A quiet row says what a change costs when nothing else wants the
-# cores. The criterion this crate is held to is about the loaded case:
+# cores. The criterion this crate must meet is about the loaded case:
 # never slower than the current system, faster under load. A table with
 # only the quiet arm cannot speak to it.
 #
@@ -225,13 +226,13 @@ function Start-Cooldown {
 
 $script:Burners = @()
 
-# The host that runs a burner, and whether it can be asked to hide.
+# The host that runs a burner, and whether its window can be hidden.
 #
 # Windows PowerShell is only on Windows, and -WindowStyle is refused
 # outright by every other edition rather than ignored, so naming either
 # unconditionally ends the run before a single cell is timed. That is
-# how this arm first failed on Ubuntu in a virtual machine: eight burners asked
-# for, none started, and the whole bench gone at the load arm.
+# how this arm first failed on Ubuntu in a virtual machine: eight burners requested,
+# none started, and the whole bench gone at the load arm.
 $script:BurnerShell = if ($onWindows) { 'powershell' } else { 'pwsh' }
 $script:BurnerHides = $onWindows
 
@@ -261,9 +262,9 @@ function Stop-Burners {
     $script:Burners = @()
 }
 
-# A burner left running would hold the box against every other agent on
-# it, so the stop is bound to the script ending rather than only to the
-# happy path.
+# A burner left running would take CPU time from every other agent on
+# the box, so the stop is bound to the script ending rather than only to
+# the happy path.
 #
 # The error is printed and then rethrown by value. A bare `throw` in a
 # trap does not rethrow what arrived: it raises ScriptHalted, which
@@ -285,7 +286,7 @@ trap {
 # The control, the empty cell and the anchor
 # ----------------------------------------------------------------------
 
-# Arithmetic the module cannot reach, at a fixed size. Its only job is
+# Arithmetic the module does not use, at a fixed size. Its only job is
 # to be the same work at both ends of the run.
 $controlBody = {
     $acc = 0.0
@@ -304,8 +305,8 @@ $anchorBuffer = 1..65536 | ForEach-Object { [double]($_ % 1024) }
 $anchorBody = { Measure-FlynnelReduce -InputObject $anchorBuffer -Operation Sum }
 
 # The box is warmed until its own readings stop moving, so the first
-# cell is timed at the clock the rest of the run will hold rather than
-# at whatever the host was doing beforehand.
+# cell is timed at the same clock speed as the rest of the run rather
+# than at whatever the host was doing beforehand.
 #
 # The warm-up runs the anchor body, which dispatches across the pool,
 # because what the run does to the box is multi-core work and that is
@@ -320,7 +321,7 @@ $anchorBody = { Measure-FlynnelReduce -InputObject $anchorBuffer -Operation Sum 
 # property of the host: warm in half-second blocks until two
 # consecutive block medians agree within WarmupTolerancePct, and report
 # what happened either way. A run that never converges is not stopped,
-# because a warm-up is not the measurement; the line says so and the
+# because a warm-up is not the measurement; the line reports it and the
 # control at both ends remains the check.
 $warmBlocks = @()
 $warmClock = [System.Diagnostics.Stopwatch]::StartNew()
@@ -335,7 +336,7 @@ while ($warmClock.Elapsed.TotalSeconds -lt $WarmupMaxSeconds) {
         $samples += $one.Elapsed.TotalMilliseconds
     }
     $block.Stop()
-    # A block that fits one call of the anchor holds one sample, and a
+    # A block that fits one call of the anchor has one sample, and a
     # sort of one element yields a scalar, which has no Count under
     # strict mode.
     $sorted = @($samples | Sort-Object)
@@ -412,7 +413,7 @@ $textBody = (1..40000 | ForEach-Object { "row $_ value ABCD trailing" }) -join "
 # ----------------------------------------------------------------------
 #
 # The empty call above prices a cmdlet with no arguments. It says
-# nothing about carrying 200,000 doubles, and without these three the
+# nothing about passing 200,000 doubles, and without these three the
 # array rows read as statements about the pool when most of each one
 # is the crossing. That is an instrument whose absence reads as data,
 # so it is measured rather than reasoned about.
@@ -440,7 +441,7 @@ Start-Cooldown
 # Every other kernel's row count is fixed by the hardware or by a path
 # list whose input crossing already dominates. The histogram's is Bins,
 # which the caller names and nothing else bounds, so it is the one place
-# the return shape can be varied with everything else held still: both
+# the return shape can be varied while nothing else changes: both
 # cells bin the same array over the same range and differ only in what
 # crosses back. The gap divided by Bins is the per-record cost at this
 # host's own width, rather than the 1712 ns the sibling module measured
@@ -461,7 +462,7 @@ Start-Cooldown
 # anchor is a straight scan, so it speaks for the kernels whose inner
 # loop is also a straight scan and not for the ones whose inner loop
 # branches on the data. A row it does not speak for is readable within
-# this run and carries no cross-build claim.
+# this run and makes no cross-build claim.
 $kernels = @(
     @{ Name = 'Map.Square'; Straight = $true
        Flynnel = { Invoke-FlynnelMap -InputObject $data -Operation Square }
@@ -525,8 +526,8 @@ $kernels = @(
     # the process-wide pool instead of the arena, which costs a String
     # clone and a channel per file against a dispatch that already
     # spreads one task per file. Whether that earns itself back is what
-    # this arm is for, and the answer decides three more file kernels
-    # that have deliberately not been routed yet.
+    # this arm is for, and its result determines whether three more file
+    # kernels, deliberately not routed yet, are routed.
     @{ Name = 'FileHash'; Straight = $false
        Flynnel = { Measure-FlynnelFileHash -Path $files }
        Serial  = { Measure-FlynnelFileHash -Path $files -Plan $serialPlan }
@@ -536,7 +537,7 @@ $kernels = @(
     @{ Name = 'FileLine'; Straight = $false
        Flynnel = { Measure-FlynnelFileLine -Path $files }
        Serial  = { Measure-FlynnelFileLine -Path $files -Plan $serialPlan }
-       # Wrapped in @(): a one-line file makes Get-Content answer a
+       # Wrapped in @(): a one-line file makes Get-Content return a
        # bare string, which has no Count under strict mode.
        Native  = { $files | ForEach-Object { @(Get-Content -LiteralPath $_).Count } } }
 
@@ -553,9 +554,9 @@ $kernels = @(
     @{ Name = 'TextCount'; Straight = $false
        Flynnel = { Measure-FlynnelTextCount -Text $textBody }
        Serial  = { Measure-FlynnelTextCount -Text $textBody -Plan $serialPlan }
-       # The separators are cast: an untyped array picks the
-       # Split(char[], int) overload and the options argument lands on
-       # a count parameter.
+       # The separators are cast: with an untyped array PowerShell calls
+       # the Split(char[], int) overload and passes the options argument
+       # as the count.
        Native  = { $textBody.Split([string[]]@(' ', "`n"),
                        [System.StringSplitOptions]::RemoveEmptyEntries).Count } }
 
@@ -579,8 +580,8 @@ $rows = @()
 foreach ($k in $kernels) {
     Write-Host ("cell {0}" -f $k.Name)
     # The control at both ends of this row's own arms, as well as at
-    # both ends of the run. The two answer different questions and the
-    # run-wide pair cannot answer this one: a ratio between arms is
+    # both ends of the run. The two measure different things and the
+    # run-wide pair cannot measure this one: a ratio between arms is
     # exposed only to what the box did across those arms, which is tens
     # of seconds, while the run-wide figure covers minutes and reads
     # far larger. Reading a row against the run-wide drift discards
@@ -603,7 +604,7 @@ foreach ($k in $kernels) {
         Start-Cooldown
     }
     # Computed before the object, since an if is a statement and cannot
-    # sit as a value in a literal.
+    # appear as a value in a literal.
     $poolMs = $null
     $vsPool = $null
     if ($pool) {
@@ -637,7 +638,7 @@ foreach ($k in $kernels) {
         AnchorSpeaksFor = $k.Straight
         # How far the box moved across this row's own arms. This is a
         # floor under the row's error and not the error itself: the
-        # control body is not the kernel, so it carries the box and
+        # control body is not the kernel, so it measures the box and
         # nothing the kernel brings. BoundPct below is the readable one.
         RowDriftPct     = $rowDriftPct
     }
@@ -657,8 +658,8 @@ $controlLast = Measure-Cell -Body $controlBody
 #
 # The flynnel arm is repeated under load, and so is the IO-pool arm
 # where a kernel has one. The serial arm is the same code down one lane
-# and the native arm is not this crate, so what the criterion asks
-# about is how the arena's own figure moves when the box is contended.
+# and the native arm is not this crate, so the criterion is about how
+# the arena's own figure moves when the box is contended.
 #
 # The IO-pool arm belongs here rather than only in the quiet pass
 # because contention is the whole of its case: routing reads off the
@@ -712,7 +713,7 @@ foreach ($row in $rows) {
     # The loaded IO-pool figure, and the arena's loaded figure beside
     # it. Read against each other rather than against the quiet pair:
     # the two passes have different controls and a loaded row compared
-    # to a quiet one carries the burners in the ratio.
+    # to a quiet one includes the burners in the ratio.
     $poolCell = $loadedPool[$row.Kernel]
     $loadedPoolMs = $null
     $loadedVsPool = $null
@@ -794,8 +795,8 @@ foreach ($row in $rows) {
 
 # Named runRows and not runStore: PowerShell variable names are case
 # insensitive, so a local $runStore and the $RunStore parameter are one
-# variable, and assigning the local destroys the path the parameter
-# held. The same collision is why the rows below read back without
+# variable, and assigning the local destroys the path stored in the
+# parameter. The same collision is why the rows below read back without
 # their properties.
 $runRows = @()
 if (Test-Path $RunStore) {
@@ -852,8 +853,8 @@ foreach ($row in $rows) {
     # The row control moves with the box and the ratio moves with
     # everything the box does not cover, so neither bounds the other and
     # the readable bound is whichever is wider. Where the row has been
-    # run once, the control is all there is and the column says so by
-    # carrying the control's own figure.
+    # run once, the control is all there is and the column reports it by
+    # showing the control's own figure.
     $bound = if ($null -eq $row.RowDriftPct) { 0.0 } else {
         [Math]::Abs([double]$row.RowDriftPct)
     }
@@ -862,15 +863,15 @@ foreach ($row in $rows) {
     }
     $row | Add-Member -NotePropertyName RatioSpreadPct -NotePropertyValue $ratioSpreadPct
     $row | Add-Member -NotePropertyName BoundPct -NotePropertyValue ([Math]::Round($bound, 1))
-    # A ratio sits this far from parity; when the bound reaches that far
+    # A ratio is this far from parity; when the bound is that large
     # the row has not measured which side of parity it is on, whatever
     # the ratio prints.
     $distancePct = if ($null -ne $row.VsSerial -and $row.VsSerial -gt 0) {
         [Math]::Abs(100.0 * ($row.VsSerial - 1.0))
     } else { $null }
-    # Computed before it is handed over, because a parenthesized `if`
-    # in an argument position is parsed as a command named `if`, which
-    # is a name nothing answers to. It passes a syntax check and fails
+    # Computed before it is passed, because a parenthesized `if`
+    # in an argument position is parsed as a command named `if`, and
+    # no command has that name. It passes a syntax check and fails
     # only when the line runs, and everything in this block runs after
     # the last cell is timed.
     $signHeld = $null
@@ -883,12 +884,13 @@ $runRows | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $RunStore -Encodin
 # Report
 # ----------------------------------------------------------------------
 
-# The keyed call sites this process holds. kernel_phase_sites learns each
-# phase of a kernel at each block size class at a keyed site of its own,
-# so with it on this counts the sites the run made, and with it off the
-# module makes none; a key the keyed table could not hold is named in a
-# warning, kept beside the count. A module older than the listing, or
-# than keyed sites, answers null rather than a zero it did not measure.
+# The keyed call sites in this process. kernel_phase_sites records the
+# measurements of each phase of a kernel at each block size class at a
+# keyed site of its own, so with it on this counts the sites the run
+# made, and with it off the module makes none; a key the keyed table had
+# no room for is named in a warning, recorded with the count. A module
+# older than the listing, or than keyed sites, reports null rather than
+# a zero it did not measure.
 $siteWarnings = $null
 $keyedSites = $null
 if (Get-Command -Name Get-FlynnelCallSite -ErrorAction SilentlyContinue) {
@@ -925,7 +927,7 @@ $result = [PSCustomObject]@{
     LoadedControlLastMs  = if ($loadedControlLast) {
                                [Math]::Round($loadedControlLast.MedianMs, 4)
                            } else { $null }
-    # What the burners did to a cell the module cannot reach. Every
+    # What the burners did to a cell the module does not use. Every
     # LoadCost in the table is read against this: a row that slowed by
     # less than the control did was not slowed by the load.
     ControlLoadCost = if ($loadedControlFirst -and $controlFirst.MedianMs -gt 0) {
@@ -992,7 +994,7 @@ Write-Host 'VsSerial is how many times faster the pool is than one worker runnin
 Write-Host 'kernel. VsNative is against the PowerShell way to get the same answer.'
 Write-Host "RowDriftPct is the control measured at both ends of that row's own arms, so it"
 Write-Host 'is how far the box moved while the row was being taken. It is not the error on'
-Write-Host "the row's ratio: the control is a different body, so it carries none of what the"
+Write-Host "the row's ratio: the control is a different body, so it includes none of what the"
 Write-Host 'kernel itself brings to a reading. Measured on Ubuntu 24.04 in a virtual machine on a Ryzen 7 5700G, thirteen of'
 Write-Host 'sixteen rows moved further between runs than their own control reported, one of'
 Write-Host 'them by 878% against a control that said 11%. The run-wide control drift above'
@@ -1000,7 +1002,7 @@ Write-Host 'covers minutes and bounds comparisons between rows; reading one row 
 Write-Host 'discards rows that were never exposed to it.'
 Write-Host 'RatioSpreadPct is how far VsSerial itself moved across the runs on record, which'
 Write-Host 'is the only figure that has the kernel in it. BoundPct is the wider of the two,'
-Write-Host 'and SignHeld is false where the ratio sits closer to parity than BoundPct, which'
+Write-Host 'and SignHeld is false where the ratio is closer to parity than BoundPct, which'
 Write-Host 'means this row has not established which side of parity it is on. A SignHeld of'
 Write-Host 'null is a row measured once, where nothing yet bounds the ratio.'
 Write-Host 'LoadCost is the same kernel under contention over itself on a quiet box, and is'
@@ -1008,7 +1010,7 @@ Write-Host 'read against ControlLoadCost above: a row that rose by less than the
 Write-Host 'was not slowed by the load. A null LoadCost means the arm did not run, which is'
 Write-Host 'not the same as a load that cost nothing.'
 Write-Host 'AnchorSpeaksFor is false where the inner loop branches on the data, which is'
-Write-Host 'the shape the anchor was measured not to stand in for.'
+Write-Host 'the shape the anchor was measured not to represent.'
 Write-Host ("raw cells in {0}" -f $outFile)
 
 Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue

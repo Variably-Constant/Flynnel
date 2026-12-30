@@ -22,9 +22,9 @@
 // span only between slices, and the poller fences at system scope before
 // it retires the slot.
 //
-// Synchronization contract, which every helper keeps:
-//  - Every thread of a block reaches the same number of __syncthreads.
-//    Segment work runs between syncs, and decisions are read after them.
+// Synchronization contract, which every helper follows:
+//  - Every thread of a block gets to the same number of __syncthreads.
+//    Segment work runs between syncs, and shared flags are read after them.
 //  - Blocks meet only at the barriers here. An arrival count is never
 //    reset: a block waits for the round its own arrival fell in, so rounds
 //    stay aligned from one slice to the next.
@@ -80,7 +80,7 @@
 #define FLW_ID_CAPACITY_OFF       0x44u   // ids the id array holds
 #define FLW_ARENA_BUMP_OFF        0x48u   // arena bytes reserved
 #define FLW_ARENA_CAPACITY_OFF    0x4Cu   // arena bytes available
-#define FLW_STOP_OFF              0x50u   // block 0's stop decision for the coming barrier
+#define FLW_STOP_OFF              0x50u   // block 0's stop flag for the coming barrier
 #define FLW_SLICE_STATE_OFF       0x54u   // FLW_SLICE_* of the last slice
 #define FLW_BUDGET_NS_OFF         0x58u   // u64: slice budget from the watchdog; 0 = none
 #define FLW_LONGEST_GEN_OFF       0x60u   // longest generation, ns
@@ -192,7 +192,7 @@ typedef struct {
     u64 gen_t0;      // thread 0 only
 } flw_slice;
 
-// Per block, outside flw_slice so a segment's loop carries no register for
+// Per block, outside flw_slice so a segment's loop uses no register for
 // it; thread 0 alone touches it. Internal linkage, so each module linked
 // into one kernel keeps its own and none collide at link time.
 static __shared__ u32 flw_block_longest;     // longest generation this block has published, ns
@@ -369,7 +369,7 @@ __device__ __forceinline__ u32* flw_row(flw_slice* s, u32 row, u32 field)
 // row, and appends it to the next generation with flw_push. The one thread
 // running `parent` links all of its children, in ordinal order, before
 // flw_rob_expanded(parent). Returns flw_push's position, or 0xFFFFFFFF with
-// the wave failed when either id lies outside the ROB.
+// the wave failed when either id is outside the ROB.
 __device__ __forceinline__ u32 flw_push_child(flw_slice* s, u32 parent, u32 id)
 {
     u32 cap = flw_rob_capacity(s);
@@ -392,7 +392,7 @@ __device__ __forceinline__ u32 flw_push_child(flw_slice* s, u32 parent, u32 id)
 }
 
 // The row of a ROB record, or FLW_ROB_NONE with the wave failed when `id`
-// lies outside the ROB or its record names no row.
+// is outside the ROB or its record names no row.
 __device__ __forceinline__ u32 flw_rob_row(flw_slice* s, u32 id)
 {
     if (id >= flw_rob_capacity(s)) {
@@ -658,7 +658,7 @@ __device__ __forceinline__ u32 flw_slice_begin(flw_slice* s, unsigned char* base
         flw_tset(s, team_rank, FLW_T_EMPTY, start < end ? 0u : 1u);
 
         // A slice that cannot fit the generations before its first
-        // decision point would yield forever without progress.
+        // stop check would yield forever without progress.
         u32 ahead = s->mode == FLW_MODE_PARTITION && s->rebalance != 0u ? s->rebalance : 1u;
         u64 budget = flw_get64(base, FLW_BUDGET_NS_OFF);
         if (budget != 0ull
@@ -839,9 +839,9 @@ __device__ __forceinline__ void flw_generation_end(flw_slice* s)
                             if (delta > largest) largest = delta;
                         }
                         // The share is taken over the blocks the
-                        // generation could reach, not over the team. A
+                        // generation could cover, not over the team. A
                         // global frontier is dealt in runs of blockDim.x
-                        // from rank 0, so a generation of n ids reaches
+                        // from rank 0, so a generation of n ids covers
                         // ceil(n / blockDim.x) blocks and no others, and
                         // one of those holding every child is not
                         // imbalance - it is the only block that was
@@ -897,7 +897,7 @@ __device__ __forceinline__ void flw_generation_end(flw_slice* s)
 
 // Ends a slice. Every thread of every block calls it once, after its loop.
 // Block 0's thread 0 waits until every block has ended its slice, then
-// decides what the op returns: 0 when the wave finished or the host is to
+// sets what the op returns: 0 when the wave finished or the host is to
 // continue it, FLYNNEL_USER_YIELD to run again on the device, and
 // FLW_STATUS_FAILED when the wave failed. The kernel reads only that
 // thread's return.

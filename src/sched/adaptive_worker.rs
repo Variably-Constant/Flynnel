@@ -8,7 +8,7 @@
 //! Acquire-load lowers to a plain MOV and LLVM collapses the
 //! statically-known match into the direct-call sequence.
 //!
-//! `AdaptiveWorker` carries both backings; the tag picks the
+//! `AdaptiveWorker` has both backings; the tag sets the
 //! active one for `push` / `push_burst`, and `pop` drains active
 //! first then dormant so items from a recent migration are not
 //! lost. [`AdaptiveWorker::migrate_to`] flushes the active
@@ -47,8 +47,8 @@ pub static __flynnel_marker_adaptive_worker_push: u8 = 0;
 #[allow(dead_code, non_upper_case_globals)]
 pub static __flynnel_marker_adaptive_worker_pop: u8 = 0;
 
-/// Owner-side adaptive worker. Always carries both KHL and Fcl
-/// backings; the `active` tag picks which is used for pushes.
+/// Owner-side adaptive worker. Always has both KHL and Fcl
+/// backings; the `active` tag sets which is used for pushes.
 /// Pops drain both backings to handle orphan items from a recent
 /// migration.
 pub struct AdaptiveWorker {
@@ -79,7 +79,7 @@ pub struct AdaptiveWorker {
 // owner-only via the same WorkerCtx discipline as before.
 unsafe impl Send for AdaptiveWorker {}
 
-/// Thief-side adaptive stealer. Carries stealer handles for both
+/// Thief-side adaptive stealer. Has stealer handles for both
 /// backings + a shared reference to the active tag so each steal
 /// knows which backing to probe.
 pub struct AdaptiveStealer {
@@ -127,7 +127,7 @@ impl AdaptiveStealer {
 }
 
 /// Per-worker thief-side stash that absorbs K_inner=3 batches
-/// from EITHER backing. Internally carries one stash per backing;
+/// from either backing. Internally has one stash per backing;
 /// only one is non-empty at a time (the one matching the most
 /// recent successful steal).
 pub struct AdaptiveStash {
@@ -145,7 +145,7 @@ impl AdaptiveStash {
         }
     }
 
-    /// Drain one item from EITHER backing's stash (whichever is
+    /// Drain one item from either backing's stash (whichever is
     /// non-empty). Returns None if both are empty.
     #[inline]
     pub fn drain_one(&mut self) -> Option<JobRef> {
@@ -164,7 +164,7 @@ impl AdaptiveStash {
 
 /// Construct a new adaptive worker + paired stealer prototype.
 /// `slot_capacity` sizes each backing's ring (in slots, each
-/// holding up to 3 jobs). `initial_gating` picks which backing
+/// holding up to 3 jobs). `initial_gating` sets which backing
 /// starts active: PerSlot/Auto → KHL, CounterOnly → Fcl.
 pub fn new_adaptive(
     slot_capacity: usize,
@@ -340,7 +340,7 @@ impl AdaptiveWorker {
         };
         // Flush the currently-active backing before flipping so
         // any buffered burst items become visible (otherwise
-        // they'd sit in the now-dormant backing's accumulator
+        // they'd stay in the now-dormant backing's accumulator
         // until the next migration back).
         let current = self.active.load(Ordering::Acquire);
         if current == ACTIVE_KHL {
@@ -369,7 +369,7 @@ impl AdaptiveWorker {
 
     /// Expose the shared active-tag Arc. Used by `LocalArena` to
     /// remote-flip all workers' tags on a global K_gating
-    /// migration without needing to reach the WorkerCtx inside
+    /// migration without needing to get to the WorkerCtx inside
     /// each worker thread's stack frame.
     #[inline]
     pub fn active_tag(&self) -> Arc<AtomicU32> {

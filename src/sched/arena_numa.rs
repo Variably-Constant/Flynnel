@@ -247,7 +247,7 @@ impl NumaArena {
     /// The workers on the sub-arena the calling thread belongs to.
     ///
     /// This is the population a fan-out dispatched from this thread
-    /// can reach on its own node, and it is the count the mailbox
+    /// can use on its own node, and it is the count the mailbox
     /// gates compare against: a worker's `ctx.sleep` covers its own
     /// node's workers, not the box's. Equal to
     /// [`Self::total_workers`] when there is one node, and smaller on
@@ -260,14 +260,14 @@ impl NumaArena {
     /// Which mailboxes on the calling thread's own node still hold
     /// work, by index.
     ///
-    /// For asking a dispatch that has stopped making progress where
-    /// its work went. A mailbox is drained only by its own worker, so
+    /// For finding where the work of a dispatch that has stopped making
+    /// progress went. A mailbox is drained only by its own worker, so
     /// an index here while every worker is parked names work that
-    /// peer-steal cannot reach; an empty result says the remaining
+    /// peer-steal cannot see; an empty result says the remaining
     /// work is somewhere a thief could have taken, or that none
-    /// remains and something else is holding the caller.
+    /// remains and something else is blocking the caller.
     ///
-    /// One node, because a fan-out reaches the workers of the node it
+    /// One node, because a fan-out gets to the workers of the node it
     /// was dispatched from, which is the same population
     /// [`Self::local_worker_count`] reports and the mailbox gates
     /// compare against.
@@ -281,7 +281,7 @@ impl NumaArena {
     /// Which mailboxes still hold work on every node, by node index and
     /// then mailbox index.
     ///
-    /// For the same question as [`Self::mailbox_census`] asked from a
+    /// For the same use as [`Self::mailbox_census`], read from a
     /// thread that is not the one that dispatched. A watchdog or a
     /// harness thread resolves to its own node, which need not be the
     /// node a stalled fan-out ran on, and a census of the wrong node
@@ -289,8 +289,8 @@ impl NumaArena {
     /// be the wrong one.
     ///
     /// Prefer [`Self::mailbox_census`] when the caller is the thread
-    /// that dispatched, where one node is the answer and the node index
-    /// is noise.
+    /// that dispatched, where the one node's list is all it needs and
+    /// the node index is noise.
     pub fn mailbox_census_by_node(&self) -> Vec<Vec<usize>> {
         self.nodes.iter().map(|node| node.mailbox_census()).collect()
     }
@@ -300,7 +300,7 @@ impl NumaArena {
     ///
     /// The companion to [`Self::mailbox_census_by_node`], read the
     /// same way and for the same reason: from a thread that did not
-    /// dispatch, every node is asked because the right one is not
+    /// dispatch, every node is read because the right one is not
     /// known. An index present in both a node's lists is a worker
     /// parked on top of work only it can take.
     pub fn parked_census_by_node(&self) -> Vec<Vec<usize>> {
@@ -409,7 +409,7 @@ impl NumaArena {
         let idx = self.resolve_node_idx(node_hint);
         // SAFETY: this function's `# Safety` clause forwards
         // the captured-state-validity precondition straight to
-        // `LocalArena::submit`, which carries the same contract.
+        // `LocalArena::submit`, which has the same contract.
         unsafe { self.nodes[idx].submit(job) };
     }
 
@@ -456,7 +456,7 @@ impl NumaArena {
 }
 
 /// Read `FLYNNEL_SCHED_PIN` once (mirrors the same env probe in
-/// `arena_local::pin_disabled_env`). Default is pinning DISABLED;
+/// `arena_local::pin_disabled_env`). Default is pinning disabled;
 /// pass `FLYNNEL_SCHED_PIN=on` to opt in. See arena_local for the
 /// full rationale (bench-driven).
 fn pin_disabled_env_local() -> bool {
@@ -498,6 +498,9 @@ mod tests {
     use crate::sched::job::{NUMA_HINT_ANY, StackJob};
     use crate::sched::latch::CoreLatch;
 
+    /// How long a test waits for the pool. Miri interprets every step.
+    const PATIENCE: Duration = Duration::from_secs(if cfg!(miri) { 600 } else { 10 });
+
     #[test]
     fn numa_arena_collapses_to_single_arena_on_single_numa_host() {
         // On this single-NUMA Zen+ R7 2700 host (numa_topology()
@@ -521,10 +524,10 @@ mod tests {
             let r = job.as_job_ref(2, NUMA_HINT_ANY, Variant::Faithful);
             arena.submit(r, None);
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while !job.latch.is_set() {
             if Instant::now() > deadline {
-                panic!("NumaArena job did not complete within 5s");
+                panic!("NumaArena job did not complete within {PATIENCE:?}");
             }
             std::thread::yield_now();
         }
@@ -534,7 +537,7 @@ mod tests {
 
     #[test]
     fn numa_arena_submit_many_completes() {
-        const N: u32 = 128;
+        const N: u32 = if cfg!(miri) { 16 } else { 128 };
         let arena = NumaArena::new(Some(2));
         let counter = Arc::new(AtomicU32::new(0));
         let jobs: Vec<_> = (0..N)
@@ -549,12 +552,12 @@ mod tests {
         for j in &jobs {
             unsafe { arena.submit(j.as_job_ref(2, NUMA_HINT_ANY, Variant::Faithful), None) };
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + PATIENCE;
         loop {
             let pending = jobs.iter().filter(|j| !j.latch.is_set()).count();
             if pending == 0 { break; }
             if Instant::now() > deadline {
-                panic!("only {}/{N} jobs completed within 10s", N as usize - pending);
+                panic!("only {}/{N} jobs completed within {PATIENCE:?}", N as usize - pending);
             }
             std::thread::yield_now();
         }
@@ -579,7 +582,7 @@ mod tests {
                 Some(99), // out-of-range
             );
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while !job.latch.is_set() {
             if Instant::now() > deadline {
                 panic!("OOB node-hint job did not complete");
@@ -603,7 +606,7 @@ mod tests {
     /// a caller sizing to physical cores needs.
     ///
     /// A caller wanting one worker per physical core has only
-    /// `total_workers` to reach for unless the primaries are exposed
+    /// `total_workers` to use unless the primaries are exposed
     /// too, and on an SMT host that count is the parked siblings as
     /// well. A consumer gated a kernel on `total_workers() <= 16`,
     /// read 24 on a twelve-core host, and never ran the kernel.
@@ -682,7 +685,7 @@ mod tests {
         if arena.node_count() == 1 {
             assert_eq!(
                 local, total,
-                "with one node that node holds every worker"
+                "with one node that node has every worker"
             );
         }
         drop(arena);

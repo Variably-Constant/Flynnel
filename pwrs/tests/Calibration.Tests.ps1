@@ -2,7 +2,7 @@
 # and that a default is never mistaken for a measurement.
 #
 # No assertion here is on the size of a measured number. These suites
-# run on two hosts under whatever load they carry, and a threshold on a
+# run on two hosts at whatever load they have, and a threshold on a
 # dispatch cost would fail for the box rather than for the code. What
 # is asserted is provenance, ordering, and that a setter's read-back
 # agrees with what was set.
@@ -21,20 +21,20 @@ Describe 'the types this family exports' {
         foreach ($type in $shape.Keys) {
             $properties = @(Get-FlynnelTypeProperty -TypeName $type | ForEach-Object Name)
             foreach ($wanted in $shape[$type]) {
-                $properties | Should -Contain $wanted -Because "$type must carry $wanted"
+                $properties | Should -Contain $wanted -Because "$type must have $wanted"
             }
         }
     }
 }
 
 Describe 'Get-FlynnelCalibration' {
-    It 'answers before any calibration has been run' {
+    It 'writes a row before any calibration has been run' {
         # A getter that needs a measurement first is a getter a script
         # cannot open with.
         { Get-FlynnelCalibration } | Should -Not -Throw
     }
 
-    It 'answers every figure in one call' {
+    It 'writes every figure in one call' {
         $c = Get-FlynnelCalibration
         foreach ($name in 'DispatchCostNs', 'CollapseThresholdNs', 'JecWakeThresholdNs',
                           'FineGrainNs', 'PortHeavyNs', 'MemoryLatencyNs',
@@ -47,7 +47,7 @@ Describe 'Get-FlynnelCalibration' {
 
     It 'agrees field for field with the cmdlets it summarizes' {
         # The one-call form is a decomposition of the same state. If it
-        # disagrees with the per-figure cmdlets, one of them is lying
+        # disagrees with the per-figure cmdlets, one of them is wrong
         # and the table would be quoted as though it were not.
         $c = Get-FlynnelCalibration
         $t = Get-FlynnelClassThreshold
@@ -78,7 +78,7 @@ Describe 'Get-FlynnelClassThreshold' {
     It 'orders its boundaries the way the classifier reads them' {
         # FineGrain below PortHeavy below MemoryLatency, and the low
         # spread bound below the high one. An inversion would make one
-        # of the classes unreachable.
+        # of the classes impossible to select.
         $t = Get-FlynnelClassThreshold
         $t.FineGrainNs | Should -BeLessThan $t.PortHeavyNs
         $t.PortHeavyNs | Should -BeLessThan $t.MemoryLatencyNs
@@ -103,7 +103,7 @@ Describe 'Get-FlynnelHostDispatch' {
     It 'distinguishes a measured collapse threshold from the shipped one' {
         # A default and a measurement that happen to agree must still
         # be distinguishable, which is what the crate's own
-        # measured-or-not answer is for.
+        # measured-or-not record is for.
         $h = Get-FlynnelHostDispatch
         $property = Get-FlynnelTypeProperty -TypeName 'Flynnel.HostDispatch' |
             Where-Object Name -eq 'MeasuredCollapseThresholdNs'
@@ -142,7 +142,7 @@ Describe 'Measure-FlynnelHostDispatch' {
         $result.MeasuredAt | Should -Not -BeNullOrEmpty
         $result.ThisCallMeasured | Should -BeTrue
         # And the getter agrees afterward, rather than the provenance
-        # living only in the measuring call's own answer.
+        # being only in the measuring call's own row.
         $after = Get-FlynnelHostDispatch
         $after.Source | Should -Be ([Flynnel.Source]::Measured)
         $after.MeasuredAt | Should -Be $result.MeasuredAt
@@ -167,7 +167,7 @@ Describe 'Measure-FlynnelHostDispatch' {
 }
 
 Describe 'Measure-FlynnelClassThreshold' {
-    It 'answers every figure it measured and stamps when' {
+    It 'writes every figure it measured and stamps when' {
         $result = Measure-FlynnelClassThreshold
         $result.JoinNs | Should -BeGreaterThan 0
         $result.FineGrainNs | Should -BeGreaterThan 0
@@ -194,7 +194,7 @@ Describe 'Measure-FlynnelClassThreshold' {
 
     It 'installs boundaries that still order correctly' {
         # A calibration that inverts two boundaries makes one class
-        # unreachable, and nothing else would report it.
+        # impossible to select, and nothing else would report it.
         $null = Measure-FlynnelClassThreshold
         $t = Get-FlynnelClassThreshold
         $t.FineGrainNs | Should -BeLessThan $t.PortHeavyNs
@@ -203,7 +203,7 @@ Describe 'Measure-FlynnelClassThreshold' {
     }
 
     It 'writes nothing for Background, and says why' {
-        # The crate's spawned form answers no handle and no result, so
+        # The crate's spawned form returns no handle and no result, so
         # a row here would be invented rather than measured. The why
         # has two cases and both are a why: it started and there is
         # nothing to wait on, or there was no IO pool and it did not
@@ -227,7 +227,7 @@ Describe 'Measure-FlynnelKGating' {
                                         [Flynnel.KGating]::PerSlot)
     }
 
-    It 'picks the cheaper of the two it timed' {
+    It 'returns the cheaper of the two it timed' {
         # The winner is the whole point of the measurement. A winner
         # that is not the cheaper arm means the comparison inverted.
         $result = Measure-FlynnelKGating
@@ -277,7 +277,7 @@ Describe 'Get-FlynnelSeedHysteresis and Set-FlynnelSeedHysteresis' {
         $second | Should -Be $first
     }
 
-    It 'answers the value it replaced' {
+    It 'writes the value it replaced' {
         $null = Set-FlynnelSeedHysteresis -On
         $was = Set-FlynnelSeedHysteresis -On:$false
         $was | Should -BeTrue
@@ -291,7 +291,7 @@ Describe 'Get-FlynnelSeedHysteresis and Set-FlynnelSeedHysteresis' {
         Get-FlynnelSeedHysteresis | Should -BeTrue
     }
 
-    It 'changes nothing and answers nothing under WhatIf' {
+    It 'changes nothing and writes nothing under WhatIf' {
         $null = Set-FlynnelSeedHysteresis -On
         @(Set-FlynnelSeedHysteresis -On:$false -WhatIf).Count | Should -Be 0
         Get-FlynnelSeedHysteresis | Should -BeTrue
@@ -308,8 +308,8 @@ Describe 'Get-FlynnelWorkloadClass' {
             Should -Be ([Flynnel.WorkloadClass]::FineGrain)
     }
 
-    It 'never answers the same class for every input' {
-        # A classifier that answers one class whatever it is given has
+    It 'never returns the same class for every input' {
+        # A classifier that returns one class whatever it is given has
         # stopped classifying, and nothing else here would notice.
         $seen = @{}
         foreach ($mean in 1, 100, 1000, 100000) {
@@ -419,7 +419,7 @@ Describe 'Get-FlynnelCpuCalibration' {
         # The verdict is Samples and Confirmations both above zero, and
         # not a spread test: reproducibility is a property of two
         # draws, and no statistic over one draw's samples substitutes
-        # for a second draw agreeing. A row carrying the verdict and
+        # for a second draw agreeing. A row with the verdict and
         # neither input cannot be checked by its reader.
         $record = Get-FlynnelCpuCalibration -WarningAction SilentlyContinue `
             -ErrorAction SilentlyContinue
@@ -434,7 +434,7 @@ Describe 'Get-FlynnelCpuCalibration' {
     It 'says whether a background calibration actually started' {
         # The crate's spawned form is a no-op without an IO pool. A
         # caller told it might have done nothing knows less than one
-        # told it did not, and the difference decides whether reading
+        # told it did not, and the difference determines whether reading
         # the thresholds again later is worth anything.
         $warnings = @()
         $null = Measure-FlynnelClassThreshold -Background -WarningVariable warnings
@@ -458,7 +458,7 @@ Describe 'Get-FlynnelCpuCalibration' {
     }
 
     It 'reports an unmeasured occupancy as nothing rather than as zero' {
-        # Zero is the share a thread that never reached a core genuinely
+        # Zero is the share a thread that never got to a core genuinely
         # had. A platform with no thread clock recorded nothing, and the
         # two must not read alike.
         $record = Get-FlynnelCpuCalibration -WarningAction SilentlyContinue `
@@ -502,7 +502,7 @@ Describe 'Clear-FlynnelCalibrationStore' {
             return
         }
         if ($store.Exists) {
-            Set-ItResult -Skipped -Because 'this host has a table, so the empty path is not reachable here'
+            Set-ItResult -Skipped -Because 'this host has a table, so the empty path cannot run here'
             return
         }
         $warnings = @()
@@ -512,7 +512,7 @@ Describe 'Clear-FlynnelCalibrationStore' {
 }
 
 Describe 'Get-FlynnelAccelCalibration' {
-    It 'answers without throwing on a host with no device' {
+    It 'runs without throwing on a host with no device' {
         { Get-FlynnelAccelCalibration -WarningAction SilentlyContinue `
             -ErrorAction SilentlyContinue } | Should -Not -Throw
     }
@@ -529,7 +529,7 @@ Describe 'Get-FlynnelAccelCalibration' {
         }
     }
 
-    It 'carries the whole wave record rather than its width alone' {
+    It 'has the whole wave record rather than its width alone' {
         # Asserted against the type, not a row: no device here means no
         # stored wave costs to read, and a binding that keeps one field
         # of an eight-field record drops seven with nothing to show it.

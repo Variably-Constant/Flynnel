@@ -11,7 +11,7 @@
 //! pointer rather than an inline blob).
 //!
 //! `KernelArg::HostSlice` is rejected because a 48-byte inline blob
-//! cannot carry a meaningful host buffer; callers wanting cross-
+//! cannot contain a meaningful host buffer; callers wanting cross-
 //! process bulk transfer arrange their own shared region and pass a
 //! `DevicePtr` offset into it.
 

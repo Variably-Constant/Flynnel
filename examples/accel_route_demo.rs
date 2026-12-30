@@ -94,7 +94,7 @@ fn main() {
         verify(&host, 42);
     }
 
-    // Phase B: a batch large enough that routing is worth learning.
+    // Phase B: a batch large enough that routing is worth measuring.
     // Round 1 races both sides; later rounds exploit the winner.
     let n = 1 << 18;
     let stream = backend.stream().clone();

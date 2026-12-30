@@ -10,7 +10,7 @@
 //!   over the whole batch. Chase-Lev pays a Release-store on `bottom`
 //!   per item; LOH pays one Release-store on `tail` per batch.
 //! - **Single-item request-reply**: LOH degenerates to one push +
-//!   one auto-flush per item, no amortization, so it does NOT beat
+//!   one auto-flush per item, no amortization, so it does not beat
 //!   Chase-Lev. Use Chase-Lev for that shape.
 
 #![allow(clippy::missing_errors_doc)]
@@ -18,15 +18,25 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::chase_lev_backend::DispatchHandle;
+use super::chase_lev_backend::{DispatchHandle, SYNC_POLLS, no_cell};
 use super::lcrq_lifo::{LOH_ARGS_INLINE_BYTES, LohDeque, LohLifoEntry, Steal};
-use super::latch_mmf::{ERR, MmfLatchArena, SET, UNSET, spin_phase};
-use super::pass_registry::{self, Pass};
+use super::latch_mmf::{MmfLatchArena, NO_REPLY, spin_phase};
+use super::pass_registry;
 use super::wire;
 
 use crate::backend::{
     Backend, BackendCapabilities, BackendError, DispatchBackend, KernelArg, KernelHandle,
 };
+
+/// The entry of one call, whose reply goes to `latch_offset`.
+fn entry(closure_id: u32, latch_offset: u32, args: &[u8]) -> Result<LohLifoEntry, BackendError> {
+    LohLifoEntry::new(closure_id, latch_offset, args).map_err(|e| {
+        BackendError::Launch(format!(
+            "LOH marshal args length {} exceeds slot capacity {LOH_ARGS_INLINE_BYTES}: {e:?}",
+            args.len()
+        ))
+    })
+}
 
 /// `DispatchBackend` impl over an MMF LOH deque + MMF latch arena.
 pub struct SharedMemoryLohBackend {
@@ -135,59 +145,56 @@ impl SharedMemoryLohBackend {
                 LOH_ARGS_INLINE_BYTES
             )));
         }
-        let latch_offset = self.latches.alloc();
-        let entry = LohLifoEntry::new(closure_id, latch_offset, args).map_err(|e| {
-            BackendError::Launch(format!("build LOH entry for closure_id={closure_id}: {e:?}"))
-        })?;
-        self.deque
-            .push(entry)
-            .map_err(|e| BackendError::Launch(format!("LOH push failed: {e:?}")))?;
-        self.dispatched.fetch_add(1, Ordering::Relaxed);
-        Ok(DispatchHandle { latch_offset })
+        let cell = self.latches.take_cell().map_err(no_cell)?;
+        match self.push(closure_id, cell.offset, args) {
+            Ok(()) => Ok(DispatchHandle { cell }),
+            Err(error) => {
+                self.latches.give_back(&[cell]);
+                Err(error)
+            }
+        }
     }
 
-    /// Owner-side: stage N Marshal-shaped items then explicitly flush
-    /// at the end so the thief sees every item by the time this call
-    /// returns. The per-push auto-flush at `flush_threshold` fires
-    /// inside the staging loop whenever the LIFO reaches the
-    /// threshold, so for N > flush_threshold the batch produces
-    /// ceil(N / flush_threshold) auto-flushes plus one explicit final
-    /// flush; for N < flush_threshold only the final flush runs.
-    /// Either way, LOH's amortization win comes from grouping the
-    /// per-flush `tail.fetch_add(batch)` ring update instead of the
-    /// per-item bookkeeping Chase-Lev pays. Returns one
-    /// [`DispatchHandle`] per item, in caller-supplied order.
+    /// Stages one call whose reply goes to `latch_offset`.
+    fn push(&self, closure_id: u32, latch_offset: u32, args: &[u8]) -> Result<(), BackendError> {
+        self.deque
+            .push(entry(closure_id, latch_offset, args)?)
+            .map_err(|e| BackendError::Launch(format!("LOH push failed: {e:?}")))?;
+        self.dispatched.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Owner-side: stage N Marshal-shaped items and flush them with
+    /// one claim on the ring's tail, so the thief sees every item by
+    /// the time this call returns. LOH's amortization win comes from
+    /// this one ring update per batch, where Chase-Lev pays its
+    /// bookkeeping per item. Returns one [`DispatchHandle`] per item,
+    /// in caller-supplied order.
+    ///
+    /// An error means that no item of the batch was sent or will be. A
+    /// batch with more items than the ring has slots is always an error.
     pub fn dispatch_marshal_batch(
         &self,
         items: &[(u32, &[u8])],
     ) -> Result<Vec<DispatchHandle>, BackendError> {
-        let mut handles = Vec::with_capacity(items.len());
-        for (closure_id, args) in items {
-            if args.len() > LOH_ARGS_INLINE_BYTES {
-                return Err(BackendError::Launch(format!(
-                    "LOH marshal args length {} exceeds slot capacity {}",
-                    args.len(),
-                    LOH_ARGS_INLINE_BYTES
-                )));
+        let cells = self.latches.take_cells(items.len()).map_err(no_cell)?;
+        let built: Result<Vec<_>, _> =
+            items.iter().zip(&cells).map(|((id, args), cell)| entry(*id, cell.offset, args)).collect();
+        let sent = built.and_then(|entries| {
+            self.deque.send(&entries).map_err(|e| {
+                BackendError::Launch(format!("LOH flush of {} calls failed: {e:?}", entries.len()))
+            })
+        });
+        match sent {
+            Ok(()) => {
+                self.dispatched.fetch_add(items.len() as u64, Ordering::Relaxed);
+                Ok(cells.into_iter().map(|cell| DispatchHandle { cell }).collect())
             }
-            let latch_offset = self.latches.alloc();
-            let entry = LohLifoEntry::new(*closure_id, latch_offset, args).map_err(|e| {
-                BackendError::Launch(format!("build LOH entry: {e:?}"))
-            })?;
-            self.deque
-                .push(entry)
-                .map_err(|e| BackendError::Launch(format!("LOH push failed: {e:?}")))?;
-            handles.push(DispatchHandle { latch_offset });
+            Err(error) => {
+                self.latches.give_back(&cells);
+                Err(error)
+            }
         }
-        // Force flush after the burst even if the auto-flush threshold
-        // wasn't reached, so the thief sees every item by the time
-        // this call returns.
-        self.deque
-            .flush()
-            .map_err(|e| BackendError::Launch(format!("LOH flush failed: {e:?}")))?;
-        self.dispatched
-            .fetch_add(items.len() as u64, Ordering::Relaxed);
-        Ok(handles)
     }
 
     /// Owner-side: explicit flush of any pending LIFO items.
@@ -207,12 +214,9 @@ impl SharedMemoryLohBackend {
                 Steal::Retry => continue,
             }
         };
-        let pass = Pass {
-            closure_id: slot.closure_id,
-            args: slot.args().to_vec(),
-        };
+        let reply = pass_registry::execute_args(slot.closure_id, slot.args());
         self.latches
-            .publish_reply(slot.latch_offset, &pass_registry::execute(&pass))
+            .publish_reply(slot.latch_offset, &reply)
             .map_err(|e| BackendError::Launch(format!("latch publish failed: {e:?}")))?;
         Ok(Some(()))
     }
@@ -222,29 +226,9 @@ impl SharedMemoryLohBackend {
         &self,
         handle: DispatchHandle,
     ) -> Result<Option<Result<Vec<u8>, String>>, BackendError> {
-        let is_set = self
-            .latches
-            .is_set(handle.latch_offset)
-            .map_err(|e| BackendError::Launch(format!("latch poll: {e:?}")))?;
-        if !is_set {
-            return Ok(None);
-        }
-        let mut buf = Vec::new();
-        let state = self
-            .latches
-            .read_result(handle.latch_offset, &mut buf)
-            .map_err(|e| BackendError::Launch(format!("latch read: {e:?}")))?;
         self.latches
-            .reset(handle.latch_offset)
-            .map_err(|e| BackendError::Launch(format!("latch reset: {e:?}")))?;
-        match state {
-            SET => Ok(Some(Ok(buf))),
-            ERR => Ok(Some(Err(String::from_utf8_lossy(&buf).into_owned()))),
-            UNSET => Ok(None),
-            other => Err(BackendError::Launch(format!(
-                "latch read returned unexpected state: {other}"
-            ))),
-        }
+            .take_reply(handle.cell)
+            .map_err(|e| BackendError::Launch(format!("latch read: {e:?}")))
     }
 
     /// Originator-side blocking wait: [`spin_phase`] over `iter_budget`
@@ -256,7 +240,7 @@ impl SharedMemoryLohBackend {
     ) -> Result<Result<Vec<u8>, String>, BackendError> {
         let spun = spin_phase(
             &self.latches,
-            handle.latch_offset,
+            handle.latch_offset(),
             iter_budget,
             crate::sched::levers::backend_spin_monitor(),
             |e| BackendError::Launch(format!("latch line: {e:?}")),
@@ -312,7 +296,24 @@ impl DispatchBackend for SharedMemoryLohBackend {
     ) -> Result<(), BackendError> {
         let closure_id = handle.0 as u32;
         let args_blob = wire::encode_args(args)?;
-        self.dispatch_marshal(closure_id, &args_blob).map(|_| ())
+        self.push(closure_id, NO_REPLY, &args_blob)
+    }
+
+    fn dispatch_kernel_sync(
+        &self,
+        handle: KernelHandle,
+        _count: u32,
+        args: &[KernelArg<'_>],
+    ) -> Result<(), BackendError> {
+        let closure_id = handle.0 as u32;
+        let args_blob = wire::encode_args(args)?;
+        let sent = self.dispatch_marshal_batch(&[(closure_id, &args_blob)])?;
+        for call in sent {
+            if let Err(failed) = self.wait_handle(call, SYNC_POLLS)? {
+                return Err(BackendError::Launch(failed));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -335,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn id_carries_backend_id() {
+    fn id_includes_backend_id() {
         let (d, l) = temp_paths("id");
         let be = SharedMemoryLohBackend::create(7, &d, &l, 4, 4, 1).expect("create");
         match be.id() {
@@ -344,6 +345,72 @@ mod tests {
         }
         std::fs::remove_file(&d).ok();
         std::fs::remove_file(&l).ok();
+    }
+
+    /// A batch that does not fit is refused whole, so a caller that tries
+    /// again sends each of its calls once.
+    #[test]
+    fn a_refused_batch_sends_nothing() {
+        let (d, l) = temp_paths("refused");
+        let be = SharedMemoryLohBackend::create(0, &d, &l, 8, 64, 2).expect("create");
+        let id = hash_name("flynnel.test.loh.refused");
+        let ran: std::sync::Arc<[AtomicU64; 10]> = Default::default();
+        let count = std::sync::Arc::clone(&ran);
+        register(id, move |args| {
+            count[args[0] as usize].fetch_add(1, Ordering::Relaxed);
+            Ok(args.to_vec())
+        });
+        let args: Vec<[u8; 1]> = (0..10).map(|n| [n]).collect();
+        let calls: Vec<(u32, &[u8])> = args.iter().map(|arg| (id, arg.as_slice())).collect();
+        let mut handles = be.dispatch_marshal_batch(&calls[..5]).expect("five fit into eight");
+        assert!(be.dispatch_marshal_batch(&calls[5..]).is_err(), "five more do not");
+        assert!(be.dispatch_marshal_batch(&calls).is_err(), "ten never do");
+        let too_long = [0u8; LOH_ARGS_INLINE_BYTES + 1];
+        assert!(be.dispatch_marshal_batch(&[calls[5], (id, &too_long)]).is_err());
+        assert_eq!(be.flush().expect("nothing is staged"), 0);
+        while be.drain_one().expect("the calls run").is_some() {}
+        handles.extend(be.dispatch_marshal_batch(&calls[5..]).expect("the ring is empty"));
+        while be.drain_one().expect("the calls run").is_some() {}
+        assert!(ran.iter().all(|times| times.load(Ordering::Relaxed) == 1), "{ran:?}");
+        assert_eq!(be.dispatched(), 10);
+        for (n, handle) in handles.into_iter().enumerate() {
+            assert_eq!(be.wait_handle(handle, 1).expect("a cell"), Ok(vec![n as u8]));
+        }
+        assert!(be.latches.take_cells(64).is_ok(), "refused calls keep no reply cell");
+        assert!(unregister(id).is_some(), "the handler was registered");
+        drop(be);
+        std::fs::remove_file(&d).expect("the deque's file is removed");
+        std::fs::remove_file(&l).expect("the arena's file is removed");
+    }
+
+    /// `dispatch_kernel_sync` returns after the kernel has run, also when the
+    /// flush threshold is far away.
+    #[test]
+    fn a_synchronous_kernel_call_has_run_when_it_returns() {
+        use std::sync::atomic::AtomicBool;
+        let (d, l) = temp_paths("sync_kernel");
+        let be = SharedMemoryLohBackend::create(0, &d, &l, 8, 8, 100).expect("create");
+        let id = hash_name("flynnel.test.loh.sync_kernel");
+        let ran = std::sync::Arc::new(AtomicBool::new(false));
+        let has_run = std::sync::Arc::clone(&ran);
+        register(id, move |_args| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            has_run.store(true, Ordering::Relaxed);
+            Ok(Vec::new())
+        });
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while be.drain_one().expect("the call runs").is_none() {
+                    std::thread::yield_now();
+                }
+            });
+            be.dispatch_kernel_sync(KernelHandle(u64::from(id)), 1, &[]).expect("the kernel runs");
+            assert!(ran.load(Ordering::Relaxed), "it has run");
+        });
+        assert!(unregister(id).is_some(), "the handler was registered");
+        drop(be);
+        std::fs::remove_file(&d).expect("the deque's file is removed");
+        std::fs::remove_file(&l).expect("the arena's file is removed");
     }
 
     #[test]

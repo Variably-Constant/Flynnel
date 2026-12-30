@@ -27,9 +27,9 @@
 //! ## Device properties
 //!
 //! `cuda_sm_count` goes one step past availability and reads a
-//! device attribute off the CUDA driver. It answers `None` wherever
-//! the probes answer `false`, so the same graceful-degradation
-//! contract holds: a caller sizing a launch geometry to the device
+//! device attribute off the CUDA driver. It returns `None` wherever
+//! the probes return `false`, so the same graceful-degradation
+//! contract applies: a caller sizing a launch geometry to the device
 //! gets a number on a CUDA host and nothing to size by elsewhere.
 
 use crate::backend::Backend;
@@ -122,18 +122,18 @@ pub fn wasm_available() -> bool {
 /// the WASM probe, this reduces to a feature-flag check because the
 /// dependency (memmap2) ships as a pure-Rust crate that always
 /// resolves at runtime. Whether any peer process is actually
-/// listening on a given deque is a separate question the caller
-/// answers by attempting to attach via
+/// listening on a given deque is a separate question; the caller
+/// checks it by attempting to attach via
 /// `SharedMemoryChaseLevBackend::open`.
 pub fn shared_memory_worker_available() -> bool {
     cfg!(feature = "shared-memory-worker-reference")
 }
 
-/// True when this build carries the wgpu backend (`wgpu-reference`) and
+/// True when this build includes the wgpu backend (`wgpu-reference`) and
 /// the host has a graphics runtime wgpu opens: Vulkan's loader or
 /// Direct3D 12 on Windows, Vulkan's loader or EGL elsewhere, Metal on
 /// macOS. A runtime that loads can still list no adapter, which
-/// `backend::wgpu::adapters` answers. Cached per process.
+/// `backend::wgpu::adapters` reports. Cached per process.
 pub fn wgpu_available() -> bool {
     static CACHE: FlagOnce = FlagOnce::new();
     cfg!(feature = "wgpu-reference")
@@ -180,7 +180,7 @@ pub fn wgpu_available() -> bool {
 /// context and can run before `gpu_peer::GpuPeer::init` to build the
 /// config that call consumes. Unlike the availability probes above
 /// the result is not cached: it is one driver call, and a caller
-/// walking several ordinals wants each one answered.
+/// walking several ordinals wants each one queried.
 #[cfg(any(feature = "cuda-reference", feature = "gpu-peer"))]
 pub fn cuda_sm_count(device_ordinal: usize) -> Option<u32> {
     use cudarc::driver::sys as cu;
@@ -188,9 +188,9 @@ pub fn cuda_sm_count(device_ordinal: usize) -> Option<u32> {
     // Two gates on every `cu` symbol below. cudarc resolves those
     // lazily and panics when it cannot load libcuda, so the driver
     // must be known loadable before the first one is touched.
-    // `cuda_available` is the cached probe and answers the common
+    // `cuda_available` is the cached probe and catches the common
     // no-driver case without a dlopen; `is_culib_present` then
-    // answers it against cudarc's own library-name candidates, which
+    // checks the driver against cudarc's own library-name candidates, which
     // is the list its loader will use.
     if !cuda_available() {
         return None;
@@ -225,7 +225,7 @@ pub fn cuda_sm_count(device_ordinal: usize) -> Option<u32> {
 
 /// The streaming-multiprocessor count of CUDA device `device_ordinal`.
 /// Always `None` in a build without the `cuda-reference` or
-/// `gpu-peer` feature, which is what carries the CUDA driver bindings.
+/// `gpu-peer` feature, which is what includes the CUDA driver bindings.
 #[cfg(not(any(feature = "cuda-reference", feature = "gpu-peer")))]
 pub fn cuda_sm_count(_device_ordinal: usize) -> Option<u32> {
     None
@@ -337,7 +337,7 @@ mod tests {
     /// test therefore asserts on a CUDA host and on one without.
     #[cfg(any(feature = "cuda-reference", feature = "gpu-peer"))]
     #[test]
-    fn sm_count_answers_whenever_device_zero_opens() {
+    fn sm_count_returns_a_count_whenever_device_zero_opens() {
         let device_opens = cuda_available() && cudarc::driver::CudaContext::new(0).is_ok();
         match cuda_sm_count(0) {
             Some(sm) => {
@@ -351,7 +351,7 @@ mod tests {
                     "SM count {sm} outside the plausible range for a CUDA device"
                 );
             }
-            None => assert!(!device_opens, "device 0 opens but cuda_sm_count(0) answered None"),
+            None => assert!(!device_opens, "device 0 opens but cuda_sm_count(0) returned None"),
         }
     }
 

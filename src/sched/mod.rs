@@ -76,11 +76,14 @@ pub(crate) mod set_once;
 pub(crate) mod spare_threads;
 pub(crate) mod ring_block;
 pub mod prefetch;
-/// The mutex-backed alternative to the Chase-Lev deque, kept for the
-/// measurement that rejected it and compiled only under test so that
-/// mutex reaches no shipped binary. `arena_local` records the numbers.
+/// The mutex-backed alternative to the Chase-Lev deque, a record of the
+/// measurement that rejected it, compiled only under test so that
+/// mutex gets to no shipped binary. `arena_local` records the numbers.
 #[cfg(test)]
 pub mod private_deque;
+#[cfg(test)]
+mod single_owner;
+pub(crate) mod take_all;
 pub mod idempotent;
 pub mod cooperative;
 pub mod numa_latency;

@@ -2,7 +2,7 @@
 //! its mailbox can idle on, `PAUSE`-spin, WAITPKG and MONITORX.
 //!
 //! Two threads:
-//! - **Thief**: sits in `wait_and_drain` on one mailbox.
+//! - **Thief**: waits in `wait_and_drain` on one mailbox.
 //! - **Owner**: sleeps a fixed inter-arrival, then publishes to it.
 //!
 //! The measurement is wall-clock from the publish to the thief's
@@ -10,7 +10,7 @@
 //! coherence transfer on the mailbox's state line.
 //!
 //! ## What this bench is for, and it is not the same question the
-//! parker bench asks
+//! parker bench poses
 //!
 //! The parker traded a kernel park for a monitor wait, and a syscall
 //! is slower than an in-core wait on any host, so that arm only had to
@@ -27,8 +27,8 @@
 //! times a fixed workload on every other thread while one thief waits,
 //! which is where a freed core shows up and where the wake latency
 //! does not appear at all. Neither group settles it alone: the first
-//! is the cost and the second is the benefit, and a default that reads
-//! only one of them is choosing with half the evidence.
+//! is the cost and the second is the benefit, and a default set from
+//! only one of them uses half the evidence.
 //!
 //! Reported rather than concluded. If the monitor wait loses on both,
 //! that is the reading, and the thief's default follows the reading
@@ -42,10 +42,10 @@
 //!   `UrdDeque::set_wait_strategy`.
 //! - **Every arm in both conditions**: idle, and against busy threads
 //!   occupying half the host.
-//! - **The named primitive is exercised**: the MONITORX arm reaches
+//! - **The named primitive is exercised**: the MONITORX arm runs
 //!   MONITORX + MWAITX against the mailbox's state line, the WAITPKG
-//!   arm reaches UMONITOR + UMWAIT against the same line, and the
-//!   PauseSpin arm reaches `std::hint::spin_loop`.
+//!   arm runs UMONITOR + UMWAIT against the same line, and the
+//!   PauseSpin arm runs `std::hint::spin_loop`.
 
 #![allow(clippy::missing_docs_in_private_items)]
 
@@ -61,7 +61,7 @@ use flynnel::backend::shared_mem::urd::{UrdDeque, WaitStrategy};
 
 /// Busy threads occupying half the host, joined when this is dropped.
 ///
-/// Carries more weight here than in the parker bench. The difference
+/// Matters more here than in the parker bench. The difference
 /// between a spinning thief and a parked one is what the rest of the
 /// machine gets back, and on an idle host there is nothing waiting to
 /// take it, so the idle rows cannot see the effect at all.
@@ -105,7 +105,7 @@ impl Drop for Load {
             // a clean A/B.
             if t.join().is_err() {
                 eprintln!(
-                    "urd_thief_wait: a load thread panicked, so this run's load arm carried less load than it reports"
+                    "urd_thief_wait: a load thread panicked, so this run's load arm applied less load than it reports"
                 );
             }
         }
@@ -147,13 +147,12 @@ fn bench_strategy(
             let mut total = Duration::ZERO;
             for _ in 0..iters {
                 let path = temp_path(label);
-                let mut owner = UrdDeque::create(&path, 1).expect("create urd");
-                owner.set_wait_strategy(strategy);
-                let thief_side = Arc::new(owner);
+                let thief_side = UrdDeque::create(&path, 1).expect("create urd");
+                let mut urd = UrdDeque::open(&path).expect("open urd");
+                urd.set_wait_strategy(strategy);
 
                 let drained = Arc::new(AtomicU32::new(0));
                 let drained_thread = Arc::clone(&drained);
-                let urd = Arc::clone(&thief_side);
                 let thief = std::thread::spawn(move || {
                     // A deadline far past the inter-arrival, so what
                     // ends the wait is the publish rather than the
@@ -164,7 +163,7 @@ fn bench_strategy(
                     got
                 });
 
-                // Let the thief reach the wait before publishing, so
+                // Let the thief get to the wait before publishing, so
                 // the measurement covers a wake and not a mailbox
                 // that was already ready.
                 std::thread::sleep(Duration::from_micros(gap_us));
@@ -194,7 +193,7 @@ fn bench_strategy(
 /// stops occupying, because nothing in it is trying to use that core.
 /// So this one measures the co-runners instead: a fixed workload
 /// spread over as many threads as the host has, timed while one thief
-/// sits in `wait_and_drain` on a mailbox nobody has published to.
+/// waits in `wait_and_drain` on a mailbox nobody has published to.
 ///
 /// Lower is better here and the thief's own latency does not appear.
 /// A `PAUSE`-spin issues into the pipeline the whole time it waits and
@@ -213,14 +212,13 @@ fn bench_corunner(c: &mut Criterion, label: &str, strategy: WaitStrategy) {
             let mut total = Duration::ZERO;
             for _ in 0..iters {
                 let path = temp_path(label);
-                let mut owner = UrdDeque::create(&path, 1).expect("create urd");
-                owner.set_wait_strategy(strategy);
-                let urd = Arc::new(owner);
+                let urd = UrdDeque::create(&path, 1).expect("create urd");
 
                 // The thief waits on a mailbox nothing has published
                 // to, so it is still waiting for the whole measured
                 // span and is released afterward.
-                let thief_urd = Arc::clone(&urd);
+                let mut thief_urd = UrdDeque::open(&path).expect("open urd");
+                thief_urd.set_wait_strategy(strategy);
                 let thief = std::thread::spawn(move || thief_urd.wait_and_drain(0, u64::MAX));
                 std::thread::sleep(Duration::from_millis(2));
 
@@ -262,7 +260,7 @@ fn bench_corunner(c: &mut Criterion, label: &str, strategy: WaitStrategy) {
 
 fn bench_all(c: &mut Criterion) {
     // Which tree built this, for the same reason the parker bench
-    // prints it: two hosts carry a Flynnel-verify and they are
+    // prints it: two hosts have a Flynnel-verify and they are
     // different checkouts.
     eprintln!(
         "urd_thief_wait: built from {} v{}",
@@ -297,7 +295,7 @@ fn bench_all(c: &mut Criterion) {
     for loaded in [false, true] {
         for gap_us in [50, 500] {
             // PauseSpin is the control: it is what the thief does
-            // today on every host that reaches this code.
+            // today on every host that gets to this code.
             bench_strategy(c, "pausespin", WaitStrategy::PauseSpin, gap_us, loaded);
 
             if waitpkg {
@@ -309,7 +307,7 @@ fn bench_all(c: &mut Criterion) {
         }
     }
 
-    // The other half of the question, and the half that decides it.
+    // The other half of the question, and the half that settles it.
     bench_corunner(c, "pausespin", WaitStrategy::PauseSpin);
     if waitpkg {
         bench_corunner(c, "waitpkg", WaitStrategy::Waitpkg);

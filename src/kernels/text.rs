@@ -29,7 +29,7 @@ pub struct TextMatch {
     pub line: String,
 }
 
-/// What a text measurement answered.
+/// What a text measurement returned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextMeasure {
     /// How many bytes the text holds.
@@ -258,7 +258,7 @@ impl Block for TextCountJob<'_> {
         // A word is counted where it starts, so a block needs to know
         // whether the byte before its span was whitespace; reading one
         // byte to the left makes the per-block counts add up to the
-        // serial answer.
+        // serial result.
         let mut lines = 0u64;
         let mut words = 0u64;
         let mut prev_space = lo == 0 || self.hay[lo - 1].is_ascii_whitespace();
@@ -320,7 +320,7 @@ impl Job for TextCountJob<'_> {
 // ---------------------------------------------------------------------
 
 /// The job behind [`split_text`] and [`update_text`]'s Replace: one phase
-/// finding the pattern in each block, the answer built once from the
+/// finding the pattern in each block, the result built once from the
 /// hits.
 struct Find<'a> {
     hay: &'a [u8],
@@ -443,8 +443,8 @@ impl Job for SplitTextJob<'_> {
 /// For ToUpper that is any char boundary. For ToLower it is just after an
 /// ASCII whitespace byte: std lowercases Σ to σ or ς by the letters on
 /// both sides of it within the string it is given (Unicode's Final_Sigma),
-/// so a piece boundary beside Σ would change the answer. ASCII whitespace
-/// is neither cased nor case-ignorable, so no Σ decision reads across it.
+/// so a piece boundary beside Σ would change the result. ASCII whitespace
+/// is neither cased nor case-ignorable, so no Σ mapping reads across it.
 /// Text with no whitespace past a point is not split past it.
 fn piece_bounds(text: &str, lower: bool) -> Vec<usize> {
     let n = text.len();
@@ -521,7 +521,7 @@ pub fn update_text<'a>(
             if pattern.is_empty() {
                 return Err(Refusal::argument("Pattern must not be empty"));
             }
-            // Deleting the pattern is what an absent replacement asks for.
+            // An absent replacement means deleting the pattern.
             let replacement = match replacement {
                 Some(r) => r.to_string(),
                 None => String::new(),
@@ -741,7 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_text_is_answered_rather_than_refused() {
+    fn an_empty_text_gives_a_result_rather_than_a_refusal() {
         let found = drive_serial(search_text("", "x").expect("a pattern")).expect("finishes");
         assert!(found.is_empty(), "an empty text holds no match");
         assert_eq!(
@@ -806,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn every_kernel_answers_the_baseline_s_bits_at_every_level() {
+    fn every_kernel_returns_the_baseline_s_bits_at_every_level() {
         let text = long_text();
         simd::assert_every_level_agrees("search", || {
             drive_reversed(search_text(&text, "ERROR").expect("a pattern")).expect("finishes")

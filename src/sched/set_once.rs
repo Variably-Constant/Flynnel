@@ -6,11 +6,11 @@
 //! a costly one raced costs its time once per racer. [`ClaimOnce`] holds a
 //! value only one caller may build, because building it has effects: the
 //! caller that claims the build makes it, and a caller that finds the build
-//! claimed is answered `None` at once and goes on without the value.
+//! claimed gets `None` at once and goes on without the value.
 //!
 //! A read of a published value is one acquire load. A static cell keeps its
 //! value for the life of the process; a cell that is dropped drops its
-//! value. [`FlagOnce`] and [`WordOnce`] keep a bool or a word in the atomic
+//! value. [`FlagOnce`] and [`WordOnce`] store a bool or a word in the atomic
 //! itself, so a read touches no line but the cell's.
 
 use core::marker::PhantomData;
@@ -24,7 +24,7 @@ const NO: u8 = 1;
 const YES: u8 = 2;
 
 /// A flag found once: racing first callers each find it, the first to
-/// store wins, and the others answer the winner's.
+/// store wins, and the others return the winner's.
 pub(crate) struct FlagOnce(AtomicU8);
 
 impl FlagOnce {
@@ -69,8 +69,8 @@ impl FlagOnce {
 /// [`WordOnce`]'s word before any caller has found it; no caller stores it.
 pub(crate) const UNSET: u64 = u64::MAX;
 
-/// A word found once, kept in the atomic itself: racing first callers each
-/// find it, the first to store wins, and the others answer the winner's.
+/// A word found once, stored in the atomic itself: racing first callers each
+/// find it, the first to store wins, and the others return the winner's.
 /// A caller encodes its value as any word but [`UNSET`].
 pub(crate) struct WordOnce(AtomicU64);
 
@@ -90,7 +90,7 @@ impl WordOnce {
     }
 
     /// The word, found by this call when no caller has found it. `find`
-    /// must not answer [`UNSET`]; a debug build asserts it.
+    /// must not return [`UNSET`]; a debug build asserts it.
     #[inline]
     pub(crate) fn get_or_find(&self, find: impl FnOnce() -> u64) -> u64 {
         match self.get() {
@@ -167,7 +167,7 @@ impl<T> SetOnce<T> {
         }
     }
 
-    /// Publish `value` when nothing is published. `Err` hands `value` back
+    /// Publish `value` when nothing is published. `Err` returns `value`
     /// when another value was published first.
     pub(crate) fn set(&self, value: T) -> Result<(), T> {
         match self.publish(value) {
@@ -196,7 +196,7 @@ impl<T> SetOnce<T> {
 
     /// Publish `value` unless a value is published already: `Ok` with this
     /// value as published, or `Err` with the published value and `value`
-    /// handed back.
+    /// returned.
     pub(crate) fn publish(&self, value: T) -> Result<&T, (&T, T)> {
         let fresh = Box::into_raw(Box::new(value));
         match self.ptr.compare_exchange(
@@ -329,12 +329,12 @@ mod tests {
     }
 
     #[test]
-    fn a_cell_answers_the_first_value_it_publishes() {
+    fn a_cell_returns_the_first_value_it_publishes() {
         let cell = SetOnce::new();
         assert!(cell.get().is_none());
         assert_eq!(*cell.get_or_build(|| 7u32), 7);
         assert_eq!(*cell.get_or_build(|| 9u32), 7, "a published value stays");
-        assert_eq!(cell.set(11), Err(11), "a set after publishing hands its value back");
+        assert_eq!(cell.set(11), Err(11), "a set after publishing returns its value");
         assert_eq!(cell.get().copied(), Some(7));
     }
 
@@ -406,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flag_answers_what_its_first_finder_found() {
+    fn a_flag_returns_what_its_first_finder_found() {
         let flag = FlagOnce::new();
         assert_eq!(flag.get(), None);
         assert!(!flag.get_or_find(|| false));
@@ -418,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn racing_finders_of_a_word_all_answer_the_first_stored() {
+    fn racing_finders_of_a_word_all_return_the_first_stored() {
         let word = WordOnce::new();
         let start = AtomicBool::new(false);
         let read: Vec<u64> = std::thread::scope(|s| {
@@ -437,7 +437,7 @@ mod tests {
                 .map(|racer| racer.join().expect("a racer panicked"))
                 .collect()
         });
-        assert!(read.iter().all(|&w| w == read[0]), "every finder answers the stored word");
+        assert!(read.iter().all(|&w| w == read[0]), "every finder returns the stored word");
         assert_eq!(word.get(), Some(read[0]));
     }
 

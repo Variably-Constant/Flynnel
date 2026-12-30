@@ -2,9 +2,10 @@
 //! literal search, the counts, the split and the rewrite, run on the pool
 //! with the GIL released.
 //!
-//! A str is read in place, as the UTF-8 the interpreter keeps for it, since
-//! a str cannot change while a kernel reads it. A str with no UTF-8 form,
-//! one holding a lone surrogate, raises UnicodeEncodeError before any work.
+//! A str is read in place, as the UTF-8 the interpreter stores for it,
+//! since a str cannot change while a kernel reads it. A str with no UTF-8
+//! form, one that contains a lone surrogate, raises UnicodeEncodeError
+//! before any work.
 //! A match's index counts code points, so `text[m.index:]` starts at the
 //! match, and its byte_index is the crate's UTF-8 byte offset.
 
@@ -50,16 +51,16 @@ pub struct TextMatch {
     line: String,
 }
 
-/// What a text measurement answered.
+/// What a text measurement returns.
 #[pyclass(module = "flynnel.kernels", frozen)]
 pub struct TextMeasure {
-    /// How many bytes the text holds as UTF-8.
+    /// How many bytes the text has in UTF-8.
     #[pyo3(get)]
     bytes: u64,
-    /// How many lines it holds. A final line with no terminator counts.
+    /// How many lines it has. A final line with no terminator counts.
     #[pyo3(get)]
     lines: u64,
-    /// How many words it holds, a word being a run of bytes that are not
+    /// How many words it has, a word being a run of bytes that are not
     /// ASCII whitespace.
     #[pyo3(get)]
     words: u64,
@@ -79,7 +80,7 @@ fn code_point_positions(text: &str, found: &[kernels::TextMatch]) -> PyResult<Ve
     for m in found {
         let to = usize::try_from(m.index).map_err(|overflow| {
             PyRuntimeError::new_err(format!(
-                "a match at byte {} lies past what this host can address: {overflow}",
+                "a match at byte {} is beyond what this host can address: {overflow}",
                 m.index
             ))
         })?;
@@ -195,8 +196,8 @@ fn update_text<'py>(
 // The text kernels' jobs
 // ---------------------------------------------------------------------
 
-/// The job behind `search_text`, answering its list of TextMatch. The job
-/// owns a copy of the text.
+/// The job behind `search_text`, which returns its list of TextMatch. The
+/// job owns a copy of the text.
 #[pyfunction]
 fn search_text_job(text: &str, pattern: &str) -> PyResult<jobs::Job> {
     let owned = jobs::Owned::new(
@@ -221,8 +222,8 @@ fn search_text_job(text: &str, pattern: &str) -> PyResult<jobs::Job> {
     Ok(jobs::Job::new("search_text", owned))
 }
 
-/// The job behind `text_count`, answering its TextMeasure. The job owns a
-/// copy of the text.
+/// The job behind `text_count`, which returns its TextMeasure. The job
+/// owns a copy of the text.
 #[pyfunction]
 #[pyo3(signature = (text, *, pattern=None))]
 fn text_count_job(text: &str, pattern: Option<&str>) -> PyResult<jobs::Job> {
@@ -243,8 +244,8 @@ fn text_count_job(text: &str, pattern: Option<&str>) -> PyResult<jobs::Job> {
     Ok(jobs::Job::new("text_count", owned))
 }
 
-/// The job behind `split_text`, answering its list of pieces. The job owns
-/// a copy of the text.
+/// The job behind `split_text`, which returns its list of pieces. The job
+/// owns a copy of the text.
 #[pyfunction]
 #[pyo3(signature = (text, separator, *, no_empty=false))]
 fn split_text_job(text: &str, separator: &str, no_empty: bool) -> PyResult<jobs::Job> {
@@ -257,8 +258,8 @@ fn split_text_job(text: &str, separator: &str, no_empty: bool) -> PyResult<jobs:
     Ok(jobs::Job::new("split_text", owned))
 }
 
-/// The job behind `update_text`, answering the rewritten str. The job owns
-/// a copy of the text.
+/// The job behind `update_text`, which returns the rewritten str. The job
+/// owns a copy of the text.
 #[pyfunction]
 #[pyo3(signature = (text, op, *, pattern=None, replacement=None))]
 fn update_text_job(

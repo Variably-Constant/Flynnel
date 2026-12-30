@@ -3,7 +3,7 @@
 //!
 //! The K_inner=3 batching + per-slot Vyukov seq pattern of the
 //! in-process `crate::sched::khl_local`, on the cross-process
-//! MMF substrate. Each slot carries up to 3
+//! MMF substrate. Each slot stores up to 3
 //! [`LineItem`]s (closure_id + 8-byte inline args) in one 64-byte
 //! cache line; one cross-CCX / cross-socket / cross-host steal
 //! delivers 3 jobs per coherence transfer.
@@ -23,7 +23,7 @@
 //! The module exposes MOVDIR64B as a pair of standalone helpers,
 //! [`movdir64b`] and [`movdir64b_available`], for consumers that
 //! own the publish path themselves (e.g., a custom KHL routing
-//! layer sitting on top of this substrate). Callers detect the
+//! layer on top of this substrate). Callers detect the
 //! feature with [`movdir64b_available`] (CPUID leaf 7 ECX bit 28;
 //! Sapphire Rapids+ / Zen 5+) and use the intrinsic wrapper to
 //! bypass the producer L1d when the consumer is at coherence
@@ -55,14 +55,18 @@
 
 #![allow(clippy::missing_errors_doc)]
 
+use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::marker::PhantomData;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-
-use memmap2::{MmapMut, MmapOptions};
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering};
 
 use super::khpd::LineItem;
+use super::map::{MmapMut, map_file};
+use super::words::{Wait, load_words, store_words};
 
 /// Magic byte sequence marking a valid MMF-KHL file. Reads as
 /// ASCII "FKHL" then a version byte.
@@ -74,7 +78,7 @@ pub const KHL_MMF_SLOT_SIZE: usize = 64;
 /// Items per slot.
 pub const KHL_MMF_LINE_ITEMS: usize = 3;
 
-/// Header sits at file offset 0; cache-line aligned.
+/// Header is at file offset 0; cache-line aligned.
 #[repr(C, align(64))]
 pub struct KhlMmfHeader {
     /// Magic constant set to [`KHL_MMF_MAGIC`] on create.
@@ -145,17 +149,45 @@ pub struct StealResult {
     pub items: [LineItem; KHL_MMF_LINE_ITEMS],
 }
 
-/// MMF-backed KHL deque.
-pub struct MmfKhlDeque {
+/// The mapped file of a deque, open as long as one handle uses it.
+struct Mapping {
     _file: File,
     mmap: MmapMut,
-    capacity: usize,
-    capacity_mask: i64,
 }
 
-// SAFETY: same justification as other MMF-backed types.
-unsafe impl Send for MmfKhlDeque {}
-unsafe impl Sync for MmfKhlDeque {}
+/// Where the header and the slots of a deque are. Every handle has one.
+#[derive(Clone)]
+struct Ring {
+    /// The first byte of the mapping.
+    base: NonNull<u8>,
+    capacity: usize,
+    capacity_mask: i64,
+    mapping: Arc<Mapping>,
+}
+
+// SAFETY: `base` points into the mapping that `mapping` keeps, and the
+// mapping can be used from every thread. The counters are atomics, and a
+// slot's items are copied in atomic words.
+unsafe impl Send for Ring {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for Ring {}
+
+/// The owner's handle of an MMF-backed KHL deque, which [`Self::create`]
+/// returns. It is `Send` and not `Sync`, so one thread at a time publishes.
+/// A thief has a [`MmfKhlStealer`]: in this process from [`Self::stealer`],
+/// in another one from [`Self::open`].
+pub struct MmfKhlDeque {
+    ring: Ring,
+    /// Keeps the handle from being `Sync`.
+    _one_thread: PhantomData<Cell<()>>,
+}
+
+/// A thief's handle of a deque. Any number of threads and processes can
+/// have one.
+#[derive(Clone)]
+pub struct MmfKhlStealer {
+    ring: Ring,
+}
 
 impl MmfKhlDeque {
     /// Create a fresh deque file at `path` with `capacity` slots
@@ -174,7 +206,7 @@ impl MmfKhlDeque {
         file.set_len(size as u64)?;
 
         // SAFETY: protocol-gated access only; file size fixed.
-        let mut mmap = unsafe { MmapOptions::new().len(size).map_mut(&file)? };
+        let mut mmap = unsafe { map_file(&file, size)? };
 
         let header_ptr = mmap.as_mut_ptr() as *mut KhlMmfHeader;
         // SAFETY: mmap page-aligned, alignment satisfied.
@@ -213,16 +245,11 @@ impl MmfKhlDeque {
 
         mmap.flush()?;
 
-        Ok(Self {
-            _file: file,
-            mmap,
-            capacity,
-            capacity_mask: (capacity as i64) - 1,
-        })
+        Ok(Self { ring: Ring::new(file, mmap, capacity), _one_thread: PhantomData })
     }
 
-    /// Open an existing deque file at `path`.
-    pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+    /// Open an existing deque file at `path` as a thief.
+    pub fn open<P: AsRef<Path>>(path: P) -> io::Result<MmfKhlStealer> {
         let file = OpenOptions::new().read(true).write(true).open(path.as_ref())?;
         let size = file.metadata()?.len() as usize;
         if size < std::mem::size_of::<KhlMmfHeader>() {
@@ -232,7 +259,7 @@ impl MmfKhlDeque {
             ));
         }
         // SAFETY: same as `create`.
-        let mmap = unsafe { MmapOptions::new().len(size).map_mut(&file)? };
+        let mmap = unsafe { map_file(&file, size)? };
 
         let header_ptr = mmap.as_ptr() as *const KhlMmfHeader;
         // SAFETY: map covers header.
@@ -259,59 +286,44 @@ impl MmfKhlDeque {
             ));
         }
 
-        Ok(Self {
-            _file: file,
-            mmap,
-            capacity,
-            capacity_mask: (capacity as i64) - 1,
-        })
+        Ok(MmfKhlStealer { ring: Ring::new(file, mmap, capacity) })
+    }
+
+    /// A thief's handle of this deque, for another thread of this process.
+    pub fn stealer(&self) -> MmfKhlStealer {
+        MmfKhlStealer { ring: self.ring.clone() }
     }
 
     /// Slot count (always a power of two).
     pub fn capacity(&self) -> usize {
-        self.capacity
+        self.ring.capacity
     }
 
     /// PID of the owner process at create time, or 0 if cleared.
     pub fn owner_pid(&self) -> u64 {
-        self.header().owner_pid.load(Ordering::Acquire)
+        self.ring.header().owner_pid.load(Ordering::Acquire)
     }
 
     /// Current epoch (informational; advanced on owner shutdown).
     pub fn epoch(&self) -> u64 {
-        self.header().epoch.load(Ordering::Acquire)
+        self.ring.header().epoch.load(Ordering::Acquire)
     }
 
     /// Advance the epoch and zero the owner pid. Called by the
     /// owner before dropping the deque so peers can detect
     /// abandonment.
     pub fn close_owner(&self) {
-        self.header().owner_pid.store(0, Ordering::Release);
-        self.header().epoch.fetch_add(1, Ordering::Release);
-    }
-
-    fn header(&self) -> &KhlMmfHeader {
-        // SAFETY: map sized to cover header.
-        unsafe { &*(self.mmap.as_ptr() as *const KhlMmfHeader) }
-    }
-
-    fn slot_ptr(&self, idx: i64) -> *mut KhlMmfSlot {
-        let slot_idx = (idx & self.capacity_mask) as usize;
-        let off = std::mem::size_of::<KhlMmfHeader>() + slot_idx * KHL_MMF_SLOT_SIZE;
-        // SAFETY: slot_idx in [0, capacity); off within mapped region.
-        unsafe { self.mmap.as_ptr().add(off) as *mut KhlMmfSlot }
+        self.ring.header().owner_pid.store(0, Ordering::Release);
+        self.ring.header().epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Snapshot the current `(head, bottom, size)` for tests / debug.
     /// Both loads are Acquire for a consistent point-in-time view.
     pub fn snapshot_size(&self) -> (i64, i64, i64) {
-        let h = self.header();
-        let t = h.head.load(Ordering::Acquire);
-        let b = h.bottom.load(Ordering::Acquire);
-        (t, b, b - t)
+        self.ring.snapshot_size()
     }
 
-    /// Owner-side publish. **Only the owner process may call this.**
+    /// Owner-side publish.
     /// Spins on slot-release wait with bounded spin + yield.
     pub fn publish(
         &self,
@@ -321,28 +333,17 @@ impl MmfKhlDeque {
         if n_items as usize > KHL_MMF_LINE_ITEMS {
             return Err(PublishError::TooManyItems);
         }
-        let h = self.header();
+        let h = self.ring.header();
         let b = h.bottom.load(Ordering::Relaxed);
-        let slot = self.slot_ptr(b);
-        // SAFETY: slot pointer is in-mapped; seq protocol gates body access.
-        let slot_ref = unsafe { &*slot };
-        let mut spins: u32 = 0;
-        while slot_ref.seq.load(Ordering::Acquire) != b as u64 {
-            spins = spins.wrapping_add(1);
-            if spins & 63 == 0 {
-                std::thread::yield_now();
-            } else {
-                std::hint::spin_loop();
-            }
+        let slot = self.ring.slot(b);
+        let mut wait = Wait::new();
+        while slot.seq.load(Ordering::Acquire) != b as u64 {
+            wait.step();
         }
-        // SAFETY: we own the slot for this round per the seq
-        // invariant; no consumer reads body until our seq Release-
-        // store below.
-        unsafe {
-            (*slot).n_items = n_items;
-            (*slot).items = items;
-        }
-        slot_ref.seq.store((b as u64) + 1, Ordering::Release);
+        slot.n_items.store(n_items, Ordering::Relaxed);
+        // SAFETY: `items` is in the mapping and aligned.
+        unsafe { store_words(slot.items, &items) };
+        slot.seq.store((b as u64) + 1, Ordering::Release);
         h.bottom.store(b + 1, Ordering::Relaxed);
         Ok(())
     }
@@ -350,15 +351,113 @@ impl MmfKhlDeque {
     /// Owner-side pop. Mirrors thief steal but called by the
     /// owner process (lets the owner drain its own deque).
     pub fn pop(&self) -> Steal {
-        self.steal_or_pop()
+        self.ring.steal()
     }
 
+    /// [`MmfKhlStealer::steal`] on the owner's handle.
+    pub fn steal(&self) -> Steal {
+        self.ring.steal()
+    }
+
+    /// Force dirty pages to disk. Meaningful for durable deques;
+    /// tmpfs / disposable deques no-op.
+    pub fn flush(&self) -> io::Result<()> {
+        self.ring.mapping.mmap.flush()
+    }
+
+    /// [`MmfKhlStealer::prefetch_for_steal`] on the owner's handle.
+    #[inline]
+    pub fn prefetch_for_steal(&self) {
+        self.ring.prefetch_for_steal();
+    }
+}
+
+impl MmfKhlStealer {
     /// Thief-side steal (FIFO). Any process / thread may call this.
     pub fn steal(&self) -> Steal {
-        self.steal_or_pop()
+        self.ring.steal()
     }
 
-    fn steal_or_pop(&self) -> Steal {
+    /// Hint that a steal at current head is upcoming.
+    #[inline]
+    pub fn prefetch_for_steal(&self) {
+        self.ring.prefetch_for_steal();
+    }
+
+    /// Slot count (always a power of two).
+    pub fn capacity(&self) -> usize {
+        self.ring.capacity
+    }
+
+    /// PID of the owner process at create time, or 0 if cleared.
+    pub fn owner_pid(&self) -> u64 {
+        self.ring.header().owner_pid.load(Ordering::Acquire)
+    }
+
+    /// Current epoch (informational; advanced on owner shutdown).
+    pub fn epoch(&self) -> u64 {
+        self.ring.header().epoch.load(Ordering::Acquire)
+    }
+
+    /// Snapshot the current `(head, bottom, size)` for tests / debug.
+    pub fn snapshot_size(&self) -> (i64, i64, i64) {
+        self.ring.snapshot_size()
+    }
+}
+
+/// The parts of one [`KhlMmfSlot`] in the mapping.
+struct SlotParts<'a> {
+    seq: &'a AtomicU64,
+    n_items: &'a AtomicU8,
+    items: *mut [LineItem; KHL_MMF_LINE_ITEMS],
+}
+
+impl Ring {
+    /// The ring in `mmap`, which covers a header and `capacity` slots.
+    fn new(file: File, mut mmap: MmapMut, capacity: usize) -> Self {
+        let base = NonNull::new(mmap.as_mut_ptr()).expect("a mapping has an address");
+        Self {
+            base,
+            capacity,
+            capacity_mask: (capacity as i64) - 1,
+            mapping: Arc::new(Mapping { _file: file, mmap }),
+        }
+    }
+
+    fn header(&self) -> &KhlMmfHeader {
+        // SAFETY: map sized to cover header.
+        unsafe { self.base.cast::<KhlMmfHeader>().as_ref() }
+    }
+
+    fn slot_ptr(&self, idx: i64) -> *mut KhlMmfSlot {
+        let slot_idx = (idx & self.capacity_mask) as usize;
+        let off = std::mem::size_of::<KhlMmfHeader>() + slot_idx * KHL_MMF_SLOT_SIZE;
+        // SAFETY: slot_idx in [0, capacity); off within mapped region.
+        unsafe { self.base.add(off).cast::<KhlMmfSlot>().as_ptr() }
+    }
+
+    #[inline(always)]
+    fn slot(&self, idx: i64) -> SlotParts<'_> {
+        let slot = self.slot_ptr(idx);
+        // SAFETY: the pointer is in the mapping, which lives as long as
+        // `self`, and it is aligned. Every access to the count is atomic.
+        unsafe {
+            SlotParts {
+                seq: &(*slot).seq,
+                n_items: AtomicU8::from_ptr(&raw mut (*slot).n_items),
+                items: &raw mut (*slot).items,
+            }
+        }
+    }
+
+    fn snapshot_size(&self) -> (i64, i64, i64) {
+        let h = self.header();
+        let t = h.head.load(Ordering::Acquire);
+        let b = h.bottom.load(Ordering::Acquire);
+        (t, b, b - t)
+    }
+
+    fn steal(&self) -> Steal {
         let h = self.header();
         let t = h.head.load(Ordering::Acquire);
         let b = h.bottom.load(Ordering::Acquire);
@@ -371,37 +470,20 @@ impl MmfKhlDeque {
         {
             return Steal::Retry;
         }
-        let slot = self.slot_ptr(t);
-        // SAFETY: claimed slot via head CAS; seq invariant.
-        let slot_ref = unsafe { &*slot };
-        let mut spins: u32 = 0;
-        while slot_ref.seq.load(Ordering::Acquire) != (t as u64) + 1 {
-            spins = spins.wrapping_add(1);
-            if spins & 63 == 0 {
-                std::thread::yield_now();
-            } else {
-                std::hint::spin_loop();
-            }
+        let slot = self.slot(t);
+        let mut wait = Wait::new();
+        while slot.seq.load(Ordering::Acquire) != (t as u64) + 1 {
+            wait.step();
         }
-        // SAFETY: published; sole consumer.
-        let n_items = unsafe { (*slot).n_items };
-        let items = unsafe { (*slot).items };
-        slot_ref.seq.store(
-            (t as u64) + (self.capacity as u64),
-            Ordering::Release,
-        );
+        let n_items = slot.n_items.load(Ordering::Relaxed).min(KHL_MMF_LINE_ITEMS as u8);
+        // SAFETY: `items` is in the mapping and aligned.
+        let items = unsafe { load_words(slot.items) };
+        slot.seq.store((t as u64) + (self.capacity as u64), Ordering::Release);
         Steal::Success(StealResult { n_items, items })
     }
 
-    /// Force dirty pages to disk. Meaningful for durable deques;
-    /// tmpfs / disposable deques no-op.
-    pub fn flush(&self) -> io::Result<()> {
-        self.mmap.flush()
-    }
-
-    /// Hint that a steal at current head is upcoming.
     #[inline]
-    pub fn prefetch_for_steal(&self) {
+    fn prefetch_for_steal(&self) {
         let t = self.header().head.load(Ordering::Relaxed);
         let slot = self.slot_ptr(t);
         #[cfg(target_arch = "x86_64")]
@@ -435,6 +517,10 @@ pub fn movdir64b_available() -> bool {
         use crate::sched::set_once::FlagOnce;
         static CACHE: FlagOnce = FlagOnce::new();
         CACHE.get_or_find(|| {
+            // Miri runs no CPUID.
+            if cfg!(miri) {
+                return false;
+            }
             let res = std::arch::x86_64::__cpuid_count(7, 0);
             (res.ecx & (1 << 28)) != 0
         })
@@ -459,7 +545,7 @@ pub fn movdir64b_available() -> bool {
 ///   support raises #UD.
 ///
 /// Direct-stores have weak ordering vs other stores in the same
-/// thread; if a publication signal must be visible AFTER the
+/// thread; if a publication signal must be visible after the
 /// direct-store, emit `SFENCE` between MOVDIR64B and the signal
 /// store.
 #[cfg(target_arch = "x86_64")]
@@ -632,13 +718,13 @@ mod tests {
         // race to steal. Total items consumed should equal total
         // items published.
         let path = temp_path("concurrent_no_double_take");
-        let d = Arc::new(MmfKhlDeque::create(&path, 64).expect("create"));
-        let n_batches = 500;
+        let (ring, n_batches) = if cfg!(miri) { (4, 40) } else { (64, 500) };
+        let d = MmfKhlDeque::create(&path, ring).expect("create");
         let consumed = Arc::new(AtomicUsize::new(0));
 
         let mut thieves = Vec::new();
         for _ in 0..4 {
-            let d = Arc::clone(&d);
+            let d = d.stealer();
             let consumed = Arc::clone(&consumed);
             thieves.push(thread::spawn(move || {
                 let target = n_batches * 3;

@@ -4,7 +4,7 @@
 #
 # available_parallelism reads the affinity mask and the cgroup quota,
 # and a busy neighbor moves neither, so a load-based harness never
-# reaches this switch. What reaches it is a narrowing applied partway
+# gets to this switch. What gets to it is a narrowing applied partway
 # through a run: with the switch off the pool goes on chunking for the
 # machine it started on, with it on the worker count follows within the
 # recheck interval.
@@ -38,7 +38,7 @@ fi
 
 # Without a way to narrow the process every arm reports one width and
 # exits 3, which is a run that measured nothing dressed as a clean
-# negative. Say so here instead, where the reason is visible.
+# negative. Report it here instead, where the reason is visible.
 if ! command -v taskset >/dev/null 2>&1; then
     echo "NO_TASKSET - this host cannot narrow a running process from the shell; nothing here can be measured" >&2
     exit 9
@@ -113,7 +113,7 @@ run_arm() {
         echo "PID_MISMATCH shell=$child said=${said:-none} - the narrowing may have missed the run"
     fi
     # A count of the threads re-pinned rather than taskset's line per
-    # thread. The count is the evidence that the narrowing reached the
+    # thread. The count is the evidence that the narrowing got to the
     # whole pool and not just the main thread; the raw lines are forty
     # per arm and say the same thing. On failure they are printed,
     # because then which thread refused is the question.

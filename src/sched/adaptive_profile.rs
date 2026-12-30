@@ -2,7 +2,7 @@
 //!
 //! The K_gating adaptive pattern proven in
 //! [`crate::sched::adaptive_worker`] generalizes to any routing
-//! decision that's consulted once per dispatch (not per push/pop).
+//! setting that's read once per dispatch (not per push/pop).
 //! DispatchProfile is the canonical example: it drives `use_smt`,
 //! `oversubscription_log2`, `estimated_per_item_ns`,
 //! `use_mailbox_routing`, and `deque_tier_hint` - all of which are
@@ -27,7 +27,7 @@
 //!
 //! Applications observe per-call elapsed-vs-expected ratio and
 //! call [`migrate_workload_class`] when the observed pattern
-//! doesn't match the active class. The flip is FREE on the per-op
+//! doesn't match the active class. The flip costs nothing on the per-op
 //! path; only the application's classification cost matters.
 
 #![allow(clippy::missing_errors_doc)]
@@ -46,9 +46,9 @@ use crate::dispatch_profile::DispatchProfile;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum WorkloadClass {
     /// Tiny per-item cost (~< 50 ns/item); dispatch overhead
-    /// dominates. Maps to [`DispatchProfile::PortBound`] because the
-    /// inline-collapse decision is the dominant scheduler concern
-    /// at this scale and the leaf body is typically port-bound when
+    /// dominates. Maps to [`DispatchProfile::PortBound`] because
+    /// whether to collapse to inline execution is the dominant
+    /// scheduler concern at this scale and the leaf body is typically port-bound when
     /// it does parallelize.
     FineGrain,
     /// Medium per-item cost (~50-500 ns/item); port-saturated
@@ -238,11 +238,11 @@ pub fn migrate_workload_class(class: WorkloadClass) {
 /// Active WorkloadClass derived from [`active_dispatch_profile`].
 /// The [`DispatchProfile`] enum has one fewer variant than
 /// [`WorkloadClass`] (there is no PortBound-vs-FineGrain
-/// distinction on the profile side because the inline-collapse
-/// decision is a downstream policy question, not a per-op tuning
-/// input). This function collapses:
+/// distinction on the profile side because whether to collapse to
+/// inline execution is a downstream policy question, not a per-op
+/// tuning input). This function collapses:
 /// - `PortBound` and `Unspecified` -> [`WorkloadClass::PortBound`]
-///   (the calibration default; `FineGrain` is only reachable via
+///   (the calibration default; `FineGrain` is only selected via
 ///   [`classify_observed`] or [`infer_class_static`] when a real
 ///   per-leaf cost signal is available).
 /// - other profiles map straight through to their same-named
@@ -252,7 +252,7 @@ pub fn active_workload_class() -> WorkloadClass {
     class_of_profile(active_dispatch_profile())
 }
 
-/// The class a profile stands for, with the collapse
+/// The class a profile represents, with the collapse
 /// [`active_workload_class`] documents.
 #[inline]
 const fn class_of_profile(profile: DispatchProfile) -> WorkloadClass {
@@ -483,7 +483,7 @@ pub fn spawn_class_threshold_calibration() {
 
 /// Classify an observed leaf-time distribution into a
 /// [`WorkloadClass`]. Used by the closing-loop observer to turn
-/// raw `(mean_ns, cv2_per_mille)` samples into a routing decision.
+/// raw `(mean_ns, cv2_per_mille)` samples into a workload class.
 ///
 /// Threshold rationale (matches the doc-comments on each
 /// [`WorkloadClass`] variant):
@@ -515,9 +515,9 @@ pub fn classify_observed(mean_ns: u64, cv2_per_mille: u64) -> WorkloadClass {
     }
 }
 
-/// The class a window's mean decides by itself: FineGrain and PortBound
+/// The class a window's mean gives by itself: FineGrain and PortBound
 /// below [`ClassThresholds::port_heavy_ns`], where no spread is read, and
-/// `None` at or above it, where the spread picks the class.
+/// `None` at or above it, where the spread sets the class.
 #[inline]
 fn class_from_mean(t: &ClassThresholds, mean_ns: u64) -> Option<WorkloadClass> {
     if mean_ns < t.fine_grain_ns.load(Ordering::Relaxed) {
@@ -529,8 +529,8 @@ fn class_from_mean(t: &ClassThresholds, mean_ns: u64) -> Option<WorkloadClass> {
     }
 }
 
-/// Heavy per-leaf work: the spread picks between streaming,
-/// memory-gather and latency.
+/// Heavy per-leaf work: the spread sets the class to streaming,
+/// memory-gather or latency.
 #[inline]
 fn class_from_spread(t: &ClassThresholds, cv2_per_mille: u64) -> WorkloadClass {
     if cv2_per_mille < t.cv2_low_per_mille.load(Ordering::Relaxed) {
@@ -542,11 +542,11 @@ fn class_from_spread(t: &ClassThresholds, cv2_per_mille: u64) -> WorkloadClass {
     }
 }
 
-/// The class a classified window decides: from its mean, and from its
-/// spread where the mean leaves the choice to it. `None` when the spread
+/// The class a classified window gets: from its mean, and from its
+/// spread where the mean alone does not set it. `None` when the spread
 /// is needed and could not be read, because the window's leaves were
-/// shorter than the unit it is kept in; a window the classifier cannot
-/// see makes no decision, and the active class stands.
+/// shorter than the unit it is stored in; such a window gets no class,
+/// and the active class stays in effect.
 #[inline]
 pub(crate) fn classify_window(mean_ns: u64, cv2_per_mille: Option<u64>) -> Option<WorkloadClass> {
     let t = class_thresholds();
@@ -557,9 +557,9 @@ pub(crate) fn classify_window(mean_ns: u64, cv2_per_mille: Option<u64>) -> Optio
     }
 }
 
-/// Static initial classifier: pick a [`WorkloadClass`] from JobPlan
-/// parameters ALONE, with no leaf-time observation. Called from
-/// [`crate::JobPlan::new`] so the FIRST dispatch already uses the
+/// Static initial classifier: set a [`WorkloadClass`] from JobPlan
+/// parameters alone, with no leaf-time observation. Called from
+/// [`crate::JobPlan::new`] so the first dispatch already uses the
 /// right routing instead of waiting for the auto-classifier
 /// observer to converge over several iterations.
 ///
@@ -575,7 +575,7 @@ pub(crate) fn classify_window(mean_ns: u64, cv2_per_mille: Option<u64>) -> Optio
 /// - `ns < 50` -> FineGrain (per-item below dispatch breakeven)
 /// - `50 <= ns < 500` -> PortBound (regular compute)
 /// - `ns >= 500` -> MemoryBound (heavy per-item; conservative
-///   middle pick because we lack cv2 at construction time. The
+///   middle class because we lack cv2 at construction time. The
 ///   observer refines to Streaming or LatencyBound after a few
 ///   iterations if the observed cv2 differs from the assumption.)
 ///
@@ -584,7 +584,7 @@ pub(crate) fn classify_window(mean_ns: u64, cv2_per_mille: Option<u64>) -> Optio
 ///   FP dependency chains stall the pipeline; SMT-on helps)
 /// - `k_outer <= 3 and batch_size >= 16384`: low-tier with large
 ///   data -> Streaming (bandwidth-bound bulk processing)
-/// - everything else: PortBound (the safe middle pick that the
+/// - everything else: PortBound (the safe middle class that the
 ///   observer can shift via classification migration)
 ///
 /// The observer remains the authority: if leaf-time observation
@@ -606,7 +606,7 @@ pub fn infer_class_static(
 }
 
 /// Same as [`infer_class_static`] but with an explicit caller
-/// shape hint. The shape is the STRONGEST static signal: when
+/// shape hint. The shape is the strongest static signal: when
 /// known it maps directly to a [`WorkloadClass`] and the ns + K
 /// + N heuristics are skipped.
 #[inline]
@@ -697,7 +697,7 @@ pub fn infer_class_static_with_shape(
     // leaf-time observation reveals the items are actually light,
     // it migrates atomically to PortBound within a few iterations.
     // Cross-host cold-workload bench shows this lift takes
-    // flynnel_def from ~2x slower to TIE on NMFD-like cells.
+    // flynnel_def from ~2x slower to parity on NMFD-like cells.
     if batch_size <= 32 {
         return WorkloadClass::LatencyBound;
     }
@@ -717,9 +717,9 @@ pub const AUTO_MIGRATION_HYSTERESIS: u32 = 2;
 /// buckets in the FineGrain -> PortBound -> Streaming/MemoryBound
 /// -> LatencyBound progression have distance 1; the extremes have
 /// distance 3. Used by the fast-adapt path: when the observer sees
-/// the workload sitting at bucket-distance >= 2 from the active
-/// class, it migrates IMMEDIATELY (single tick, no hysteresis)
-/// because the static initial guess was clearly wrong.
+/// the workload at bucket-distance >= 2 from the active class, it
+/// migrates at once (single tick, no hysteresis) because the static
+/// initial guess was clearly wrong.
 #[inline]
 fn bucket_index(class: WorkloadClass) -> u8 {
     match class {
@@ -787,7 +787,7 @@ pub(crate) fn class_bucket_distance(a: WorkloadClass, b: WorkloadClass) -> u8 {
     bucket_distance(a, b)
 }
 
-/// The hysteresis state the closing-loop observer carries between
+/// The hysteresis state the closing-loop observer stores between
 /// ticks: the class the latest observations agreed on and how many of
 /// them in a row. Packed into one word so a tick reads it and replaces
 /// it as a unit.
@@ -817,13 +817,13 @@ impl PendingRun {
     }
 
     /// One observation of `observed` while `active` is the active class
-    /// and the window behind it held `dcount` leaves. Returns the class
-    /// to migrate to, when this observation decides one, and the state
-    /// to carry forward.
+    /// and the window behind it had `dcount` leaves. Returns the class
+    /// to migrate to, when this observation gives one, and the state
+    /// for the next observation.
     ///
     /// A class two or more buckets from the active one, backed by at
     /// least 64 leaves, migrates at once: the static guess was far off
-    /// and one wide window is enough to say so. An adjacent class
+    /// and one wide window is enough to show it. An adjacent class
     /// migrates after [`AUTO_MIGRATION_HYSTERESIS`] agreeing
     /// observations in a row. The run keeps counting past that, so a
     /// later disagreement starts it over rather than resuming it.
@@ -854,7 +854,7 @@ static AUTO_PENDING: core::sync::atomic::AtomicU64 =
 /// Last-seen cumulative LEAF_COUNT / LEAF_TIME_SUM_NS /
 /// LEAF_TIME_SUMSQ snapshot, captured at the prior tick. The
 /// next tick computes its observation window as `current - last`
-/// without RESETTING the global counters -- that way tests and
+/// without resetting the global counters -- that way tests and
 /// other consumers (e.g. cv2 reporting) see the full cumulative
 /// stats, while the classifier sees only the incremental window.
 static AUTO_LAST_COUNT: core::sync::atomic::AtomicU64 =
@@ -865,7 +865,7 @@ static AUTO_LAST_SUMSQ: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 /// The same snapshot for the items those leaves covered and their
 /// summed per-item squared time, which is what the window is classified
-/// on when the samples carried item counts.
+/// on when the samples include item counts.
 static AUTO_LAST_ITEMS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 static AUTO_LAST_SUMSQ_PER_ITEM: core::sync::atomic::AtomicU64 =
@@ -876,8 +876,8 @@ static AUTO_LAST_SUMSQ_PER_ITEM: core::sync::atomic::AtomicU64 =
 /// delta window as [`classify_observed`] does, and migrates the
 /// active workload class once the same observation has been
 /// confirmed [`AUTO_MIGRATION_HYSTERESIS`] times in a row. A window
-/// whose class turns on a spread its leaves were too short to show
-/// decides nothing and leaves the pending run where it was.
+/// whose class depends on a spread its leaves were too short to show
+/// changes nothing, and the pending run stays as it was.
 ///
 /// Does not reset the global stats -- tests and cv^2 readers see
 /// the full cumulative counters. The "fresh window per tick"
@@ -939,13 +939,13 @@ pub fn tick_auto_classify() {
 }
 
 /// The mean and spread a delta window is classified on. Per item when
-/// the samples carried item counts, so the reading describes the work
+/// the samples include item counts, so the reading describes the work
 /// rather than the split that produced it: leaf times scale with the
-/// items in a leaf, and the split follows from the class this decides.
-/// A window whose samples carried no item count is read per leaf,
+/// items in a leaf, and the split follows from the class this sets.
+/// A window whose samples have no item count is read per leaf,
 /// which is all such a sample can say. The spread is cv^2 in parts per
 /// mille, and `None` when the mean is under the 256 ns unit its squares
-/// are kept in, since no spread about a mean that small can be read.
+/// are stored in, since no spread about a mean that small can be read.
 fn window_reading(
     dcount: u64,
     dsum: u64,
@@ -1000,7 +1000,7 @@ mod tests {
 
     #[test]
     fn threshold_calibration_installs_clamped_values() {
-        // Calibrate into a LOCAL threshold set: the probes and the
+        // Calibrate into a local threshold set: the probes and the
         // clamp/install logic are the code under test, and routing
         // for concurrently-running tests must not shift mid-suite.
         let local = ClassThresholds::new_defaults();
@@ -1049,8 +1049,8 @@ mod tests {
     ///
     /// Over the tag rather than the process-wide cell: `tick_auto_classify`
     /// migrates that cell from whichever thread ran a dispatch, so any
-    /// test that stored a profile and read it back could be answered by
-    /// a neighboring test's classifier instead of by its own store.
+    /// test that stored a profile and read it back could read what a
+    /// neighboring test's classifier wrote instead of its own store.
     #[test]
     fn every_profile_survives_its_tag_and_the_cell_starts_port_bound() {
         for profile in [
@@ -1172,22 +1172,22 @@ mod tests {
 
     #[test]
     fn static_classifier_falls_back_to_port_bound_when_unsure() {
-        // No hint, medium tier, medium batch -> safe middle pick
+        // No hint, medium tier, medium batch -> safe middle class
         assert_eq!(
             infer_class_static(6, 1024, None),
             WorkloadClass::PortBound,
         );
     }
 
-    // The observer decides over `PendingRun::observe` and
+    // The observer sets a class through `PendingRun::observe` and
     // `window_reading`, and these drive those. Driving the
     // process-global counters instead reads every other test's leaves
     // as observations, since every dispatch in the suite feeds them.
 
     #[test]
     fn auto_classify_migrates_after_hysteresis() {
-        // Streaming sits one bucket from PortBound, so the far path does
-        // not apply and the run has to reach the hysteresis.
+        // Streaming is one bucket from PortBound, so the far path does
+        // not apply and the run has to get to the hysteresis.
         let mut state = PendingRun::fresh();
         for seen in 1..AUTO_MIGRATION_HYSTERESIS {
             let (migrate, next) =
@@ -1246,7 +1246,7 @@ mod tests {
     }
 
     #[test]
-    fn a_window_reads_per_item_when_its_samples_carried_items() {
+    fn a_window_reads_per_item_when_its_samples_include_items() {
         // Sixty-four leaves of a millisecond each, formed the way the
         // recorder forms them: the scaled square per leaf, and the
         // squared time over the items a leaf covered.
@@ -1291,9 +1291,9 @@ mod tests {
     }
 
     #[test]
-    fn a_window_decides_by_its_mean_where_the_mean_decides() {
-        // Below the heavy boundary the mean alone places the window, so
-        // a spread that could not be read changes nothing.
+    fn below_the_heavy_boundary_the_mean_alone_sets_the_class() {
+        // Below the heavy boundary the mean alone sets the window's class,
+        // so a spread that could not be read changes nothing.
         let port_heavy = class_thresholds().port_heavy_ns.load(Ordering::Relaxed);
         assert!(port_heavy > 1, "the heavy boundary is above one nanosecond");
         let light = port_heavy - 1;
@@ -1308,7 +1308,7 @@ mod tests {
     }
 
     #[test]
-    fn a_heavy_window_with_no_readable_spread_decides_nothing() {
+    fn a_heavy_window_with_no_readable_spread_gets_no_class() {
         let heavy = class_thresholds().port_heavy_ns.load(Ordering::Relaxed) + 1_000;
         assert_eq!(classify_window(heavy, None), None);
         assert_eq!(
@@ -1321,7 +1321,7 @@ mod tests {
         );
     }
 
-    /// A class reaches the cell as its profile and comes back as a
+    /// A class gets to the cell as its profile and comes back as a
     /// class, over the whole round trip a migration performs, and
     /// FineGrain comes back as PortBound because the profile side has
     /// no such variant.

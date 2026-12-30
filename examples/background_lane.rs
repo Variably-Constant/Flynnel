@@ -1,5 +1,5 @@
 //! What a foreground dispatch waits for when it arrives while a
-//! background dispatch holds every worker, with the background lane
+//! background dispatch occupies every worker, with the background lane
 //! (`JobPlan::in_background`) and without it.
 //!
 //! Each round runs seven arms, in an order that turns by one each round,
@@ -20,7 +20,7 @@
 //!   whose stop condition reads the flag of `flag`.
 //!
 //! Both dispatches go through one call line, as a resident whose idle
-//! rounds time its asks' own dispatch would, and the foreground starts
+//! rounds time its requests' own dispatch would, and the foreground starts
 //! once the background has run its entry probe and every worker has
 //! taken an item. Each row reports, from the foreground's call, when its
 //! first item started (`first_us`), when it returned (`wall_us`) and when
@@ -122,13 +122,13 @@ struct Reading {
     failures: u32,
 }
 
-/// The plan a grep resident gives both its asks and its idle rounds.
+/// The plan a grep resident gives both its requests and its idle rounds.
 fn plan(items: usize) -> JobPlan {
     JobPlan::new(0, items as u32).with_leaf_shape(LeafShape::PortCompute)
 }
 
 /// Every dispatch here goes through this one line, so the foreground and
-/// the background learn at one call site.
+/// the background record their measurements at one call site.
 #[inline(never)]
 fn across(plan: &JobPlan, items: &mut [u8], body: impl Fn(&mut u8) -> bool + Sync) {
     for_each_chunk_indexed_min_leaf(plan, items, 1, |_, part| {

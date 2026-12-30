@@ -5,7 +5,7 @@
 //! wide kernels, resident blocks, the poller's pause and resume. What
 //! it did not cover is any one consumer's whole arrangement of them,
 //! and a consumer does not use one feature at a time. Each test below
-//! stands up the configuration a real call site passes, names the file
+//! sets up the configuration a real call site passes, names the file
 //! it came from, and exercises the combination that site depends on.
 //!
 //! The three shapes surveyed are deliberately unalike, and are
@@ -13,7 +13,7 @@
 //! arrangement is the reusable part:
 //!
 //! - A desktop compositor's force-field op runs a 64-block team per
-//!   lane over quarter-megabyte slots and reads its answer back through
+//!   lane over quarter-megabyte slots and reads its result back through
 //!   the same doorbell payload it submitted.
 //! - A full-text index scanner pins a corpus in bulk and sweeps it with
 //!   a wide kernel, never touching the doorbell.
@@ -44,7 +44,7 @@ fn serial() -> common::DeviceLock {
 
 /// The field op's shape: read the point count out of the payload
 /// header, then have every rank of the team stride over the points and
-/// write one output plane, so a hole in the answer means a rank was
+/// write one output plane, so a hole in the result means a rank was
 /// missing when the slot retired.
 ///
 /// The layout mirrors the consumer's: a 20-byte header, then `n`
@@ -71,19 +71,19 @@ extern "C" __device__ unsigned flynnel_user_op(
 "#;
 
 /// A compositor's force-field op: a 64-block team per lane, two lanes,
-/// slots sized to hold a whole coordinate plane, and the answer read
+/// slots sized to hold a whole coordinate plane, and the result read
 /// back out of the submitted payload.
 ///
 /// The team size is the part that matters: it is eight times the
 /// largest any other test configures, and rank 0's barrier deadline is
-/// what decides whether a team that wide retires whole.
+/// what sets whether a team that wide retires whole.
 #[test]
-fn a_wide_team_reads_its_answer_back_from_the_submitted_payload() {
+fn a_wide_team_reads_its_result_back_from_the_submitted_payload() {
     let _g = serial();
     const N: usize = 4096;
     const HEADER: usize = 20;
     // The submitted args are the device's payload exactly, but a read
-    // hands back the whole slot payload, which opens with the
+    // returns the whole slot payload, which opens with the
     // resident-parameter block the kernel skipped. So a host offset is
     // a device offset on the way in and this much more on the way back.
     const RESIDENT_PREFIX: usize = 8;
@@ -185,7 +185,7 @@ fn a_corpus_pinned_in_bulk_is_swept_by_a_wide_kernel() {
 
     // One thread per entry, reading through the offset and length
     // arrays the way the scanner's kernel does, and writing a per-entry
-    // answer back over the lens array.
+    // result back over the lens array.
     let src = r#"
 extern "C" __global__ void sum_entries(
     unsigned char* arena, unsigned* offsets, unsigned* lens, unsigned n)

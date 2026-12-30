@@ -2,7 +2,7 @@
 //! extension regimes (Intel AMX, ARM SME, NVIDIA Tensor Cores).
 //!
 //! Concrete hardware backends (AMX, SME, NVIDIA / AMD tensor
-//! cores) live in downstream consumer crates.
+//! cores) are in downstream consumer crates.
 //!
 //! ## Why a region primitive
 //!
@@ -18,7 +18,7 @@
 //!   mode-entry, but the surrounding wave/warp programming model
 //!   has setup cost amortized over a kernel.
 //!
-//! The right shape for the scheduler is to BATCH operations
+//! The right shape for the scheduler is to batch operations
 //! sharing one tile config / streaming-mode region instead of
 //! treating each tile op as a standalone job. `matrix_extension_region`
 //! is that wrapper.
@@ -26,7 +26,7 @@
 //! ## Trait surface
 //!
 //! `MatrixModeBackend` describes the per-platform mode-enter and
-//! mode-exit hooks; implementations live in per-platform
+//! mode-exit hooks; implementations are in per-platform
 //! feature-gated consumer modules.
 //!
 //! ## Safety + RAII
@@ -42,7 +42,7 @@
 pub trait MatrixModeBackend {
     /// Configuration descriptor (tile shapes, SVL, etc.).
     type Config;
-    /// Per-region state handed to the body closure. The closure
+    /// Per-region state passed to the body closure. The closure
     /// reads / writes through this to issue tile / SME ops.
     type Context;
 
@@ -51,7 +51,7 @@ pub trait MatrixModeBackend {
     /// # Safety
     ///
     /// Invokes a privileged-ish instruction (LDTILECFG / SMSTART
-    /// / cluster setup) that changes CPU state. Callers MUST
+    /// / cluster setup) that changes CPU state. Callers must
     /// pair every successful `enter` with an `exit`. The
     /// [`run_in_region`] wrapper handles this.
     unsafe fn enter(config: &Self::Config) -> Self::Context;
@@ -106,7 +106,7 @@ impl<B: MatrixModeBackend> Drop for RegionGuard<B> {
 /// # Safety
 ///
 /// Safe to call. The wrapper enforces the enter/exit pairing.
-/// The backend's `enter` and `exit` carry the unsafety because
+/// The backend's `enter` and `exit` are the unsafe part because
 /// they invoke instruction-level state changes; the wrapper
 /// encapsulates that and the caller's closure cannot observe a
 /// half-initialized state.

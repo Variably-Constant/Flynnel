@@ -1,6 +1,6 @@
 //! JEC (Jobs Event Counter) sleep protocol, derived from
 //! `rayon-core-1.13.0::sleep::{counters,mod}`. The MIT copyright
-//! notice carried by the upstream source is reproduced in
+//! notice in the upstream source is reproduced in
 //! [`THIRD-PARTY-LICENSES.md`](../../../THIRD-PARTY-LICENSES.md)
 //! at the repository root, per the terms of that license.
 //!
@@ -25,7 +25,7 @@
 //!    transitions to:
 //! 4. `SLEEPING`: publishes that it is sleeping in its own atomic
 //!    word, re-reads the shutdown flag, then parks; counted as both
-//!    `inactive` AND `sleeping`. Awoken by `wake_specific_thread`,
+//!    `inactive` and `sleeping`. Awoken by `wake_specific_thread`,
 //!    which claims that word (`SLEEPING` to `WAKING`), gives the
 //!    sleeping count back, stores `AWAKE`, then unparks the thread.
 //!    The worker stays parked until it reads `AWAKE`, so the count
@@ -126,7 +126,7 @@ impl AtomicCounters {
         Counters { word: self.value.load(ordering) }
     }
 
-    /// The packed word as it is, for a reader that only asks whether
+    /// The packed word as it is, for a reader that only checks whether
     /// it has moved.
     #[inline]
     fn raw(&self, ordering: Ordering) -> usize {
@@ -134,7 +134,7 @@ impl AtomicCounters {
     }
 
     /// The address of the word, for a monitor wait to watch the cache
-    /// line it sits in. Every store a producer makes to announce work
+    /// line it is in. Every store a producer makes to announce work
     /// lands on this line.
     #[inline]
     fn line(&self) -> *const u8 {
@@ -260,7 +260,7 @@ const ROUNDS_UNTIL_SLEEPY: u32 = 32;
 /// Default spin-window rounds added on top of `ROUNDS_UNTIL_SLEEPY`
 /// before a sleepy worker parks. 500 rounds is
 /// approximately a 500us spin window, sized to span both typical
-/// inter-dispatch gaps (10-50us) AND the longer between-dispatch
+/// inter-dispatch gaps (10-50us) and the longer between-dispatch
 /// pauses that smaller pools see on dispatches that complete in
 /// hundreds of microseconds. The producer-side
 /// `new_internal_jobs` can skip the unpark syscall when the next
@@ -275,8 +275,8 @@ const ROUNDS_UNTIL_SLEEPY: u32 = 32;
 /// | Intel Xeon Cascade Lake | 6p / 12t | 6.94 ms | 6.34 ms | -9% |
 /// | AMD EPYC Genoa 9B14 | 22p / 44t | 1.70 ms | 1.51 ms | -11% |
 ///
-/// All three hosts pick 500 as best-or-tied; no host regresses
-/// at 500 vs 200. The single global default holds across pool
+/// On all three hosts 500 is best or tied; no host regresses
+/// at 500 vs 200. The single global default works across pool
 /// sizes from 12 to 44 logical threads.
 ///
 /// Override at process startup by setting the
@@ -351,9 +351,10 @@ pub fn total_self_rescues() -> u64 {
 }
 
 /// Workers that committed to a park, since process start or the last
-/// [`reset_spin_stats`]. With the adaptive controller on, each of its
-/// decisions restarts this count as well, so a harness reading it as a
-/// total runs with the controller off, which is the default.
+/// [`reset_spin_stats`]. With the adaptive controller on, the count also
+/// restarts each time the controller recomputes the spin window, so a
+/// harness reading it as a total runs with the controller off, which is
+/// the default.
 pub fn total_park_events() -> u64 {
     u64::from(PARK_EVENTS.load(Ordering::Relaxed))
 }
@@ -366,7 +367,7 @@ pub fn total_rescue_events() -> u64 {
 
 /// Idle rounds spent in a monitor wait since process start. Zero
 /// unless [`crate::sched::levers::spin_monitor`] is on and the host's
-/// monitor holds; a harness reads it to tell an arm that engaged from
+/// monitor works; a harness reads it to tell an arm that engaged from
 /// one that did not.
 pub fn total_monitor_rounds() -> u64 {
     TOTAL_MONITOR_ROUNDS.load(Ordering::Relaxed)
@@ -400,7 +401,7 @@ const SPIN_UNSET: u64 = u64::MAX;
 /// the first read takes `FLYNNEL_SPIN_WINDOW_ROUNDS`, the tuned default
 /// without it, or a caller sets it, whichever comes first.
 static SPIN_WINDOW: AtomicU64 = AtomicU64::new(SPIN_UNSET);
-/// Adaptation is OFF by default: the default window (500) is tuned to
+/// Adaptation is off by default: the default window (500) is tuned to
 /// win on throughput across three host classes, so the default
 /// behavior stays exactly that, with zero regression risk. A
 /// bursty-idle workload opts in via [`set_spin_window`] (explicit
@@ -414,7 +415,7 @@ static ADAPTIVE: AtomicU8 = AtomicU8::new(ADAPTIVE_UNSET);
 const ADAPTIVE_UNSET: u8 = 2;
 /// Controller evidence since the last adjust: workers that parked
 /// (the spin was wasted - work did not arrive in the window) versus
-/// workers RESCUED mid-spin (the spin paid off - it avoided a
+/// workers rescued mid-spin (the spin paid off - it avoided a
 /// park/unpark syscall pair).
 static PARK_EVENTS: AtomicU32 = AtomicU32::new(0);
 static RESCUE_EVENTS: AtomicU32 = AtomicU32::new(0);
@@ -425,14 +426,14 @@ static RESCUE_EVENTS: AtomicU32 = AtomicU32::new(0);
 static TOTAL_YIELDS: AtomicU64 = AtomicU64::new(0);
 /// Idle rounds spent in a bounded monitor wait rather than a yield.
 /// Zero unless [`crate::sched::levers::spin_monitor`] is on and the
-/// host has a monitor that holds, which is what a harness reads to
+/// host has a monitor that works, which is what a harness reads to
 /// tell an arm that engaged from one that did not.
 static TOTAL_MONITOR_ROUNDS: AtomicU64 = AtomicU64::new(0);
-/// Times [`maybe_adapt`] passed its event gate and reached a decision.
+/// Times [`maybe_adapt`] passed its event gate and recomputed the spin window.
 /// Counted because the window alone cannot report it: a rescue-dominated
 /// workload grows and is clamped to the default it started at.
 /// Monotonic for the process; [`reset_spin_stats`] leaves it alone, so a
-/// reader can treat a rise as evidence without holding the reset.
+/// reader can treat a rise as evidence without coordinating with a reset.
 static ADAPT_DECISIONS: AtomicU64 = AtomicU64::new(0);
 
 /// The window `FLYNNEL_SPIN_WINDOW_ROUNDS` pins, or the tuned default.
@@ -452,8 +453,8 @@ fn window() -> u32 {
     }
 }
 
-/// Seeds the unset window and answers it; a set or another seed that
-/// lands first stands.
+/// Seeds the unset window and returns it; a set or another seed that
+/// lands first is the one used.
 #[cold]
 fn seed_window() -> u32 {
     let from_env = window_from_env();
@@ -466,7 +467,7 @@ fn seed_window() -> u32 {
 /// Whether the controller adapts, seeded by the first read from
 /// `FLYNNEL_ADAPTIVE_SPIN`: on for `1`, off otherwise, a pinned
 /// `FLYNNEL_SPIN_WINDOW_ROUNDS` included. A set or another seed that
-/// lands first stands.
+/// lands first is the one used.
 fn adaptive() -> bool {
     match ADAPTIVE.load(Ordering::Relaxed) {
         ADAPTIVE_UNSET => {
@@ -501,7 +502,7 @@ fn rounds_until_sleeping() -> u32 {
 /// its shape.
 const EVIDENCE_FLOOR: u32 = 256;
 
-/// Whether a controller in this state has enough to decide on.
+/// Whether a controller in this state has enough evidence to act on.
 ///
 /// Split out from the wiring so it can be checked as arithmetic. The
 /// state it reads is process-global and every park writes to it, so a
@@ -512,7 +513,7 @@ fn should_adapt(adaptive: bool, park: u32, rescue: u32) -> bool {
     adaptive && park.saturating_add(rescue) >= EVIDENCE_FLOOR
 }
 
-/// The window a controller moves to, given the one it holds and the
+/// The window a controller moves to, given its current window and the
 /// evidence it has.
 ///
 /// Parks dominating means the spin ran out before work arrived, so the
@@ -556,11 +557,11 @@ pub fn total_idle_yields() -> u64 {
     TOTAL_YIELDS.load(Ordering::Relaxed)
 }
 
-/// Times the adaptive controller reached a decision, counted from
-/// process start and never reset. Zero while [`spin_adaptive`] is true
-/// means the workload never parked often enough to gather the evidence;
-/// that is distinct from a controller that decided and left
-/// [`spin_window`] where it found it.
+/// Times the adaptive controller recomputed the spin window, counted
+/// from process start and never reset. Zero while [`spin_adaptive`] is
+/// true means the workload parked too rarely for the controller to
+/// collect enough events; that is distinct from a controller that ran
+/// and left [`spin_window`] unchanged.
 pub fn spin_adapt_decisions() -> u64 {
     ADAPT_DECISIONS.load(Ordering::Relaxed)
 }
@@ -599,7 +600,7 @@ pub fn spin_adaptive() -> bool {
     adaptive()
 }
 
-/// Per-worker sleep state held inside the global `Sleep` struct.
+/// Per-worker sleep state stored inside the global `Sleep` struct.
 ///
 /// `#[repr(align(128))]` so two adjacent workers in the Vec never
 /// share a 128-byte prefetched cache-line pair. Without this, worker
@@ -615,7 +616,7 @@ struct WorkerSleepState {
     /// This worker's own thread handle, stored the first time it
     /// sleeps and reused after.
     ///
-    /// `thread::park` and `unpark` carry a permit, so an unpark that
+    /// `thread::park` and `unpark` use a permit, so an unpark that
     /// lands before the park is remembered and the next park returns
     /// at once, so a wake that arrives between the publish below and
     /// the park is kept rather than dropped.
@@ -633,7 +634,7 @@ const SLEEPING: u32 = 1;
 /// it reads [`AWAKE`].
 const WAKING: u32 = 2;
 
-/// Per-worker idle bookkeeping carried across calls to
+/// Per-worker idle bookkeeping that persists across calls to
 /// `no_work_found`. Initialized once when a worker enters its idle
 /// loop, dropped when work is found.
 pub(crate) struct IdleState {
@@ -651,7 +652,7 @@ pub(crate) struct IdleState {
     /// Consecutive [`Sleep::sleep`] calls that returned without
     /// parking, reset by any park. Both non-parking exits leave the
     /// worker searching again and neither yields, so a condition that
-    /// persists turns the idle loop into a spin that holds a core.
+    /// persists turns the idle loop into a spin that occupies a core.
     /// This counts them so the loop can back off.
     pub(crate) sleepless: u32,
 }
@@ -693,7 +694,7 @@ pub(crate) struct SleepDebug {
 }
 
 /// Where the background half of [`Sleep`]'s slot word starts: a slot's
-/// kind bit sits this far above its claim bit.
+/// kind bit is this far above its claim bit.
 pub(crate) const BACKGROUND_SLOTS_SHIFT: usize = 32;
 
 /// The claim half of [`Sleep`]'s slot word.
@@ -724,7 +725,7 @@ pub(crate) struct Sleep {
     /// exactly the claimed slots' deques each round and draws its
     /// random victims from the workers alone, so an external job is
     /// found within a round instead of at the rate the slot count
-    /// dilutes a random pick to. Both halves live in one word, so one
+    /// dilutes a random draw to. Both halves are in one word, so one
     /// load reads a slot's claim and its kind together.
     claimed_slots: AtomicU64,
     /// Dispatches from outside the pool whose plan is not in the
@@ -736,7 +737,7 @@ pub(crate) struct Sleep {
     /// published `SLEEPING`.
     ///
     /// The flag is what makes shutdown durable. Waking is not: a wake
-    /// reaches only the workers that are parked at the moment it
+    /// wakes only the workers that are parked at the moment it
     /// runs, and a worker still walking its tiers is not one of them,
     /// so without something left behind it parks afterward and
     /// nothing ever wakes it again, which is `LocalArena::drop`
@@ -877,7 +878,7 @@ impl Sleep {
     ///
     /// The wait watches the line a producer stores to when it posts
     /// work, so the round ends when work arrives rather than when the
-    /// scheduler next picks this thread. It also ends on any other
+    /// operating system next schedules this thread. It also ends on any other
     /// store to that line, which costs one more search round. A round
     /// lasts the host's published dispatch cost, so the spin window's
     /// round count keeps the scale it was tuned at; before a profile is
@@ -953,12 +954,12 @@ impl Sleep {
             // `sleep` returns without parking two ways: the JEC moved,
             // or the injector held a job. Both send the worker back to
             // searching and neither yields, so while the condition
-            // holds the worker re-runs the spin window finding nothing
+            // lasts the worker re-runs the spin window finding nothing
             // and keeps a core at one hundred percent. Past a few
             // consecutive misses the spin has stopped paying for
             // itself, so the worker waits on a timer instead. It still
             // runs a full search each time round, so work that becomes
-            // takeable is picked up within one interval.
+            // takeable is taken within one interval.
             if idle.sleepless >= SLEEPLESS_BEFORE_BACKOFF {
                 SLEEPLESS_BACKOFFS.fetch_add(1, Ordering::Relaxed);
                 thread::sleep(sleepless_backoff(idle.sleepless));
@@ -980,14 +981,14 @@ impl Sleep {
     ///
     /// Returns without parking three ways: the JEC changed, so a
     /// producer posted work while this worker was sleepy;
-    /// `has_reachable_work` answered true before the sleeping state
-    /// was published; or it answered true after, in which case this
+    /// `has_reachable_work` returned true before the sleeping state
+    /// was published; or it returned true after, in which case this
     /// worker takes itself back out of the sleeping count. The third
     /// is the one a waker cannot cover, because between the counter
     /// CAS and the state store a worker is counted as sleeping and is
     /// not yet claimable.
     ///
-    /// `has_reachable_work` is asked twice and so is `Fn`, not
+    /// `has_reachable_work` is called twice and so is `Fn`, not
     /// `FnOnce`. It must report every queue this worker alone can
     /// drain, not merely the shared ones: a queue with other
     /// consumers survives a missed wake because another consumer
@@ -1023,7 +1024,7 @@ impl Sleep {
             }
         }
 
-        // Registered as sleeping. One last check for reachable
+        // Registered as sleeping. One last check for available
         // work (closes the deadlock race where work arrived
         // while we were sleepy and our JEC bump rolled over).
         std::sync::atomic::fence(Ordering::SeqCst);
@@ -1054,7 +1055,7 @@ impl Sleep {
             // popped only by its owner, so there is no other worker,
             // and the job waits for a wake that has already been
             // issued and landed nowhere. So the worker rescues itself
-            // here rather than relying on a waker reaching it.
+            // here rather than relying on a waker getting to it.
             state.handle.get_or_build(thread::current);
             state.state.store(SLEEPING, Ordering::SeqCst);
             // The store above and the producer's claim must not both
@@ -1065,8 +1066,8 @@ impl Sleep {
             // the barrier away without touching anything that looks
             // like one. Stated here instead, so it does not depend on
             // the order two conditions are written in, and so the
-            // queue reads inside `has_reachable_work` carry it too
-            // whatever ordering they use internally.
+            // queue reads inside `has_reachable_work` are ordered by it
+            // too whatever ordering they use internally.
             std::sync::atomic::fence(Ordering::SeqCst);
             if (self.shutdown.load(Ordering::SeqCst) || has_reachable_work())
                 && state
@@ -1094,8 +1095,8 @@ impl Sleep {
             }
 
             // Committing to a park: neither the spin nor the recheck
-            // above rescued this worker. Counted here rather than at
-            // the decision to sleep, so a worker that rescued itself
+            // above rescued this worker. Counted here rather than where
+            // it publishes itself as sleeping, so a worker that rescued itself
             // is not counted as having parked and PARK_EVENTS means
             // what its name says. Feed the controller before blocking.
             idle.parked = true;
@@ -1114,7 +1115,7 @@ impl Sleep {
             //
             // The park is the kernel's on every host. A monitor wait
             // here would be a running thread for as long as the worker
-            // idled, holding its hardware thread from everything else
+            // idled, denying its hardware thread to everything else
             // on the box; the monitor belongs in the bounded rounds
             // before this point, in `idle_round`.
             while state.state.load(Ordering::Acquire) != AWAKE {
@@ -1124,7 +1125,7 @@ impl Sleep {
         idle.wake_fully();
     }
 
-    /// Producer-side: called after pushing N new jobs. Decides
+    /// Producer-side: called after pushing N new jobs. Picks
     /// whether to wake any sleeping workers based on the
     /// awake-but-idle / sleeping counters and whether the deque
     /// was empty before the push.
@@ -1180,7 +1181,7 @@ impl Sleep {
         // this read, its own recheck after publishing SLEEPING reads
         // the mailbox and finds this job. That read and the push are
         // Acquire and Release on the same ring, so seeing it does not
-        // depend on this state word sitting in any total order with
+        // depend on this state word being in any total order with
         // them; the SeqCst on the state word is for the wake, which is
         // what this arm is declining to send.
         if self.worker_states[idx].state.load(Ordering::Acquire) != SLEEPING {
@@ -1217,9 +1218,9 @@ impl Sleep {
         let state = &self.worker_states[idx];
         // SeqCst against the sleeper's publish-then-recheck. Either
         // this claim sees SLEEPING, or the sleeper's re-read sees what
-        // this caller stored before calling; one of the two always
-        // holds. A failed SeqCst compare-exchange is a SeqCst load, so
-        // it sits in the same total order as the store it races.
+        // this caller stored before calling; one of the two is always
+        // true. A failed SeqCst compare-exchange is a SeqCst load, so
+        // it is in the same total order as the store it races.
         if state
             .state
             .compare_exchange(SLEEPING, WAKING, Ordering::SeqCst, Ordering::SeqCst)
@@ -1250,7 +1251,7 @@ impl Sleep {
         // SeqCst rather than Release, and the difference is the whole
         // guarantee. This store and the swap below are one half of a
         // Dekker pair whose other half is in `sleep`: publish, then
-        // read what the other side published. The argument only holds
+        // read what the other side published. The argument only works
         // when all four operations are in the one total order. A
         // Release store is not in it, which leaves this interleaving
         // legal on a weakly ordered target:
@@ -1339,16 +1340,16 @@ mod tests {
     }
 
     #[test]
-    fn a_held_window_tells_a_controller_that_ran_from_one_that_never_reached_the_gate() {
+    fn an_unmoved_window_tells_a_controller_that_ran_from_one_that_never_got_to_the_gate() {
         // Rescues dominating grows the window and clamps it to the
         // default it started from, so the window comes back unmoved
-        // while the controller did decide. The two are told apart by
-        // asking whether it had the evidence to run, not by a counter:
+        // while the controller did run. The two are told apart by
+        // checking whether it had the evidence to run, not by a counter:
         // the counter is process-wide and monotonic, so any test that
         // parks raises it between two readings.
         assert!(
             should_adapt(true, 4, 300),
-            "this much evidence reaches the gate"
+            "this much evidence is enough for the gate"
         );
         assert_eq!(
             adapted_window(DEFAULT_SPIN_WINDOW_ROUNDS, 4, 300),
@@ -1359,17 +1360,17 @@ mod tests {
 
     #[test]
     fn the_controller_stays_still_while_it_is_off() {
-        // Off is the shipped default, and the window it holds is the one
-        // tuned across three host classes. Asked of the gate rather
+        // Off is the shipped default, and the window it uses is the one
+        // tuned across three host classes. Checked through the gate rather
         // than by storing ADAPTIVE false, which is a process-global
         // write every other controller test would then read.
         assert!(
             !should_adapt(false, 1_000, 0),
-            "evidence past the floor still decides nothing while it is off"
+            "evidence past the floor still changes nothing while it is off"
         );
         assert!(
             should_adapt(true, 1_000, 0),
-            "and the same evidence decides once it is on"
+            "and the same evidence is acted on once it is on"
         );
     }
 

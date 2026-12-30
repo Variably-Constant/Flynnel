@@ -1,5 +1,5 @@
-//! What the scheduler measured about this host, what it decided from
-//! it, and how a caller makes it measure again.
+//! What the scheduler measured about this host, what it set from those
+//! measurements, and how a caller makes it measure again.
 //!
 //! # Every figure says where it came from
 //!
@@ -9,15 +9,15 @@
 //!
 //! - `Measured`, and only when this module ran the calibration in this
 //!   process, with the time it was taken.
-//! - `Stored`, read back from the persisted table, carrying the time
-//!   the record itself records.
+//! - `Stored`, read back from the persisted table, with the time the
+//!   record itself records.
 //! - `Default`, equal to the constant the crate ships and with no
 //!   calibration run through this module.
 //! - `Unattributed`, different from the shipped constant with no
 //!   calibration run through this module. Something set it and this
 //!   module cannot say what.
 //!
-//! The last one exists because the crate keeps no provenance beside
+//! The last one exists because the crate records no provenance beside
 //! most of these values. Calling a figure Default when it merely
 //! matches the default would be the same lie in the other direction.
 //!
@@ -25,10 +25,11 @@
 //!
 //! A getter that takes 10 to 40 milliseconds of every core is not what
 //! a reader expects of `Get-`, so the ones that can are named
-//! `Measure-` and say so. The one exception is forced by the crate:
+//! `Measure-` and report it. The one exception is forced by the crate:
 //! `host_dispatch_profile()` waits for the process's one draw, which the
-//! pool's start begins, whoever asks first. `Get-FlynnelHostDispatch`
-//! reports whether the call it just made was the one that paid.
+//! pool's start begins, whichever call gets to it first.
+//! `Get-FlynnelHostDispatch` reports whether the call it just made was
+//! the one that paid.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -42,7 +43,7 @@ use flynnel::sched::par_iter;
 
 use crate::validate::above_zero_u64;
 
-/// The error for a persisted store that could not be reached.
+/// The error for a persisted store that could not be opened.
 fn store_err(detail: impl std::fmt::Display) -> PsError {
     PsError::new(
         ErrorCategory::ResourceUnavailable,
@@ -73,9 +74,9 @@ pub enum Source {
 }
 
 /// Unix seconds at which this module last ran each calibration, or
-/// zero for never. The crate keeps no such record for the live
+/// zero for never. The crate records no such time for the live
 /// thresholds, so a binding that wants to say `Measured` honestly has
-/// to keep its own.
+/// to record its own.
 static HOST_MEASURED_AT: AtomicU64 = AtomicU64::new(0);
 static CLASS_MEASURED_AT: AtomicU64 = AtomicU64::new(0);
 static KGATING_MEASURED_AT: AtomicU64 = AtomicU64::new(0);
@@ -119,7 +120,7 @@ fn measured_at_or_none(at: u64) -> Option<u64> {
     if at == 0 { None } else { Some(at) }
 }
 
-/// The host profile's provenance, preferring the crate's own answer
+/// The host profile's provenance, preferring the crate's own record
 /// over this module's bookkeeping where it has one.
 fn host_source(measured_at: u64, crate_measured: Option<u64>) -> Source {
     match (measured_at, crate_measured) {
@@ -133,7 +134,7 @@ fn host_source(measured_at: u64, crate_measured: Option<u64>) -> Source {
 // The class thresholds
 // ---------------------------------------------------------------------
 
-/// The shipped defaults, from `ClassThresholds::new_defaults`. Held
+/// The shipped defaults, from `ClassThresholds::new_defaults`. Copied
 /// here so a live value can be told from the constant it started as.
 const DEFAULT_FINE_GRAIN_NS: u64 = 50;
 const DEFAULT_PORT_HEAVY_NS: u64 = 500;
@@ -142,7 +143,7 @@ const DEFAULT_CV2_LOW_PER_MILLE: u64 = 50;
 const DEFAULT_CV2_HIGH_PER_MILLE: u64 = 500;
 const DEFAULT_TRIVIAL_REDUCE_CYCLES: u64 = 30_000;
 
-/// The boundaries that decide which class a workload is learned as.
+/// The boundaries that determine a workload's measured class.
 #[psclass(name = "Flynnel.ClassThresholds")]
 #[derive(Clone, Default)]
 pub struct ClassThresholds {
@@ -194,10 +195,9 @@ fn read_thresholds(live: &CrateThresholds) -> ClassThresholds {
     }
 }
 
-/// Reads the boundaries that decide which class a workload is learned
-/// as.
+/// Reads the boundaries that determine a workload's measured class.
 ///
-/// Source says whether this module measured them. The crate keeps no
+/// Source says whether this module measured them. The crate records no
 /// provenance beside these values, so Default means they equal the
 /// shipped constants and Unattributed means they do not and something
 /// other than this module set them.
@@ -260,8 +260,8 @@ impl ThresholdCalibration {
 ///
 /// This takes the cores while it runs. It is a measurement, so it obeys
 /// the same discipline as any other: run it on a box quiet enough that
-/// its cores are not deciding the answer, or the thresholds it installs
-/// describe the load rather than the host.
+/// other work on its cores does not set the result, or the thresholds it
+/// installs describe the load rather than the host.
 ///
 /// # Examples
 ///
@@ -278,7 +278,7 @@ impl ThresholdCalibration {
 pub struct MeasureFlynnelClassThreshold {
     /// Run it on the background pool and return at once, rather than
     /// waiting. Nothing is written in that case: the crate's spawned
-    /// form answers no handle and no result.
+    /// form returns no handle and no result.
     #[param]
     pub background: bool,
 }
@@ -302,16 +302,16 @@ impl MeasureFlynnelClassThreshold {
     fn work(&mut self, out: &impl Streams) -> PsResult<()> {
         let _said = crate::notes::say(out)?;
         if self.background {
-            // Asked before, because the crate's spawned form is a
+            // Checked before, because the crate's spawned form is a
             // silent no-op without an IO pool and a caller told it
-            // might have done nothing learns less than one told it
+            // might have done nothing knows less than one told it
             // did not.
             let has_io_pool = flynnel::sched::global_io_pool().is_some();
             adaptive_profile::spawn_class_threshold_calibration();
             if has_io_pool {
                 pwrs::warning!(
                     out,
-                    "started on the IO pool. The crate's spawned form answers no handle and no \
+                    "started on the IO pool. The crate's spawned form returns no handle and no \
                      result, so there is nothing to wait on and nothing to write; read \
                      Get-FlynnelClassThreshold later to see whether the values moved."
                 )?;
@@ -352,8 +352,8 @@ pub struct HostDispatch {
     /// nanoseconds.
     pub jec_wake_threshold_ns: u64,
     /// The collapse threshold as a measurement, null where none has
-    /// been taken. This is the crate's own answer to "was this
-    /// measured", and it is the only figure here that carries one.
+    /// been taken. This is the crate's own record of whether the
+    /// threshold was measured, and it is the only figure here with one.
     pub measured_collapse_threshold_ns: Option<u64>,
     /// Where these came from.
     pub source: Source,
@@ -391,8 +391,8 @@ pub struct GetFlynnelHostDispatch {}
 impl Cmdlet for GetFlynnelHostDispatch {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let _said = crate::notes::say(ps)?;
-        // Asked before the profile, because reading the profile is what
-        // triggers the measurement. Asked after as well, and the two
+        // Read before the profile, because reading the profile is what
+        // triggers the measurement. Read after as well, and the two
         // together say whether this call is the one that paid.
         let before = par_iter::measured_collapse_threshold_ns();
         let profile = par_iter::host_dispatch_profile();
@@ -413,9 +413,8 @@ impl Cmdlet for GetFlynnelHostDispatch {
 /// Measures what a dispatch costs on this host and installs it.
 ///
 /// This takes the cores while it runs, and the numbers it installs
-/// decide leaf widths for the rest of the process, so a draw taken
-/// under load makes every later dispatch decision from a loaded
-/// measurement.
+/// set leaf widths for the rest of the process, so a draw taken under
+/// load bases every later dispatch on a loaded measurement.
 ///
 /// # Examples
 ///
@@ -476,7 +475,7 @@ pub enum KGating {
     CounterOnly,
     /// A slot per participant.
     PerSlot,
-    /// Whichever the calibration picked.
+    /// Whichever the calibration set.
     Auto,
 }
 
@@ -532,10 +531,10 @@ impl Cmdlet for GetFlynnelKGating {
     }
 }
 
-/// Measures both counting schemes and answers what each cost.
+/// Measures both counting schemes and writes what each cost.
 ///
 /// The crate re-runs the microbenchmark on every call rather than
-/// consulting its cache, so this measures every time it is asked.
+/// consulting its cache, so this measures every time it runs.
 ///
 /// # Examples
 ///
@@ -587,7 +586,7 @@ impl MeasureFlynnelKGating {
 
 /// Reads whether the bisect's seed-depth hysteresis is on.
 ///
-/// One atomic load. The switch sits on a line the bisect reads on every
+/// One atomic load. The switch is on a line the bisect reads on every
 /// dispatch, so a script polling this in a loop costs the caller and
 /// leaves the scheduler's own path alone.
 ///
@@ -611,7 +610,7 @@ impl Cmdlet for GetFlynnelSeedHysteresis {
     }
 }
 
-/// Turns the bisect's seed-depth hysteresis on or off, and answers the
+/// Turns the bisect's seed-depth hysteresis on or off, and writes the
 /// value it had before.
 ///
 /// On is a switch, so turning the hysteresis off takes the colon form
@@ -690,7 +689,7 @@ mod store {
         /// No device.
         #[default]
         None,
-        /// A CUDA device reached through the driver.
+        /// A CUDA device accessed through the driver.
         Cuda,
         /// A device joined to the pool as a shared-memory peer.
         GpuPeer,
@@ -763,7 +762,7 @@ mod store {
         /// every figure below is absent because the read failed, not
         /// because the table is empty.
         pub read_settled: bool,
-        /// How many accelerator records it holds.
+        /// How many accelerator records it contains.
         pub accel_records: Option<u32>,
         /// How many samples the stored CPU record took. Zero means
         /// nothing was ever published.
@@ -831,11 +830,11 @@ mod store {
     #[derive(Default)]
     pub struct GetFlynnelCalibrationStore {}
 
-    /// The row an open table answers, so the cmdlet that reads the
+    /// The row for an open table, so the cmdlet that reads the
     /// store, the one that clears it and the Flynnel drive describe it
     /// the same way.
     ///
-    /// A table that will not settle still answers a row, because the
+    /// A table that will not settle still gives a row, because the
     /// path and the stamps are real; ReadSettled false says the record
     /// columns are absent because the read failed.
     fn opened_row(
@@ -898,10 +897,11 @@ mod store {
 
     /// This host's store row, the one Get-FlynnelCalibrationStore
     /// writes, or None when no calibration directory is configured,
-    /// which is the one case the cmdlet refuses rather than answers.
+    /// which is the one case where the cmdlet refuses instead of writing
+    /// a row.
     ///
     /// Separate from the cmdlet so the Flynnel drive's
-    /// `calibration\store` leaf answers the same object.
+    /// `calibration\store` leaf returns the same object.
     pub(crate) fn store_row() -> PsResult<Option<StoreInfo>> {
         let stamp = HostStamp::detect();
         let process_hash = stamp.hash();
@@ -957,8 +957,8 @@ mod store {
     /// samples and no confirmations, which is what makes it unserved.
     ///
     /// This throws away measurement every process on the host shares,
-    /// and it cannot be undone, so it asks. It refuses rather than
-    /// waits when another process is mid-publish.
+    /// and it cannot be undone, so it prompts for confirmation. It
+    /// refuses rather than waits when another process is mid-publish.
     ///
     /// # Examples
     ///
@@ -1018,7 +1018,7 @@ mod store {
     pub struct CpuRecord {
         /// What one dispatch cost when this was taken, in nanoseconds.
         pub dispatch_cost_ns: u64,
-        /// The collapse threshold it carries, in nanoseconds.
+        /// The collapse threshold it records, in nanoseconds.
         pub collapse_threshold_ns: u64,
         /// The join-and-continue wake threshold, in nanoseconds.
         pub jec_wake_threshold_ns: u64,
@@ -1036,13 +1036,13 @@ mod store {
         /// not served, because one draw cannot say whether its own
         /// median reproduces.
         pub confirmations: u32,
-        /// The share of a core the measuring thread actually held while
+        /// The share of a core the measuring thread actually used while
         /// this was drawn, in parts per thousand. Null where the
         /// platform reports no thread clock.
         ///
         /// SpreadPerMille says whether the samples agreed with each
         /// other. It cannot say whether they agreed on the wrong
-        /// number, which is what a draw taken while a neighbor held
+        /// number, which is what a draw taken while a neighbor used
         /// half the machine produces: every sample slow, and slow by
         /// about the same amount. This is the figure that separates
         /// those, and it gates nothing.
@@ -1274,7 +1274,7 @@ pub use store::{
 // Everything in one call
 // ---------------------------------------------------------------------
 
-/// Everything this process currently believes about the host.
+/// Every figure this process currently uses for the host.
 #[psclass(name = "Flynnel.Calibration")]
 #[derive(Clone, Default)]
 pub struct Calibration {
@@ -1313,12 +1313,12 @@ pub struct Calibration {
     /// caller has to compare with a literal instead of with
     /// [Flynnel.DispatchProfile].
     pub active_profile: crate::types::DispatchProfile,
-    /// The workload class the process is currently learning.
+    /// The workload class currently active in the process.
     pub active_class: crate::types::WorkloadClass,
 }
 
-/// Reads everything this process currently believes about the host in
-/// one call.
+/// Reads every figure this process currently uses for the host, in one
+/// call.
 ///
 /// Reading these one cmdlet at a time is one crossing each. This is one
 /// crossing for all of them.
@@ -1350,7 +1350,7 @@ pub struct GetFlynnelCalibration {}
 /// Everything the scheduler has calibrated for this host, as one row.
 ///
 /// Built here rather than inside the cmdlet so the Flynnel drive's
-/// `calibration\summary` leaf answers the same object rather than a
+/// `calibration\summary` leaf returns the same object rather than a
 /// second rendering of it.
 pub(crate) fn calibration_row() -> Calibration {
     let profile = par_iter::host_dispatch_profile();
@@ -1393,9 +1393,9 @@ impl Cmdlet for GetFlynnelCalibration {
 /// Classifies a mean leaf time and a spread against the live
 /// boundaries, without running anything.
 ///
-/// This is the same decision the scheduler makes about its own
-/// measurements, so a caller holding leaf figures of their own can ask
-/// what class they would be learned as.
+/// This is the same classification the scheduler applies to its own
+/// measurements, so a caller with leaf figures of their own can check
+/// which measured class they would get.
 ///
 /// # Examples
 ///

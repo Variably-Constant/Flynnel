@@ -19,7 +19,7 @@
 //! ```
 //!
 //! Each draw prints two `profile sweep:` lines on stderr - one per
-//! crossover sweep - carrying the samples, their median, their range
+//! crossover sweep - with the samples, their median, their range
 //! and their interquartile range. This prints the installed profile
 //! after each draw on stdout. Both streams belong in one file, because
 //! a draw is a sweep pair followed by its profile and the order is
@@ -45,7 +45,7 @@
 //!
 //! # What it deliberately does not do
 //!
-//! It picks no bound and judges no draw. The figures go to a reader.
+//! It sets no bound and rates no draw. The figures go to a reader.
 
 use std::env;
 use std::hint::black_box;
@@ -104,7 +104,7 @@ impl Load {
         for (t, handle) in self.threads.into_iter().enumerate() {
             if let Err(panic) = handle.join() {
                 eprintln!(
-                    "load thread {t} panicked, so some draws carried less load than stated: {panic:?}"
+                    "load thread {t} panicked, so some draws had less load than stated: {panic:?}"
                 );
             }
         }
@@ -125,14 +125,14 @@ fn main() {
     if env::var_os("FLYNNEL_PROFILE_SAMPLES").is_none() {
         eprintln!(
             "FLYNNEL_PROFILE_SAMPLES is unset, so the samples behind each draw are not \
-             printed and only their medians reach the log; the statistic this run \
+             printed and only their medians go to the log; the statistic this run \
              exists to compare cannot be computed from that"
         );
         std::process::exit(2);
     }
 
     let load = (load_threads > 0).then(|| Load::start(load_threads));
-    // Let the burners reach the cores before the first draw, or it is
+    // Let the burners get to the cores before the first draw, or it is
     // taken under less load than the row claims.
     if load.is_some() {
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -158,13 +158,13 @@ fn main() {
     }
 
     // Two measurements never land on the same three nanosecond counts.
-    // Draws that do are the stored record being handed back, and a
+    // Draws that do are the stored record being returned, and a
     // reader cannot tell that from a host that is simply steady.
     println!("repeated_draws {repeats}");
     if repeats > 0 {
         eprintln!(
             "{repeats} of the {draws} draws returned the previous draw's exact figures, \
-             which is a stored record answering rather than a measurement. This host \
+             which is a stored record returned rather than a measurement. This host \
              writes records that clear the trust check, so the first draw measured and \
              published and the rest read it back. Take one draw per process against a \
              fresh FLYNNEL_CALIBRATION_DIR each, rather than clearing the host's store: \

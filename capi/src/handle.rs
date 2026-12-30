@@ -4,7 +4,7 @@
 //! followed, and zero is never issued. No lock is taken.
 //!
 //! Slots are in segments, each twice the one before and allocated the
-//! first time an insert reaches it, so the table grows with the objects it
+//! first time an insert gets to it, so the table grows with the objects it
 //! names and has no ceiling short of a `u32` of slots. A call clones its
 //! object's `Arc` out under a hazard, so a destroy on another thread never
 //! frees an object a call is running on: the object is freed when the
@@ -13,7 +13,7 @@
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use flynnel::sched::hazard::HazardDomain;
+use flynnel::sched::hazard::{HazardDomain, HazardGuard};
 
 /// A handle: zero is never issued.
 #[allow(non_camel_case_types)]
@@ -52,7 +52,7 @@ impl<T> Slot<T> {
 /// Why [`HandleTable::remove`] removed nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NotRemoved {
-    /// The handle is zero, or names a slot no insert has reached.
+    /// The handle is zero, or names a slot no insert has gotten to.
     NeverIssued,
     /// The slot is empty or names a later object: the handle's object was
     /// removed before this call.
@@ -112,7 +112,7 @@ impl<T> HandleTable<T> {
         Some(unsafe { &*base.add(offset) })
     }
 
-    /// Slot `index`, allocating its segment if no insert has reached it.
+    /// Slot `index`, allocating its segment if no insert has gotten to it.
     fn slot_or_grow(&self, index: u32) -> &Slot<T> {
         let (segment, offset) = locate(index);
         let source = &self.segments[segment];
@@ -189,9 +189,24 @@ impl<T> HandleTable<T> {
     pub(crate) fn get(&self, handle: flynnel_handle) -> Option<Arc<T>> {
         let (index, generation) = decode(handle)?;
         let slot = self.slot(index)?;
-        let guard = self.domain.protect_any(&slot.value);
-        let (held, object) = guard.get()?;
-        (*held == generation).then(|| Arc::clone(object))
+        let guard = self.protect(slot);
+        let found = match guard.get() {
+            Some((held, object)) if *held == generation => Some(Arc::clone(object)),
+            _ => None,
+        };
+        guard.release_from(&slot.value);
+        found
+    }
+
+    /// What `slot` holds, protected until the guard drops.
+    fn protect<'table>(
+        &'table self,
+        slot: &'table Slot<T>,
+    ) -> HazardGuard<'table, (u32, Arc<T>), READERS, RETIRED> {
+        // SAFETY: a slot holds null or a box, and `remove` retires in this
+        // domain what it takes out of one. The guard borrows the table, so
+        // none is left when the table drops and frees the other boxes.
+        unsafe { self.domain.protect_any(&slot.value) }
     }
 
     /// Takes the object `handle` names out of the table. An object a call
@@ -203,13 +218,11 @@ impl<T> HandleTable<T> {
         let Some(slot) = self.slot(index) else {
             return Err(NotRemoved::NeverIssued);
         };
-        let guard = self.domain.protect_any(&slot.value);
-        let Some(held) = guard.get() else {
+        let guard = self.protect(slot);
+        let Some(held) = guard.get().filter(|held| held.0 == generation) else {
+            guard.release_from(&slot.value);
             return Err(NotRemoved::AlreadyRemoved);
         };
-        if held.0 != generation {
-            return Err(NotRemoved::AlreadyRemoved);
-        }
         let expected = held as *const (u32, Arc<T>) as *mut (u32, Arc<T>);
         // The guard stays held across the exchange so `expected` cannot
         // be freed and its address taken by a later insert in this slot.
@@ -218,11 +231,11 @@ impl<T> HandleTable<T> {
         let exchanged =
             slot.value
                 .compare_exchange(expected, core::ptr::null_mut(), Ordering::SeqCst, Ordering::Acquire);
-        drop(guard);
+        guard.release_from(&slot.value);
         match exchanged {
             Ok(removed) => {
                 // SAFETY: the exchange removed it from the only source a
-                // read reaches, and it is retired once.
+                // read looks at, and it is retired once.
                 unsafe { self.domain.retire(removed) };
                 self.push_free(index, slot);
                 Ok(())
@@ -267,13 +280,6 @@ impl<T> Drop for HandleTable<T> {
         self.domain.sweep();
     }
 }
-
-// SAFETY: reads clone an `Arc<T>` on any thread and a removal drops one on
-// any thread, so the table may cross and be shared between threads exactly
-// when `Arc<T>` may.
-unsafe impl<T: Send + Sync> Send for HandleTable<T> {}
-// SAFETY: as above.
-unsafe impl<T: Send + Sync> Sync for HandleTable<T> {}
 
 #[cfg(test)]
 mod tests {

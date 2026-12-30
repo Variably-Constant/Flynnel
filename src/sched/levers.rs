@@ -3,14 +3,14 @@
 //! Every mechanism here has to earn its place against the same code
 //! without it: never slower on a quiet host, faster on a contended one.
 //! A switch is what makes that measurable. One binary runs both arms, so
-//! the comparison carries no difference in commit, harness, build or
+//! the comparison includes no difference in commit, harness, build or
 //! machine - only the mechanism.
 //!
 //! # Why a default is off
 //!
 //! Off is the behavior that shipped. A mechanism defaults on only when a
 //! measurement says it should, and until then the crate behaves exactly
-//! as it did, so carrying the code costs nothing but the branch it is on.
+//! as it did, so shipping the code costs nothing but the branch it is on.
 //! A switch whose default flips on the strength of an argument rather
 //! than a reading is how the thing this campaign is fixing got in.
 //!
@@ -86,10 +86,10 @@ pub enum ServePolicy {
     /// confirms, and the rest read.
     Spread,
     /// Anything that was actually measured. The cheapest-cost ordering
-    /// decides which record stands, and load only adds time, so a draw
-    /// taken on a busy host cannot win it.
+    /// sets which record is kept, and load only adds time, so a draw
+    /// taken on a busy host is not kept over a quiet one.
     Any,
-    /// The share of its interval the measuring thread held a core,
+    /// The share of its interval the measuring thread was on a core,
     /// against [`occupancy_floor_per_mille`]. Reads 998 to 999 on a
     /// quiet draw here and 664 to 799 on a loaded one.
     Occupancy,
@@ -98,11 +98,11 @@ pub enum ServePolicy {
     SpreadAt(u32),
 }
 
-/// Carried only where the store is, because the record it judges is
-/// `calibration_store::CpuCalibration` and that module sits behind
+/// Compiled only where the store is, because the record it judges is
+/// `calibration_store::CpuCalibration` and that module is behind
 /// `persisted-calibration`. The one caller, `stored_record_serves` in
-/// `par_iter`, is gated on the same feature, so a build without it has
-/// nothing to ask and nothing to answer with.
+/// `par_iter`, is gated on the same feature, so a build without it
+/// neither calls this nor needs it.
 ///
 /// The enum itself stays ungated: it names no gated type, and
 /// `serve_policy()` reads the same switch in every configuration.
@@ -196,7 +196,7 @@ pub fn serve_policy() -> ServePolicy {
 /// The floor [`ServePolicy::Occupancy`] admits at, from
 /// `FLYNNEL_OCCUPANCY_FLOOR_PER_MILLE`.
 ///
-/// 900 by default, which sits between the 998 to 999 a quiet draw reads
+/// 900 by default, which is between the 998 to 999 a quiet draw reads
 /// on the host measured and the 664 to 799 a loaded one reads. A
 /// starting point for a rotation rather than a derived value, and the
 /// rotation is what it exists for.
@@ -237,7 +237,7 @@ fn read_defaulting_on(name: &str) -> bool {
 ///
 /// Wall time rises both because the work is irregular and because the
 /// thread lost its core, and preemption lands on some leaves and not
-/// others, so it reaches a wall-time spread as variance indistinguishable
+/// others, so it gets to a wall-time spread as variance indistinguishable
 /// from the work's own. Costs two thread-clock reads on each sampled
 /// leaf, which is why it is a switch rather than simply the behavior.
 ///
@@ -251,7 +251,7 @@ fn read_defaulting_on(name: &str) -> bool {
 ///
 /// [`crate::sched::call_site::CallSiteState::oncore_items`] stays at
 /// zero when no leaf was bracketed, so it reports whether this switch
-/// reached the dispatch under measurement rather than leaving a switch
+/// got to the dispatch under measurement rather than leaving a switch
 /// that never engaged to look like one that did not help.
 /// On unless the variable turns it off. The bracket costs nothing
 /// measurable: on a 24-thread host, three workload shapes each over
@@ -267,7 +267,7 @@ fn read_defaulting_on(name: &str) -> bool {
 ///
 /// The bare-metal cell was read twice. An earlier rotation gave 0.9964
 /// at 1.90 percent over 7 pairs of 40, taken while an unrelated process
-/// held a core continuously: the box's idle floor was 1.81 cores against
+/// used a core continuously: the box's idle floor was 1.81 cores against
 /// the harness's 1.4-core gate, so most trials were dropped for a
 /// condition none of them caused. The figures above are the repeat on a
 /// quiet box, and the difference between the two bounds is the floor
@@ -281,7 +281,7 @@ fn read_defaulting_on(name: &str) -> bool {
 /// A correctness lever, judged on the class it produces rather than on
 /// throughput. On-core timing is the thread clock and excludes
 /// descheduled time, so what it changes in the classifier's input is
-/// the descheduling there is: the learned class differs between the
+/// the descheduling there is: the measured class differs between the
 /// arms in 29 trials of 40 on the Ubuntu virtual machine, 6 of 40 on the
 /// FreeBSD one, and 1 of 40 on bare metal. A host that does not
 /// deschedule has nothing here to correct.
@@ -289,7 +289,7 @@ fn read_defaulting_on(name: &str) -> bool {
 /// Its price on the Ubuntu virtual machine, at an 8 second window over
 /// 40 trials: 0.9814
 /// at a 2.52 percent bound where the class moves, 0.9872 at 4.34 where
-/// it holds. About the same either way. On quiet bare metal, where no
+/// it stays. About the same either way. On quiet bare metal, where no
 /// class moves at this size, 0.9978 at 0.22 over 32 pairs.
 pub fn oncore_spread() -> bool {
     static V: FlagOnce = FlagOnce::new();
@@ -331,7 +331,7 @@ pub fn wasm_local_store() -> bool {
 /// could be doing, and the alternative it replaces is a spin rather
 /// than a yield or a park. A monitor wait ends on the same store a
 /// spin would, issues nothing into the pipeline while it waits, and
-/// holds the logical processor no longer than the spin it replaces.
+/// occupies the logical processor no longer than the spin it replaces.
 pub fn latch_monitor() -> bool {
     static V: FlagOnce = FlagOnce::new();
     V.get_or_find(|| read("FLYNNEL_LEVER_LATCH_MONITOR"))
@@ -347,7 +347,7 @@ pub fn latch_monitor() -> bool {
 /// process stores to, and has nothing else to do while it waits: the
 /// same three conditions [`latch_monitor`] meets, with the store coming
 /// from another process instead of another thread. The rung spends the
-/// wall time the polls it replaces would have spent, so both arms reach
+/// wall time the polls it replaces would have spent, so both arms get to
 /// the yields at the same moment and differ only in what the waiting
 /// thread did before them.
 pub fn backend_spin_monitor() -> bool {
@@ -355,7 +355,7 @@ pub fn backend_spin_monitor() -> bool {
     V.get_or_find(|| read("FLYNNEL_LEVER_BACKEND_SPIN_MONITOR"))
 }
 
-/// Learn each phase of a declared kernel run through the PowerShell
+/// Measure each phase of a declared kernel run through the PowerShell
 /// module at a site of its own, keyed by the kernel, the phase and the
 /// base-2 logarithm of the phase's block size in items, instead of at
 /// one site a kernel.
@@ -363,9 +363,9 @@ pub fn backend_spin_monitor() -> bool {
 /// Off until measured. A site's class, leaf statistics and policy-arm
 /// averages are site-wide, and only hybrid placement buckets by size,
 /// while a kernel's phases cost differently per block and a block's
-/// cost grows with its size, so one site a kernel learns a mixture of
-/// them. The finer key learns each apart at the price of more sites to
-/// warm, at most a few dozen a kernel, all in the keyed table.
+/// cost grows with its size, so one site a kernel measures a mixture of
+/// them. The finer key measures each separately at the price of more
+/// sites to warm, at most a few dozen a kernel, all in the keyed table.
 pub fn kernel_phase_sites() -> bool {
     static V: FlagOnce = FlagOnce::new();
     V.get_or_find(|| read("FLYNNEL_LEVER_KERNEL_PHASE_SITES"))
@@ -375,19 +375,19 @@ pub fn kernel_phase_sites() -> bool {
 /// caller whose spin budget is spent goes from the sleep handshake
 /// straight to the park.
 ///
-/// A yield while the process holds more runnable threads than cores
-/// hands the core to a ready thread for the rest of that thread's time
+/// A yield while the process has more runnable threads than cores
+/// gives the core to a ready thread for the rest of that thread's time
 /// slice, so a latch set during the yield rounds is seen late. On Windows
 /// 11 Pro on an AMD Ryzen 9 7900X, with 18 spinners beside 24 workers, 97
 /// of 104 slow calls
 /// ended their wait inside those rounds, a median 12.6 ms after their
-/// job ended, and the callers that had reached the park woke in 2 to
+/// job ended, and the callers that had gotten to the park woke in 2 to
 /// 7 us.
 ///
 /// Off: measured to change nothing. In four arms of the oversubscribed
 /// caller, on the 7900X and on Ubuntu 24.04 in a 16-processor virtual
 /// machine on a Ryzen 7 5700G, this arm
-/// sat with the arm that had no switch on, quiet and loaded, and adding
+/// matched the arm that had no switch on, quiet and loaded, and adding
 /// it to [`join_park`] moved nothing that arm had not. The 7900X run routed
 /// on a profile drawn on a pool worker, dispatch 100 ns and collapse
 /// 20561 ns, where the host's idle profile is about 1400 and 11500.
@@ -464,30 +464,31 @@ pub fn join_park_oversubscribed() -> bool {
 /// Spend an idle pool worker's spin rounds in a bounded monitor wait on
 /// the sleep coordinator's counters word rather than in `yield_now`, on
 /// a host with MONITORX or WAITPKG, so a producer's store wakes the
-/// worker inside the round instead of at the scheduler's next pick. The
+/// worker inside the round instead of when the operating system next
+/// schedules it. The
 /// park that follows the window stays the kernel park.
 ///
 /// Off until measured. A monitor wait is a running thread to the OS
-/// for as long as it lasts, so the window bounds what it can hold: one
-/// round is the host's calibrated dispatch cost, and the round count
-/// is the spin window the coordinator already spends. Measured as the
-/// pool park it must never be, a monitor wait held every hardware
-/// thread the pool had and cost sixteen processor seconds per wall
-/// second on a 24-thread host; the loaded arm of a cold-dispatch
-/// measurement and the process's processor time beside it decide this
+/// for as long as it lasts, so the window bounds how long it occupies
+/// the processor: one round is the host's calibrated dispatch cost, and
+/// the round count is the spin window the coordinator already spends.
+/// Measured as the pool park it must never be, a monitor wait occupied
+/// every hardware thread the pool had and cost sixteen processor seconds
+/// per wall second on a 24-thread host; the loaded arm of a cold-dispatch
+/// measurement and the process's processor time beside it settle this
 /// one.
 pub fn spin_monitor() -> bool {
     static V: FlagOnce = FlagOnce::new();
     V.get_or_find(|| read("FLYNNEL_LEVER_SPIN_MONITOR"))
 }
 
-/// Decide SMT from the window the site's classifier last read rather
+/// Set SMT from the window the site's classifier last read rather
 /// than from its lifetime cv^2, which never decays.
 ///
 /// Engaged and not slower on three hosts, paired by trial against the
 /// same code with it off: a 24-thread Windows bare-metal box reads
 /// 1.0012 at a 0.61 percent bound over ten pairs, Ubuntu 24.04 in a
-/// 16-processor virtual machine on a Ryzen 7 5700G sits inside its null
+/// 16-processor virtual machine on a Ryzen 7 5700G is inside its null
 /// at all three loads, and FreeBSD in another on the same chip reads
 /// 1.0639 at 9.37 percent over forty. The arms differ on
 /// every host - off resolves SMT true, on resolves it false - and no
@@ -504,16 +505,16 @@ pub fn smt_from_window() -> bool {
 
 /// Cap a plan's worker count by the CPUs the process may currently use,
 /// re-read on a cadence, so a narrowed affinity mask or cgroup quota
-/// reaches the sizing.
+/// gets to the sizing.
 ///
 /// On unless the variable turns it off. What it buys is a host that
 /// narrows after the pool is spawned: `tests/affinity_follows_process_mask`
-/// holds that the plan's width follows the mask down and back on all
+/// checks that the plan's width follows the mask down and back on all
 /// three platforms. Its price is the re-read, one affinity query every
 /// 250 ms, paid for nothing on a host whose mask never changes. Measured
 /// twice, paired by trial on a 24-thread Windows bare-metal box at 4096
-/// reps of uniform work, 40 trials each, no decision moving between the
-/// arms: 1.0006 at a 0.13 percent bound over 40 clean pairs, retained
+/// reps of uniform work, 40 trials each, no scheduler setting changing
+/// between the arms: 1.0006 at a 0.13 percent bound over 40 clean pairs, retained
 /// 1.0005 at 0.17, control 1.0000 at 0.10, on the code that ships; and
 /// 1.0000 at 0.15 over 23 clean pairs, retained 1.0014 at 0.21, control
 /// 1.0000 at 0.30, on a tree whose Windows probe was still
@@ -536,9 +537,9 @@ pub fn allowed_width() -> bool {
 /// cheaper record is the quieter draw and the ordering needs no
 /// threshold.
 ///
-/// Off restores the previous behavior, where the most recent draw wins
-/// and a calibration taken while the host was busy stands until
-/// something displaces it.
+/// Off makes the most recent draw replace the stored one, so a
+/// calibration taken while the host was busy is kept until a later
+/// draw replaces it.
 pub fn calibration_refusal() -> bool {
     static V: FlagOnce = FlagOnce::new();
     V.get_or_find(|| read_defaulting_on("FLYNNEL_LEVER_CALIBRATION_REFUSAL"))
@@ -550,7 +551,7 @@ pub fn calibration_refusal() -> bool {
 /// checked, and an arm that failed to engage looks exactly like one that
 /// engaged and did nothing.
 ///
-/// The spin pair lives in [`crate::sched::jec_sleep`] rather than here,
+/// The spin pair is in [`crate::sched::jec_sleep`] rather than here,
 /// and is reported anyway: it is a runtime switch that changes how the
 /// pool parks, so a row without it does not say which arm produced it.
 /// `spin_window` is reported beside `spin_adaptive` because the window
@@ -617,11 +618,11 @@ mod tests {
         unsafe { std::env::remove_var("FLYNNEL_LEVER_DEFAULT_TEST") };
         assert!(
             !read("FLYNNEL_LEVER_DEFAULT_TEST"),
-            "read must answer off for a switch nobody set"
+            "read must return off for a switch nobody set"
         );
         assert!(
             read_defaulting_on("FLYNNEL_LEVER_DEFAULT_TEST"),
-            "read_defaulting_on must answer on for a switch nobody set"
+            "read_defaulting_on must return on for a switch nobody set"
         );
 
         // And that each reader still honors an explicit off, so a

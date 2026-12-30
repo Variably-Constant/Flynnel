@@ -5,8 +5,8 @@
 //!
 //! ## Why backend selection fits the adaptive pattern
 //!
-//! Backend is consulted ONCE per dispatch (at the entry point that
-//! decides which `DispatchBackend` implementation to invoke), not
+//! Backend is consulted once per dispatch (at the entry point that
+//! resolves which `DispatchBackend` implementation to invoke), not
 //! per push/pop on the deque hot path. So:
 //!
 //! - Per-op cost on the active deque: **zero** (no backend check)
@@ -39,7 +39,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::backend::{Backend, BackendRef, backend_by_id, cpu_backend};
 
 /// Encoded active-backend tag. Backend enum is variable-shaped
-/// (some variants carry device_id), so we encode as:
+/// (some variants have a device_id), so we encode as:
 /// - top 8 bits: variant tag (0=Cpu, 1=Cuda, 2=Rocm, 3=Metal,
 ///   4=Tpu, 5=Ane, 6=Wasm, 7=SharedMemoryWorker, 8=Custom, 9=Wgpu)
 /// - bottom 24 bits: device_id / backend_id / custom_id
@@ -178,7 +178,7 @@ mod tests {
         }
     }
 
-    // Every check that reads ACTIVE_BACKEND_TAG lives in this one body.
+    // Every check that reads ACTIVE_BACKEND_TAG is in this one body.
     // The tag is process-global and the harness runs tests in parallel,
     // so a second test storing Cpu between a store and its read fails
     // the reader; one body cannot race itself. backend::accel_op's

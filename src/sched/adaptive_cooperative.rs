@@ -24,7 +24,7 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
-/// Routing decision for [`crate::sched::cooperative::cooperative_join_n`].
+/// Routing setting for [`crate::sched::cooperative::cooperative_join_n`].
 ///
 /// `Auto` is the default at every layer (per-plan field default
 /// alongside the process-global initial value); the call falls
@@ -129,7 +129,7 @@ mod tests {
     /// the cell starts on Auto, and any other tag reads as Auto.
     ///
     /// Over the tag rather than the process-wide cell, so this test
-    /// neither waits for the one below nor answers its reads. That
+    /// neither waits for the one below nor changes what it reads. That
     /// leaves exactly one test in the module writing the cell.
     #[test]
     fn every_routing_survives_its_tag_and_the_cell_starts_auto() {
@@ -149,7 +149,7 @@ mod tests {
     }
 
     /// The one test that writes the process-wide cell, because what it
-    /// asserts is that a store on one thread reaches another. It
+    /// asserts is that a store on one thread gets to another. It
     /// restores Auto before it returns.
     #[test]
     fn migration_propagates_across_threads() {
@@ -169,7 +169,7 @@ mod tests {
         // deadline passes. The deadline bounds a broken build rather
         // than pacing the test: the main thread waits for the first
         // observation and flips on it, so neither side depends on the
-        // other reaching a point within some interval.
+        // other getting to a point within some interval.
         let deadline = Instant::now() + Duration::from_secs(10);
         let producer = thread::spawn(move || {
             while Instant::now() < deadline {
@@ -201,7 +201,7 @@ mod tests {
         }
         assert!(
             observed_tree.load(Ordering::Relaxed),
-            "producer never saw ForceTree in 10 s, so the migration did not reach another thread"
+            "producer never saw ForceTree in 10 s, so the migration did not get to another thread"
         );
         migrate_cooperative_routing(CooperativeRouting::ForceMailbox);
 

@@ -11,7 +11,7 @@
 //! is written as null here. A thread clock the platform does not have,
 //! a leaf spread with fewer than four samples, a reduce path on a
 //! thread that has not run one: each is null with a reason beside it,
-//! never a zero a reader would take for an answer.
+//! never a zero a reader would take for a measurement.
 //!
 //! # The trace counters are destructive at the source
 //!
@@ -104,7 +104,7 @@ pub struct TraceState {
     /// Whether the per-event ring is recording.
     pub is_enabled: bool,
     /// The variable that arms the per-event ring. It is read once, at
-    /// the first call that asks, and latched, so setting it after the
+    /// the first call that checks it, and latched, so setting it after the
     /// process starts has no effect.
     pub enabled_by: String,
     /// Whether the dispatch counters are accumulating. A separate
@@ -183,7 +183,7 @@ pub(crate) fn trace_state_row() -> TraceState {
 ///
 /// The ring is seeded from an environment variable read once, and
 /// Set-FlynnelTraceState can move it afterward. EnabledBy says which
-/// of those last decided it.
+/// of those last set it.
 ///
 /// The dispatch counters are a separate switch and are still latched
 /// from their own variable, so CountersArmed false means every figure
@@ -310,7 +310,7 @@ pub enum TraceEventKind {
     SlotJobStart,
     /// That dispatch returned on the primary. Payload is zero.
     SlotJobEnd,
-    /// A parker is about to wait. Payload is the strategy it chose: 0 a
+    /// A parker is about to wait. Payload is the strategy it uses: 0 a
     /// kernel park, 1 WAITPKG, 2 MONITORX, plus 16 when the park is
     /// timed for the wait controller.
     ParkEnter,
@@ -374,15 +374,15 @@ pub struct TraceEventRow {
     pub index: u64,
     /// What it marks.
     pub event: TraceEventKind,
-    /// The integer it carries. What it means depends on Event, whose
-    /// help names it for each kind.
+    /// The integer recorded with it. What it means depends on Event,
+    /// whose help names it for each kind.
     pub payload: u32,
     /// The processor's time stamp counter when it was recorded. Null
-    /// off x86-64, where the ring reads no counter and ElapsedNs carries
+    /// off x86-64, where the ring reads no counter and ElapsedNs has
     /// the time instead.
     pub tsc: Option<u64>,
     /// Nanoseconds since this process first read the trace clock, when
-    /// it was recorded. Null on x86-64, where Tsc carries the time.
+    /// it was recorded. Null on x86-64, where Tsc has the time.
     pub elapsed_ns: Option<u64>,
 }
 
@@ -403,15 +403,14 @@ pub(crate) fn trace_event_rows() -> Vec<TraceEventRow> {
         .collect()
 }
 
-/// Reads the events the calling thread's trace ring holds, oldest
-/// first.
+/// Reads the events in the calling thread's trace ring, oldest first.
 ///
 /// The ring is per thread, and this reads the one belonging to the
 /// thread running the command. A dispatch is entered on the thread
-/// that runs it, so the ring holds the caller's side of the dispatches
+/// that runs it, so the ring contains the caller's side of the dispatches
 /// that thread entered: each one's entry and exit, a slot push and the
 /// wait after it, and any park that wait took. What the workers did is
-/// in their own rings, which reach stderr through
+/// in their own rings, which go to stderr through
 /// Request-FlynnelTraceFlush and nowhere else.
 ///
 /// The ring records only while the trace is on, and keeps what it
@@ -453,7 +452,7 @@ impl Cmdlet for GetFlynnelTraceEvent {
 /// request.
 ///
 /// This is the pipeline thread's ring. A worker's ring is its own and
-/// is not reachable from here.
+/// is not visible from here.
 ///
 /// # Examples
 ///
@@ -484,10 +483,10 @@ impl Cmdlet for ClearFlynnelTrace {
     }
 }
 
-/// Asks every worker to flush its trace ring, and answers how many
+/// Requests that every worker flush its trace ring, and writes how many
 /// flushes had completed at the moment of the request.
 ///
-/// A worker flushes when it next reaches the top of its loop, so the
+/// A worker flushes when it next gets to the top of its loop, so the
 /// count rises after this returns. Read it again with
 /// `Get-FlynnelTraceState` to see the request land.
 ///
@@ -511,7 +510,7 @@ impl Cmdlet for RequestFlynnelTraceFlush {
         let _said = crate::notes::say(ps)?;
         if !ps.should_process(
             "every pool worker's trace ring",
-            "ask each worker to flush it",
+            "request a flush from each worker",
         )? {
             return Ok(());
         }
@@ -554,7 +553,7 @@ pub struct LeafStatRow {
 /// Reads what the pool's leaves have cost since the statistics were
 /// last reset.
 ///
-/// These are process-wide rather than per call site. Flynnel keeps
+/// These are process-wide rather than per call site. Flynnel records
 /// per-site statistics too, but its registry has no public walk, so a
 /// binding cannot enumerate the sites. The census records that.
 ///
@@ -640,8 +639,8 @@ pub struct Occupancy {
     pub wall_ticks: u64,
     /// Why there is no reading, where there is none.
     pub no_reading: Option<NoReadingReason>,
-    /// What a thread tick counts on this platform. Windows answers CPU
-    /// cycles and the others answer nanoseconds, so the two are not
+    /// What a thread tick counts on this platform. Windows counts CPU
+    /// cycles and the others count nanoseconds, so the two are not
     /// comparable and only the ratio is.
     pub thread_tick_unit: String,
 }
@@ -799,7 +798,7 @@ impl Cmdlet for GetFlynnelThreadTick {
 /// Reads which shape the last `reduce_chunks` fold on this thread took.
 ///
 /// The crate records this per thread, not per process. The declared
-/// kernels run on blocks they cut themselves and do not reach
+/// kernels run on blocks they cut themselves and do not call
 /// `reduce_chunks`; Measure-FlynnelPrimitive with `-Primitive
 /// ReduceChunks` does, from the pipeline thread, so its fold is visible
 /// to this cmdlet. A fold started on a worker is not, and neither is one
@@ -825,7 +824,7 @@ impl Cmdlet for GetFlynnelReducePath {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let _said = crate::notes::say(ps)?;
         // Nothing written where no reduce has run, rather than a
-        // value standing in for one. A caller distinguishes the two by
+        // value acting as one. A caller distinguishes the two by
         // whether anything came back.
         match last_reduce_chunks_path() {
             Some(path) => ps.write(ReducePath::from(path)),
@@ -843,11 +842,11 @@ impl Cmdlet for GetFlynnelReducePath {
 /// statistic the scheduler's own classifier reads.
 ///
 /// The crate's function requires its input already sorted. This sorts
-/// for the caller, so the answer does not silently depend on the order
+/// for the caller, so the result does not silently depend on the order
 /// the samples arrived in.
 ///
-/// Fewer than two samples have no spread and answer zero, which is what
-/// the crate answers; the Count column is what distinguishes that from
+/// Fewer than two samples have no spread and give zero, which is what
+/// the crate returns; the Count column is what distinguishes that from
 /// a measured zero.
 ///
 /// # Examples
@@ -928,7 +927,7 @@ impl Cmdlet for GetFlynnelSpread {
 /// Recording is per thread and a ring is drained by a worker flush,
 /// so turning it on records from the next event on each thread and
 /// says nothing about what happened before. Turning it off stops the
-/// recording and leaves whatever each ring already holds.
+/// recording and leaves whatever each ring already contains.
 ///
 /// On is a switch, so turning the ring off takes the colon form
 /// PowerShell uses for a switch given a value.
@@ -984,14 +983,14 @@ impl Cmdlet for SetFlynnelTraceState {
 // Call sites
 // ---------------------------------------------------------------------
 
-/// What one dispatch call site has learned about the work that reaches
+/// What one dispatch call site has measured about the work that gets to
 /// it.
 ///
-/// The scheduler keeps this per source location, so two callers of the
+/// The scheduler records this per source location, so two callers of the
 /// same kernel with different workloads each get their own classifier
 /// rather than averaging into one. Work another native library runs
-/// through the chunk runner has no source location here, and learns at
-/// a site named by the key that library passed.
+/// through the chunk runner has no source location here, and records its
+/// measurements at a site named by the key that library passed.
 #[psclass(name = "Flynnel.CallSite")]
 #[derive(Clone, Default)]
 pub struct CallSite {
@@ -1018,7 +1017,7 @@ pub struct CallSite {
     /// per thousand of the mean squared.
     ///
     /// Lifetime, not the window the class came from. A site that
-    /// changed regime once carries both regimes in this figure forever,
+    /// changed regime once includes both regimes in this figure forever,
     /// so read WindowCv2MinPerMille and WindowCv2MaxPerMille to see
     /// what the classifier actually acted on.
     ///
@@ -1038,8 +1037,8 @@ pub struct CallSite {
     /// Mean leaf time of the delta window the latest tick classified.
     pub window_mean_ns: Option<u64>,
     /// Spread of that one window, on the on-core clock where the window
-    /// carried one and on the wall otherwise: the spread the class was
-    /// decided from.
+    /// had one and on the wall otherwise: the spread the classifier read
+    /// to set the class.
     ///
     /// One classifier tick out of thousands. It spans the whole range
     /// within a single run, so a reading of it says almost nothing on
@@ -1047,7 +1046,7 @@ pub struct CallSite {
     /// by.
     ///
     /// The latest window whose spread could be read. A window of leaves
-    /// under the 256 ns unit the spread is kept in has a mean and no
+    /// under the 256 ns unit the spread is recorded in has a mean and no
     /// spread, and leaves this and its extremes as they were; null until
     /// a window with a spread has been classified.
     pub window_cv2_per_mille: Option<u64>,
@@ -1098,10 +1097,10 @@ pub struct CallSite {
     /// before them. The figure the seed-depth stabilizers are measured
     /// against.
     ///
-    /// Counts only dispatches that reach the adaptive depth, which a
+    /// Counts only dispatches that get to the adaptive depth, which a
     /// plan naming an explicit variant does not. Zero at a site whose
-    /// callers all name one means the question was never asked, not
-    /// that the answer was steady.
+    /// callers all name one means the adaptive depth never ran, not
+    /// that its result was steady.
     pub seed_depth_flips: u32,
     /// Whether a body that ran inline here overran the threshold that
     /// admitted it. While true, the calling thread measures the first
@@ -1209,17 +1208,18 @@ fn site_row(
 }
 
 /// Reads every dispatch call site the scheduler has materialized in
-/// this process, and what each has learned.
+/// this process, and what each has measured.
 ///
-/// A site appears once a dispatch has reached that source location, so
-/// a process that has run no work through Flynnel answers nothing. The
+/// A site appears once a dispatch has gotten to that source location, so
+/// in a process that has run no work through Flynnel this writes no
+/// rows. The
 /// locations are inside the scheduler and inside this module, because
 /// those are the callers: a cmdlet's own line is not a call site. Work
 /// another native library ran through the chunk runner follows them,
 /// one row per key that library passed, with a Key and no File, Line or
 /// Column.
 ///
-/// Every site in one call. The registry sits behind the lock a dispatch
+/// Every site in one call. The registry is guarded by the lock a dispatch
 /// meeting a new location has to take to write, so reading it a site at
 /// a time would hold that lock repeatedly against the pool.
 ///
@@ -1247,7 +1247,7 @@ impl Cmdlet for GetFlynnelCallSite {
         if sites.is_empty() && keyed.is_empty() {
             pwrs::warning!(
                 ps,
-                "no dispatch has reached a call site in this process yet, so there is nothing \
+                "no dispatch has gotten to a call site in this process yet, so there is nothing \
                  to report; run a kernel first"
             )?;
             return Ok(());
@@ -1266,7 +1266,8 @@ impl Cmdlet for GetFlynnelCallSite {
             pwrs::warning!(
                 ps,
                 "{located_over} source location(s) and {keyed_over} key(s) arrived after their \
-                 site table was full, so they learned at sites no row above describes"
+                 site table was full, so they recorded their measurements at sites no row \
+                 above describes"
             )?;
         }
         Ok(())
@@ -1278,13 +1279,14 @@ impl Cmdlet for GetFlynnelCallSite {
 ///
 /// For measuring two arms in one process. Site state is kept for the
 /// life of the process, so without this the second arm inherits the
-/// class, the per-arm averages and the seed depth the first one taught
+/// class, the per-arm averages and the seed depth the first arm left in
 /// the classifier, and its numbers describe both. Running the arms in
-/// separate processes instead carries whatever else differed between
-/// those processes, which for a decision driven by a measured estimate
+/// separate processes instead brings in whatever else differed between
+/// those processes, which for a setting based on a measured estimate
 /// is the thing being measured.
 ///
-/// This throws measurement away and cannot be undone, so it asks.
+/// This throws measurement away and cannot be undone, so it prompts for
+/// confirmation.
 /// Between arms, never during one: a dispatch running while the reset
 /// lands sees some counters cleared and some not.
 ///
@@ -1309,7 +1311,7 @@ impl Cmdlet for ResetFlynnelCallSite {
         let held = flynnel::registered_sites().len() + flynnel::registered_keyed_sites().len();
         if !ps.should_process(
             &format!("{held} call site(s) in this process"),
-            "discard everything they have learned",
+            "discard everything they have measured",
         )? {
             return Ok(());
         }

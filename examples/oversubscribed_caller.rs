@@ -1,7 +1,7 @@
-//! How a dispatch from outside the pool fares when the process holds
+//! How a dispatch from outside the pool fares when the process has
 //! more runnable threads than the host has cores.
 //!
-//! An outside caller runs none of its join's work. It hands the join to
+//! An outside caller runs none of its join's work. It passes the join to
 //! a worker and waits until every leaf has finished, and a leaf whose
 //! worker the OS has preempted cannot be stolen, so the call can wait out
 //! a scheduler time slice. This times the same dispatch from the main

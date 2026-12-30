@@ -1,6 +1,6 @@
 //! Shared-region byte layout for the GPU-peer substrate.
 //!
-//! The GPU side of this contract lives in `kernels/gpu_peer.cu` as
+//! The GPU side of this contract is in `kernels/gpu_peer.cu` as
 //! `#define` offsets; the values here have to stay in lockstep with that
 //! file (the unit tests at the bottom pin every one of them). All
 //! cross-device state is addressed by byte offset from the region
@@ -9,7 +9,7 @@
 //! translation) and other processes at yet another.
 //!
 //! Concurrency contract:
-//! - The host reaches every shared word only as a Relaxed atomic
+//! - The host gets to every shared word only as a Relaxed atomic
 //!   (`AtomicU32::from_ptr`, `AtomicU64::from_ptr`), so the GPU's
 //!   concurrent accesses are not a data race, and explicit fences order
 //!   them.
@@ -79,13 +79,13 @@ pub const HDR_STALL_COUNT_OFF: usize = 0x150;
 /// stalls happened; this says which kind.
 pub const HDR_STALL_MAX_DEPTH_OFF: usize = 0x154;
 /// Longest time rank 0 spent at the team barrier on a slot the whole
-/// team did reach, in nanoseconds (u32, device-scope atomic maximum).
+/// team arrived at, in nanoseconds (u32, device-scope atomic maximum).
 ///
 /// This is the margin the deadline is spending. The deadline is a whole
 /// quantum, chosen as the figure already to hand rather than measured;
 /// this says how much of it a healthy team actually needs. A deadline
 /// can safely be shortened to some multiple of this and no further,
-/// and shortening it is what decides how long a caller waits before
+/// and shortening it is what sets how long a caller waits before
 /// being told a team was lost.
 pub const HDR_BARRIER_WAIT_MAX_OFF: usize = 0x158;
 /// Steps of rank 0's team wait left out of the deadline as pauses of the
@@ -134,7 +134,7 @@ pub const LANE_HEAD_OFF: usize = 0x00;
 pub const LANE_TAIL_OFF: usize = 0x40;
 
 /// Team record, in device memory, one per lane when a lane runs a block
-/// team: the hand-off word (u64), the generation of the launch that handed
+/// team: the hand-off word (u64), the generation of the launch that passed
 /// a slot to the team in its low half and the hand-off's count in that
 /// launch in its high half.
 pub const TEAM_HANDOFF_OFF: usize = 0x00;
@@ -188,7 +188,7 @@ pub const OP_ADD1_F32_V: u32 = 5;
 pub const OP_SUM_U32_V: u32 = 6;
 /// Opcode: copy the resident span named by the param header into the
 /// imported buffer named by the slot's side entry, at the u64 byte
-/// offset carried at payload+8. The span may run to the end of the
+/// offset stored at payload+8. The span may run to the end of the
 /// pool; the copy must fit the buffer.
 pub const OP_V2X: u32 = 7;
 /// Size of the resident-op param header at the payload start.
@@ -198,7 +198,7 @@ pub const RESIDENT_PARAMS_BYTES: usize = 8;
 pub const EXTERNAL_BLOCK: u32 = u32::MAX - 1;
 /// Bytes of one slot's side entry: the u64 device address and u64
 /// length of the imported buffer a slot naming [`EXTERNAL_BLOCK`]
-/// reaches.
+/// uses.
 pub const SIDE_ENTRY_BYTES: usize = 16;
 /// First user-defined opcode. Ops at or above this route through the
 /// `flynnel_user_op` hook NVRTC-composed into the poller at init;
@@ -211,14 +211,14 @@ pub const NO_BLOCK: u32 = u32::MAX;
 ///
 /// The poller runs the same slot again on its next pass, after its stop,
 /// generation and quantum checks, so an op can pace itself across passes
-/// and quanta while its state stays in VRAM. Only rank 0's thread 0
-/// decides. A yielded slot reports [`STATUS_SUBMITTED`] until an op run
+/// and quanta while its state stays in VRAM. Only the value rank 0's
+/// thread 0 returns counts. A yielded slot reports [`STATUS_SUBMITTED`] until an op run
 /// retires it, and runs only while its lane has a resident quantum;
 /// [`super::GpuPeer::wait_status`] relaunches the lane as it waits.
 pub const USER_OP_YIELD: u32 = 0x5949_4C44;
 /// Opcode of Flynnel's own wave calibration op (`FLW_OP_CALIBRATE` in the
 /// kernel), dispatched ahead of the user hook when user ops are composed.
-/// It lies in the user range so every rank of a team runs it; a user op
+/// It is in the user range so every rank of a team runs it; a user op
 /// must not use this value.
 pub const OP_WAVE_CALIBRATE: u32 = 0xFFFF_FF00;
 
@@ -235,7 +235,7 @@ pub const STATUS_ERR: u32 = 2;
 /// Distinct from [`STATUS_ERR`] because the two want different
 /// responses: a lost rank may be fixed by a retry or a smaller
 /// `blocks_per_lane`, while an op reporting failure will not be. Only
-/// reachable when `blocks_per_lane > 1`.
+/// possible when `blocks_per_lane > 1`.
 ///
 /// A caller testing `!= STATUS_DONE` treats this as a failure without
 /// change; one that wants the distinction reads the raw word from
@@ -325,7 +325,7 @@ mod tests {
 
     /// Status words are `#define`d in kernels/gpu_peer.cu and read back
     /// here from the slot descriptor, so a value that drifts on one side
-    /// is a caller misreading an outcome with nothing to say so. The
+    /// is a caller misreading an outcome with nothing to report it. The
     /// offsets below are pinned for the same reason; these were not.
     #[test]
     fn status_words_match_the_kernel_defines() {
@@ -397,7 +397,7 @@ mod tests {
                 .lines()
                 .find(|line| line.split_whitespace().take(2).eq(["#define", name]))
                 .unwrap_or_else(|| panic!("kernels/gpu_peer.cu does not define {name}"));
-            let value = line.split_whitespace().nth(2).expect("a define carries a value");
+            let value = line.split_whitespace().nth(2).expect("a define has a value");
             let digits = value.trim_start_matches("0x").trim_end_matches("ULL");
             usize::from_str_radix(digits, 16).unwrap_or_else(|e| panic!("{name} = {value}: {e}"))
         };

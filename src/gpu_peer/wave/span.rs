@@ -1,6 +1,6 @@
 //! Byte layout of a wave span, and the codes written into it.
 //!
-//! The device side of this contract lives in `kernels/gpu_peer_wave.cu`
+//! The device side of this contract is in `kernels/gpu_peer_wave.cu`
 //! as `#define` offsets; the values here have to stay in lockstep with
 //! that file. All cross-device wave state is addressed by byte offset
 //! from the span base, because the two sides share pages rather than a
@@ -10,7 +10,7 @@
 //! [`crate::gpu_peer::layout`] is: a contract with one `.cu` file is
 //! one thing, and ninety-seven constants loose among the operations
 //! that read them make both harder to see. Re-exported at
-//! [`super`], so every existing path still reaches them.
+//! [`super`], so every existing path still gets to them.
 
 /// First word of a wave span ("FLWV" little-endian).
 pub const MAGIC: u32 = 0x5657_4C46;
@@ -57,7 +57,7 @@ pub const ID_CAPACITY_OFF: usize = 0x44;
 pub const ARENA_BUMP_OFF: usize = 0x48;
 /// Arena bytes available.
 pub const ARENA_CAPACITY_OFF: usize = 0x4C;
-/// Block 0's stop decision for the coming barrier.
+/// Block 0's stop flag for the coming barrier.
 pub const STOP_OFF: usize = 0x50;
 /// The last slice's `SLICE_*` state.
 pub const SLICE_STATE_OFF: usize = 0x54;
@@ -95,7 +95,7 @@ pub const MOVED_OFF: usize = 0x94;
 pub const ELAPSED_NS_OFF: usize = 0x98;
 /// Block 0's time in rebalances that moved ids, ns (u64).
 pub const REBALANCE_NS_OFF: usize = 0xA0;
-/// Byte offset of the ROB table; 0 when the wave keeps no ROB.
+/// Byte offset of the ROB table; 0 when the wave has no ROB.
 pub const ROB_OFF_OFF: usize = 0xA8;
 /// Records in the ROB table; every segment id is below it.
 pub const ROB_CAPACITY_OFF: usize = 0xAC;
@@ -215,7 +215,7 @@ pub const FAIL_BARRIER: u32 = 0xF003;
 pub const FAIL_DONE: u32 = 0xF004;
 /// Failure code: the longest generation leaves no room in the budget.
 pub const FAIL_BUDGET: u32 = 0xF005;
-/// Failure code: a segment id lies outside the ROB, or the ROB's links hold
+/// Failure code: a segment id is outside the ROB, or the ROB's links hold
 /// a cycle.
 pub const FAIL_ROB: u32 = 0xF006;
 

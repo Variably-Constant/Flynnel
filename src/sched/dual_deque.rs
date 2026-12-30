@@ -2,7 +2,7 @@
 //! capturing closures (`!Marshal` jobs) plus one MMF-backed Chase-Lev
 //! deque for process-portable Marshal jobs.
 //!
-//! A `JobRef` carries heap pointers a cross-process thief cannot
+//! A `JobRef` contains heap pointers a cross-process thief cannot
 //! dereference, so jobs split into two classes: `!Marshal`
 //! closures stay in
 //! [`crate::sched::chase_lev_local::Worker<JobRef>`] (cross-thread
@@ -60,12 +60,12 @@ pub use crate::backend::shared_mem::chase_lev_mmf::PushError as PushMarshalError
 
 /// Outcome of an owner-side pop (LIFO from either deque).
 ///
-/// Crate-internal because the `InHeap` variant carries a `JobRef`
+/// Crate-internal because the `InHeap` variant contains a `JobRef`
 /// whose visibility is also `pub(crate)`. External consumers use
 /// the Marshal-only [`DualDeque::pop_marshal`] surface.
 #[allow(
     dead_code,
-    reason = "Exercised by in-module tests + reserved as the canonical pop-shape for the production worker-loop integration that picks between in-heap and MMF work. The MMF half ships now; the in-heap half is wired pending the arena_local::find_work hookup."
+    reason = "Exercised by in-module tests + reserved as the canonical pop-shape for the production worker-loop integration that takes in-heap or MMF work. The MMF half ships now; the in-heap half is wired pending the arena_local::find_work hookup."
 )]
 pub(crate) enum LocalPop {
     /// Got a `!Marshal` JobRef out of the in-heap deque.
@@ -93,7 +93,7 @@ impl std::fmt::Debug for LocalPop {
 
 /// Outcome of a thief-side steal (FIFO; tries both deques).
 ///
-/// Crate-internal because the `InHeap` variant carries a `JobRef`
+/// Crate-internal because the `InHeap` variant contains a `JobRef`
 /// whose visibility is also `pub(crate)`. External consumers use
 /// the Marshal-only [`DualDeque::steal_marshal`] surface.
 #[allow(
@@ -213,6 +213,10 @@ impl DualDeque {
     /// Owner-side push for Marshal-shaped work. Allocates a latch
     /// cell, builds the slot, pushes the slot onto the MMF deque,
     /// returns the latch offset for the caller to wait on later.
+    ///
+    /// The caller gives the cell back with [`MmfLatchArena::reset`] once it
+    /// has read the reply. When every cell is taken, this returns
+    /// [`PushMarshalError::NoReplyCell`].
     pub fn push_marshal(
         &self,
         closure_id: u32,
@@ -221,15 +225,20 @@ impl DualDeque {
         if args.len() > chase_lev_mmf::ARGS_INLINE_BYTES {
             return Err(PushMarshalError::PayloadTooLarge);
         }
-        let latch_offset = self.latches.alloc();
-        let slot = RemoteJobSlot::new(closure_id, latch_offset, args)?;
-        self.mmf.push(slot)?;
-        Ok(latch_offset)
+        let cell = self.latches.take_cell().map_err(|_none_free| PushMarshalError::NoReplyCell)?;
+        let sent = RemoteJobSlot::new(closure_id, cell.offset, args).and_then(|slot| self.mmf.push(slot));
+        match sent {
+            Ok(()) => Ok(cell.offset),
+            Err(error) => {
+                self.latches.give_back(&[cell]);
+                Err(error)
+            }
+        }
     }
 
     /// Owner-side pop. Tries MMF first to keep cross-process
     /// consumers fed, then falls back to in-heap LIFO.
-    /// Crate-internal because `LocalPop` carries a `JobRef`.
+    /// Crate-internal because `LocalPop` contains a `JobRef`.
     #[allow(
         dead_code,
         reason = "Exercised by in-module tests + reserved for the production worker-loop integration; this is the canonical owner-side pop the worker loop will call."
@@ -270,7 +279,7 @@ impl DualDeque {
     /// Thief-side steal. Tries the MMF deque first, then the
     /// in-heap deque via the caller-supplied stealer handle
     /// (which the caller obtained from `self.in_heap_stealer()`). Crate-internal because
-    /// `StealAny` carries a `JobRef`.
+    /// `StealAny` contains a `JobRef`.
     #[allow(
         dead_code,
         reason = "Exercised by in-module tests + reserved for the production worker-loop integration where sibling threads call this on a peer's dual deque to acquire either MMF or in-heap work."
@@ -289,7 +298,7 @@ impl DualDeque {
     }
 
     /// Convenience: total observed size across both deques. For
-    /// debug / scaling decisions; not safe to use for scheduling
+    /// debugging and scaling estimates; not safe to use for scheduling
     /// invariants (each load is independent so the pair is not a
     /// linearizable snapshot).
     pub fn total_observed_size(&self) -> usize {

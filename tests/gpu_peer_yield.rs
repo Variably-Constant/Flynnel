@@ -14,8 +14,8 @@ use flynnel::gpu_peer::{
 mod common;
 
 /// Ops 300 to 302 count their own runs in payload word 1 and yield until
-/// that count reaches the target in word 0. Only thread 0 of rank 0
-/// counts or decides, which is the only return the kernel reads.
+/// that count gets to the target in word 0. Only thread 0 of rank 0
+/// counts and sets the return value, which is the only return the kernel reads.
 /// 300 then succeeds, 301 then fails, and 302 spends 30 ms of every run
 /// so a short quantum ends between runs. Op 303 writes the last byte its
 /// `count` names.
@@ -137,7 +137,7 @@ fn a_team_op_yields_and_resumes_without_losing_a_rank() {
 /// between runs and the waiting host has to relaunch the lane for the
 /// kept slot to run again.
 #[test]
-fn a_yield_carries_across_quantum_exits() {
+fn a_yield_persists_across_quantum_exits() {
     let _device = common::device();
     let mut peer = peer(1, 10_000_000);
     let (status, runs) = run_to_retirement(&mut peer, OP_SLOW_YIELD, 4);
@@ -182,10 +182,10 @@ fn a_slot_behind_a_yielding_one_waits_its_turn() {
     peer.reap(second).expect("reap in order");
 }
 
-/// A span of three blocks handed to a user op: the byte count reaches
+/// A span of three blocks passed to a user op: the byte count goes
 /// past the first block, and the op's write to the last byte lands.
 #[test]
-fn a_user_op_reaches_the_last_byte_of_a_multi_block_span() {
+fn a_user_op_writes_the_last_byte_of_a_multi_block_span() {
     let _device = common::device();
     let mut peer = peer(1, 250_000_000);
     let span_bytes = (BLOCK_BYTES as usize) * 3 - 1;

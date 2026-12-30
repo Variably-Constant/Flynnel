@@ -1,4 +1,4 @@
-//! End-to-end adaptive-routing tests over CONSTRUCTED workloads, with
+//! End-to-end adaptive-routing tests over constructed workloads, with
 //! real compute in every leaf. Each asserts the observable routing
 //! outcome: wall-clock parallel speedup against a serial baseline run
 //! of the identical closure, plus tier / plan-field / site observables
@@ -7,7 +7,7 @@
 //! The shapes below were chosen to span the routing surface, not taken
 //! from any consumer. Names like "lexer fan-out" describe the shape of
 //! the work, not a caller that dispatches it. Tests derived from call
-//! sites that actually exist live in `real_consumer_call_shapes.rs`;
+//! sites that actually exist are in `real_consumer_call_shapes.rs`;
 //! this file is the synthetic complement and should not be read as
 //! evidence about how the crate is used.
 //!
@@ -29,8 +29,8 @@
 //! - cooperative fan-out: `cooperative_join_n` with per-worker roles
 //! - variant racing: `race_variants` fast/faithful/correct
 //! - chunked reduce: `reduce_chunks` histogram with path observable
-//! - site learning stability: repeat dispatches stay parallel and the
-//!   site converges to a learned class
+//! - site measurement stability: repeat dispatches stay parallel and the
+//!   site converges to a measured class
 //! - hybrid pair: `join_hybrid` through the default CPU backend
 //!
 //! Timing tests take a shared mutex so no two of them overlap on the
@@ -327,8 +327,8 @@ fn hintless_small_fanout_n12() {
     let iters = 2 * HEAVY_ITERS;
     let (serial, expect) = serial_fanout(n, iters);
 
-    // The hint-less small-batch classifier picks LatencyBound
-    // (SMT on) for batch <= 32; the tier picker honors it.
+    // The hint-less small-batch classifier sets LatencyBound
+    // (SMT on) for batch <= 32; the tier step uses it.
     let plan = JobPlan::new(0, n as u32);
     assert!(plan.use_smt, "hint-less batch <= 32 classifies LatencyBound");
     assert_eq!(
@@ -397,11 +397,11 @@ fn streaming_byte_scan_32mb() {
 /// A pointer-chasing batch under `MemoryBound`, the shape a desktop
 /// compositor dispatches when it fills icon slots from a store.
 ///
-/// The other three profiles reach a real dispatch somewhere in the
+/// The other three profiles get to a real dispatch somewhere in the
 /// suite; this one had only the plan-field assertions in plan.rs, so
-/// nothing ran work through it. Its distinguishing choice is engaging
+/// nothing ran work through it. What sets it apart is engaging
 /// the SMT siblings on work that stalls rather than saturates a port,
-/// which is a routing decision no field assertion exercises.
+/// which is a routing setting no field assertion exercises.
 #[test]
 fn memorybound_profile_pointer_chase() {
     let _g = pool_guard();
@@ -444,7 +444,7 @@ fn memorybound_profile_pointer_chase() {
             }
         });
     });
-    assert_eq!(out, expect, "the profile must not change the answers");
+    assert_eq!(out, expect, "the profile must not change the results");
     assert_speedup("memorybound_profile_pointer_chase", serial, parallel, leaves, 0.8);
 }
 
@@ -531,7 +531,7 @@ fn race_variants_correct_always_wins_something() {
     warm_pool();
     let plan = JobPlan::new(0, 1024);
     // Fast declines (returns None); faithful and correct compute the
-    // same answer. The winner must carry the right value and a
+    // same result. The winner must have the right value and a
     // variant tag from a closure that can actually produce one.
     let (value, variant) = flynnel::race_variants(
         &plan,
@@ -612,8 +612,8 @@ fn site_learning_keeps_hintless_heavy_parallel() {
             worst = wall;
         }
     }
-    // Every round, including the ones after the site has learned a
-    // class, must stay split for the pool: learning may never demote a
+    // Every round, including the ones after the site has measured a
+    // class, must stay split for the pool: measurement may never demote a
     // measured-heavy site back to one serial leaf.
     assert_speedup(
         "site_learning_keeps_hintless_heavy_parallel(fewest-leaf round)",

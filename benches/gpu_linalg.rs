@@ -116,7 +116,7 @@ const TANDEM_WARM_CALLS: usize = 12;
 /// of three timed calls, then one more call whose report is
 /// returned. Every call goes through the one closure, so the helper's
 /// `#[track_caller]` site is the same for all of them and the timed
-/// calls run at the share the warm calls learned; each warm call is
+/// calls run at the share the warm calls measured; each warm call is
 /// traced with its share and per-side cost.
 fn tandem_cell(label: &str, call: &mut dyn FnMut() -> flynnel::SplitReport) -> (f64, u32, flynnel::SplitReport) {
     let mut share = 0u32;
@@ -510,9 +510,9 @@ fn main() {
     }
 
     // ---------------------------------------------------------- tandem (device + CPU pool)
-    // Host-buffer helpers end to end, so every column carries its
+    // Host-buffer helpers end to end, so every column includes its
     // pin and fetch: the device alone, the CPU pool alone, and the
-    // two in tandem after three warm calls have taught the site its
+    // two in tandem after three warm calls have measured the site's
     // share.
     println!("\n--- tandem over host buffers: device alone vs CPU pool alone vs both, f64 ---");
     println!("{:>6} {:>4} {:>6} | {:>10} {:>10} {:>10} | {:>9} {:>9} | {:>5} {:>9} {:>9}",

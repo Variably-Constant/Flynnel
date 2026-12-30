@@ -62,7 +62,7 @@ function Get-FlynnelTestHost {
 }
 
 # True when this host has more than one NUMA node, so a suite can say it
-# SKIPPED a multi-node assertion rather than passing one it never made.
+# skipped a multi-node assertion rather than passing one it never made.
 function Test-FlynnelMultiNode {
     (Get-FlynnelTopology).NodeCount -gt 1
 }
@@ -126,7 +126,7 @@ function Get-FlynnelPropertyDifference {
 # primitive.
 function Get-FlynnelTypeProperty {
     param([Parameter(Mandatory)][string]$TypeName)
-    # The generated shell carries a build-identity suffix, so its
+    # The generated shell has a build-identity suffix, so its
     # assembly is Flynnel.Shell.<hash> rather than Flynnel.Shell. An
     # exact match passed only while the build happened not to add one,
     # and then failed every type check in every suite at once with a

@@ -31,7 +31,7 @@
 //! the peer's own wide launches; everything else it owns is separate.
 //!
 //! Context: the peer operates on the device primary context, and makes
-//! it current on whatever thread reaches one of its bind points. That
+//! it current on whatever thread gets to one of its bind points. That
 //! matters to a consumer that built its own context - cudarc's
 //! `new_non_primary` is how one is obtained - because such a context is
 //! replaced on the calling thread, after which the consumer's launches
@@ -49,7 +49,7 @@
 //!
 //! # Slot capacity
 //!
-//! A lane slot carries [`Geometry::payload_max`] payload bytes, and
+//! A lane slot stores up to [`Geometry::payload_max`] payload bytes, and
 //! both directions are bounded by that one figure: submitting more is
 //! refused with [`GpuPeerError::PayloadTooLarge`], and so is reading
 //! more, because the bytes past a slot belong to the next one. Read
@@ -60,7 +60,7 @@
 //!
 //! [`GpuPeer::import_external_buffer`] maps memory a D3D12 or Vulkan
 //! device exported, and [`GpuPeer::signal_external`] sets a fence or
-//! timeline semaphore it exported, so a peer's results reach another
+//! timeline semaphore it exported, so a peer's results get to another
 //! API's resources with no copy through host memory. See [`external`].
 
 pub mod calibration;
@@ -186,7 +186,7 @@ impl std::error::Error for GpuPeerError {
 /// Calibrate this peer from the host's stored record when a probe agrees
 /// with it, in full otherwise, and settle the result into the store.
 ///
-/// Every way of failing to reach the table ends in a full measurement,
+/// Every way of failing to get to the table ends in a full measurement,
 /// which is what this did before there was one. What it does not do is
 /// fail quietly: a table that cannot be read and a device that has
 /// never been measured produce the same calibration, and only the
@@ -287,7 +287,7 @@ fn calibrate_or_reuse(
     match store.try_acquire_writer() {
         Ok(writer) => {
             writer.beat();
-            // The CPU half is carried through untouched. This path
+            // The CPU half is passed through untouched. This path
             // measured a device, not a host, and writing a host record
             // from here would claim a calibration nothing performed.
             let (cpu, mut slots) = match store.read() {
@@ -324,7 +324,7 @@ fn calibrate_or_reuse(
 }
 
 /// What the driver reports about a device, as opposed to what a probe
-/// measures against it. Zero for anything the driver declines to answer.
+/// measures against it. Zero for anything the driver declines to report.
 #[cfg(feature = "persisted-calibration")]
 struct DeviceCapabilities {
     capability: u32,
@@ -375,7 +375,7 @@ fn device_capabilities(ordinal: usize) -> DeviceCapabilities {
 ///
 /// `None` when no context is current or the driver refuses the query.
 ///
-/// This reports the whole device, every process included. It answers
+/// This reports the whole device, every process included. It reports
 /// what is resident rather than what this process allocated, which is
 /// what a caller wanting to know whether it has the device to itself
 /// needs: a run sizing an allocation against the total alone will
@@ -418,8 +418,8 @@ pub struct GpuPeerConfig {
     /// How long rank 0 waits for the rest of its block team before
     /// retiring the slot [`STATUS_TEAM_INCOMPLETE`].
     ///
-    /// Only consulted when `blocks_per_lane > 1`. This is what a caller
-    /// waits to learn that a team was lost, so it trades reporting
+    /// Only consulted when `blocks_per_lane > 1`. This is how long a caller
+    /// waits before being told that a team was lost, so it trades reporting
     /// latency against abandoning teams that would have assembled. A
     /// healthy team on a measured host needs 2.4 to 13 microseconds;
     /// the default leaves several hundred times that.
@@ -461,7 +461,7 @@ pub struct GpuPeerConfig {
     ///
     /// [`GpuPeer::init`] clamps this to the device's streaming
     /// multiprocessor count when the driver reports one, because a team
-    /// wider than the device loses ranks at its barrier, and says so in
+    /// wider than the device loses ranks at its barrier, and reports it in
     /// a note when it does. [`GpuPeer::team_size`] is the size in use,
     /// and it is the `team_size` the user op receives.
     ///
@@ -498,20 +498,20 @@ pub struct GpuPeerConfig {
     /// threads). Requires the NVRTC runtime library on the host;
     /// `None` uses the pre-generated PTX and needs only the driver.
     ///
-    /// The op's return value decides the slot. `0` retires it
+    /// The op's return value sets what happens to the slot. `0` retires it
     /// [`STATUS_DONE`]; [`USER_OP_YIELD`] (`FLYNNEL_USER_YIELD` in the
     /// source) keeps it in the ring so the same op runs again on the
     /// poller's next pass; anything else retires it [`STATUS_ERR`]. Only
     /// the value returned by thread 0 of rank 0 is read, so a failure on
-    /// any other thread, or in another block of a team, reaches the slot
-    /// only when the op carries it to that thread through shared device
+    /// any other thread, or in another block of a team, gets to the slot
+    /// only when the op passes it to that thread through shared device
     /// memory. A yielded slot runs again only while its lane has a
     /// resident quantum; [`GpuPeer::wait_status`] relaunches the lane as
     /// it waits.
     ///
     /// `__syncthreads` synchronizes the threads of one block. The blocks
     /// of a team meet only at atomic barriers, the kernel's or the wave
-    /// helpers', and every thread of a block must reach the same number
+    /// helpers', and every thread of a block must get to the same number
     /// of `__syncthreads` in one op or the block deadlocks at its next
     /// barrier. Device `atomicAdd` returns the word's value from before
     /// the addition.
@@ -607,7 +607,7 @@ impl Default for GpuPeerConfig {
 /// (a big convolution, a full-image stencil) at one SM. A
 /// `WideKernel` is the complement: a caller-authored `__global__`
 /// launched across a full grid over a resident block, so every SM
-/// works the op while the data stays resident. The kernel keeps its
+/// works the op while the data stays resident. The kernel has its
 /// own grid-stride loop; [`GpuPeer::launch_wide`] sets the grid.
 pub struct WideKernel {
     // Keeps the module alive for the function's lifetime.
@@ -627,7 +627,7 @@ impl WideKernel {
 /// each resident task moves only an 8-byte param header over the bus.
 /// [`GpuPeer::import_external_buffer`] returns a handle naming an
 /// imported buffer, which user ops, wide kernels and the bulk copies
-/// reach as they reach pinned blocks. All tasks touching one handle
+/// use the way they use pinned blocks. All tasks touching one handle
 /// ride the handle's lane, so same-handle ordering (read-after-write,
 /// write-after-write) is the lane's FIFO order - no extra
 /// synchronization.
@@ -723,7 +723,7 @@ pub struct GpuPeer {
     /// wave's slice budget is derived after.
     quantum_ns: u64,
     barrier_deadline_ns: u64,
-    /// The wait gap a wave's span carries as a pause; see
+    /// The wait gap a wave's span stores as a pause; see
     /// [`GpuPeerConfig::pause_cutoff_ns`].
     pause_cutoff_ns: u64,
     /// The device this peer runs on, which watchdog detection reads.
@@ -745,10 +745,18 @@ pub struct GpuPeer {
     displaced_foreign_context: bool,
 }
 
+/// Prints a notice when `call`, made to release something, failed. The
+/// caller goes on, because nothing is left that it could undo.
+fn note_teardown(call: &str, result: cu::CUresult) {
+    if result != cu::CUresult::CUDA_SUCCESS {
+        notice!("flynnel: {call} failed: {result:?}");
+    }
+}
+
 /// The calling thread's current CUDA context, or `None` when the
 /// driver is uninitialized or no context is current.
 ///
-/// A failed query and an absent context are the same answer here:
+/// A failed query and an absent context are the same result here:
 /// both mean the caller had nothing for this peer to displace.
 fn current_context() -> Option<cu::CUcontext> {
     let mut ctx: cu::CUcontext = core::ptr::null_mut();
@@ -777,7 +785,7 @@ fn names_an_import(op: u32, payload: &[u8]) -> bool {
 /// address pool blocks only.
 fn imported_on_the_slot_path() -> GpuPeerError {
     GpuPeerError::Unavailable(
-        "an imported buffer is reached by user ops, wide kernels, the bulk copies and \
+        "an imported buffer is used by user ops, wide kernels, the bulk copies and \
          submit_copy, not by the slot path",
     )
 }
@@ -793,7 +801,7 @@ fn user_payload(block: u32, count: u32, args: &[u8]) -> Vec<u8> {
 }
 
 /// A resident span's or imported buffer's length as the 32-bit byte count
-/// an op's params carry, refused when it does not fit.
+/// in an op's params, refused when it does not fit.
 fn op_count(bytes: u64) -> Result<u32, GpuPeerError> {
     if bytes > u64::from(u32::MAX) {
         return Err(GpuPeerError::Unavailable(
@@ -806,7 +814,7 @@ fn op_count(bytes: u64) -> Result<u32, GpuPeerError> {
 /// Report a context this peer displaced on the calling thread.
 ///
 /// Flynnel operates on the device primary context and makes it current
-/// on whatever thread reaches its bind points. A caller holding a
+/// on whatever thread gets to its bind points. A caller holding a
 /// different context - one built with cudarc's `new_non_primary`, say -
 /// keeps working right up until a peer call rebinds its thread, after
 /// which its launches land on the wrong context with nothing to say
@@ -1052,7 +1060,7 @@ fn linked_cubin(poller: &str, user: UserObjects<'_>) -> Result<Vec<u8>, LinkFail
 
 /// Whether this host's NVRTC library loads. cudarc loads NVRTC at its
 /// first call and panics where none resolves, so a caller that may run
-/// without NVRTC asks this before compiling.
+/// without NVRTC calls this before compiling.
 fn nvrtc_loadable() -> bool {
     // SAFETY: the call only attempts a `libloading::Library::new` on each
     // candidate name and reports whether one resolved.
@@ -1117,8 +1125,8 @@ fn add_nvrtc_directories() -> bool {
 /// one older than the toolchain that made it does
 /// (CUDA_ERROR_UNSUPPORTED_PTX_VERSION), of `cu` compiled by this host's
 /// NVRTC for `arch` ([`fallback_ptx`]), whose PTX that driver reads, with
-/// a notice. A driver error carrying the refusal where `nvrtc_present`
-/// answers that the host has no NVRTC. `what` names the kernels in the
+/// a notice. A driver error with the refusal where `nvrtc_present`
+/// reports that the host has no NVRTC. `what` names the kernels in the
 /// notice and the errors.
 fn checked_in_module(
     ctx: &Arc<CudaContext>,
@@ -1169,7 +1177,7 @@ fn linked_poller_by_nvrtc() -> Result<String, GpuPeerError> {
 /// `poller`, as one older than the toolchain that produced the checked-in
 /// PTX does, gets the same source compiled by this host's NVRTC in its
 /// place, and a driver error naming the refusal where `nvrtc_present`
-/// answers that the host has none. A failed link of native objects names
+/// reports that the host has none. A failed link of native objects names
 /// the device's `sm_XY`. The context must be current on this thread.
 fn linked_module(
     ctx: &Arc<CudaContext>,
@@ -1233,7 +1241,7 @@ impl Drop for LinkState {
     }
 }
 
-/// Keep `ptx` under `key` and answer what every later reader will get,
+/// Keep `ptx` under `key` and return what every later reader will get,
 /// which is a peer's module when one claimed the slot first.
 fn composed_publish(key: (String, Vec<String>), ptx: Ptx) -> Ptx {
     let hash = composed_key_hash(&key);
@@ -1270,7 +1278,7 @@ fn composed_publish(key: (String, Vec<String>), ptx: Ptx) -> Ptx {
         }
         idx = (idx + 1) & COMPOSED_MASK;
     }
-    // The cache is full. Handing back the fresh compilation keeps the
+    // The cache is full. Returning the fresh compilation keeps the
     // caller working; it just will not be shared with a later one.
     ptx
 }
@@ -1378,7 +1386,7 @@ impl GpuPeer {
             Some(path) => PeerRegion::create(&ctx, path, geometry, false)?,
             None => {
                 // Unique per instance, not just per process: a peer
-                // GROUP creates several regions in one process.
+                // group creates several regions in one process.
                 static INSTANCE: core::sync::atomic::AtomicU32 =
                     core::sync::atomic::AtomicU32::new(0);
                 let n = INSTANCE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -1442,7 +1450,7 @@ impl GpuPeer {
         for (lane, (&asked, &got)) in requested.iter().zip(&lane_teams).enumerate() {
             if got != asked {
                 notice!(
-                    "flynnel gpu_peer: lane {lane} asked for {asked} blocks, which exceeds \
+                    "flynnel gpu_peer: lane {lane} requested {asked} blocks, which exceeds \
                      device {}'s {got} streaming multiprocessors; it runs a team of {got}",
                     config.device_ordinal
                 );
@@ -1499,7 +1507,7 @@ impl GpuPeer {
     /// The peer operates on the device primary context and makes it
     /// current where it binds. A consumer that builds its own context -
     /// cudarc's `new_non_primary` is the way to get one - can read this
-    /// and decide for itself whether to keep using the peer or fall
+    /// and then keep using the peer or fall
     /// back, rather than inheriting a policy chosen here. `false` on
     /// every host where the caller had no context of its own, or had
     /// the same primary context, which is every consumer known today.
@@ -1577,14 +1585,14 @@ impl GpuPeer {
     /// Submit `payload` under a built-in opcode. Blocks (bounded) on
     /// backpressure when every lane is full.
     ///
-    /// A submission that would reach an imported buffer, [`OP_V2X`] or
+    /// A submission that would get to an imported buffer, [`OP_V2X`] or
     /// a user op whose params name [`layout::EXTERNAL_BLOCK`], is
     /// refused: only [`Self::submit_user`] and [`Self::submit_copy`]
-    /// give a slot the buffer it reaches.
+    /// give a slot the buffer it uses.
     pub fn submit(&mut self, op: u32, payload: &[u8]) -> Result<Ticket, GpuPeerError> {
         if names_an_import(op, payload) {
             return Err(GpuPeerError::Unavailable(
-                "a raw submit cannot reach an imported buffer; submit_user and submit_copy do",
+                "a raw submit cannot use an imported buffer; submit_user and submit_copy do",
             ));
         }
         let t0 = Instant::now();
@@ -1614,8 +1622,8 @@ impl GpuPeer {
     ///
     /// A slot that completed without doing its work returns
     /// `Err(Unavailable)` rather than its status, so a caller that
-    /// only tests for an error cannot read an unfilled payload as an
-    /// answer. `Err(Timeout)` still means the slot never completed.
+    /// only tests for an error cannot read an unfilled payload as a
+    /// result. `Err(Timeout)` still means the slot never completed.
     /// [`Self::wait_status`] returns the raw word instead.
     pub fn wait(&mut self, ticket: Ticket, timeout: Duration) -> Result<u32, GpuPeerError> {
         let status = self.wait_status(ticket, timeout)?;
@@ -1658,13 +1666,13 @@ impl GpuPeer {
     /// # Where a user op's bytes land
     ///
     /// This copies the slot payload from its start, while a user op is
-    /// handed that payload advanced past the [`RESIDENT_PARAMS_BYTES`]
+    /// given that payload advanced past the [`RESIDENT_PARAMS_BYTES`]
     /// parameter block. So an op writing its own byte 0 appears at
     /// `dst[RESIDENT_PARAMS_BYTES]`, and a buffer sized for the op's
     /// own layout must add that prefix to fit what comes back.
     ///
     /// The two sides count from different places, which is easy to
-    /// carry incorrectly into a size calculation: an op needing `n`
+    /// get wrong in a size calculation: an op needing `n`
     /// bytes of its own requires `RESIDENT_PARAMS_BYTES + n` here, and
     /// that total is what must fit `payload_max()`.
     pub fn read_result(&self, ticket: Ticket, dst: &mut [u8]) -> Result<(), GpuPeerError> {
@@ -1689,7 +1697,7 @@ impl GpuPeer {
     /// This counter is the only thing that sees them. A consumer
     /// measuring 12500 queries found three and six stalls leaving no
     /// mark on either signal it had: the 99th percentile there is the
-    /// 125th slowest query, which a handful of expiries cannot reach,
+    /// 125th slowest query, which a handful of expiries cannot move,
     /// and recall moved 0.0005 while the count went 0, 3, 6. The same
     /// expiries dominated the percentile in an earlier run of 300
     /// queries. So a latency tail exposes them only when the window is
@@ -1712,7 +1720,7 @@ impl GpuPeer {
     }
 
     /// Longest time rank 0 spent at the team barrier on a slot the whole
-    /// team reached, in nanoseconds.
+    /// team arrived at, in nanoseconds.
     ///
     /// The deadline a team is given is a whole quantum, 250 ms by
     /// default. This is what a healthy team on this host actually needs,
@@ -1734,7 +1742,7 @@ impl GpuPeer {
         self.region.load_u32(layout::HDR_BARRIER_PAUSES_OFF)
     }
 
-    /// Submit on a SPECIFIC lane (bounded backpressure wait).
+    /// Submit on a specific lane (bounded backpressure wait).
     fn submit_on_lane(
         &mut self,
         lane: u32,
@@ -1802,7 +1810,7 @@ impl GpuPeer {
         Ok(ResidentHandle::pooled(block, lane, data.len()))
     }
 
-    /// Re-upload `data` into an EXISTING resident block (synchronous
+    /// Re-upload `data` into an existing resident block (synchronous
     /// H2V on the handle's lane). The residence-flip primitive: a
     /// host-modified mirror pushes its bytes back to the device
     /// without re-allocating. `data` must not exceed the handle's
@@ -1835,7 +1843,7 @@ impl GpuPeer {
     /// Pin a buffer of any size straight into VRAM, bypassing the
     /// doorbell.
     ///
-    /// [`Self::pin`] carries its data in a slot payload, so it is
+    /// [`Self::pin`] sends its data in a slot payload, so it is
     /// capped by `slot_bytes` - fine for the kilobyte operands a
     /// doorbell op takes, useless for a corpus. This copies host to
     /// device directly and spans as many consecutive pool blocks as
@@ -1846,7 +1854,7 @@ impl GpuPeer {
     /// The returned handle names the first block; `resident_ptr` gives
     /// its device address and the span is contiguous by construction.
     /// The handle's lane, which every task on it rides, follows from
-    /// the block; [`Self::pin_bulk_on_lane`] chooses it instead.
+    /// the block; [`Self::pin_bulk_on_lane`] takes it as an argument instead.
     pub fn pin_bulk(&mut self, data: &[u8]) -> Result<ResidentHandle, GpuPeerError> {
         self.pin_bulk_to(data, None)
     }
@@ -2048,7 +2056,7 @@ impl GpuPeer {
         if out.len() > len || offset > len - out.len() {
             return Err(GpuPeerError::Unavailable("the read runs past the resident span"));
         }
-        // SAFETY: the bytes lie inside the pool's own device span for this handle.
+        // SAFETY: the bytes are inside the pool's own device span for this handle.
         unsafe {
             cudarc::driver::result::memcpy_dtoh_async(
                 out,
@@ -2075,7 +2083,7 @@ impl GpuPeer {
             return Err(GpuPeerError::Unavailable("the write runs past the resident span"));
         }
         self.unshare_for_write(handle)?;
-        // SAFETY: the bytes lie inside the pool's own device span for this handle.
+        // SAFETY: the bytes are inside the pool's own device span for this handle.
         unsafe {
             cudarc::driver::result::memcpy_htod_async(
                 base + offset as u64,
@@ -2090,7 +2098,7 @@ impl GpuPeer {
     }
 
     /// [`Self::pin`] without waiting: zero-synchronization prefetch.
-    /// The upload rides the handle's lane, and lane FIFO order IS the
+    /// The upload rides the handle's lane, and lane FIFO order is the
     /// dependency order - any task submitted on this handle
     /// afterward executes after the data has landed, with no fence,
     /// no event, no wait anywhere. The returned upload ticket must be
@@ -2154,7 +2162,7 @@ impl GpuPeer {
     }
 
     /// A user op on an imported buffer, on `lane`. The slot's side entry
-    /// carries the buffer, and the submission is recorded against it, so
+    /// names the buffer, and the submission is recorded against it, so
     /// [`Self::unpin`] refuses to release the buffer until it has run.
     fn submit_user_imported(
         &mut self,
@@ -2430,7 +2438,7 @@ impl GpuPeer {
     /// already queued a signal of on the same fence. On an RTX 5070 under
     /// Windows 11, with a D3D12 queue told to signal 11 on a fence, a
     /// signal of 10 on it was refused with `CUDA_ERROR_INVALID_VALUE`, and
-    /// the queue's wait held until the fence was set from the CPU. The
+    /// the queue's wait lasted until the fence was set from the CPU. The
     /// other API's own progress belongs on a fence of its own.
     pub fn signal_external(
         &self,
@@ -2458,7 +2466,7 @@ impl GpuPeer {
         external::device_uuid(self.device_ordinal)
     }
 
-    /// Release an imported buffer once nothing still reaches it.
+    /// Release an imported buffer once nothing still gets to it.
     fn release_import(&mut self, handle: &ResidentHandle) -> Result<(), GpuPeerError> {
         let import = self.imports.get(handle.import, handle.import_id)?;
         let addr = import.addr;
@@ -2469,13 +2477,13 @@ impl GpuPeer {
                 ));
             }
         }
-        // Wide launches and the bulk copies reach it on the wide stream.
+        // Wide launches and the bulk copies get to it on the wide stream.
         self.sync_wide()?;
         self.scrub_side_entries(addr);
         self.imports.release(handle.import, handle.import_id)
     }
 
-    /// Clear every side entry naming `addr`, so no later slot reaches a
+    /// Clear every side entry naming `addr`, so no later slot gets to a
     /// buffer released from that address.
     fn scrub_side_entries(&self, addr: u64) {
         let g = self.region.geometry();
@@ -2507,7 +2515,7 @@ impl GpuPeer {
     }
 
     /// NVRTC-compile a caller-authored full `__global__` kernel for
-    /// the wide-launch path. The source stands alone (it is not
+    /// the wide-launch path. The source is standalone (it is not
     /// composed with the poller); `entry` names the `extern "C"`
     /// entry point. Requires the NVRTC runtime; returns a driver
     /// error where it is absent.
@@ -2587,7 +2595,7 @@ impl GpuPeer {
             b.arg(s);
         }
         // SAFETY: the caller's kernel signature matches (ptrs as
-        // device-pointer args, then u32 scalars); the arg values live
+        // device-pointer args, then u32 scalars); the arg values are
         // in the caller's slices for the duration of the launch.
         unsafe {
             b.launch(LaunchConfig {
@@ -2650,7 +2658,7 @@ impl GpuPeer {
     /// and hold off relaunches until [`Self::resume_poller`]. The
     /// poller busy-polls its lanes while resident, so a live poller
     /// steals SM occupancy and L2 bandwidth from a concurrent wide op.
-    /// Pause it around a heavy wide batch to hand the whole device to
+    /// Pause it around a heavy wide batch to give the whole device to
     /// that batch, then resume. Small doorbell ops submitted while
     /// paused simply queue and are consumed after resume.
     pub fn pause_poller(&mut self) -> Result<(), GpuPeerError> {
@@ -2697,7 +2705,7 @@ impl Drop for GpuPeer {
     fn drop(&mut self) {
         self.poller.shutdown(&self.region);
         // The pool and the imported buffers are released with the fields;
-        // a wide launch still queued may be reaching either.
+        // a wide launch still queued may be using either.
         if let Err(e) = self.wide_stream.synchronize() {
             notice!("flynnel gpu_peer: the wide stream did not drain at shutdown: {e:?}");
         }
@@ -2745,7 +2753,7 @@ mod tests {
         let peer = GpuPeer::init(GpuPeerConfig::default()).expect("peer init");
         assert!(
             peer.displaced_foreign_context(),
-            "init replaced a context the caller had current and must say so"
+            "init replaced a context the caller had current and must report it"
         );
 
         let after = current_context().expect("a context is current after init");
@@ -2758,7 +2766,7 @@ mod tests {
     /// A device pointer from a displaced context is rejected rather
     /// than silently misread.
     ///
-    /// This is what decides how loud the displacement report has to be.
+    /// This is what sets how loud the displacement report has to be.
     /// If the driver refuses the pointer, a consumer whose context was
     /// replaced gets a CUDA error at its next launch - confusing and
     /// far from the cause, but not silent. If instead the pointer reads
@@ -2813,14 +2821,14 @@ mod tests {
 
         // Which branch this takes is the finding, so it is reported
         // rather than only asserted: a one-sided assertion passes
-        // whichever way the driver answers and would leave the question
+        // whichever result the driver returns and would leave the question
         // open.
         if copy == cu::CUresult::CUDA_SUCCESS {
             let intact = back.iter().all(|&b| b == PATTERN);
             println!(
-                "displaced-context pointer: driver ACCEPTED the read, bytes \
+                "displaced-context pointer: driver accepted the read, bytes \
                  {} what was written",
-                if intact { "match" } else { "DO NOT match" }
+                if intact { "match" } else { "do not match" }
             );
             assert!(
                 intact,
@@ -2856,8 +2864,9 @@ mod tests {
         );
     }
 
-    /// A PTX version no driver reads, standing in for the checked-in linked
-    /// poller on a driver older than the toolchain that made it.
+    /// A PTX version no driver reads. Tests use it in place of the
+    /// checked-in linked poller to reproduce a driver older than the
+    /// toolchain that made it.
     const REFUSED_POLLER: &str = ".version 99.0\n.target sm_75\n.address_size 64\n";
 
     /// A driver that refuses the linked poller's PTX gets NVRTC's build of
@@ -2889,7 +2898,7 @@ mod tests {
                 linked_cubin(REFUSED_POLLER, UserObjects::Ptx(std::slice::from_ref(&user))),
                 Err(LinkFailure::PollerRefused(_))
             ),
-            "the driver refuses the stand-in as the poller's own text"
+            "the driver refuses the substitute as the poller's own text"
         );
         let module = linked_module(&ctx, REFUSED_POLLER, UserObjects::Ptx(std::slice::from_ref(&user)), nvrtc_loadable)
             .expect("NVRTC's build of the poller links in its place");
@@ -2897,7 +2906,7 @@ mod tests {
     }
 
     /// A driver that refuses the linked poller's PTX on a host without
-    /// NVRTC gets a driver error that carries the refusal, where cudarc's
+    /// NVRTC gets a driver error that contains the refusal, where cudarc's
     /// loader would panic at the first NVRTC call.
     ///
     /// Requires a CUDA device.
@@ -2914,7 +2923,7 @@ mod tests {
             Ok(_) => panic!("a refused poller without NVRTC cannot load"),
         };
         assert!(message.contains("no NVRTC"), "the error names the missing NVRTC: {message}");
-        assert!(message.contains("was refused ("), "the error carries the driver's refusal: {message}");
+        assert!(message.contains("was refused ("), "the error contains the driver's refusal: {message}");
     }
 
     /// A wave op stepping a binary tree's frontier through the header's
@@ -2998,7 +3007,7 @@ extern "C" __device__ unsigned flynnel_user_op(
     }
 
     /// A driver that refuses a checked-in PTX on a host without NVRTC gets
-    /// a driver error that carries the refusal.
+    /// a driver error that contains the refusal.
     ///
     /// Requires a CUDA device.
     #[test]
@@ -3013,7 +3022,7 @@ extern "C" __device__ unsigned flynnel_user_op(
             Ok(_) => panic!("a refused PTX without NVRTC cannot load"),
         };
         assert!(message.contains("no NVRTC"), "the error names the missing NVRTC: {message}");
-        assert!(message.contains("was refused ("), "the error carries the driver's refusal: {message}");
+        assert!(message.contains("was refused ("), "the error contains the driver's refusal: {message}");
     }
 
     /// Kernel sources under `kernels/` that no NVRTC fallback compiles: the

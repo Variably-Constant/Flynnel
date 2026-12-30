@@ -117,7 +117,7 @@ fn main() {
         }
         println!();
         println!("Fix: use `JobPlan::set_profile(K, batch, DispatchProfile::*)` in");
-        println!("the bench for these workloads, OR call `migrate_workload_class`");
+        println!("the bench for these workloads, or call `migrate_workload_class`");
         println!("with the appropriate class before constructing each plan.");
     }
 }

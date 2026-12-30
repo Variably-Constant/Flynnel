@@ -3,11 +3,11 @@
 # This suite runs on a host with a card and on one without, and the two
 # runs assert different things. A deviceless run that quietly passed
 # every device assertion would be the worst outcome available here, so
-# the device assertions are skipped BY NAME and the suite prints which
+# the device assertions are skipped by name and the suite prints which
 # host it found before it asserts anything.
 #
 # What is bound so far is the watchdog reading, which is the part of
-# this family that answers on every host: it says what bounds a piece of
+# this family that works on every host: it says what bounds a piece of
 # device work, and on a machine with no card it says that nothing does
 # and why.
 
@@ -56,15 +56,15 @@ Describe 'the types and the enum this family exports' {
 }
 
 Describe 'Get-FlynnelPeerWatchdog on any host' {
-    It 'answers a row rather than nothing' {
-        # An absent device is a row saying so, never a missing row: a
+    It 'writes a row rather than nothing' {
+        # An absent device is a row reporting it, never a missing row: a
         # script cannot act on a listing that failed to enumerate.
         $script:Watchdog | Should -Not -BeNullOrEmpty
     }
 
     It 'always says what it read' {
         # The column to quote when a bound looks wrong. It names which
-        # of the two reads decided the answer, including the ones that
+        # of the two reads set the result, including the ones that
         # failed.
         $script:Watchdog.Basis | Should -Not -BeNullOrEmpty
         $script:Watchdog.Basis | Should -Match 'driver model'
@@ -75,9 +75,9 @@ Describe 'Get-FlynnelPeerWatchdog on any host' {
         (Get-FlynnelPeerWatchdog -Ordinal 3).Ordinal | Should -Be 3
     }
 
-    It 'answers for an ordinal no device has, rather than throwing' {
+    It 'writes a row for an ordinal no device has, rather than throwing' {
         # Sizing work against a device that is not there is a mistake
-        # worth an answer, not an exception: the answer is that the read
+        # worth a row, not an exception: the row says that the read
         # failed and the documented bound was taken.
         $r = Get-FlynnelPeerWatchdog -Ordinal 99
         $r.DriverModelKnown | Should -BeFalse
@@ -96,10 +96,10 @@ Describe 'Get-FlynnelPeerWatchdog on any host' {
         }
     }
 
-    It 'answers the same reading twice' {
+    It 'returns the same reading twice' {
         # The reading is cached for the life of the process, because
         # neither the hardware nor the driver configuration can change
-        # under it. Two different answers would mean the cache is keyed
+        # under it. Two different readings would mean the cache is keyed
         # wrong.
         $a = Get-FlynnelPeerWatchdog -Ordinal 0
         $b = Get-FlynnelPeerWatchdog -Ordinal 0
@@ -148,7 +148,7 @@ Describe 'Get-FlynnelPeerWatchdog where there is no readable device' {
 }
 
 Describe 'Get-FlynnelWavePlan' {
-    # The cost model alone, so every assertion here holds on a host with
+    # The cost model alone, so every assertion here is true on a host with
     # no card. The costs are arguments.
 
     It 'shapes the plan row the way its cmdlet documents' {
@@ -159,7 +159,7 @@ Describe 'Get-FlynnelWavePlan' {
         $names | Should -Contain 'Partition'
     }
 
-    It 'keeps a global frontier when nothing has been observed' {
+    It 'plans a global frontier when nothing has been observed' {
         # Not a comparison won: there is no imbalance to price a
         # partition against, and a wave run this way records the one the
         # next plan needs. The column says which it was.
@@ -182,7 +182,7 @@ Describe 'Get-FlynnelWavePlan' {
         $p.SavingNs | Should -BeGreaterThan 0
     }
 
-    It 'keeps a global frontier when the barrier is cheap against the generation' {
+    It 'plans a global frontier when the barrier is cheap against the generation' {
         # The other side of the same trade, so the suite is not only
         # testing that the model can say Partition.
         $p = Get-FlynnelWavePlan -Width 32 -BarrierNs 50 -GenerationNs 2000000 `
@@ -204,7 +204,7 @@ Describe 'Get-FlynnelWavePlan' {
 
     It 'tells a plan that never rebalances from one with no interval to report' {
         # RebalanceEvery is null in both cases and they are different
-        # answers, which is why RebalancesAtAll is a column.
+        # results, which is why RebalancesAtAll is a column.
         $global = Get-FlynnelWavePlan -Width 32 -BarrierNs 4000 -GenerationNs 90000
         $global.RebalanceEvery | Should -BeNullOrEmpty
         $global.RebalancesAtAll | Should -BeFalse
@@ -251,7 +251,7 @@ Describe 'Get-FlynnelWavePlan' {
 }
 
 Describe 'New-FlynnelGpuPeerConfig' {
-    # A plain settings object, so every assertion holds on any host.
+    # A plain settings object, so every assertion is true on any host.
 
     It 'starts from the crate defaults' {
         $c = New-FlynnelGpuPeerConfig
@@ -420,11 +420,11 @@ Describe '[Flynnel.GpuPeerConfig]::new' {
 }
 
 Describe 'Get-FlynnelLinalgMethod' {
-    # The choice is a function of the sizes and of figures measured
-    # when the kernels were written, so every assertion holds on a host
+    # The method is a function of the sizes and of figures measured
+    # when the kernels were written, so every assertion is true on a host
     # with no card.
 
-    It 'shapes the choice row the way its cmdlet documents' {
+    It 'shapes the method row the way its cmdlet documents' {
         @(Get-FlynnelTypeProperty -TypeName 'Flynnel.LinalgChoice').Count |
             Should -BeGreaterThan 0
     }
@@ -450,7 +450,7 @@ Describe 'Get-FlynnelLinalgMethod' {
 
     It 'crosses later for singular values than for eigenvalues' {
         # The two crossovers genuinely differ, and a caller sizing a
-        # batch gets a different answer for each. At 32 bisection is
+        # batch gets a different result for each. At 32 bisection is
         # behind Jacobi for singular values and ahead for eigenvalues.
         (Get-FlynnelLinalgMethod -N 32 -Operation Gesvd).Method | Should -Be 'Jacobi'
         (Get-FlynnelLinalgMethod -N 64 -Operation Gesvd).Method | Should -Be 'Bisection'
@@ -468,9 +468,9 @@ Describe 'Get-FlynnelLinalgMethod' {
             Should -Be 'ThreadPerMatrix'
     }
 
-    It 'reports the Jacobi shape even where bisection is chosen' {
-        # A caller weighing the two wants to see the shape bisection is
-        # being chosen over, not an empty column.
+    It 'reports the Jacobi shape even where bisection is used' {
+        # A caller weighing the two wants to see the Jacobi shape beside
+        # bisection, not an empty column.
         $r = Get-FlynnelLinalgMethod -N 64 -Batch 8 -Operation Syev
         $r.Method | Should -Be 'Bisection'
         $r.JacobiShape | Should -Not -BeNullOrEmpty
@@ -498,14 +498,14 @@ Describe 'Get-FlynnelLinalgMethod' {
 
 Describe 'the peer lifecycle' {
     It 'says no peer is running before one is started' {
-        # A row, not an absent one: a script asking whether a peer
+        # A row, not an absent one: a script that checks whether a peer
         # exists has to get something it can branch on.
         $p = Get-FlynnelGpuPeer
         $p | Should -Not -BeNullOrEmpty
         $p.Running | Should -BeFalse
     }
 
-    It 'refuses to start without a loadable CUDA driver, and says so' {
+    It 'refuses to start without a loadable CUDA driver, and reports it' {
         # The refusal path, and the one every deviceless host proves.
         # It has to be a clear error rather than a panic, and it has to
         # come from checking the driver's loadability rather than from
@@ -518,7 +518,7 @@ Describe 'the peer lifecycle' {
         { New-FlynnelGpuPeer } | Should -Throw -ExpectedMessage '*no loadable CUDA driver*'
     }
 
-    It 'refuses to start without a driver under WhatIf as well, before it asks' {
+    It 'refuses to start without a driver under WhatIf as well, before ShouldProcess' {
         $cuda = Get-FlynnelBackend | Where-Object { $_.Kind -eq 'Cuda' -and $_.Available }
         if ($cuda) {
             Set-ItResult -Skipped -Because 'this host has a loadable CUDA driver'
@@ -538,7 +538,7 @@ Describe 'the peer lifecycle' {
     }
 
     It 'removing nothing is not an error' {
-        # So a cleanup block does not have to ask first.
+        # So a cleanup block does not have to check first.
         $r = Remove-FlynnelGpuPeer -WarningAction SilentlyContinue
         $r | Should -BeFalse
     }
@@ -548,7 +548,7 @@ Describe 'the peer lifecycle' {
         @($warned).Count | Should -BeGreaterThan 0
     }
 
-    It 'answers false for removing nothing under WhatIf too, since nothing would change' {
+    It 'writes false for removing nothing under WhatIf too, since nothing would change' {
         Remove-FlynnelGpuPeer -WhatIf -WarningAction SilentlyContinue | Should -BeFalse
     }
 
@@ -611,14 +611,14 @@ Describe 'the peer lifecycle' {
         }
     }
 
-    It 'keeps a pool over 256 MiB plain unless CompressLargePool asks' {
+    It 'keeps a pool over 256 MiB plain unless CompressLargePool is set' {
         $cuda = Get-FlynnelBackend | Where-Object { $_.Kind -eq 'Cuda' -and $_.Available }
         if (-not $cuda) {
             Set-ItResult -Skipped -Because 'no loadable CUDA driver on this host'
             return
         }
         # The default pool is compressible exactly where the device offers
-        # it, which a large pool that asks must match.
+        # it, which a large pool with CompressLargePool set must match.
         try {
             $offered = (New-FlynnelGpuPeer).PoolCompressed
         } finally {
@@ -659,7 +659,7 @@ Describe 'Get-FlynnelPeerWatchdog where a device is readable' {
             $script:Watchdog.Applies | Should -BeFalse
             $script:Watchdog.Basis | Should -Match 'outside TDR'
         } elseif ($script:TestHost.Platform -eq 'Windows') {
-            # Level zero turns detection off, which is a third answer
+            # Level zero turns detection off, which is a third result
             # and not the same as an uncovered device.
             if ($script:Watchdog.Applies) {
                 $script:Watchdog.Basis | Should -Match 'TdrLevel'

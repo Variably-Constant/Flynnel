@@ -16,7 +16,7 @@ use std::path::Path;
 ///
 /// A hand parse rather than a toml dependency: the shape read here is
 /// two literal lines, and a dev-dependency to read them would be
-/// carried by every consumer running this crate's tests.
+/// added for every consumer running this crate's tests.
 fn declared_names(manifest: &str, kind: &str) -> Vec<String> {
     let header = format!("[[{kind}]]");
     let mut out = Vec::new();
@@ -112,7 +112,7 @@ fn discovery_is_off_only_where_the_package_says_false() {
 fn every_source_file_is_a_target_cargo_knows_about() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let manifest = std::fs::read_to_string(root.join("Cargo.toml"))
-        .expect("the manifest sits beside the directories this test reads");
+        .expect("the manifest is beside the directories this test reads");
 
     let mut census = Vec::new();
     let mut missing = Vec::new();

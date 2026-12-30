@@ -11,7 +11,7 @@
 //! Each section prints a header, runs real work through the
 //! dispatcher, and asserts the result. If the run finishes with
 //! "Dispatcher-per-axis walk-through done." you have verified the
-//! `AdaptiveDispatcher` surface for every axis that carries an
+//! `AdaptiveDispatcher` surface for every axis that has an
 //! `execute_*` method.
 
 use flynnel::sched::dispatch::AdaptiveDispatcher;
@@ -118,7 +118,7 @@ fn section_simc_cooperative_mailbox() {
 
 fn section_mimc_heterogeneous() {
     header("MIMC: execute_cooperative with heterogeneous closures");
-    // 4 closures with DIFFERENT bodies (heterogeneity is intrinsic;
+    // 4 closures with different bodies (heterogeneity is intrinsic;
     // the dispatcher does not know or care about it).
     let mut closures: Vec<Box<dyn FnOnce() -> u64 + Send>> = Vec::new();
     closures.push(Box::new(|| {
@@ -162,7 +162,7 @@ fn section_simt_indexed_backend_adaptive() {
     header("SIMT: execute_indexed (backend-adaptive parallel-for)");
     // Sums via an atomic accumulator so we can observe every index
     // actually got called. In production the work closure is where
-    // the real per-index work lives (kernel launch on GPU, chunk
+    // the real per-index work is (kernel launch on GPU, chunk
     // work on CPU).
     use std::sync::atomic::{AtomicU64, Ordering};
     let acc = AtomicU64::new(0);

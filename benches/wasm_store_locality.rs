@@ -1,4 +1,4 @@
-//! A/B microbench: where a wasm kernel's store lives.
+//! A/B microbench: where a wasm kernel's store is.
 //!
 //! A `wasmtime::Store` is not `Sync` and calling into it takes a
 //! mutable borrow, so a store shared between threads has to be behind
@@ -28,7 +28,7 @@
 //!   both.** `first_dispatch` is one dispatch per freshly started
 //!   thread, where the shared arm instantiates once and the local arm
 //!   instantiates per thread, and it is the shape the lever can only
-//!   lose in. `settled` hands work to a crew that outlives the
+//!   lose in. `settled` gives work to a crew that outlives the
 //!   iterations, so a thread's store is built during warm-up and the
 //!   lock is the only thing left between dispatches, and it is the
 //!   shape the lever exists for. A crew respawned per iteration would
@@ -43,7 +43,7 @@
 //!   store loses its core to other runnable work, which an idle host
 //!   hides.
 //!
-//! The crew hands out work through a generation counter and counts
+//! The crew gives out work through a generation counter and counts
 //! completions back, both atomics, and waits by spinning. A park would
 //! put a wake inside the span, and the wake is not what is being
 //! compared.
@@ -82,7 +82,7 @@ static UNFINISHED: AtomicU64 = AtomicU64::new(0);
 
 /// The first dispatch failure, said once.
 ///
-/// A backend that has stopped answering fails every later call the
+/// A backend that has stopped responding fails every later call the
 /// same way, and a line each would bury the run's own output under
 /// thousands of copies of one fact, in a log a chain then greps. The
 /// count in `UNFINISHED` is what says how many there were.
@@ -126,7 +126,7 @@ impl Drop for Load {
         for t in self.threads.drain(..) {
             if t.join().is_err() {
                 eprintln!(
-                    "wasm_store_locality: a load thread panicked, so this run's loaded rows carried less load than they report"
+                    "wasm_store_locality: a load thread panicked, so this run's loaded rows applied less load than they report"
                 );
             }
         }
@@ -169,7 +169,7 @@ fn spin_until<F: Fn() -> bool>(ready: F) {
 /// Threads that outlive the iterations, so a thread-local store built
 /// on the first iteration is still there on the rest.
 ///
-/// Work is handed out by bumping `generation` and taken back by
+/// Work is given out by bumping `generation` and taken back by
 /// counting `done` up to the crew size.
 struct Crew {
     generation: Arc<AtomicU64>,
@@ -313,7 +313,7 @@ fn bench_shapes(c: &mut Criterion, loaded: bool) -> bool {
     let suffix = if loaded { "loaded" } else { "idle" };
     let _load = if loaded { Some(Load::spawn()) } else { None };
 
-    // A cell's name does not carry the arm. The lever is read once per
+    // A cell's name does not include the arm. The lever is read once per
     // process, so the two arms are two runs of this binary, and a
     // report pairs a cell in one run with the cell of the same name in
     // the other. Naming the arm there gives the two runs disjoint
@@ -323,7 +323,7 @@ fn bench_shapes(c: &mut Criterion, loaded: bool) -> bool {
     let mut group = c.benchmark_group(format!("wasm_store/{suffix}"));
     group.measurement_time(Duration::from_secs(8));
     // Deduplicated, because criterion refuses two benchmarks with one
-    // id and a host of one core would otherwise ask for t1 twice. The
+    // id and a host of one core would otherwise request t1 twice. The
     // floor of two on `wide` covers that already; this holds if the
     // floor ever moves.
     let mut widths = vec![1usize, wide];

@@ -9,10 +9,10 @@
 //       unsigned team_rank, unsigned team_size) { ... }
 //
 // The helpers compile into the caller's PTX and inline there, as they do
-// for user_ops_cuda; the poller's module keeps its own copy for Flynnel's
+// for user_ops_cuda; the poller's module has its own copy for Flynnel's
 // calibration op. This file brings the poller's typedefs, its globaltimer
-// read and its yield value, which a test holds equal to kernels/gpu_peer.cu,
-// then gpu_peer_wave.cu without the calibration op, so both files sit on
+// read and its yield value, which a test checks against kernels/gpu_peer.cu,
+// then gpu_peer_wave.cu without the calibration op, so both files are on
 // the include path together.
 
 #ifndef FLYNNEL_WAVE_CUH

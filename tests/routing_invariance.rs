@@ -1,17 +1,17 @@
-//! A walker's answer does not depend on which route it took.
+//! A walker's result does not depend on which route it took.
 //!
 //! Every data-parallel entry can run its body on the calling thread or
-//! hand it to the pool, decided per call from the plan's estimate
-//! against this host's measured collapse threshold. That decision is
-//! about cost and must never be about results. The indexed entries are
+//! pass it to the pool, set per call from the plan's estimate
+//! against this host's measured collapse threshold. That route
+//! affects cost and must never affect results. The indexed entries are
 //! the ones with something to get wrong: a collapsed body sees the
 //! whole range at once where a dispatched one sees pieces with
 //! offsets, so an absolute index computed correctly on one path can be
-//! wrong on the other and nothing would say so.
+//! wrong on the other and nothing would report it.
 //!
 //! Each test runs one entry twice over identical input, once with an
 //! estimate that forces the collapse and once with an estimate that
-//! forces dispatch, and compares the two answers.
+//! forces dispatch, and compares the two results.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -32,7 +32,7 @@ fn plan(n: usize, per_item_ns: u32) -> JobPlan {
 }
 
 /// [`plan`] with every body kept off the calling thread, so a call that
-/// reaches the pool shows as a body on another thread: a caller whose job
+/// gets to the pool shows as a body on another thread: a caller whose job
 /// no worker takes before its spin ends otherwise runs that job itself.
 fn off_the_caller(n: usize, per_item_ns: u32) -> JobPlan {
     plan(n, per_item_ns).with_caller_runs(false)
@@ -67,7 +67,7 @@ fn the_two_plans_really_do_route_differently() {
     });
     assert!(
         pool_off.load(Ordering::Relaxed) > 0,
-        "the dispatching plan must reach the pool, or these tests compare nothing"
+        "the dispatching plan must get to the pool, or these tests compare nothing"
     );
 }
 
@@ -82,7 +82,7 @@ fn squares(n: usize, per_item_ns: u32) -> Vec<u64> {
 }
 
 #[test]
-fn for_each_chunk_answers_the_same_either_way() {
+fn for_each_chunk_returns_the_same_either_way() {
     let n = 200usize;
     assert_eq!(squares(n, COLLAPSES), squares(n, DISPATCHES));
 }
@@ -220,9 +220,9 @@ fn a_reduce_that_does_not_commute_keeps_the_order_of_the_items_on_each_route() {
 }
 
 #[test]
-fn a_worker_cap_of_one_answers_the_same_as_the_pool() {
+fn a_worker_cap_of_one_returns_the_same_as_the_pool() {
     // A third route: the cap is read from the plan alone, without
-    // consulting the host profile at all, so it reaches the calling
+    // consulting the host profile at all, so it gets to the calling
     // thread by a different path than the collapse does.
     let n = 200usize;
     let capped = {
@@ -243,11 +243,11 @@ fn a_worker_cap_of_one_answers_the_same_as_the_pool() {
 }
 
 #[test]
-fn a_site_that_latches_after_an_overrun_keeps_answering_correctly() {
+fn a_site_that_latches_after_an_overrun_keeps_returning_correct_results() {
     // A tiny estimate admits the collapse; a body far slower than that
     // estimate makes the site stop trusting itself, so a later call
     // from the same source location routes to the pool instead. The
-    // routing changes underneath the caller and the answer must not.
+    // routing changes underneath the caller and the result must not.
     let n = 64usize;
     let expect: Vec<u64> = (0..n as u64).collect();
 
@@ -279,8 +279,8 @@ fn a_site_that_latches_after_an_overrun_keeps_answering_correctly() {
 }
 
 #[test]
-fn a_panic_in_a_pool_leaf_reaches_the_caller() {
-    // A leaf that panics must not be swallowed into a wrong answer or
+fn a_panic_in_a_pool_leaf_gets_to_the_caller() {
+    // A leaf that panics must not be swallowed into a wrong result or
     // a hang: the caller sees the panic.
     let n = 200usize;
     let previous = std::panic::take_hook();
@@ -288,13 +288,13 @@ fn a_panic_in_a_pool_leaf_reaches_the_caller() {
     let outcome = std::panic::catch_unwind(|| {
         let mut v = vec![0u64; n];
         for_each_chunk_indexed_min_leaf(&plan(n, DISPATCHES), &mut v, 1, |start, _chunk| {
-            assert_ne!(start, n / 2, "the leaf that was asked to fail");
+            assert_ne!(start, n / 2, "the leaf that was made to fail");
         });
     });
     std::panic::set_hook(previous);
     assert!(
         outcome.is_err(),
-        "a panic inside a dispatched leaf must reach the caller rather than be lost"
+        "a panic inside a dispatched leaf must get to the caller rather than be lost"
     );
 }
 

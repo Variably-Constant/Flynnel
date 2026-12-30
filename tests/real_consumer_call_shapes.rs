@@ -15,17 +15,17 @@
 //! to keep them working.
 //!
 //! Two properties are asserted throughout, and neither is a timing:
-//! the answers are correct, and the routing decision the caller asked
-//! for is the one the plan carries. Wall-clock speedup is deliberately
+//! the results are correct, and the routing the caller requested
+//! is the one the plan has. Wall-clock speedup is deliberately
 //! absent - the host these run on is shared, and a timing assertion
 //! there measures the neighbor.
 //!
-//! How many threads a dispatch actually reached is the same kind of
+//! How many threads a dispatch actually used is the same kind of
 //! measurement and is absent for the same reason. The bisect collapses
 //! the remaining slice inline when it observes no steal pressure, which
 //! is the right answer on a quiet host, so a spread of one is correct
-//! behavior rather than a dropped hint. What the plan carries is the
-//! decision; where the work lands is the scheduler's to make.
+//! behavior rather than a dropped hint. The plan sets the route;
+//! where the work lands is up to the scheduler.
 
 use flynnel::sched::par_iter::{collect_indexed, for_each_chunk_indexed_min_leaf};
 use flynnel::{DispatchProfile, JobPlan, LeafShape, for_each_chunk, join};
@@ -60,8 +60,8 @@ fn work(seed: u64, steps: u64) -> u64 {
 ///
 /// All four of that consumer's sites are this exact sequence and none
 /// passes a cost estimate. That combination is what makes the shape
-/// hint reachable by the fine-grain guard: `new` seeds an estimate from
-/// the active profile, and a guard that reads it without asking whether
+/// hint visible to the fine-grain guard: `new` seeds an estimate from
+/// the active profile, and a guard that reads it without checking whether
 /// the caller supplied it discards the shape below roughly 4200 items,
 /// which is every size dispatched here.
 #[test]
@@ -85,14 +85,14 @@ fn a_latency_compute_shape_survives_at_small_batch_sizes() {
             }
         });
 
-        assert_eq!(out, expected, "n={n}: the answers must not depend on the split");
+        assert_eq!(out, expected, "n={n}: the results must not depend on the split");
     }
 }
 
 /// `flynnel::join` over a CPU half and a device half, both built from
 /// the same plan shape. The same consumer, at a site that is easy to
 /// overlook because it is a join rather than a chunked helper, and the
-/// leaf-shape precedence rule reaches it too.
+/// leaf-shape precedence rule gets to it too.
 #[test]
 fn a_join_splits_a_cpu_half_from_a_device_half() {
     let n = 64u32;
@@ -204,7 +204,7 @@ fn a_join_bisects_an_index_range_rather_than_a_slice() {
 
     let got = scan_range(0, n, &plan);
     let expected = (0..n as u64).fold(0u64, |acc, i| acc ^ work(i, 400));
-    assert_eq!(got, expected, "a recursive index-range bisect must fold to the serial answer");
+    assert_eq!(got, expected, "a recursive index-range bisect must fold to the serial result");
 }
 
 // ---------------------------------------------------------------------

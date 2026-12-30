@@ -35,7 +35,7 @@ use flynnel::gpu_peer::{GpuPeer, GpuPeerConfig, GpuPeerError};
 use crate::host::arg_err;
 use crate::validate::{a_finite_cost, above_zero_u32, at_least_one_generation};
 
-/// How a device's driver presents it, which decides whether the
+/// How a device's driver presents it, which determines whether the
 /// watchdog covers it.
 #[psenum(name = "Flynnel.DriverModel")]
 #[derive(Clone, Copy, Default)]
@@ -63,7 +63,7 @@ impl From<CrateDriverModel> for DriverModelKind {
     }
 }
 
-/// The watchdog that applies to one device, and what was read to decide
+/// The watchdog that applies to one device, and what was read to find
 /// it.
 #[psclass(name = "Flynnel.PeerWatchdog")]
 #[derive(Clone, Default)]
@@ -89,20 +89,20 @@ pub struct PeerWatchdog {
     pub driver_model_problem: Option<String>,
     /// Everything that was read and what each read returned, including
     /// the reads that failed. This is the column to quote when a bound
-    /// looks wrong, because it names which of the two reads decided it.
+    /// looks wrong, because it names which of the two reads set it.
     pub basis: String,
 }
 
 /// Reads which watchdog bounds a piece of work on one GPU, and what was
-/// read to decide it.
+/// read to find it.
 ///
 /// On Windows this is the timeout detection and recovery setting: the
 /// driver model says whether the device is covered, and the registry
 /// says for how long. Both are read from the host rather than assumed.
-/// No other platform has an equivalent, and there the answer is that
+/// No other platform has an equivalent, and there the result is that
 /// nothing applies.
 ///
-/// Applies false is a real answer with three causes, and Basis says
+/// Applies false is a real result with three causes, and Basis says
 /// which: a Tcc device is outside the watchdog, TDR level zero turns
 /// detection off, and a platform without TDR has no watchdog to read.
 ///
@@ -170,7 +170,7 @@ impl Cmdlet for GetFlynnelPeerWatchdog {
 // The wave planner
 // ---------------------------------------------------------------------
 
-/// How a wave keeps its frontier.
+/// How a wave maintains its frontier.
 #[psenum(name = "Flynnel.Frontier")]
 #[derive(Clone, Copy, Default)]
 pub enum FrontierKind {
@@ -184,30 +184,30 @@ pub enum FrontierKind {
     Partition,
 }
 
-/// The frontier a wave should keep, and what the model prices it at.
+/// The frontier a wave should use, and what the model prices it at.
 #[psclass(name = "Flynnel.WavePlan")]
 #[derive(Clone, Default)]
 pub struct WavePlan {
-    /// How the frontier is kept.
+    /// How the frontier is maintained.
     pub frontier: FrontierKind,
     /// Generations between rebalances. Null on a global frontier,
     /// which has none, and also on a partition the model says should
-    /// never rebalance, which is a different answer; RebalancesAtAll
+    /// never rebalance, which is a different result; RebalancesAtAll
     /// separates them.
     pub rebalance_every: Option<u32>,
-    /// Whether the chosen plan rebalances at all.
+    /// Whether the plan rebalances at all.
     pub rebalances_at_all: bool,
-    /// What the model expects the chosen frontier to cost per
+    /// What the model expects the planned frontier to cost per
     /// generation.
     pub cost_per_generation_ns: f64,
     /// What it expects a global frontier to cost per generation, which
-    /// is the barrier. Carried beside the chosen cost so the margin is
+    /// is the barrier. Given beside the planned cost so the margin is
     /// readable without a second call.
     pub global_cost_ns: f64,
-    /// How much cheaper the chosen frontier is than a global one. Zero
+    /// How much cheaper the planned frontier is than a global one. Zero
     /// when the plan is global.
     pub saving_ns: f64,
-    /// Blocks in the team the plan was chosen for.
+    /// Blocks in the team the plan was computed for.
     pub width: u32,
     /// Whether an imbalance was supplied. False means the plan is
     /// global because nothing has been observed yet, not because a
@@ -215,22 +215,22 @@ pub struct WavePlan {
     pub imbalance_supplied: bool,
 }
 
-/// Chooses how a wave should keep its frontier, from what the device
+/// Picks how a wave should maintain its frontier, from what the device
 /// costs and what an earlier run observed.
 ///
 /// Two costs trade against each other. A global frontier pays a barrier
 /// every generation and idles no block. A partition pays a rebalance
 /// once every so many generations and idles blocks in between as their
 /// frontiers diverge; one that never rebalances pays nothing and idles
-/// until the divergence reaches the team width.
+/// until the divergence gets to the team width.
 ///
-/// With no imbalance supplied the answer is a global frontier, and
+/// With no imbalance supplied the result is a global frontier, and
 /// ImbalanceSupplied false says that is because nothing has been
-/// observed rather than because a comparison chose it. A wave run that
+/// observed rather than because a comparison set it. A wave run that
 /// way records the imbalance the next plan needs.
 ///
 /// This is the cost model alone. It launches nothing, needs no peer and
-/// no device, and answers the same on a host with no card: the costs
+/// no device, and writes the same row on a host with no card: the costs
 /// are arguments. Measure them on the machine that will run the wave
 /// and pass them here.
 ///
@@ -337,27 +337,27 @@ impl Cmdlet for GetFlynnelWavePlan {
 // The peer's lifecycle
 // ---------------------------------------------------------------------
 
-/// The one peer this process holds.
+/// The one peer this process has.
 ///
 /// One rather than a table, because a peer owns a device context, a
 /// mapped region and a resident kernel, and two of them on one device
 /// contend for all three. `Get-FlynnelGpuPeer` means the live one, and
 /// there is only ever a live one. A call that finds another runspace's
-/// call holding it hands its own to the peer's thread, which runs it
-/// after the one before it, and waits for its own answer.
+/// call holding it passes its own work to the peer's thread, which runs
+/// it after the one before it, and waits for its own result.
 static PEER: Delegated<Option<Running>> = Delegated::new(None, "flynnel-module-gpu-peer");
 
-/// Peers started in this process, so each one's handles carry a number
+/// Peers started in this process, so each one's handles have a number
 /// no later peer reuses.
 static EPOCHS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The running peer and what this module holds against it.
+/// The running peer and what this module tracks for it.
 ///
 /// The crate's tickets and resident handles are plain values with no
 /// peer of their own, and nothing returns a resident block to the pool
-/// when its handle is dropped. So the module keeps every buffer, wave and
-/// mirror it hands out here, frees each exactly once, and drops them all
-/// with the peer; every object it writes carries the epoch, and a call
+/// when its handle is dropped. So the module stores here every buffer,
+/// wave and mirror it returns, frees each exactly once, and drops them
+/// all with the peer; every object it writes includes the epoch, and a call
 /// naming one from an earlier peer is refused.
 pub(crate) struct Running {
     pub(crate) peer: GpuPeer,
@@ -596,7 +596,7 @@ impl Running {
             .ok_or_else(|| gone("wave", id))
     }
 
-    /// Runs a slice of a held wave through a user op. The held wave keeps
+    /// Runs a slice of a held wave through a user op. The held wave stores
     /// the ticket, so its host pushes and reports wait until it retires.
     pub(crate) fn submit_wave(&mut self, id: u64, op: u32, args: &[u8]) -> PsResult<flynnel::gpu_peer::Ticket> {
         let wave = self
@@ -689,7 +689,7 @@ impl Running {
         crate::gpuwide::GpuWideKernel { epoch: self.epoch, id, entry }
     }
 
-    /// Refuses a wide kernel the registry does not hold.
+    /// Refuses a wide kernel the registry does not have.
     pub(crate) fn wide_kernel_held(&self, id: u64) -> PsResult<()> {
         if self.wide_kernels.iter().any(|(i, _)| *i == id) {
             Ok(())
@@ -755,7 +755,7 @@ impl Running {
     }
 }
 
-/// The refusal for a handle the registry no longer holds.
+/// The refusal for a handle the registry no longer has.
 fn gone(what: &str, id: u64) -> PsError {
     arg_err(format!(
         "{what} {id} is not held by the running peer: it was removed already, or belongs to a \
@@ -800,7 +800,7 @@ where
 /// Runs `f` against the peer slot, running peer or not, on the calling
 /// thread or the peer's thread as [`with_running`] does.
 ///
-/// A panic in `f` reaches the caller and leaves the slot as the panic
+/// A panic in `f` gets to the caller and leaves the slot as the panic
 /// left it: the panic happened beside the peer, not inside it, and
 /// refusing every later call would strand a device context with nothing
 /// able to release it.
@@ -926,7 +926,7 @@ impl PeerConfig {
     /// one of zeros.
     ///
     /// Every argument is optional and in the cmdlet's parameter order,
-    /// and an omitted one keeps its default, so one `new` answers every
+    /// and an omitted one keeps its default, so one `new` covers every
     /// arity. It refuses what the cmdlet refuses: no lanes, a LaneTeams
     /// list whose length is not the lane count, and user ops given in more
     /// than one of source, PTX and native code.
@@ -1076,7 +1076,7 @@ impl PeerConfig {
 /// UserOpsCuda, UserOpsPtx or UserOpsNative gives the peer its one
 /// flynnel_user_op hook,
 /// which Submit-FlynnelGpuOp -UserOp, Submit-FlynnelGpuWave and
-/// New-FlynnelGpuRecipe reach. The text goes to the driver as it stands: a
+/// New-FlynnelGpuRecipe use. The text goes to the driver unchanged: a
 /// kernel with a bad address faults the device, one that never returns trips
 /// the driver's watchdog, and either can take the peer down with it. Source
 /// needs the NVRTC library on the host when the peer starts.
@@ -1213,7 +1213,7 @@ pub struct PeerRow {
     /// requested width to the device's multiprocessor count. Below
     /// BlocksPerLaneRequested means the clamp fired.
     pub team_size: u32,
-    /// Blocks per lane the config asked for.
+    /// Blocks per lane the config set.
     pub blocks_per_lane_requested: u32,
     /// Whether the peer narrowed the team. A team wider than the
     /// device loses ranks at its barrier, so the clamp is a correction
@@ -1248,7 +1248,7 @@ pub struct PeerRow {
     /// Whether init served the host's stored record rather than measured.
     pub calibration_served: bool,
     /// The stored record's launch median, nanoseconds; null when the host
-    /// held no record for this device.
+    /// had no record for this device.
     pub stored_launch_ns: Option<u64>,
     /// The stored record's round-trip median, nanoseconds.
     pub stored_rtt_median_ns: Option<u64>,
@@ -1258,14 +1258,14 @@ pub struct PeerRow {
     /// taken.
     pub probe_rtt_median_ns: Option<u64>,
     /// Which peer this is, counting from one in this process. Every
-    /// ticket, buffer, wave and mirror the peer hands out carries it.
+    /// ticket, buffer, wave and mirror the peer returns includes it.
     pub epoch: u64,
     /// Whether Suspend-FlynnelGpuPoller has paused the poller.
     pub poller_paused: bool,
     /// Team barriers whose deadline expired since the peer started. Zero
     /// at a team size of one.
     pub barrier_expiries: u32,
-    /// The deepest a lane's ring stood at one of those expiries.
+    /// The greatest depth a lane's ring had at one of those expiries.
     pub barrier_depth_max: u32,
     /// The longest rank zero waited at a team barrier that assembled,
     /// nanoseconds. Zero at a team size of one.
@@ -1331,8 +1331,8 @@ fn peer_row(slot: &Option<Running>) -> PeerRow {
 
 /// Reads the peer this process is running, or says there is none.
 ///
-/// Running false is a row, never an absent one: a script asking whether
-/// a peer exists has to get an answer it can branch on.
+/// Running false is a row, never an absent one: a script checking
+/// whether a peer exists has to get a result it can branch on.
 ///
 /// Every timing column was measured when the peer started and is not
 /// re-measured by this call. They describe the host as it was at init:
@@ -1369,7 +1369,7 @@ pub(crate) fn running_lane_rows() -> Option<Vec<crate::gpuops::GpuLane>> {
     with_slot(|slot| slot.as_ref().map(Running::lane_rows))
 }
 
-/// The waves the running peer holds, for the drive's `peer\waves`
+/// The waves the running peer has, for the drive's `peer\waves`
 /// level, or None when no peer runs.
 pub(crate) fn running_wave_rows() -> Option<Vec<crate::gpuops::GpuWave>> {
     with_slot(|slot| slot.as_ref().map(Running::wave_rows))
@@ -1377,24 +1377,23 @@ pub(crate) fn running_wave_rows() -> Option<Vec<crate::gpuops::GpuWave>> {
 
 /// Whether a peer is running, for the Flynnel drive's peer level.
 ///
-/// Separate from the row because the drive asks the question far more
-/// often than it needs the answer: enumerating a container, testing a
-/// path and checking a leaf all ask, and building a full row to
-/// answer a boolean would read the calibration and the pool each
-/// time.
+/// Separate from the row because the drive checks this far more often
+/// than it needs the full row: enumerating a container, testing a path
+/// and checking a leaf all check it, and building a full row to return
+/// a boolean would read the calibration and the pool each time.
 pub(crate) fn peer_is_running() -> bool {
     with_slot(|slot| slot.is_some())
 }
 
 /// The running peer's row, or None when none is, so the drive's
-/// `peer\summary` leaf answers the same object Get-FlynnelGpuPeer
+/// `peer\summary` leaf returns the same object Get-FlynnelGpuPeer
 /// writes rather than a second rendering of it.
 pub(crate) fn running_peer_row() -> Option<PeerRow> {
     with_slot(|slot| if slot.is_none() { None } else { Some(peer_row(slot)) })
 }
 
 /// The watchdog row for the running peer's device, or None when no
-/// peer runs, so the drive's `peer\watchdog` leaf answers the object
+/// peer runs, so the drive's `peer\watchdog` leaf returns the object
 /// Get-FlynnelPeerWatchdog writes for that device.
 pub(crate) fn running_peer_watchdog_row() -> Option<PeerWatchdog> {
     // The ordinal is the running peer's own, so a peer torn down and
@@ -1411,19 +1410,19 @@ pub(crate) fn running_peer_watchdog_row() -> Option<PeerWatchdog> {
 /// One peer per process. A peer owns a device context, a mapped region
 /// and a resident kernel, and a second one on the same device would
 /// contend for all three, so a call made while one is running is
-/// refused and says so. Remove-FlynnelGpuPeer tears the running one
+/// refused and reports it. Remove-FlynnelGpuPeer tears the running one
 /// down first.
 ///
 /// A host with no loadable CUDA driver is refused before anything is
 /// created. That order matters: the check is made against the driver's
 /// own loadability rather than by attempting the call and catching
 /// what comes back, because the failing shape this family has already
-/// had once was a CUDA entry point reached before the driver was known
+/// had once was a CUDA entry point called before the driver was known
 /// to be there.
 ///
 /// Starting a peer makes the device primary context current on the
 /// calling thread. A consumer that built its own context finds its
-/// later launches on the primary one instead, and the row says so
+/// later launches on the primary one instead, and the row reports it
 /// through DisplacedForeignContext rather than leaving it to be
 /// discovered at a launch far from the cause.
 ///
@@ -1458,7 +1457,7 @@ impl Cmdlet for NewFlynnelGpuPeer {
         #[expect(
             clippy::manual_unwrap_or_default,
             reason = "an absent Config is the crate's defaults by the parameter's contract, and the \
-                      match says so where a default substitution would read as a swallowed value"
+                      match reports it where a default substitution would read as a swallowed value"
         )]
         let config = match self.config.take() {
             Some(c) => c,
@@ -1470,8 +1469,8 @@ impl Cmdlet for NewFlynnelGpuPeer {
             return Ok(());
         }
         // The row is built inside and written after: the next command in
-        // the pipeline runs on this thread, and one that reaches the peer
-        // while this call still held it would wait for an answer this call
+        // the pipeline runs on this thread, and one that gets to the peer
+        // while this call still held it would wait for a result this call
         // gives only once it returns.
         let row = with_slot(move |slot| -> PsResult<PeerRow> {
             can_start(slot)?;
@@ -1520,7 +1519,7 @@ fn can_start(slot: &Option<Running>) -> PsResult<()> {
 /// moment nothing chose.
 ///
 /// Removing when nothing is running is not an error. It writes false
-/// and warns, so a cleanup block does not have to ask first.
+/// and warns, so a cleanup block does not have to check first.
 ///
 /// # Examples
 ///
@@ -1628,7 +1627,7 @@ pub enum LinalgOpKind {
 }
 
 /// The kernel a batched decomposition of one size would use, and the
-/// bounds that decided it.
+/// bounds that set it.
 #[psclass(name = "Flynnel.LinalgChoice")]
 #[derive(Clone, Default)]
 pub struct LinalgChoice {
@@ -1663,13 +1662,13 @@ pub struct LinalgChoice {
 }
 
 /// Reads which batched kernel a decomposition of one size would use,
-/// and the measured bounds that decide it.
+/// and the measured bounds that set it.
 ///
 /// Two families implement each decomposition: the Jacobi kernels, and
 /// Householder reduction followed by bisection. Which one wins moves
 /// with the matrix dimension, and the crossover differs between
 /// symmetric eigenvalues and singular values, so a caller sizing a
-/// batch gets a different answer for each.
+/// batch gets a different result for each.
 ///
 /// The crossovers are measured rather than assumed. Bisection is
 /// chosen for symmetric eigenvalues from dimension 32, where it was
@@ -1707,12 +1706,12 @@ pub struct GetFlynnelLinalgMethod {
     /// The matrix dimension.
     #[param(mandatory, position = 0, validate_with = above_zero_u32)]
     pub n: u32,
-    /// How many matrices the call carries. One when unset, which puts
+    /// How many matrices are in the call. One when unset, which puts
     /// every size on the block layout.
     #[param(position = 1)]
     pub batch: Option<u32>,
     /// Symmetric eigenvalues or singular values. The two have
-    /// different measured crossovers, so this changes the answer.
+    /// different measured crossovers, so this changes the result.
     #[param(position = 2)]
     pub operation: LinalgOpKind,
 }

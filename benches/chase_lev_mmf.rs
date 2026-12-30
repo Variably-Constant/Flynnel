@@ -7,7 +7,7 @@
 //! 1. **chase_lev_mmf** - end-to-end round-trip (originator dispatches,
 //!    a single worker thread drains + publishes the reply through the
 //!    MMF latch, originator polls the latch). Unpinned; the OS
-//!    scheduler picks core placement.
+//!    scheduler places the threads on cores.
 //! 2. **substrate_only** - storage-layer-only measurements: Chase-Lev
 //!    push+pop same-thread, Chase-Lev push+steal same-thread (CAS-on-top
 //!    path that cross-thread / cross-process thieves use), and latch
@@ -19,7 +19,7 @@
 //!
 //! ## Bench-audit notes (per the project hard rule)
 //!
-//! - **Same payload**: every round-trip carries `(I32, I32)` =
+//! - **Same payload**: every round-trip sends `(I32, I32)` =
 //!   `2 + 4 + 1 + 4 = 11` encoded bytes after `wire::encode_args`.
 //! - **Same handler shape**: a registered `adder` closure returns a
 //!   4-byte u32 reply.
@@ -28,7 +28,7 @@
 //!   varies across the tiered variants.
 //! - **No surplus locks or allocs in the originator hot path**: the
 //!   benched closure inside `iter` only does dispatch + wait; reusable
-//!   buffers live outside the iter closure scope.
+//!   buffers are outside the iter closure scope.
 
 #![allow(clippy::missing_docs_in_private_items)]
 
@@ -59,7 +59,7 @@ fn temp_path(label: &str, n: u32) -> std::path::PathBuf {
     p
 }
 
-/// Pairs of pinned cores picked by [`pick_pinned_pairs`], one per
+/// Pairs of pinned cores from [`pick_pinned_pairs`], one per
 /// coherence tier.
 struct PinnedPairs {
     /// SMT-sibling pair: cores that share an L1 cache (two logical
@@ -250,7 +250,7 @@ fn bench_substrate_only(c: &mut Criterion) {
     let mut out = Vec::new();
     group.bench_function("latch_alloc_publish_read_same_thread", |b| {
         b.iter(|| {
-            let off = latches.alloc();
+            let off = latches.alloc().expect("a free reply cell");
             latches.publish(off, &[1u8, 2, 3, 4]).expect("publish");
             latches.read_result(off, &mut out).expect("read");
             latches.reset(off).expect("reset");

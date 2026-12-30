@@ -8,7 +8,7 @@
 //! Extends the pattern to bisect-variant selection in
 //! [`crate::sched::par_iter::for_each_chunk`].
 //!
-//! [`VariantRouting::ComputeBatchAdaptive`] picks between
+//! [`VariantRouting::ComputeBatchAdaptive`] switches between
 //! `ProducerMaxLenWorkers` (large N) and `RayonStyleReplenish`
 //! (small N) for PortBound work; other profiles use the default
 //! lazy-steal bisect. Resolved once per dispatch entry: one
@@ -35,7 +35,7 @@ use crate::cpu_info::{Vendor, cpu_info};
 use crate::dispatch_profile::DispatchProfile;
 use crate::sched::plan::BisectVariant;
 
-/// Routing decision for [`crate::sched::par_iter::for_each_chunk`].
+/// Routing setting for [`crate::sched::par_iter::for_each_chunk`].
 ///
 /// `Auto` defers to [`cpuid_default_routing`]; the other variants
 /// pin the routing for the rest of the process.
@@ -75,9 +75,9 @@ const TAG_COMPUTE_BATCH_ADAPTIVE: u8 = 2;
 
 /// Batch-size threshold for the [`VariantRouting::ComputeBatchAdaptive`]
 /// routing fork. At
-/// `batch_size >= COMPUTE_BATCH_LARGE_N` the routing picks
+/// `batch_size >= COMPUTE_BATCH_LARGE_N` the routing uses
 /// `ProducerMaxLenWorkers` (Zen3 Compute/100k +19.6%); below it
-/// picks `RayonStyleReplenish` (Zen3 Compute/10k +37.6%). Genoa
+/// it uses `RayonStyleReplenish` (Zen3 Compute/10k +37.6%). Genoa
 /// 44T is tied on both sides so this fork is safe to fire on any
 /// AMD host with vendor == Amd.
 pub const COMPUTE_BATCH_LARGE_N: u32 = 50_000;
@@ -157,7 +157,7 @@ pub fn migrate_variant_routing(routing: VariantRouting) {
 ///   map to PortBound per
 ///   [`crate::sched::adaptive_profile::WorkloadClass::to_dispatch_profile`]).
 ///
-/// Otherwise, picks `ProducerMaxLenWorkers` for
+/// Otherwise, returns `ProducerMaxLenWorkers` for
 /// `batch_size >= COMPUTE_BATCH_LARGE_N` and `RayonStyleReplenish`
 /// for smaller batches.
 #[inline]
@@ -168,8 +168,8 @@ pub fn pick_variant_for_profile(
     pick_variant_under(active_variant_routing(), profile, batch_size)
 }
 
-/// The same choice under a routing the caller names, so a reader of
-/// this decision does not have to move the process-wide tag to see it.
+/// The same variant under a routing the caller names, so code that
+/// reads it does not have to move the process-wide tag to see it.
 /// `Auto` resolves to the CPUID default, as [`active_variant_routing`]
 /// does.
 #[inline]
@@ -206,8 +206,8 @@ mod tests {
     /// and any other tag reads as Auto.
     ///
     /// Over the tag rather than the process-wide cell, so the tests in
-    /// this module neither wait for each other nor answer each other's
-    /// reads.
+    /// this module neither wait for each other nor change what the
+    /// others read.
     #[test]
     fn every_routing_survives_its_tag() {
         for routing in [
@@ -231,7 +231,7 @@ mod tests {
         assert_eq!(
             pick_variant_under(VariantRouting::Auto, DispatchProfile::PortBound, 10_000),
             pick_variant_under(cpuid_default_routing(), DispatchProfile::PortBound, 10_000),
-            "Auto picks what this host's CPUID default picks"
+            "Auto gives what this host's CPUID default gives"
         );
     }
 

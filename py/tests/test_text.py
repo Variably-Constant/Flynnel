@@ -6,8 +6,8 @@ import flynnel
 from flynnel import kernels
 from flynnel.kernels import TextTransform
 
-# Over 64 KiB, so the kernels cut it into several blocks, and not all ASCII,
-# so a match's code point and its UTF-8 byte part company.
+# Over 64 KiB, so the kernels split it into several blocks, and not all
+# ASCII, so a match's code point index and its UTF-8 byte offset differ.
 LOG = "".join(
     f"line {i} café ERROR naïve\r\n" if i % 7 == 0 else f"line {i} plain\n"
     for i in range(20_000)
@@ -96,7 +96,7 @@ def test_a_str_with_no_utf8_form_raises_before_any_work():
         kernels.search_text("a\ud800b", "a")
 
 
-def test_a_plan_changes_how_the_blocks_run_and_never_the_answer():
+def test_a_plan_changes_how_the_blocks_run_and_never_the_result():
     plain = [m.index for m in kernels.search_text(LOG, "ERROR")]
     for plan in (
         flynnel.JobPlan(14, len(LOG), workers=1),

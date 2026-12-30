@@ -76,8 +76,8 @@ const OP_CLOCK: u32 = layout::OP_USER_BASE + 300;
 const OP_NOTHING: u32 = layout::OP_USER_BASE + 301;
 const OP_CHAIN: u32 = layout::OP_USER_BASE + 302;
 
-/// Bytes of resident-parameter block a slot carries before the payload a
-/// user op is handed: `submit_user` writes the arguments after it, and
+/// Bytes of resident-parameter block a slot has before the payload a
+/// user op is given: `submit_user` writes the arguments after it, and
 /// `read_result` returns the slot from its start.
 const RESIDENT_PREFIX: usize = 8;
 

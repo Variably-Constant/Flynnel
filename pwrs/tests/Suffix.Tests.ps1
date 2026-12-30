@@ -3,7 +3,7 @@
 # pwsh 7 binds a string such as '2MB' by itself and Windows PowerShell
 # 5.1 does not, so the checks that matter most are the ones that run on
 # 5.1. Every expected value in the table is what pwsh 7.6.6 bound for the
-# same text, and on 7 the suite asks 7 again rather than trusting the
+# same text, and on 7 the suite checks 7 again rather than trusting the
 # table.
 
 BeforeAll {
@@ -76,7 +76,7 @@ Describe 'the forms a size suffix reads' {
         }
     }
 
-    It 'binds a size read from text, which is how a size reaches a script from a file' {
+    It 'binds a size read from text, which is how a size gets to a script from a file' {
         $row = 'SlotBytes,SlotsPerLane,VramBlockBytes', '4KB,1KB,1MB' | ConvertFrom-Csv
         $config = New-FlynnelGpuPeerConfig -SlotBytes $row.SlotBytes -SlotsPerLane $row.SlotsPerLane `
             -VramBlockBytes $row.VramBlockBytes
@@ -95,7 +95,7 @@ Describe 'the forms a size suffix reads' {
     It 'leaves the binder to refuse what it refuses' {
         # A space inside, a suffix pwsh 7 does not have, a negative into
         # an unsigned parameter, and a value past what the parameter
-        # holds. Each is refused by the binder on both editions.
+        # can store. Each is refused by the binder on both editions.
         { New-FlynnelGpuPeerConfig -SlotBytes '2 MB' } | Should -Throw
         { New-FlynnelGpuPeerConfig -SlotBytes '2MiB' } | Should -Throw
         { New-FlynnelGpuPeerConfig -SlotBytes '-1KB' } | Should -Throw

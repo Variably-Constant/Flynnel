@@ -1,13 +1,13 @@
 //! What resolving a call site costs when the per-thread cache misses.
 //!
-//! `site_for_location` is reached by every `#[track_caller]` dispatch
-//! entry. A per-thread one-slot cache answers a caller that keeps
-//! hitting the same textual site, so the registry behind it is reached
+//! `site_for_location` is called by every `#[track_caller]` dispatch
+//! entry. A per-thread one-slot cache serves a caller that keeps
+//! hitting the same textual site, so the registry behind it is used
 //! only when a thread alternates between sites, which a driver loop
-//! running several kernels does on every call. That miss path held a
-//! `RwLock<HashMap>` and now holds an open-addressed table of leaked
-//! nodes, and the standing criterion says a change to a shipped path
-//! is measured rather than reasoned about.
+//! running several kernels does on every call. That miss path is an
+//! open-addressed table of leaked nodes in place of a `RwLock<HashMap>`,
+//! and a change to a shipped path is measured rather than reasoned
+//! about.
 //!
 //! # Shape
 //!
@@ -28,7 +28,7 @@
 //!            This is the shipped path end to end, and it says whether
 //!            the `table` cell tracks the code or only resembles it.
 //!
-//! Both registry shapes are written out here rather than reached
+//! Both registry shapes are written out here rather than called
 //! through the crate, so one binary times both and the comparison is
 //! between two cells of one run instead of between two builds on two
 //! clocks. `real` is the crate's own, because it is the function whose
@@ -45,13 +45,13 @@
 //! alone would price the uncontended lock and miss the whole effect.
 //!
 //! Each cell is read as its median over `REPEATS`, and the control is
-//! subtracted so the answer is the lookup's own cost rather than the
+//! subtracted so the result is the lookup's own cost rather than the
 //! harness's. The control is interleaved with the other three and its
 //! median is what gets subtracted: sampled only at the ends it would
-//! sit on the two extremes of the warm-up curve while every other cell
+//! be at the two extremes of the warm-up curve while every other cell
 //! averaged over the whole of it.
 //!
-//! What decides whether a difference holds is the span of the control
+//! What shows whether a difference is real is the span of the control
 //! across its own repeats. A figure smaller than that span was not
 //! resolved by the run.
 
@@ -87,7 +87,7 @@ const REPEATS: usize = 7;
 const SLOTS: usize = 2048;
 const MASK: usize = SLOTS - 1;
 
-/// The value a lookup answers for a key the registry does not hold.
+/// The value a lookup returns for a key the registry does not hold.
 /// Both shapes use it, so neither is credited with a shorter miss.
 const ABSENT: usize = 0;
 

@@ -1,15 +1,15 @@
 # The lever family: that every switch has a row, that a set which did
-# not take says so, and that the allowed width is a number the host
+# not take reports it, and that the allowed width is a number the host
 # agrees with.
 #
-# What this file cannot test, said first. A lever latches on its first
-# read and holds for the life of the process, and this suite shares a
+# What this file cannot test, said first. A lever is read once, on first
+# use, and stays fixed for the life of the process, and this suite shares a
 # process with every suite that ran before it - each of which has
 # dispatched, and dispatching reads levers. So by the time anything
 # here runs, the latching levers are already resolved and the case
-# "a set before the first read takes effect" is not reachable from
+# "a set before the first read takes effect" cannot happen from
 # inside a shared session. It is skipped by name below rather than
-# quietly omitted, and the case that is reachable, a set that does not
+# quietly omitted, and the case that can happen, a set that does not
 # take, is asserted rather than assumed.
 
 BeforeAll {
@@ -32,7 +32,7 @@ Describe 'the types and enums this family exports' {
     It 'shapes each type the way its cmdlet documents' {
         foreach ($type in 'Flynnel.Lever', 'Flynnel.AllowedWidth', 'Flynnel.ServePolicyState') {
             @(Get-FlynnelTypeProperty -TypeName $type).Count |
-                Should -BeGreaterThan 0 -Because "$type must carry something"
+                Should -BeGreaterThan 0 -Because "$type must have something"
         }
     }
 
@@ -88,9 +88,9 @@ Describe 'Get-FlynnelLever' {
         }
     }
 
-    It 'carries a measured price on each switch that defaults on' {
+    It 'has a measured price on each switch that defaults on' {
         # A switch that ships on has to say what it costs. A switch that
-        # nothing has measured yet carries no price, and that is honest
+        # nothing has measured yet has no price, and that is honest
         # rather than an omission.
         foreach ($name in 'oncore_spread', 'allowed_width', 'calibration_refusal',
                           'join_park_oversubscribed') {
@@ -115,7 +115,7 @@ Describe 'Get-FlynnelLever' {
         }
     }
 
-    It 'answers for one lever when asked' {
+    It 'writes the row for one lever when asked' {
         $one = Get-FlynnelLever -Name oncore_spread
         @($one).Count | Should -Be 1
         $one.Name | Should -Be 'oncore_spread'
@@ -159,7 +159,7 @@ Describe 'Get-FlynnelLever' {
             Should -Be 1
     }
 
-    It 'answers to its Fly alias' {
+    It 'runs under its Fly alias' {
         @(Get-FlyLever).Count | Should -Be $script:Levers.Count
     }
 
@@ -191,7 +191,7 @@ Describe 'Set-FlynnelLever' {
         # This is the case the family exists for. BeforeAll read every
         # lever, so oncore_spread is resolved for certain; setting it
         # to the opposite must change the variable and leave the value
-        # alone, and must say so rather than returning a row that looks
+        # alone, and must report it rather than returning a row that looks
         # like a successful set.
         $before = Get-FlynnelLever -Name oncore_spread
         $opposite = if ($before.Value -eq 'true') { 'off' } else { 'on' }
@@ -201,11 +201,11 @@ Describe 'Set-FlynnelLever' {
         $after.Value | Should -Be $before.Value -Because 'a resolved lever does not move'
         $after.VariableValue | Should -Be $opposite -Because 'the variable was written even though it did not take'
         $after.EffectiveMatchesVariable | Should -BeFalse
-        @($warned).Count | Should -BeGreaterThan 0 -Because 'a set that did not take must say so'
+        @($warned).Count | Should -BeGreaterThan 0 -Because 'a set that did not take must report it'
         ($warned -join ' ') | Should -Match 'oncore_spread'
     }
 
-    It 'writes nothing and answers nothing under WhatIf' {
+    It 'changes nothing and writes nothing under WhatIf' {
         $before = Get-FlynnelLever -Name oncore_spread
         $opposite = if ($before.VariableValue -eq 'on') { 'off' } else { 'on' }
         @(Set-FlynnelLever -Name oncore_spread -Value $opposite -WhatIf).Count | Should -Be 0
@@ -218,7 +218,7 @@ Describe 'Set-FlynnelLever' {
     }
 
     It 'takes effect on a lever nothing has read' {
-        # Not reachable from inside a shared session: every latching
+        # Not possible from inside a shared session: every latching
         # lever was resolved by BeforeAll, and by the suites that ran
         # before this one, each of which dispatched. A test that set a
         # lever and asserted it took would be asserting about a process
@@ -247,7 +247,7 @@ Describe 'Get-FlynnelAllowedWidth' {
     }
 
     It 'reports the width whether or not the lever is on' {
-        # The lever decides whether a plan is capped by the width, not
+        # The lever determines whether a plan is capped by the width, not
         # whether the width is read. A row that returned nothing with
         # the lever off would hide the number a caller came for.
         $script:Width.LeverOn | Should -BeOfType [bool]
@@ -264,7 +264,7 @@ Describe 'Get-FlynnelAllowedWidth' {
 }
 
 Describe 'Get-FlynnelServePolicy' {
-    It 'reports a policy and says whether it carries a bound' {
+    It 'reports a policy and says whether it has a bound' {
         $p = Get-FlynnelServePolicy
         $p.Policy | Should -BeIn @('Spread', 'Any', 'Occupancy', 'SpreadAt')
         $p.HasBound | Should -BeOfType [bool]

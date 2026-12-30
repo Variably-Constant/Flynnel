@@ -1,12 +1,12 @@
 //! The declared kernels' descriptions under `flynnel.kernels`: what each
-//! kernel takes and answers, as the module's cmdlet for it declares its
-//! parameters, and the revision of the kernels' answers.
+//! kernel takes and returns, as the module's cmdlet for it declares its
+//! parameters, and the revision of the kernels' results.
 //!
-//! `DESCRIPTORS` holds one `KernelDescriptor` per kernel this build
-//! carries, in the module's order, and `descriptor_for` finds one by the
-//! kernel's name or its cmdlet's. `REVISION` rises whenever a change can
-//! change what some kernel answers, so two builds reporting the same
-//! revision answer alike.
+//! `DESCRIPTORS` contains one `KernelDescriptor` per kernel in this build,
+//! in the module's order, and `descriptor_for` finds one by the kernel's
+//! name or its cmdlet's. `REVISION` rises whenever a change can change what
+//! some kernel returns, so two builds that report the same revision return
+//! the same results.
 
 use pyo3::prelude::*;
 use pyo3::types::{PyModule, PyTuple};
@@ -35,7 +35,7 @@ mirror_enum! {
 }
 
 mirror_enum! {
-    /// What a kernel answers, as the module's cmdlet answers it.
+    /// What a kernel returns, as the module's cmdlet returns it.
     AnswerKind mirrors flynnel::kernels::AnswerKind in "flynnel.kernels" at "kernels" {
         /// An array of doubles.
         Doubles,
@@ -160,7 +160,7 @@ impl ParamDescriptor {
 }
 
 /// One declared kernel: its name, the module's cmdlet that runs it, and
-/// what it takes and answers.
+/// what it takes and returns.
 #[pyclass(module = "flynnel.kernels", frozen)]
 pub struct KernelDescriptor {
     inner: &'static kernels::KernelDescriptor,
@@ -186,7 +186,7 @@ impl KernelDescriptor {
         self.inner.input.into()
     }
 
-    /// What it answers.
+    /// What it returns.
     #[getter]
     fn answer(&self) -> AnswerKind {
         self.inner.answer.into()

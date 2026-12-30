@@ -2,7 +2,7 @@
 //! run a full trajectory to completion, and the fewest-actions one is
 //! kept - regardless of which finished first.
 //!
-//! The winning explorer is deliberately made the SLOWEST to finish
+//! The winning explorer is deliberately made the slowest to finish
 //! (it sleeps longest), so this demonstrates the semantic that
 //! distinguishes `explore_select` from `race_variants`: a
 //! first-past-the-post race would cancel and discard the best-scoring
@@ -74,8 +74,8 @@ fn main() {
     let n = 32usize;
     let plan = JobPlan::new(6, n as u32);
 
-    // The primitive: all N explorers run to completion; comparator
-    // picks fewest actions.
+    // The primitive: all N explorers run to completion; the comparator
+    // ranks fewest actions best.
     let t0 = Instant::now();
     let (idx, best) =
         explore_select(&plan, n, run_episode, |a, b| a.actions < b.actions).expect("n > 0");
@@ -87,7 +87,7 @@ fn main() {
     let worst = all.iter().max_by_key(|e| e.actions).expect("nonempty");
 
     println!("[1] {n} explorers, all run to completion");
-    println!("    winner: clone {} with {} actions (reached goal: {})",
+    println!("    winner: clone {} with {} actions (got to the goal: {})",
              best.clone_id, best.actions, best.reached);
     println!("    brute-force argmin: clone {} with {} actions",
              truth.clone_id, truth.actions);
@@ -95,7 +95,7 @@ fn main() {
     assert_eq!(idx, truth.clone_id, "index must point at the winner");
     println!("    -> MATCHES brute force: VERIFIED\n");
 
-    // The distinguishing property: the winner slept the LONGEST (it
+    // The distinguishing property: the winner slept the longest (it
     // had the fewest actions), so it finished last. A first-past-the-
     // post race would have canceled it in favor of clone {worst}.
     let winner_sleep = 240_000u64 / best.actions.max(1) as u64;

@@ -5,12 +5,12 @@
 //!
 //! `adaptive_seed_depth` turns a per-item estimate into a leaf count by
 //! rounding up to a power of two, so a workload whose `est * items`
-//! sits near a boundary seeds a different number of leaves depending on
+//! is near a boundary seeds a different number of leaves depending on
 //! where the estimate happened to land. One measured cell read 233,
 //! 233, 365 and 382 ns for the same operation across four runs and
 //! seeded 32, 32, 64 and 64 leaves.
 //!
-//! ## Three regimes, because callers live in all of them
+//! ## Three regimes, because callers are in all of them
 //!
 //! - `straddle` - the estimate alternates across a boundary every
 //!   dispatch. The worst case, and the only one either mechanism can
@@ -18,10 +18,10 @@
 //! - `stable` - the estimate is fixed at a target the worker floor
 //!   barely binds. Both mechanisms are pure cost here.
 //! - `pinned` - the estimate is so far under the floor that `max()`
-//!   supplies the whole target and the estimate reaches nothing. A
+//!   supplies the whole target and the estimate affects nothing. A
 //!   consumer's sites are mostly here.
 //!
-//! The two cost regimes decide whether either mechanism is shippable: a
+//! The two cost regimes show whether either mechanism is shippable: a
 //! cost there is paid by every caller, including those that can never
 //! cross a boundary.
 //!
@@ -40,7 +40,7 @@
 //! quiet, which is the only kind available.
 //!
 //! Every arm owns a distinct `CallSiteState`, so the depth one arm
-//! settles on and the average it learns never become another's starting
+//! settles on and the average it records never become another's starting
 //! condition.
 //!
 //! ## What the reported line says
@@ -58,12 +58,12 @@
 //! distribution across quiet and loaded runs can be read off real runs
 //! rather than assumed.
 //!
-//! It answers a different question from the two orders, and neither
+//! It addresses a different question from the two orders, and neither
 //! subsumes the other. Alternation catches load that arrives or departs
 //! during a group, because that lands on some arms and not others; load
 //! present across both orders moves them equally and they agree. So a
 //! pair of orders can agree while both were measured under the same
-//! contention, and the occupancy figure is what would say so.
+//! contention, and the occupancy figure is what would report it.
 //!
 //! ## The split model's update
 //!
@@ -85,7 +85,7 @@ use flynnel::sched::call_site::{CallSiteState, SiteRef};
 use flynnel::sched::hybrid::hybrid_auto_split_ranges;
 use flynnel::sched::par_iter::{for_each_chunk, set_seed_hysteresis};
 
-/// One site per arm per ordering, so nothing a site learns crosses
+/// One site per arm per ordering, so nothing a site records crosses
 /// between them.
 static SITES: [CallSiteState; 16] = [const { CallSiteState::new() }; 16];
 
@@ -194,7 +194,7 @@ fn bench_stable(c: &mut Criterion) {
 }
 
 /// 4096 items at 100 ns gives a target of 0.41, which the worker floor
-/// lifts to the worker count: the estimate reaches the decision not at
+/// lifts to the worker count: the estimate gets to the leaf count not at
 /// all. A cost that appears only when the floor binds shows here.
 fn bench_pinned(c: &mut Criterion) {
     register(c, "pinned", 4_096, (100, 100), &[OFF, ON], 12);
@@ -209,7 +209,7 @@ static SPLIT_SITES: [CallSiteState; 3] = [const { CallSiteState::new() }; 3];
 /// normal one in turn, the backend figures of one recorded module split
 /// call at 717 and 88 ns an item (`stalled`), and one whole split call of
 /// 1024 items whose halves do nothing, on the default backend
-/// (`whole_call`), for the cost the update sits inside.
+/// (`whole_call`), for the cost the update is part of.
 fn bench_split_update(c: &mut Criterion) {
     const N: usize = 16_384;
     let mut group = c.benchmark_group("split_update");

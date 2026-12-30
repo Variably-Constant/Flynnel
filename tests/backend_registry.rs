@@ -43,8 +43,8 @@ fn the_cpu_backend_is_always_present() {
 
 #[test]
 fn a_backend_nobody_registered_does_not_resolve() {
-    // Asking for one that is not there must answer no rather than
-    // hand back something else wearing its name.
+    // Looking up one that is not there must return nothing rather than
+    // something else wearing its name.
     assert!(
         backend_by_id(&Backend::Cuda { device_id: 0 }).is_none(),
         "no CUDA backend is registered in this test binary"
@@ -91,7 +91,7 @@ fn an_op_with_no_bound_kernel_runs_its_cpu_implementation() {
     let report = dispatch_accel(&plan, op, 256, &[KernelArg::U32(7)], &[KernelArg::U32(7)]);
 
     assert_eq!(ran.load(Ordering::Relaxed), 1, "the CPU implementation ran exactly once");
-    assert_eq!(items.load(Ordering::Relaxed), 256, "and was handed the item count");
+    assert_eq!(items.load(Ordering::Relaxed), 256, "and was given the item count");
     assert!(report.cpu_ns.is_some(), "its time was measured");
     assert!(report.backend_ns.is_none(), "no kernel ran, so there is no kernel time");
     assert!(!report.fell_back, "nothing was attempted and failed; there was nothing to attempt");
@@ -129,7 +129,7 @@ fn an_op_reports_the_name_it_was_registered_under() {
 
 #[test]
 fn dispatching_an_op_repeatedly_keeps_running_it() {
-    // The learned model changes placement over calls; with no
+    // The measured model changes placement over calls; with no
     // accelerator bound, every one of those placements must still end
     // in the CPU implementation having run.
     let ran = Arc::new(AtomicUsize::new(0));
@@ -164,7 +164,7 @@ fn a_zero_count_dispatch_still_runs_and_reports() {
 }
 
 #[test]
-fn kernel_args_carry_their_payload_to_the_implementation() {
+fn kernel_args_pass_their_payload_to_the_implementation() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let s = Arc::clone(&seen);
     let op = register_accel_op("test_args", 4, move |_count, args| {

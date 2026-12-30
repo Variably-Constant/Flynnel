@@ -3,9 +3,10 @@
 //! the file kernels are in [`files`] and the text kernels in [`text`].
 //!
 //! Every kernel's partition, per-block work and combine is the crate's, so
-//! an answer here matches the module's and the native runner's to the bit:
-//! a job cuts its input from the input alone and folds its blocks in block
-//! order, so neither the worker count nor the plan reaches an answer.
+//! a result here matches the module's and the native runner's to the bit.
+//! A job splits its input into blocks that depend on the input alone, and
+//! combines the blocks in block order, so neither the worker count nor the
+//! plan changes a result.
 //!
 //! An array of integers, float32 or float64 numbers (an `array.array`, a NumPy
 //! array, a memoryview) is read in one step, and any other sequence one
@@ -23,9 +24,9 @@
 //! `plan` is optional everywhere. Without one the kernel builds a plan
 //! whose band comes from the item count, capped at the Hierarchical band.
 //! A plan governs how the job's blocks are dispatched, never the blocks, so
-//! it never changes the answer. A background plan, or a background scope
+//! it never changes the result. A background plan, or a background scope
 //! open on the calling thread, makes the dispatch background work, and one
-//! that stops raises `BackgroundStopped` and answers nothing.
+//! that stops raises `BackgroundStopped` and returns no value.
 
 use pyo3::buffer::{ElementType, PyBuffer};
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyTypeError, PyValueError};
@@ -53,9 +54,9 @@ mirror_enum! {
         Abs,
         /// `-x`.
         Negate,
-        /// `1 / x`, which answers an infinity at zero.
+        /// `1 / x`, which gives an infinity at zero.
         Reciprocal,
-        /// The square root, which answers NaN below zero.
+        /// The square root, which gives NaN below zero.
         Sqrt,
         /// The natural logarithm, NaN below zero and negative infinity at
         /// zero.
@@ -70,7 +71,7 @@ mirror_enum! {
         Floor,
         /// To the smallest integer at or above x.
         Ceiling,
-        /// Held within min and max, both of which are required.
+        /// Limited to the range min to max, both of which are required.
         Clamp,
         /// Multiplied by factor.
         Scale,
@@ -88,7 +89,7 @@ mirror_enum! {
         Subtract,
         /// `left * right`.
         Multiply,
-        /// `left / right`, which answers an infinity where right is zero.
+        /// `left / right`, which gives an infinity where right is zero.
         Divide,
         /// The smaller of the two.
         Min,
@@ -113,12 +114,12 @@ mirror_enum! {
         Variance,
         /// The product of every element.
         Product,
-        /// How many elements sit within min and max inclusive.
+        /// How many elements are between min and max, inclusive.
         CountMatching,
     }
 }
 
-/// What a reduction answered.
+/// What a reduction returns.
 #[pyclass(module = "flynnel.kernels", frozen)]
 pub struct Reduction {
     /// The operation that produced it.
@@ -127,7 +128,7 @@ pub struct Reduction {
     /// How many elements it read.
     #[pyo3(get)]
     count: u64,
-    /// The answer. None for a reduction with no defined value over an empty
+    /// The result. None for a reduction with no defined value over an empty
     /// input, which is every one but Sum, Product and CountMatching.
     #[pyo3(get)]
     value: Option<f64>,
@@ -314,7 +315,7 @@ impl Numbers {
     }
 }
 
-/// The writable float64 buffer an in-place kernel copies its answer into.
+/// The writable float64 buffer an in-place kernel copies its result into.
 fn writable_f64(value: &Bound<'_, PyAny>) -> PyResult<PyBuffer<f64>> {
     let buffer = PyBuffer::<f64>::get(value)?;
     if !in_native_order(&buffer) {
@@ -457,7 +458,7 @@ fn refusal_err(r: Refusal) -> PyErr {
 }
 
 /// The band for an item count, capped at the top of the Hierarchical range:
-/// the tier pick collapses Hierarchical to Local on a single-NUMA host and
+/// resolving the tier collapses Hierarchical to Local on a single-NUMA host and
 /// has no such collapse for Federated.
 fn band_for(n: usize) -> u8 {
     if n <= 1 {
@@ -520,7 +521,7 @@ fn prefix_sum_on_pool(plan: &flynnel::JobPlan, values: &mut [f64]) -> PyResult<(
     run_on_pool(plan, kernels::prefix_sum(values), items)
 }
 
-/// Applies `op` to every element of `data`, answering a new array.
+/// Applies `op` to every element of `data` and returns a new array.
 #[pyfunction]
 #[pyo3(
     name = "map",
@@ -575,7 +576,7 @@ fn map_into<'py>(
     })
 }
 
-/// Combines `left` and `right` element by element with `op`, answering a
+/// Combines `left` and `right` element by element with `op` and returns a
 /// new array.
 #[pyfunction]
 #[pyo3(name = "zip", signature = (left, right, op, *, plan=None))]
@@ -595,7 +596,7 @@ fn zip_kernel<'py>(
 }
 
 /// Combines `left` and `right` element by element with `op`, writing the
-/// answer into the writable float64 buffer `left`.
+/// result into the writable float64 buffer `left`.
 #[pyfunction]
 #[pyo3(signature = (left, right, op, *, plan=None))]
 fn zip_into<'py>(
@@ -638,7 +639,7 @@ fn reduce<'py>(
     })
 }
 
-/// The running total of `data`, answering a new array.
+/// The running total of `data`, returned as a new array.
 #[pyfunction]
 #[pyo3(signature = (data, *, plan=None))]
 fn prefix_sum<'py>(
@@ -732,8 +733,8 @@ const _: () = crate::fits_python::<Element>();
 
 #[pymethods]
 impl Element {
-    /// `op` with the operands it needs, refused as ValueError when one is
-    /// missing or the bounds cannot hold a value.
+    /// Builds `op` with the operands it needs. Raises ValueError when one is
+    /// missing or no value fits between the bounds.
     #[new]
     #[pyo3(signature = (op, *, min=None, max=None, factor=None, addend=None))]
     fn new(
@@ -775,13 +776,13 @@ impl Element {
 // ---------------------------------------------------------------------
 
 /// Copies `values` back into the writable float64 buffer `target` and
-/// answers None, as a `*_into` kernel does.
+/// returns None, as a `*_into` kernel does.
 fn write_back(py: Python<'_>, values: &[f64], target: &Py<PyAny>) -> PyResult<Py<PyAny>> {
     writable_f64(target.bind(py))?.copy_from_slice(py, values)?;
     Ok(py.None())
 }
 
-/// The job behind `map`, answering the new array.
+/// The job behind `map`, which returns the new array.
 #[pyfunction]
 #[pyo3(signature = (data, op, *, min=None, max=None, factor=None, addend=None))]
 fn map_job(
@@ -807,7 +808,7 @@ fn map_job(
     Ok(jobs::Job::new("map", owned))
 }
 
-/// The job behind `map_into`, writing its answer into the writable float64
+/// The job behind `map_into`, writing its result into the writable float64
 /// buffer `data` when it finishes.
 #[pyfunction]
 #[pyo3(signature = (data, op, *, min=None, max=None, factor=None, addend=None))]
@@ -835,7 +836,7 @@ fn map_into_job(
     Ok(jobs::Job::new("map_into", owned))
 }
 
-/// The job behind `zip`, answering the new array.
+/// The job behind `zip`, which returns the new array.
 #[pyfunction]
 fn zip_job(left: &Bound<'_, PyAny>, right: &Bound<'_, PyAny>, op: ZipOp) -> PyResult<jobs::Job> {
     let owned = jobs::Owned::new(
@@ -847,7 +848,7 @@ fn zip_job(left: &Bound<'_, PyAny>, right: &Bound<'_, PyAny>, op: ZipOp) -> PyRe
     Ok(jobs::Job::new("zip", owned))
 }
 
-/// The job behind `zip_into`, writing its answer into the writable float64
+/// The job behind `zip_into`, writing its result into the writable float64
 /// buffer `left` when it finishes.
 #[pyfunction]
 fn zip_into_job(
@@ -865,7 +866,7 @@ fn zip_into_job(
     Ok(jobs::Job::new("zip_into", owned))
 }
 
-/// The job behind `reduce`, answering its Reduction.
+/// The job behind `reduce`, which returns its Reduction.
 #[pyfunction]
 #[pyo3(signature = (data, op, *, min=None, max=None))]
 fn reduce_job(
@@ -890,7 +891,7 @@ fn reduce_job(
     Ok(jobs::Job::new("reduce", owned))
 }
 
-/// The job behind `prefix_sum`, answering the new array.
+/// The job behind `prefix_sum`, which returns the new array.
 #[pyfunction]
 fn prefix_sum_job(data: &Bound<'_, PyAny>) -> PyResult<jobs::Job> {
     let owned = jobs::Owned::new(
@@ -902,7 +903,7 @@ fn prefix_sum_job(data: &Bound<'_, PyAny>) -> PyResult<jobs::Job> {
     Ok(jobs::Job::new("prefix_sum", owned))
 }
 
-/// The job behind `prefix_sum_into`, writing its answer into the writable
+/// The job behind `prefix_sum_into`, writing its result into the writable
 /// float64 buffer `data` when it finishes.
 #[pyfunction]
 fn prefix_sum_into_job(data: &Bound<'_, PyAny>) -> PyResult<jobs::Job> {
@@ -916,7 +917,7 @@ fn prefix_sum_into_job(data: &Bound<'_, PyAny>) -> PyResult<jobs::Job> {
     Ok(jobs::Job::new("prefix_sum_into", owned))
 }
 
-/// The job behind `histogram`, answering its Histogram, or None for an
+/// The job behind `histogram`, which returns its Histogram, or None for an
 /// empty input.
 #[pyfunction]
 #[pyo3(signature = (data, bins, *, min=None, max=None))]
@@ -938,7 +939,7 @@ fn histogram_job(
     Ok(jobs::Job::new("histogram", owned))
 }
 
-/// The job behind `dot_product`, answering the number.
+/// The job behind `dot_product`, which returns the number.
 #[pyfunction]
 fn dot_product_job(left: &Bound<'_, PyAny>, right: &Bound<'_, PyAny>) -> PyResult<jobs::Job> {
     let owned = jobs::Owned::new(
@@ -950,7 +951,7 @@ fn dot_product_job(left: &Bound<'_, PyAny>, right: &Bound<'_, PyAny>) -> PyResul
     Ok(jobs::Job::new("dot_product", owned))
 }
 
-/// The job behind `sort`, answering the sorted array.
+/// The job behind `sort`, which returns the sorted array.
 #[pyfunction]
 #[pyo3(signature = (data, *, descending=false))]
 fn sort_job(data: &Bound<'_, PyAny>, descending: bool) -> PyResult<jobs::Job> {
@@ -963,8 +964,8 @@ fn sort_job(data: &Bound<'_, PyAny>, descending: bool) -> PyResult<jobs::Job> {
     Ok(jobs::Job::new("sort", owned))
 }
 
-/// Adds the kernels to the extension, under `flynnel.kernels` as the crate
-/// keeps them under `flynnel::kernels`.
+/// Adds the kernels to the extension under `flynnel.kernels`, the Python
+/// form of the crate's `flynnel::kernels` module.
 pub fn register(root: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::module_at(root, MapOp::AT)?.add_class::<MapOp>()?;
     crate::module_at(root, ZipOp::AT)?.add_class::<ZipOp>()?;

@@ -2,16 +2,16 @@
 //!
 //! A pattern is matched by the engine's own `WildcardPattern`, so it
 //! means here what it means to `-like`: case-insensitive, with `*`, `?`,
-//! `[a-z]` ranges and backtick escapes. Whether a text is a pattern at
-//! all is the engine's answer too, from
-//! `WildcardPattern.ContainsWildcardCharacters`, so a filter given plain
-//! text keeps the meaning its cmdlet gave it before it took patterns.
+//! `[a-z]` ranges and backtick escapes. The engine's
+//! `WildcardPattern.ContainsWildcardCharacters` also says whether a text
+//! is a pattern at all, so a filter given plain text means what plain
+//! text means to its cmdlet.
 
 use pwrs::prelude::*;
 
 const WILDCARD_PATTERN: &str = "System.Management.Automation.WildcardPattern";
 
-/// Whether `text` holds a wildcard character the engine would expand.
+/// Whether `text` contains a wildcard character the engine would expand.
 pub(crate) fn has_wildcards(text: &str) -> PsResult<bool> {
     let answer = PsType::from_name(WILDCARD_PATTERN)
         .call_static("ContainsWildcardCharacters", &[text.into_ps()?])?;

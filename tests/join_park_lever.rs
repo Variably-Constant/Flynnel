@@ -1,6 +1,6 @@
 //! The two park levers, `FLYNNEL_LEVER_JOIN_PARK` and
 //! `FLYNNEL_LEVER_SLOT_PARK_NOW`, both on: dispatches from outside the
-//! pool compute the same answers, and a join whose stolen half outlasts
+//! pool compute the same results, and a join whose stolen half outlasts
 //! the waiter's spin budget parks that waiter in the kernel.
 //!
 //! A test binary of its own, because each lever is read once per process.
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use flynnel::JobPlan;
 
-/// Spins for about `d`, answering how many rounds that took.
+/// Spins for about `d`, returning how many rounds that took.
 fn busy_for(d: Duration) -> u64 {
     let t0 = Instant::now();
     let mut n = 0u64;

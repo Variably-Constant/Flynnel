@@ -85,7 +85,7 @@ fn run_originator() -> std::io::Result<()> {
         let a = i as u32;
         let b = (i as u32) * 7 + 1;
         expected.push(a + b);
-        let latch_off = latches.alloc();
+        let latch_off = latches.alloc().expect("a free reply cell");
         latch_offsets.push(latch_off);
         let mut args = [0u8; 8];
         args[..4].copy_from_slice(&a.to_le_bytes());
@@ -154,7 +154,7 @@ fn run_originator() -> std::io::Result<()> {
     }
 
     // Tell the worker to exit. One more push + flush.
-    let exit_latch = latches.alloc();
+    let exit_latch = latches.alloc().expect("a free reply cell");
     let exit_entry = LohLifoEntry::new(exit_id, exit_latch, &[]).expect("build exit");
     deque.push(exit_entry).expect("push exit");
     deque.flush().expect("flush exit");

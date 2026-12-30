@@ -1,8 +1,10 @@
-//! The inter-core sync-latency table, at `flynnel.sched.numa_latency` as the
-//! crate keeps it: one-way latencies between the host's cores, measured by a
-//! cache-line ping-pong between two threads pinned to each pair, either
-//! fresh or as the process-wide table the first read calibrates. The
-//! calibration's iteration bounds and budget sit beside them.
+//! The Python form of the crate's `sched::numa_latency` module, imported as
+//! `flynnel.sched.numa_latency`. For each pair of the host's cores it
+//! measures how long a write on one core takes to be seen on the other. Two
+//! threads pinned to the pair pass a cache line back and forth, a ping-pong,
+//! and half the round trip is the one-way latency. A table can be measured
+//! fresh or read as the process-wide table, which the first read measures.
+//! The module also has the measurement's iteration limits and time budget.
 
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
@@ -11,7 +13,7 @@ use flynnel::sched::numa_latency;
 
 use crate::module_at;
 
-/// Where the family sits under the package root.
+/// The family's path under the package root.
 const AT: &str = "sched.numa_latency";
 
 /// One-way sync latency between the host's cores in nanoseconds: a symmetric
@@ -80,7 +82,7 @@ impl TopologyLatencyTable {
 }
 
 /// A fresh table, measured with `iters` round trips per pair of cores, which
-/// the crate holds between MIN_PING_PONG_ITERS and MAX_PING_PONG_ITERS. The
+/// the crate limits to the range MIN_PING_PONG_ITERS to MAX_PING_PONG_ITERS. The
 /// GIL is released while the pinned threads measure. None where the host
 /// gives no list of cores to pin to.
 #[pyfunction]
@@ -89,9 +91,9 @@ fn calibrate_table(py: Python<'_>, iters: u32) -> Option<TopologyLatencyTable> {
         .map(|inner| TopologyLatencyTable { inner })
 }
 
-/// The process-wide table, calibrated with DEFAULT_PING_PONG_ITERS on the
-/// first read, with the GIL released, and kept after it. None where the host
-/// gives no list of cores to pin to.
+/// The process-wide table, measured with DEFAULT_PING_PONG_ITERS on the
+/// first read, with the GIL released, and stored for every read after it.
+/// None where the host gives no list of cores to pin to.
 #[pyfunction]
 fn topology_latency_table(py: Python<'_>) -> Option<TopologyLatencyTable> {
     py.detach(|| numa_latency::topology_latency_table().cloned())

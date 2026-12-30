@@ -4,7 +4,7 @@
 //! 6 axes:
 //!
 //! - **`CounterOnly`** (Chase-Lev family, Fcl): all thieves load
-//!   the same `bottom` counter to learn what is publishable.
+//!   the same `bottom` counter to read what is publishable.
 //!   Publication signal concentrates on a single cache line. Wins on
 //!   smaller-store-buffer cores (in-order ARM, embedded) where
 //!   distributed-atomics CAS contention costs more than counter
@@ -103,8 +103,8 @@ pub struct CalibrationResult {
 /// same workload shape under the same single-thread access
 /// pattern.
 ///
-/// The winner is a property of the host: a Ryzen 9 7900X picks
-/// CounterOnly by 1.2x on each of ten runs.
+/// The winner is a property of the host: on a Ryzen 9 7900X
+/// CounterOnly wins by 1.2x on each of ten runs.
 pub fn calibrate_k_gating() -> KGating {
     run_calibration().winner
 }
@@ -119,7 +119,7 @@ fn run_calibration() -> CalibrationResult {
     use crate::sched::chase_lev_local::{Steal, new_chase_lev};
 
     const N: usize = 64;
-    const ROUNDS: usize = 4096;
+    const ROUNDS: usize = if cfg!(miri) { 2 } else { 4096 };
 
     // Time CounterOnly via ChaseLevLocal<u64>.
     let counter_only_ns = {

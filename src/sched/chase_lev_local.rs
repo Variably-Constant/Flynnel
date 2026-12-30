@@ -19,15 +19,15 @@
 //! before the slot read, SeqCst fence + CAS-on-`top` for the b==t
 //! single-item race.
 //!
-//! Double-drop hygiene: owner-pop's `t == b` branch and
-//! thief-steal's CAS-loss branch byte-copy the slot
-//! (`MaybeUninit::assume_init_read`) before the CAS resolves
-//! ownership; the losing side `mem::forget`s its tentative copy so
-//! a `T` with a real `Drop` is not dropped twice.
+//! A thief copies the slot before its exchange on `top`, because the
+//! owner may write the slot again as soon as `top` has moved. The copy
+//! is a `MaybeUninit<T>` and becomes a `T` only when the exchange has
+//! succeeded, so an item has one holder and drops once.
 
 #![allow(clippy::missing_errors_doc)]
 
-use core::cell::UnsafeCell;
+use core::cell::{Cell, UnsafeCell};
+use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicI64, Ordering, fence};
@@ -131,11 +131,14 @@ impl<T> Drop for Header<T> {
     }
 }
 
-/// Owner half of the deque. Single-owner-writer: only one thread
-/// may hold a `Worker<T>` at a time. The companion `Stealer<T>`
+/// Owner half of the deque. It is `Send` and not `Sync`: it can move to
+/// another thread, and the compiler refuses to share it between two. So
+/// one thread at a time pushes and pops. The companion `Stealer<T>`
 /// handles (one or more clones) provide thief-side steal access.
 pub struct Worker<T> {
     inner: Arc<Header<T>>,
+    /// Keeps the handle from being `Sync`.
+    _one_thread: PhantomData<Cell<()>>,
 }
 
 /// Thief handle. Clonable; any number of thieves can hold one.
@@ -184,6 +187,7 @@ pub(crate) fn new_chase_lev_in<T>(
     });
     let w = Worker {
         inner: Arc::clone(&inner),
+        _one_thread: PhantomData,
     };
     let s = Stealer { inner };
     (w, s)
@@ -201,12 +205,11 @@ impl<T> Worker<T> {
         if size >= h.capacity as i64 {
             return push_full_cold(item);
         }
-        // SAFETY: the slot at `b` is not in [top, bottom) yet (we
-        // haven't bumped bottom), so no thief observes it. The
-        // owner is single-writer; no other thread races us here.
-        unsafe {
-            (*h.slot(b)).write(item);
-        }
+        // SAFETY: the slot at `b` is in the ring and has no item, and only
+        // this handle writes slots. A thief that read `top` before others
+        // moved it past this slot may still be copying it. Its exchange on
+        // `top` then fails, so it never uses the copy.
+        unsafe { h.slot(b).write(MaybeUninit::new(item)) };
         // Release-store of bottom synchronizes-with the thief's
         // Acquire-load of bottom; the slot bytes the owner just
         // wrote are visible to whichever thief reads the slot next.
@@ -221,10 +224,11 @@ impl<T> Worker<T> {
         let h = &*self.inner;
         let b = h.bottom.load(Ordering::Relaxed) - 1;
         // Reserve our slot by writing bottom = b. Thieves see
-        // top..bottom shrinking by one. Relaxed because the SeqCst
-        // fence directly below orders this with the subsequent
-        // top.load.
-        h.bottom.store(b, Ordering::Relaxed);
+        // top..bottom shrinking by one. The SeqCst fence directly below
+        // orders this with the subsequent top.load. The store is a
+        // Release, because a thief that reads this `b` then reads the
+        // slots below it.
+        h.bottom.store(b, Ordering::Release);
         fence(Ordering::SeqCst);
         let t = h.top.load(Ordering::Relaxed);
         if t > b {
@@ -232,27 +236,25 @@ impl<T> Worker<T> {
             h.bottom.store(b + 1, Ordering::Relaxed);
             return Steal::Empty;
         }
-        // SAFETY: tentative byte-copy. In the t < b branch we own the
-        // slot outright; in the t == b branch we race the thief and
-        // forget the alias on CAS loss.
-        let item = unsafe { (*h.slot(b)).assume_init_read() };
-        if t < b {
-            return Steal::Success(item);
+        // Copied before the exchange, because a load after it waits for it.
+        //
+        // SAFETY: the slot is in the ring, and only this handle writes it.
+        let item = unsafe { h.slot(b).read() };
+        if t == b {
+            // The last item, which a thief may be taking as well. The
+            // exchange succeeds for one thread only.
+            let won = h
+                .top
+                .compare_exchange(t, t + 1, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok();
+            h.bottom.store(b + 1, Ordering::Relaxed);
+            if !won {
+                return Steal::Empty;
+            }
         }
-        // t == b: single-item race.
-        let won = h
-            .top
-            .compare_exchange(t, t + 1, Ordering::SeqCst, Ordering::Relaxed)
-            .is_ok();
-        h.bottom.store(b + 1, Ordering::Relaxed);
-        if won {
-            Steal::Success(item)
-        } else {
-            // Thief took it; forget our alias to suppress
-            // double-drop on the winning side's canonical copy.
-            core::mem::forget(item);
-            Steal::Empty
-        }
+        // SAFETY: this handle pushed the item at `b`, and this call alone
+        // takes it: `top` is below it, or the exchange took it.
+        Steal::Success(unsafe { item.assume_init() })
     }
 
     /// Clone a fresh thief handle. Multiple thieves can hold
@@ -333,19 +335,24 @@ impl<T> Stealer<T> {
         if t >= b {
             return Steal::Empty;
         }
-        // SAFETY: t is in [top, bottom). The Acquire load of bottom
-        // synchronizes-with the owner's Release store; CAS-loss path
-        // forgets the alias.
-        let item = unsafe { (*h.slot(t)).assume_init_read() };
+        // The copy is a `T` only if the exchange succeeds. Until then
+        // another thread may have the item, and the owner may be writing
+        // the slot for a later round.
+        //
+        // SAFETY: the slot is in the ring, and a `MaybeUninit` has no
+        // invalid value.
+        let item = unsafe { h.slot(t).read() };
         let won = h
             .top
             .compare_exchange(t, t + 1, Ordering::SeqCst, Ordering::Relaxed)
             .is_ok();
         if won {
-            Steal::Success(item)
+            // SAFETY: `top` was still `t`, so the owner had not written the
+            // slot again, and the Acquire load of bottom synchronizes-with
+            // the store that published the item. The exchange gave the item
+            // to this call alone.
+            Steal::Success(unsafe { item.assume_init() })
         } else {
-            // Another thief took the slot; forget our alias.
-            core::mem::forget(item);
             Steal::Retry
         }
     }
@@ -576,7 +583,6 @@ mod tests {
         // Mirrors `chase_lev_mmf::tests::owner_push_with_concurrent_thieves_no_double_take`.
         let (w, s_proto) = new_chase_lev::<u32>(64);
         let s_proto = Arc::new(s_proto);
-        let w = Arc::new(w);
         let n = 5_000u32;
         let consumed = Arc::new(AtomicUsize::new(0));
         let sum = Arc::new(AtomicUsize::new(0));
@@ -600,17 +606,17 @@ mod tests {
         }
 
         // Owner pushes; periodically pops a few to interleave.
-        let w_owner = Arc::clone(&w);
         let consumed_owner = Arc::clone(&consumed);
         let sum_owner = Arc::clone(&sum);
         let owner = thread::spawn(move || {
             let mut i = 0u32;
             while i < n {
-                match w_owner.push(i) {
+                match w.push(i) {
                     Ok(()) => i += 1,
-                    Err(_) => {
+                    Err(refused) => {
+                        assert_eq!(refused, i, "a full deque returns the item");
                         // Deque full; drain locally to keep moving.
-                        if let Steal::Success(v) = w_owner.pop() {
+                        if let Steal::Success(v) = w.pop() {
                             consumed_owner.fetch_add(1, O::Relaxed);
                             sum_owner.fetch_add(v as usize, O::Relaxed);
                         } else {
@@ -621,7 +627,7 @@ mod tests {
             }
             // Drain the rest from the owner side until all consumed.
             while consumed_owner.load(O::Relaxed) < n as usize {
-                match w_owner.pop() {
+                match w.pop() {
                     Steal::Success(v) => {
                         consumed_owner.fetch_add(1, O::Relaxed);
                         sum_owner.fetch_add(v as usize, O::Relaxed);
@@ -643,6 +649,76 @@ mod tests {
             "sum invariant violated: each slot should be consumed exactly once"
         );
         assert_eq!(consumed.load(O::Relaxed), n as usize);
+    }
+
+    /// What an owner and two thieves take out of a deque of `ring` slots.
+    /// The owner pushes `items` items and pops after every third one, and
+    /// also when the deque is full.
+    fn taken_by_three_threads<T: Send + 'static>(
+        ring: usize,
+        items: usize,
+        item: impl Fn(usize) -> T,
+    ) -> Vec<T> {
+        let (w, s) = new_chase_lev::<T>(ring);
+        let all_pushed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thieves: Vec<_> = (0..2)
+            .map(|_| {
+                let s = s.clone();
+                let all_pushed = Arc::clone(&all_pushed);
+                thread::spawn(move || {
+                    let mut taken = Vec::new();
+                    loop {
+                        let last_look = all_pushed.load(O::Acquire);
+                        match s.steal() {
+                            Steal::Success(item) => taken.push(item),
+                            Steal::Retry => {}
+                            Steal::Empty if last_look => return taken,
+                            Steal::Empty => std::hint::spin_loop(),
+                        }
+                    }
+                })
+            })
+            .collect();
+        let mut taken = Vec::new();
+        for i in 0..items {
+            let mut next = item(i);
+            while let Err(refused) = w.push(next) {
+                next = refused;
+                if let Steal::Success(popped) = w.pop() {
+                    taken.push(popped);
+                }
+            }
+            if i % 3 == 2
+                && let Steal::Success(popped) = w.pop()
+            {
+                taken.push(popped);
+            }
+        }
+        all_pushed.store(true, O::Release);
+        for thief in thieves {
+            taken.extend(thief.join().expect("a thief's items"));
+        }
+        taken
+    }
+
+    /// A box that two threads take is freed twice, and one that no thread
+    /// takes is missing. Under Miri the ring has room for every push,
+    /// because the copy of a thief that loses its exchange may overlap a
+    /// later write of the slot.
+    #[test]
+    fn an_owner_that_pops_and_two_thieves_take_each_box_once() {
+        let (ring, items) = if cfg!(miri) { (64, 60) } else { (4, 300_000) };
+        let mut taken = taken_by_three_threads(ring, items, Box::new);
+        taken.sort_unstable();
+        assert!(taken.into_iter().map(|item| *item).eq(0..items), "each box is taken once");
+    }
+
+    /// Items without bytes, so that only the counters matter, in a ring
+    /// that wraps all the time.
+    #[test]
+    fn a_ring_that_wraps_gives_each_index_out_once() {
+        let items = if cfg!(miri) { 150 } else { 300_000 };
+        assert_eq!(taken_by_three_threads(4, items, |_| ()).len(), items);
     }
 
     #[test]

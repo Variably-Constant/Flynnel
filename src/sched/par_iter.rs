@@ -57,7 +57,7 @@ use pool_times::PoolPart;
 /// The heartbeat quantum: how long a serial fill runs before it passes
 /// its tail to the pool, and the estimated total below which an entry
 /// gate skips the pool altogether. Below the 67µs canonical heartbeat
-/// value: the hybrid design hands the tail off to SLAW on the first
+/// value: the hybrid design passes the tail to SLAW on the first
 /// tick (no further heartbeat recursion), so faster ticks mean an
 /// earlier handover and more of the work runs in parallel.
 ///
@@ -131,14 +131,15 @@ impl Drop for DispatchExitGuard {
 /// elsewhere. [`tsc_per_ns_16`] is its rate.
 #[inline(always)]
 pub(crate) fn read_tsc() -> u64 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     // SAFETY: `_rdtsc` is part of the base x86_64 ISA (Pentium
     // and newer). The intrinsic has no CPU-feature preconditions
     // and no architectural preconditions on operand state.
     unsafe {
         std::arch::x86_64::_rdtsc()
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    // Miri has no timestamp counter.
+    #[cfg(any(not(target_arch = "x86_64"), miri))]
     {
         // Nanoseconds since a point fixed at first use, so two reads
         // differ by the time between them. Timing an Instant created in
@@ -185,7 +186,7 @@ pub(crate) fn tsc_per_ns_16() -> u64 {
     install_tsc_rate(measure_tsc_per_ns_16())
 }
 
-/// Stores `rate` unless a rate stands, and answers the one that stands.
+/// Stores `rate` unless a rate is already stored, and returns the stored one.
 fn install_tsc_rate(rate: u64) -> u64 {
     use std::sync::atomic::Ordering;
     match TSC_PER_NS_16.compare_exchange(0, rate, Ordering::Relaxed, Ordering::Relaxed) {
@@ -213,7 +214,7 @@ fn measure_tsc_per_ns_16() -> u64 {
 #[cfg(target_arch = "x86_64")]
 const RATE_SPAN: std::time::Duration = std::time::Duration::from_micros(100);
 
-/// The longest span a stamp serves for. A longer one could hold a
+/// The longest span a stamp serves for. A longer one could include a
 /// suspend, which the two clocks need not count alike.
 #[cfg(target_arch = "x86_64")]
 const RATE_SPAN_LONGEST: std::time::Duration = std::time::Duration::from_secs(1);
@@ -301,7 +302,7 @@ impl ClockSpan {
         }
     }
 
-    /// Installs the rate over the span unless a rate stands.
+    /// Installs the rate over the span unless a rate is already stored.
     pub(crate) fn install_rate(self) {
         #[cfg(target_arch = "x86_64")]
         if TSC_PER_NS_16.load(std::sync::atomic::Ordering::Relaxed) == 0 {
@@ -340,11 +341,11 @@ fn record_leaf<F: FnOnce() -> R, R>(
 }
 
 /// [`record_leaf`] with the thread's own clock read either side as
-/// well, so the leaf carries its on-core time beside its wall time.
+/// well, so the leaf records its on-core time beside its wall time.
 ///
 /// The two differ by whatever the leaf spent off a core, and that
-/// difference is the whole reason a busy host moves the scheduler's
-/// choice rather than only its speed: preemption lands on some leaves
+/// difference is the whole reason a busy host changes the scheduler's
+/// settings rather than only its speed: preemption lands on some leaves
 /// and not others, so it enters a wall-time spread as variance that
 /// cannot be told from the work's own irregularity.
 ///
@@ -355,7 +356,7 @@ fn record_leaf<F: FnOnce() -> R, R>(
 /// serves the monotonic clocks and refuses the per-thread CPU clock.
 /// `examples/clock_cost.rs` reports what a pair costs on a host and
 /// what the bracket amortizes to at the sample stride. A leaf recorded
-/// off this path carries a wall time and no on-core reading, and the
+/// off this path has a wall time and no on-core reading, and the
 /// site divides each figure by the items that figure covers.
 ///
 /// A platform with no thread clock records the wall time alone, which
@@ -373,9 +374,9 @@ fn record_leaf_on_core<F: FnOnce() -> R, R>(
     let dt = ticks_since(t0);
     crate::sched::trace::emit(crate::sched::trace::TraceEvent::LeafEnd, 0);
     let (thread_after, _) = crate::sched::occupancy::clock_pair();
-    // Both ends must have carried a count for the difference to describe
+    // Both ends must have had a count for the difference to describe
     // an interval. One end without one leaves it unknowable, and a zero
-    // here would be the reading of a leaf that never reached a core.
+    // here would be the reading of a leaf that never got to a core.
     let on_core = match (thread_before.ticks(), thread_after.ticks()) {
         (Some(before), Some(after)) => Some(after.saturating_sub(before)),
         _ => None,
@@ -413,13 +414,13 @@ fn per_item_square(nanos: u64, items: u64) -> u64 {
 /// whole-input serial passes record the pass, in place of closure
 /// invocations.
 ///
-/// A span carries the items it covered and enters the site's
+/// A span records the items it covered and enters the site's
 /// statistics as a leaf of that many items does. The site's per-item
 /// mean is its summed time over its summed items, so a span's time
 /// counted without its items would be spread over items other leaves
 /// covered.
 ///
-/// Spans feed the SITE's statistics only, never the process-global
+/// Spans feed the site's statistics only, never the process-global
 /// counters: a span is a whole serial stretch, and mixing it into the
 /// global classifier's per-item-ns boundaries would migrate the
 /// process profile off unrelated workloads. With no site attached the
@@ -478,7 +479,7 @@ fn record_leaf_span_ticks(site: Option<crate::sched::call_site::SiteRef>, ticks:
 ///   It also flushes whenever a sample arrives for a different site, so
 ///   site batches never mix sites.
 ///
-/// Each half also carries the items its leaves covered and the summed
+/// Each half also records the items its leaves covered and the summed
 /// per-item squared time, which are what a dispersion of per-item cost
 /// is computed from. Leaf time alone cannot distinguish a workload whose
 /// items differ from one the scheduler cut into leaves that differ.
@@ -496,7 +497,7 @@ struct LocalLeafBuffer {
     /// This worker's on-core and elapsed counts when the first leaf of the
     /// site's batch arrived.
     ///
-    /// The on-core count carries whether it was measured at all, so a
+    /// The on-core count records whether it was measured at all, so a
     /// platform without the clock contributes nothing to the site's
     /// occupancy.
     site_thread_at_start: crate::sched::occupancy::ThreadTicks,
@@ -510,8 +511,8 @@ struct LocalLeafBuffer {
     /// The ticks that the second reading took.
     site_clocks: u64,
     /// The same leaves timed on the thread's own clock, in raw ticks,
-    /// for the leaves that carried a reading. Their own item count,
-    /// because a site reaches the sampled path for some leaves and not
+    /// for the leaves that had a reading. Their own item count,
+    /// because a site gets to the sampled path for some leaves and not
     /// others and each figure divides by the items it covers.
     site_oncore_sum: u64,
     site_oncore_sumsq_per_item: u64,
@@ -521,14 +522,14 @@ struct LocalLeafBuffer {
     global_due: u64,
     site_due: u64,
     /// Call site the buffered site-half samples belong to; null
-    /// when the recent samples carried no site. Site changes are
+    /// when the recent samples had no site. Site changes are
     /// rare within one worker (only when it steals across
     /// concurrently-running dispatches), so the batching
     /// amortization survives keying.
     site: *const crate::sched::call_site::CallSiteState,
     /// Set by a background leaf that a stop cut short, so that leaf's
     /// record, the next one this thread adds, is dropped: its time covers
-    /// fewer items than it carries.
+    /// fewer items than it counts.
     cut: bool,
 }
 
@@ -607,13 +608,13 @@ impl LocalLeafBuffer {
             self.site_sumsq_scaled = self.site_sumsq_scaled.saturating_add(sq);
             self.site_items = self.site_items.saturating_add(items);
             self.site_sumsq_per_item = self.site_sumsq_per_item.saturating_add(per_item_sq);
-            // The on-core reading, where this leaf carried one. Kept in
+            // The on-core reading, where this leaf had one. Stored in
             // raw ticks and summed the same shape as the wall side, so
             // the two spreads are computed by the same arithmetic over
             // different clocks. A leaf without one contributes to the
             // wall figures and to nothing here, which is why the item
             // count is separate: the on-core spread is divided by the
-            // items that actually carried a reading.
+            // items that actually had a reading.
             if let Some(ticks) = oncore {
                 let per_item_oncore = (ticks as u128)
                     .saturating_mul(ticks as u128)
@@ -660,7 +661,7 @@ impl LocalLeafBuffer {
     }
 
     /// A batch of counter ticks as nanoseconds: the summed ticks, and
-    /// the summed squares of `ticks >> 8`, which carry the rate
+    /// the summed squares of `ticks >> 8`, which include the rate
     /// squared.
     ///
     /// Both conversions are integer and lose at most the divisor, and
@@ -871,7 +872,7 @@ const HYSTERESIS_UNSET: u8 = 2;
 static SEED_HYSTERESIS: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(HYSTERESIS_UNSET);
 
-/// What `FLYNNEL_SEED_HYSTERESIS` asks for: on unless it is `0`.
+/// What `FLYNNEL_SEED_HYSTERESIS` sets: on unless it is `0`.
 fn hysteresis_from_env() -> u8 {
     let off = matches!(
         std::env::var_os("FLYNNEL_SEED_HYSTERESIS").as_deref(),
@@ -884,15 +885,15 @@ fn hysteresis_from_env() -> u8 {
 /// effect.
 ///
 /// Public so a reader does not have to go through
-/// [`set_seed_hysteresis`] to find out. Setting the switch to what it
-/// already holds answers the same question, but it is two atomic
+/// [`set_seed_hysteresis`] to find out. Setting the switch to the value
+/// it already has returns the same thing, but it is two atomic
 /// read-modify-writes on a line every dispatch reads, so a caller
 /// polling it in a loop charges the scheduler rather than only itself.
 pub fn seed_hysteresis() -> bool {
     match SEED_HYSTERESIS.load(std::sync::atomic::Ordering::Relaxed) {
         HYSTERESIS_UNSET => {
             let from_env = hysteresis_from_env();
-            // A caller's set or another first read that lands first stands.
+            // A caller's set or another first read that lands first is the one used.
             match SEED_HYSTERESIS.compare_exchange(
                 HYSTERESIS_UNSET,
                 from_env,
@@ -909,7 +910,7 @@ pub fn seed_hysteresis() -> bool {
 
 /// Whether `FLYNNEL_SEED_DEPTH` reporting is on, read once.
 ///
-/// Every dispatch reaches this, and `env::var_os` takes the process
+/// Every dispatch gets to this, and `env::var_os` takes the process
 /// environment lock and allocates a string on each read, so reading it
 /// per call would charge the hot path for a switch that is off.
 fn seed_depth_reporting() -> bool {
@@ -921,8 +922,8 @@ fn seed_depth_reporting() -> bool {
 ///
 /// Settable rather than read once so a bench can put both arms in one
 /// process and measure them back to back. Arms compared across
-/// processes carry whatever else differed between those processes,
-/// which for a decision driven by a measured estimate is the thing
+/// processes include whatever else differed between those processes,
+/// which for a setting driven by a measured estimate is the thing
 /// being measured.
 pub fn set_seed_hysteresis(on: bool) -> bool {
     match SEED_HYSTERESIS.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) {
@@ -949,31 +950,31 @@ pub fn set_seed_hysteresis(on: bool) -> bool {
 /// be stolen.
 ///
 /// The division is integer, so a quotient below one contributes
-/// nothing and the floor decides alone.
+/// nothing and the floor sets the count alone.
 ///
 /// Example workloads (workers=16):
 ///   100us * 32 items: max(16, 3) = 16 -> 4 levels -> 16 leaves
 ///   10ms * 128 items: max(16, 1280) = 1280, capped at 128
 ///                     -> 7 levels -> 128 leaves
 ///
-/// Without a per-item hint the count is `workers`, the fewest-leaves
-/// choice; lazy-steal mode subdivides on demand after.
+/// Without a per-item hint the count is `workers`, the fewest
+/// leaves; lazy-steal mode subdivides on demand after.
 ///
 /// A caller who set an oversubscription factor with
 /// [`crate::sched::plan::JobPlan::with_oversubscription_log2`] shifts
 /// the resulting depth by that log2, capped at one leaf per item. A
-/// factor that arrived from a profile or a learned class does not,
+/// factor that arrived from a profile or a measured class does not,
 /// and neither does the process-global split multiplier: on this route
-/// the only oversubscription applied is one the caller asked for.
+/// the only oversubscription applied is one the caller requested.
 ///
 /// The count rounds up to a power of two, so it is a step function of
 /// `items`: two sizes a percent apart can seed 32 leaves and 64, and
 /// the same size always gets the same count. Per element the larger
 /// size is the faster one across a boundary - 2.6 to 6.8 percent at
 /// 655_000 against 665_000, 24 workers, 50 ns an item - because 32
-/// leaves on 24 workers leaves eight workers holding two and a tail
+/// leaves on 24 workers leaves eight workers with two and a tail
 /// about twice one leaf, where 64 leaves is 2.67 each and averages the
-/// imbalance out. The step sits under the run-to-run spread on a quiet
+/// imbalance out. The step is under the run-to-run spread on a quiet
 /// host.
 #[inline]
 fn adaptive_seed_depth(plan: &JobPlan, items: usize, workers: usize) -> usize {
@@ -999,15 +1000,15 @@ fn adaptive_seed_depth(plan: &JobPlan, items: usize, workers: usize) -> usize {
         _ => depth,
     };
     // A factor the caller set is them describing their own workload,
-    // which a profile-derived or learned one is not, so it shifts the
+    // which a profile-derived or measured one is not, so it shifts the
     // depth the cost model settled on. It is applied after the worker
     // floor and the stabilizer because both of those work in depth, and
     // capped at one leaf per item, which is the same ceiling the target
-    // carries.
+    // has.
     //
     // The process-global split multiplier is not consulted here at any
     // point. On this route the only oversubscription that applies is one
-    // the caller asked for.
+    // the caller requested.
     let depth = if plan.oversubscription_log2_explicit {
         let items_log2 = (items as u64).next_power_of_two().trailing_zeros() as usize;
         depth
@@ -1058,22 +1059,22 @@ fn adaptive_seed_depth(plan: &JobPlan, items: usize, workers: usize) -> usize {
 /// per-item cost supplies one: the floor is sized from it exactly as
 /// from a caller's hint. That reading is a property of the work, so a
 /// fine-grain site keeps its floor however its class routes, where
-/// `use_smt` alone would drop the floor to 1 and hand a 5 ns item its
+/// `use_smt` alone would drop the floor to 1 and give a 5 ns item its
 /// own dispatch.
 ///
-/// With neither, `use_smt` stands in for a figure: it is the static
+/// With neither, `use_smt` acts as the figure: it is the static
 /// classifier's signal that items are heavy, and the floor drops to 1
 /// so a batch narrower than `caller_floor` still splits instead of
 /// running serially on the calling worker. Every other hintless plan
 /// takes `caller_floor` unchanged, leaving fine-grain chunked work its
 /// per-leaf amortization.
 ///
-/// With an authoritative estimate a leaf carries about one dispatch's
+/// With an authoritative estimate a leaf has about one dispatch's
 /// worth of work: the routed dispatch cost over `per_item_ns`, floored at
 /// one item. The numerator is measured on the running host and cached,
 /// so this floor is only as steady as that measurement was; it is a
-/// figure this process holds, not a constant of the machine, and the
-/// spread across processes on one host reaches a factor of two.
+/// figure this process measured, not a constant of the machine, and the
+/// spread across processes on one host gets to a factor of two.
 ///
 /// The result is capped at `caller_floor` in every regime, so a site
 /// passing `min_leaf=1` gets one item per leaf whatever the plan says.
@@ -1321,7 +1322,7 @@ pub(crate) fn installed_dispatch_cost_ns() -> u64 {
 /// `FLYNNEL_HOST_PROFILE_NS` pins it, which a comparison against a
 /// non-adaptive scheduler needs so both sides face the same dispatch
 /// cost. A pool worker cannot wait for a draw, which dispatches into the
-/// pool, so on a worker this answers [`routing_dispatch_profile`] until
+/// pool, so on a worker this returns [`routing_dispatch_profile`] until
 /// the measured profile is published.
 pub fn host_dispatch_profile() -> HostDispatchProfile {
     use std::sync::atomic::Ordering;
@@ -1344,7 +1345,7 @@ pub fn host_dispatch_profile() -> HostDispatchProfile {
             }
             CAL_FAILED => {
                 // Measured here, so a calibration that panics again
-                // reaches this caller.
+                // gets to this caller.
                 if CALIBRATION
                     .compare_exchange(CAL_FAILED, CAL_READING, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
@@ -1490,7 +1491,7 @@ pub(crate) fn calibrate_in_background() {
 }
 
 /// Claims the calibration for this thread: the read when nobody has
-/// started one, or the draw a reader left. Answers whether it claimed.
+/// started one, or the draw a reader left. Returns whether it claimed.
 fn claim_calibration() -> bool {
     use std::sync::atomic::Ordering;
     CALIBRATION
@@ -1525,7 +1526,7 @@ fn run_calibration() -> HostDispatchProfile {
 /// The calibration a caller that must not wait for a draw runs once it
 /// has claimed the read: installs the pinned or stored profile, or, when
 /// neither serves, publishes the provisional one and leaves the draw to
-/// the start thread, answering the provisional profile.
+/// the start thread, returning the provisional profile.
 fn read_calibration() -> HostDispatchProfile {
     let mut in_flight = CalibrationInFlight { leaves: CAL_IDLE };
     match install_host_dispatch(|provisional| {
@@ -1542,7 +1543,7 @@ fn read_calibration() -> HostDispatchProfile {
     }
 }
 
-/// Where this process's calibration stands.
+/// The stage this process's calibration is in.
 static CALIBRATION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(CAL_IDLE);
 /// [`CALIBRATION`]: none in flight.
 const CAL_IDLE: u8 = 0;
@@ -1622,7 +1623,7 @@ impl Drop for CalibrationInFlight {
 /// parallel route has setup of its own - a prescan, a chunking pass, a
 /// merge across chunk boundaries - is not described by this number,
 /// and a serial-versus-parallel threshold derived from it alone will
-/// sit far below where that caller's own route starts winning. Declare
+/// be far below where that caller's own route starts winning. Declare
 /// that cost with [`JobPlan::with_task_overhead_ns`], which is what
 /// [`JobPlan::optimal_chunk_count`] divides the work against.
 pub fn inline_collapse_threshold_ns() -> u64 {
@@ -1701,7 +1702,7 @@ pub fn jec_wake_threshold_ns() -> u64 {
 /// binds the result and only prints it has still changed how the whole
 /// program routes.
 ///
-/// [`pinned_host_profile`] is the way to hold them fixed: with
+/// [`pinned_host_profile`] is the way to pin them: with
 /// `FLYNNEL_HOST_PROFILE_NS` set, this installs those values and
 /// measures nothing, which is what a caller comparing arms wants - a
 /// measured profile is a per-run variable, and one taken on a loaded
@@ -1711,10 +1712,10 @@ pub fn calibrate_host_dispatch() -> HostDispatchProfile {
         .expect("a calibration that draws on its own thread installs what it draws")
 }
 
-/// Installs the pinned profile, or the stored or measured one, handing
+/// Installs the pinned profile, or the stored or measured one, passing
 /// `on_draw` the provisional profile just before a draw starts. The draw
-/// runs on this thread when `on_draw` answers true; otherwise nothing is
-/// installed and this answers `None`.
+/// runs on this thread when `on_draw` returns true; otherwise nothing is
+/// installed and this returns `None`.
 fn install_host_dispatch(
     on_draw: impl FnOnce(HostDispatchProfile) -> bool,
 ) -> Option<HostDispatchProfile> {
@@ -1735,7 +1736,7 @@ fn install_host_dispatch(
 /// was measured on a quiet host, otherwise a fresh measurement, which
 /// is published for the next process to read.
 ///
-/// Every path that cannot reach the table still returns a profile,
+/// Every path that cannot get to the table still returns a profile,
 /// because measuring is what the caller would have done with no table
 /// at all. What it does not do is stay quiet about why: a table that is
 /// unreadable and a host that has never been measured produce the same
@@ -1743,7 +1744,7 @@ fn install_host_dispatch(
 ///
 /// A stored record whose samples spread like a loaded host is passed
 /// over and measured again. Persisting a measurement taken under load
-/// would hand every later process on the machine that load's numbers.
+/// would give every later process on the machine that load's numbers.
 ///
 /// `None` when `on_draw` declines a draw, which then measures nothing.
 #[cfg(feature = "persisted-calibration")]
@@ -1824,7 +1825,7 @@ fn stored_or_measured(
     // picked ahead of the distribution describes whoever picked it. It is
     // sampled once, on the thread that measured, and both reported and
     // stored, so the figure a reader sees in the note is the one the
-    // record carries.
+    // record has.
     let Draw { profile, spread, occupancy: drawn_at, publishable } = draw_host_dispatch();
     if std::env::var_os("FLYNNEL_OCCUPANCY").is_some() {
         // An unmeasured interval is reported as unmeasured. Printing a
@@ -1885,8 +1886,8 @@ fn stored_or_measured(
                 PublishOutcome::KeptIncumbent { incumbent, offered, confirmations } => {
                     notice!(
                         "flynnel: this host's stored calibration dispatches in {incumbent} \
-                         ns and this one in {offered}; the cheaper record stands and this \
-                         process uses what it measured. It carries {confirmations} \
+                         ns and this one in {offered}; the cheaper record is kept and this \
+                         process uses what it measured. It has {confirmations} \
                          agreeing draw(s){}",
                         if confirmations == 0 {
                             ", so it stays provisional; it was drawn with at least as much \
@@ -1930,23 +1931,23 @@ fn stored_or_measured(
 /// Whether a stored record is returned to the caller, or the host is
 /// measured again.
 ///
-/// The decision, separate from the environment and the clock that feed
-/// it, so it can be exercised with any record at any age. What matters
+/// The check alone, separate from the environment and the clock that
+/// feed it, so it can be exercised with any record at any age. What matters
 /// about it cannot be tested otherwise: a record this returns true for
 /// is returned to the caller before the branch that would offer one to
 /// `WriterGuard::publish_if_better`, so that guard's comparison never
 /// sees a record in this state.
 ///
-/// `max_age_s` of `None` is no age bound: a record that clears its
-/// trust check stands until the layout version changes. The shipped
+/// `max_age_s` of `None` is no age bound: a record that passes its
+/// trust check is used until the layout version changes. The shipped
 /// bound is [`DEFAULT_CALIBRATION_MAX_AGE_S`], which
-/// `configured_max_age_s` answers unless `FLYNNEL_CALIBRATION_MAX_AGE_S`
+/// `configured_max_age_s` returns unless `FLYNNEL_CALIBRATION_MAX_AGE_S`
 /// says otherwise. A bound of zero is also read as no bound, since
 /// re-measuring at every start is what the store exists to avoid and is
-/// not something a caller asks for by typing a number.
+/// not something a caller requests by typing a number.
 ///
 /// A record stamped in the future is a clock that moved rather than a
-/// fresh draw, so saturating leaves it aged zero and it stands.
+/// fresh draw, so saturating leaves it aged zero and it is used.
 #[cfg(feature = "persisted-calibration")]
 fn stored_record_serves(
     cpu: &crate::sched::calibration_store::CpuCalibration,
@@ -1976,8 +1977,8 @@ fn stored_record_serves(
 pub const DEFAULT_CALIBRATION_MAX_AGE_S: u64 = 86_400;
 
 /// The age bound: `FLYNNEL_CALIBRATION_MAX_AGE_S` when it parses,
-/// otherwise [`DEFAULT_CALIBRATION_MAX_AGE_S`]. Zero means no bound and
-/// a record then stands until [`crate::sched::calibration_store::LAYOUT_VERSION`]
+/// otherwise [`DEFAULT_CALIBRATION_MAX_AGE_S`]. Zero means no bound, and
+/// a record is then used until [`crate::sched::calibration_store::LAYOUT_VERSION`]
 /// rises.
 ///
 /// Every way of failing to read it says which one happened and falls
@@ -2021,7 +2022,7 @@ fn now_unix_s() -> u64 {
         Err(e) => {
             notice!(
                 "flynnel: this host's clock reads before the epoch ({e}), so a stored \
-                 calibration's age cannot be taken and it stands"
+                 calibration's age cannot be measured and the record is used as it is"
             );
             0
         }
@@ -2049,7 +2050,7 @@ struct Draw {
     profile: HostDispatchProfile,
     /// The spread of the samples behind it, in parts per thousand.
     spread: u32,
-    /// The share of a core the measuring thread held while it drew, in
+    /// The share of a core the measuring thread got while it drew, in
     /// parts per thousand, or `None` where the platform has no thread
     /// clock.
     occupancy: Option<u32>,
@@ -2059,7 +2060,7 @@ struct Draw {
 }
 
 /// Draw the profile as an outside caller's dispatch sees it, whichever
-/// thread asks.
+/// thread calls it.
 ///
 /// On a pool worker the draw's joins would be the worker's own. It
 /// pushes the right half to its own deque, runs the one-item left half
@@ -2067,13 +2068,13 @@ struct Draw {
 /// median times an inline pass: 100 ns on a 24-thread Windows host and
 /// 170 to 181 ns on Ubuntu 24.04 in a 16-processor virtual machine on a
 /// Ryzen 7 5700G, where an outside caller's
-/// draw reads 1300 to 4800 and 1300 to 2200. So a worker hands the draw
+/// draw reads 1300 to 4800 and 1300 to 2200. So a worker passes the draw
 /// to a thread outside the pool and runs pool jobs until it ends. That
 /// is also what keeps a pool of one worker from waiting on itself: the
-/// draw's dispatches land in queues this worker's search reaches, its
+/// draw's dispatches land in queues this worker's search covers, its
 /// own mailbox and the held outside-caller slots among them.
 ///
-/// A worker that cannot start the thread draws on itself and says so,
+/// A worker that cannot start the thread draws on itself and reports it,
 /// and that draw routes its own process but is not stored.
 fn draw_host_dispatch() -> Draw {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2112,7 +2113,7 @@ fn draw_host_dispatch() -> Draw {
         while !ended.load(Ordering::Acquire) {
             match ctx.find_work() {
                 Some(job) => {
-                    // SAFETY: find_work hands each JobRef out once, and
+                    // SAFETY: find_work returns each JobRef once, and
                     // this executes it exactly once.
                     unsafe { job.execute() };
                     idle_rounds = 0;
@@ -2151,7 +2152,7 @@ impl Drop for SetOnDrop<'_> {
 ///
 /// `prev` is the previous count's `first` time and the gap that count
 /// showed; `a` and `diff` are the same for the count where the gap
-/// reached zero. The crossover falls between them in proportion to how
+/// got to zero. The crossover falls between them in proportion to how
 /// much of the gap each closed.
 ///
 /// Both orderings are required before interpolating, and neither is
@@ -2161,8 +2162,8 @@ impl Drop for SetOnDrop<'_> {
 /// count faster, and `a - a_prev` is over u64: it panics in debug and
 /// wraps in release, where the wrapped span produces a threshold that
 /// then governs every dispatch on that host. A pair that fails either
-/// test carries no crossover to place, so the measurement is reported
-/// as it stands.
+/// test has no crossover to place, so the measurement is reported
+/// unchanged.
 fn interpolate_crossover(prev: Option<(u64, i64)>, a: u64, diff: i64) -> u64 {
     match prev {
         Some((a_prev, d_prev)) if d_prev > diff && a > a_prev => {
@@ -2184,7 +2185,7 @@ pub fn calibrate_inline_collapse_threshold() -> u64 {
 ///
 /// Reading a pinned profile skips the calibration entirely, so a
 /// caller comparing this scheduler against one that never measures
-/// its dispatch cost can hold that cost equal on both sides. Without
+/// its dispatch cost can make that cost equal on both sides. Without
 /// it the two differ in whether they adapt as well as in how they
 /// schedule, and the ratio mixes the two.
 fn pinned_host_profile() -> Option<HostDispatchProfile> {
@@ -2254,13 +2255,14 @@ fn parse_pinned_profile(text: &str) -> Option<HostDispatchProfile> {
 /// ends, however it ends.
 ///
 /// It reports and routes nothing. What it is for is the reader: leaf
-/// times gathered while the pool was off its cores carry the machine's
-/// other tenants, and the figure the classifier derives from those
-/// times is a variance, which preemption inflates by landing on some
-/// leaves and not others. The occupancy says whether that happened; no
-/// learner refuses a window on it and no dispatch is shaped by it.
+/// times gathered while the pool was off its cores include the time the
+/// machine's other tenants used, and the figure the classifier derives
+/// from those times is a variance, which preemption inflates by landing
+/// on some leaves and not others. The occupancy says whether that
+/// happened; no classifier refuses a window on it and no dispatch is
+/// shaped by it.
 ///
-/// A dispatch whose workers never carried an on-core count contributes
+/// A dispatch whose workers never had an on-core count contributes
 /// no ticks at all, so the elapsed total stays zero and this reports
 /// nothing rather than reporting a dispatch that never left its cores.
 struct ReportOccupancy {
@@ -2280,7 +2282,7 @@ impl Drop for ReportOccupancy {
     fn drop(&mut self) {
         let (thread, wall) = self.site.get().pool_ticks();
         let elapsed = wall.saturating_sub(self.wall_at_start);
-        // No leaves reached the buffered path, so this dispatch says
+        // No leaves got to the buffered path, so this dispatch says
         // nothing about the pool. Reporting zero would read as total
         // contention rather than as no reading.
         if elapsed == 0 {
@@ -2294,7 +2296,7 @@ impl Drop for ReportOccupancy {
 
 /// Samples per timed point, and sweeps per crossover.
 ///
-/// A persisted record carries this count beside the spread those
+/// A persisted record stores this count beside the spread those
 /// samples showed, so a later reader can weigh how much the stored
 /// median is worth.
 const SAMPLES: usize = 9;
@@ -2381,7 +2383,7 @@ fn measure_host_dispatch() -> (HostDispatchProfile, u32) {
     }
     // One sweep: doubling counts from four leaves, timing `first`
     // against `second` at each; the crossover is the `first` time
-    // where `second` minus `first` reaches zero, interpolated
+    // where `second` minus `first` gets to zero, interpolated
     // linearly between the last two counts so the doubling steps do
     // not quantize it to a factor of two. A sweep whose second side
     // never catches up reports the `first` time at the largest count
@@ -2418,7 +2420,7 @@ fn measure_host_dispatch() -> (HostDispatchProfile, u32) {
     /// where suppressing that noise is the right move.
     /// Returns the median beside what the rest of the samples say about
     /// it: the spread is how far apart the extremes fell, and a host
-    /// carrying other work spreads an order wider than an idle one.
+    /// running other work spreads an order wider than an idle one.
     fn median_sweep<F: FnMut() -> u64>(mut sweep_once: F) -> (u64, u32) {
         let mut samples = [0u64; SAMPLES];
         for slot in &mut samples {
@@ -2503,7 +2505,7 @@ fn measure_host_dispatch() -> (HostDispatchProfile, u32) {
 ///
 /// A calibration keeps the median of its samples; this is what the rest
 /// of them say about how far that median can be trusted. An idle host
-/// lands in the tens, a host carrying other work in the hundreds.
+/// lands in the tens, a host running other work in the hundreds.
 pub fn sample_spread_per_mille(sorted: &[u64]) -> u32 {
     if sorted.len() < 2 {
         return 0;
@@ -2517,7 +2519,7 @@ pub fn sample_spread_per_mille(sorted: &[u64]) -> u32 {
 /// its median.
 ///
 /// Reported beside [`sample_spread_per_mille`] because the two describe
-/// different things and the difference decides whether a record is
+/// different things and the difference determines whether a record is
 /// usable. The full range is defined by the extremes, so a single
 /// scheduling hiccup in nine samples sets it; the median a calibration
 /// keeps is chosen precisely because it survives that sample. Judging
@@ -2613,7 +2615,7 @@ fn stated_time_failed(plan: &JobPlan) -> bool {
 
 /// Run `body` on the calling thread and record it as a leaf.
 ///
-/// Called only where [`runs_on_caller`] answered true, so a call the
+/// Called only where [`runs_on_caller`] returned true, so a call the
 /// worker cap did not put here is one the caller's estimate admitted,
 /// and a body of that kind which outruns the collapse threshold latches
 /// the site against its estimate. A body the cap put here says nothing
@@ -2642,7 +2644,7 @@ fn run_on_caller<R>(plan: &JobPlan, items: usize, body: impl FnOnce() -> R) -> R
 ///
 /// The leaf count is derived per dispatch and this entry does not
 /// expose it. Which mechanism derives it depends on what the plan
-/// carries.
+/// contains.
 ///
 /// With an authoritative per-item estimate the recursion seeds
 /// `2^adaptive_seed_depth` leaves, where the target is
@@ -2652,7 +2654,7 @@ fn run_on_caller<R>(plan: &JobPlan, items: usize, body: impl FnOnce() -> R) -> R
 /// `bisect_lazy_steal_driven` splits further only on observed steal
 /// pressure, down to the recursion floor. A factor the caller set with
 /// `with_oversubscription_log2` shifts that depth; one from a profile
-/// or a learned class does not.
+/// or a measured class does not.
 ///
 /// Without one, the calling thread runs and measures the first items of
 /// most calls. It runs the whole call when the other threads would take
@@ -2667,15 +2669,15 @@ fn run_on_caller<R>(plan: &JobPlan, items: usize, body: impl FnOnce() -> R) -> R
 /// replenished to the full budget when a subtree is stolen. That multiplier belongs to the split observer, which
 /// retunes it from the pool's steal rate within `[1, 8]` unless the
 /// caller pinned one with `with_oversubscription_log2`, so the budget
-/// is a figure this process holds at that moment rather than a
+/// is a figure this process has at that moment rather than a
 /// constant. A pinned [`crate::sched::plan::BisectVariant`] takes the
 /// same budget shape with a multiplier of one.
 ///
 /// That variant is not pinned only by a caller. On a host whose vendor
 /// resolves to [`crate::sched::adaptive_variant_routing::VariantRouting::ComputeBatchAdaptive`],
-/// which is the CPUID default on AMD, a plan carrying
+/// which is the CPUID default on AMD, a plan with
 /// [`crate::dispatch_profile::DispatchProfile::PortBound`] is given one
-/// at construction, chosen by the item count either side of
+/// at construction, set by the item count on either side of
 /// [`crate::sched::adaptive_variant_routing::COMPUTE_BATCH_LARGE_N`].
 /// Every other profile is left on the seed-depth route.
 ///
@@ -2684,13 +2686,13 @@ fn run_on_caller<R>(plan: &JobPlan, items: usize, body: impl FnOnce() -> R) -> R
 /// well. PortBound is also what an unclassified site collapses to, so
 /// this is the common case rather than a corner of it.
 ///
-/// So no route carries a fixed ceiling of the form
-/// `worker_count() * k`. The bound that holds on all of them is
+/// So no route has a fixed ceiling of the form
+/// `worker_count() * k`. The bound that applies on all of them is
 /// `items.len() / floor`.
 ///
-/// A caller cannot ask these entries for a leaf count.
+/// A caller cannot request a leaf count from these entries.
 /// [`for_each_chunk_min_leaf`] sets the floor, which bounds the count
-/// from above through that quotient rather than choosing it.
+/// from above through that quotient rather than setting it.
 ///
 /// `op` must be `Sync` because the same closure body is invoked
 /// in parallel from multiple workers (each on its own chunk).
@@ -2707,8 +2709,8 @@ where
 /// caller-supplied.
 ///
 /// The floor is a ceiling on the leaf size `adaptive_min_leaf` may
-/// pick, so a smaller value lets the seed depth and steal pressure
-/// decide the count instead of the floor deciding it. Heavy
+/// return, so a smaller value lets the seed depth and steal pressure
+/// set the count instead of the floor setting it. Heavy
 /// per-element ops pass 1 and get a leaf per item, where the default
 /// [`MIN_LEAF_ITEMS`] bounds the count at `n / MIN_LEAF_ITEMS` and
 /// runs a small batch serially.
@@ -2807,20 +2809,20 @@ where
     // leaves where a 256-item floor runs them on the calling thread.
     //
     // With an authoritative per-item estimate `adaptive_min_leaf`
-    // sizes a leaf to carry about one dispatch's worth of work,
+    // sizes a leaf to contain about one dispatch's worth of work,
     // the routed dispatch cost over `per_item_ns`, floored at one item;
     // without one it takes the floor passed in here. Either way the
     // result is capped at that floor, so a caller passing 1 gets 1.
     //
     // The numerator is measured once per process, so the floor is a
-    // figure this process holds rather than a constant of the machine.
+    // figure this process measured rather than a constant of the machine.
     let effective_min_leaf = adaptive_min_leaf(plan, min_leaf.max(1));
 
     // `FLYNNEL_SEED_DEPTH` reports the floor beside the seeded leaf
     // count that `adaptive_seed_depth` prints. They are two separate
-    // decisions and only the second was observable, so a floor moving
-    // with a per-process measurement changed the fan-out while every
-    // printed figure stayed still.
+    // settings, and without this line a floor that moves with a
+    // per-process measurement would change the fan-out while every
+    // printed figure stays still.
     //
     // Reads nothing that would start the calibration: a print that
     // measured the host would change what it reports on.
@@ -2958,7 +2960,7 @@ where
     }
     let chunk = chunk_size.max(1);
     if n <= chunk {
-        // Whole-input serial pass: one span for the SITE's
+        // Whole-input serial pass: one span for the site's
         // statistics only. It is not a chunk leaf, so it stays out
         // of the process-global per-leaf counters.
         let site = plan.with_site_if_none(crate::sched::call_site::caller_site()).site;
@@ -3035,7 +3037,7 @@ where
     let cur_splits = if migrated { max_budget } else { splits };
     // Leaf when we're out of budget. The check uses `<= 1` rather
     // than `== 0`: a split with `cur_splits == 1` would emit two
-    // children each holding `splits = 0`, and each would
+    // children each with `splits = 0`, and each would
     // immediately leaf. That produces 2*max_budget leaves total
     // instead of the intended max_budget, doubling per-leaf
     // dispatch overhead at fine-grain rapid-fire workloads. The
@@ -3183,7 +3185,7 @@ fn advance_bracket_tick(prev: u32) -> (u32, bool) {
 /// auto-migration to fire on small-N workloads. That argument says
 /// nothing about how often a leaf is bracketed, so the two cadences
 /// can differ, and without a recorder that lets them differ these
-/// entries cannot reach the bracket at all.
+/// entries cannot get to the bracket at all.
 ///
 /// [`record_leaf`] and [`record_leaf_on_core`] differ only by the
 /// bracket, which is two thread-clock reads and enters the kernel on
@@ -3199,7 +3201,7 @@ fn record_leaf_bracket_sampled<F: FnOnce() -> R, R>(
         static BRACKET_TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
     // The switch is read first and the counter only advances behind it.
-    // Both orders pick the same leaves, but the counter is a
+    // Both orders give the same leaves, but the counter is a
     // thread-local read, modify and write on every leaf of these
     // entries, and with the switch off that is work the path did not
     // used to do. Reading the switch first leaves one cached bool on
@@ -3248,7 +3250,7 @@ where
         record_leaf_sampled(plan.site, items.len(), || op(items));
         return;
     }
-    // Decide whether to split: always split during the seed phase
+    // Pick whether to split: always split during the seed phase
     // (so the deque fills with stealable work), then run lazy.
     let ctx_ptr = crate::sched::arena_local::current_worker_ctx();
     let (should_split, new_last_seen) = if seed_splits_remaining > 0 {
@@ -3326,8 +3328,8 @@ where
 /// stated.
 ///
 /// Both hints are checked before the worker count is resolved, because
-/// resolving it reads the SMT variance decision and starts the arena,
-/// and a plan carrying neither hint must pay neither.
+/// resolving it reads the variance-corrected SMT setting and starts the arena,
+/// and a plan with neither hint must pay neither.
 ///
 /// Divides by the workers that run rather than the pool's width: the
 /// model's parallelism term is how many workers split the work at
@@ -3342,7 +3344,7 @@ fn model_leaf(plan: &JobPlan, n: usize) -> Option<usize> {
 }
 
 /// Report a plan that declared a per-task overhead and still could not
-/// reach the model, which means the overhead bought nothing.
+/// get to the model, which means the overhead bought nothing.
 ///
 /// A per-item cost without an overhead is not reported: that cost
 /// sets the tier, the inline-collapse check, the leaf floor and the
@@ -3372,7 +3374,7 @@ fn report_unreachable_model(plan: &JobPlan, n: usize) {
 
 /// Whether to report a plan whose Tiny-Tasks hints could not be used.
 /// Off unless `FLYNNEL_MODEL_REPORT` is set, because a plan that never
-/// asked for the model is the common case and is not a defect.
+/// requested the model is the common case and is not a defect.
 fn model_reporting() -> bool {
     static ON: crate::sched::set_once::FlagOnce = crate::sched::set_once::FlagOnce::new();
     ON.get_or_find(|| std::env::var_os("FLYNNEL_MODEL_REPORT").is_some())
@@ -3394,8 +3396,8 @@ fn model_reporting() -> bool {
 ///
 /// With both `estimated_per_item_ns` and `task_overhead_ns` set, the
 /// width comes from [`JobPlan::optimal_chunk_count_for`] and
-/// `min_leaf` is the floor under it. With either unset, the floor is
-/// the whole answer.
+/// `min_leaf` is the floor under it. With either unset, the floor alone
+/// sets the width.
 #[track_caller]
 pub fn for_each_chunk_triple_min_leaf<T1, T2, T3, F>(
     plan: &JobPlan,
@@ -3743,10 +3745,10 @@ impl<T, F: Fn(usize, &mut [T]) + Sync> LeafOp<T> for Gated<'_, F> {
 /// leaf of the dispatch starts after that whatever either does next.
 struct BackgroundGate<'a> {
     stopped: std::sync::atomic::AtomicBool,
-    /// What a boundary asks: whether a foreground dispatch is running,
+    /// What a boundary checks: whether a foreground dispatch is running,
     /// which is [`crate::sched::foreground_waiting`] outside the tests.
     foreground: fn() -> bool,
-    /// What a boundary asks after that: the stop condition of the
+    /// What a boundary checks after that: the stop condition of the
     /// [`in_background_scope_until`] the dispatch runs in, if any.
     until: Option<Until<'a>>,
 }
@@ -3788,7 +3790,7 @@ thread_local! {
 /// before every leaf had run, because a foreground dispatch was running
 /// on the pool ([`crate::sched::foreground_waiting`]). False until this
 /// thread makes one; a dispatch whose plan is not in the background
-/// leaves the answer as it was.
+/// leaves the value as it was.
 ///
 /// A stopped dispatch ran some of its leaves and not others, so a caller
 /// that keeps or times what it did discards that. A leaf body that
@@ -3799,9 +3801,9 @@ pub fn last_background_stopped() -> bool {
     LAST_BACKGROUND_STOPPED.with(|cell| cell.get())
 }
 
-/// Why [`in_background_scope`] or [`in_background_scope_until`] answered no
+/// Why [`in_background_scope`] or [`in_background_scope_until`] returned no
 /// value: a dispatch made in it stopped because a foreground dispatch was
-/// running on the pool, or because the scope's stop condition held.
+/// running on the pool, or because the scope's stop condition was met.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct BackgroundStopped;
 
@@ -3809,7 +3811,7 @@ impl std::fmt::Display for BackgroundStopped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
             "a background dispatch stopped because a foreground dispatch was running on the pool, \
-             or its scope's stop condition held",
+             or its scope's stop condition was met",
         )
     }
 }
@@ -3826,7 +3828,7 @@ thread_local! {
 }
 
 /// A background scope's stop condition, read at every boundary of every
-/// dispatch the scope covers, on whichever thread reaches the boundary.
+/// dispatch the scope covers, on whichever thread gets to the boundary.
 type Until<'a> = &'a (dyn Fn() -> bool + Sync);
 
 /// The stop condition of the scope open on this thread, if it has one. It
@@ -3884,8 +3886,8 @@ impl Drop for OpenScope {
 }
 
 /// Runs `work` with every dispatch this thread makes in it as background
-/// work, as [`JobPlan::in_background`] makes one, and answers what `work`
-/// answers, or [`BackgroundStopped`] when one of those dispatches stopped
+/// work, as [`JobPlan::in_background`] makes one, and returns what `work`
+/// returns, or [`BackgroundStopped`] when one of those dispatches stopped
 /// because a foreground dispatch was running on the pool
 /// ([`crate::sched::foreground_waiting`]).
 ///
@@ -3928,7 +3930,7 @@ pub fn in_background_scope<R>(work: impl FnOnce() -> R) -> Result<R, BackgroundS
 ///
 /// It is for foreground work the pool cannot see, such as a caller's own
 /// work on its own thread that makes no dispatch. `stop` runs on whichever
-/// thread reaches a boundary, pool workers included, once per boundary, so
+/// thread gets to a boundary, pool workers included, once per boundary, so
 /// it suits a cheap read of state the caller sets, such as a flag raised
 /// while that work runs. A scope opened inside this one reads `stop` as
 /// well as its own condition, if it has one.
@@ -4005,7 +4007,7 @@ impl Drop for ScopesHeldShut {
 
 /// Same as [`for_each_chunk_indexed`] but the recursion floor is
 /// supplied by the caller instead of [`MIN_LEAF_ITEMS`]. Use this
-/// for coarse-grained workloads where each item carries enough work
+/// for coarse-grained workloads where each item has enough work
 /// that bisecting all the way to single-element leaves is justified
 /// (e.g., per-row dense-GEMM strips where one strip is a full
 /// `gemm_via_schemes` call, and the total strip count is small
@@ -4040,7 +4042,7 @@ impl Drop for ScopesHeldShut {
 /// which reads [`crate::sched::foreground_waiting`] before each leaf,
 /// measured part and split, and between the pieces of `min_leaf` items each
 /// leaf runs in (the last piece taking the remainder), starts nothing more
-/// once it answers true, and leaves whether it stopped for
+/// once it returns true, and leaves whether it stopped for
 /// [`last_background_stopped`]. An
 /// [`in_background_scope`] open on the calling thread makes any plan's
 /// dispatch one, and a stop then also ends the scope.
@@ -4107,9 +4109,9 @@ struct SlotsApart<T> {
     len: usize,
 }
 
-// SAFETY: a leaf reaches only the items of its own range, and the ranges of
+// SAFETY: a leaf uses only the items of its own range, and the ranges of
 // one dispatch's leaves are parts of one slice the scheduler cut, so no item
-// is reached from two threads at once; an item moves between threads, which
+// is used from two threads at once; an item moves between threads, which
 // `T: Send` allows.
 unsafe impl<T: Send> Sync for SlotsApart<T> {}
 
@@ -4118,12 +4120,12 @@ impl<T> SlotsApart<T> {
     ///
     /// # Safety
     ///
-    /// No other leaf reaches those items while the returned slice lives.
+    /// No other leaf uses those items while the returned slice lives.
     #[allow(clippy::mut_from_ref)]
     unsafe fn range(&self, from: usize, len: usize) -> &mut [T] {
         assert!(from <= self.len && len <= self.len - from, "a leaf's range is inside the items");
         // SAFETY: the range is inside the items, and by this function's
-        // contract nothing else reaches it while the slice lives.
+        // contract nothing else gets to it while the slice lives.
         unsafe { core::slice::from_raw_parts_mut(self.first.add(from), len) }
     }
 }
@@ -4167,10 +4169,10 @@ pub(crate) fn dispatch_indexed(
 }
 
 /// [`for_each_chunk_indexed_min_leaf`]'s dispatch of a plan in the
-/// background, behind a gate of its own that asks `foreground` at each
+/// background, behind a gate of its own that calls `foreground` at each
 /// boundary, and then the stop condition of the background scope open on
-/// this thread, when it has one. Answers whether the gate stopped it, and
-/// leaves the same answer for [`last_background_stopped`].
+/// this thread, when it has one. Returns whether the gate stopped it, and
+/// leaves the same value for [`last_background_stopped`].
 #[cold]
 #[inline(never)]
 fn run_in_background<T, F>(
@@ -4324,7 +4326,7 @@ where
         return;
     }
     // A Vec of unit is length without storage: the bisect halves
-    // lengths and hands out absolute starts, which is all the
+    // lengths and gives out absolute starts, which is all the
     // indexed walk needs.
     let mut units: Vec<()> = vec![(); n];
     for_each_chunk_indexed_min_leaf(plan, &mut units, min_leaf, |start, chunk| {
@@ -4714,14 +4716,14 @@ const HEARTBEAT_GATE_ITEMS: usize = 100_000;
 /// Call this for workloads whose per-item cost is **clustered or
 /// irregular** (front-loaded heavy items, depth-dependent
 /// recursion, work-list iteration) when no accurate per-item
-/// weight is available. The heartbeat-vs-SLAW choice is then made
-/// per call from the call site's learned statistics:
+/// weight is available. Heartbeat or SLAW is then set per call from
+/// the call site's measured statistics:
 ///
 /// - Caller set [`JobPlan::estimated_per_item_ns`] explicitly:
-///   entry-only static decision - fully serial when the estimated
+///   set once at entry: fully serial when the estimated
 ///   total is below the ~20us heartbeat quantum, plain SLAW
-///   [`collect_indexed`] otherwise. Site-learned profile defaults
-///   do not trip this gate; only the explicit flag does.
+///   [`collect_indexed`] otherwise. Profile defaults from the site's
+///   measured class do not trip this gate; only the explicit flag does.
 /// - Site cv^2 known and below the calibrated
 ///   `cv2_high_per_mille` threshold (uniform leaves): SLAW at any
 ///   `n` - heartbeat loses 3-4x on uniform-per-iter work.
@@ -4730,7 +4732,7 @@ const HEARTBEAT_GATE_ITEMS: usize = 100_000;
 ///   `n >= HEARTBEAT_MIN_ITEMS` (`4_096`), adopt whichever EWMA
 ///   wins, and re-trial on a fixed cadence.
 /// - Site cv^2 unreadable because its mean leaf is under the 256 ns
-///   unit the spread is kept in: SLAW at any `n`, decided from that
+///   unit the spread is stored in: SLAW at any `n`, set from that
 ///   mean.
 /// - Site cv^2 unknown (fresh site): legacy item-count gate -
 ///   SLAW below [`HEARTBEAT_GATE_ITEMS`] (`100_000`), heartbeat
@@ -4741,8 +4743,8 @@ const HEARTBEAT_GATE_ITEMS: usize = 100_000;
 /// - Uniform-per-iter workloads (matmul, slice ops, FFT butterfly
 ///   groups, LU trailing updates, HODLR tile compress): use
 ///   [`collect_indexed`] - SLAW's static budget is optimal. The
-///   cv^2 route above converges to the same choice after a few
-///   calls; calling `collect_indexed` directly skips the learning
+///   cv^2 route above converges to the same route after a few
+///   calls; calling `collect_indexed` directly skips the measuring
 ///   window.
 /// - Heterogeneous with known per-item weight (spmv with
 ///   `nnz_per_row`, etc.): use [`collect_indexed_token_bucket`]
@@ -4760,7 +4762,7 @@ where
     // Per-call-site identity from the caller's source location
     // (track_caller chain): heartbeat's serial spans record into
     // this site, and the site's cv^2 + policy arms drive the
-    // heartbeat-vs-SLAW choice below.
+    // heartbeat or SLAW route below.
     let (plan_owned, routing_arm) = plan
         .with_site_if_none(crate::sched::call_site::caller_site())
         .apply_site_class_measured();
@@ -4782,12 +4784,12 @@ where
 
     // Plan-estimate gate (entry-only, no rdtsc-polling in hot loop).
     // When the caller supplied an authoritative per-item cost, the
-    // dispatcher can compute total estimated cost and make a static
-    // decision at entry: serial when below the heartbeat quantum,
+    // dispatcher can compute total estimated cost and set the path
+    // once at entry: serial when below the heartbeat quantum,
     // SLAW-parallel otherwise. Gated on the explicit flag because
-    // site-learned profile defaults also populate
+    // profile defaults from the site's measured class also populate
     // `estimated_per_item_ns`; those are routing hints and must not
-    // preempt the cv^2-driven policy choice below.
+    // preempt the cv^2-driven policy below.
     if plan.estimated_per_item_ns_explicit
         && let Some(total_ns) = plan.estimated_total_ns()
     {
@@ -4844,8 +4846,8 @@ where
 ///   n >= HEARTBEAT_MIN_ITEMS, adopting whichever EWMA wins and
 ///   re-trialling on a fixed cadence.
 /// - cv^2 unreadable because the site's leaves are shorter than the
-///   256 ns unit it is kept in: SLAW, the route a low reading takes,
-///   decided from the mean leaf the site did measure.
+///   256 ns unit it is stored in: SLAW, the route a low reading takes,
+///   set from the mean leaf the site did measure.
 /// - cv^2 unknown (fresh site): the legacy item-count gate.
 fn heartbeat_arm(
     site: &crate::sched::call_site::CallSiteState,
@@ -4867,7 +4869,7 @@ fn heartbeat_arm(
 
 /// Floor for the heartbeat policy arm once a site's cv^2 evidence
 /// says the workload is irregular. Well below
-/// [`HEARTBEAT_GATE_ITEMS`]: with variance evidence in hand, the
+/// [`HEARTBEAT_GATE_ITEMS`]: with variance evidence available, the
 /// per-fork amortization is the only remaining constraint.
 const HEARTBEAT_MIN_ITEMS: usize = 4096;
 
@@ -4912,7 +4914,7 @@ where
     }
     // Per-fork overhead exceeds any promotion benefit below
     // MIN_LEAF_ITEMS; run fully serial in that regime. The fill is
-    // one span for the SITE's statistics only (not a chunk leaf,
+    // one span for the site's statistics only (not a chunk leaf,
     // so it stays out of the process-global per-leaf counters).
     if n <= MIN_LEAF_ITEMS {
         let t0 = std::time::Instant::now();
@@ -4988,7 +4990,7 @@ where
 /// Token-bucket heartbeat: an alternative to the rdtsc-tick
 /// heartbeat that accumulates **work tokens** between checks. Each
 /// item contributes a caller-supplied token count; promote-to-SLAW
-/// fires when accumulated tokens cross [`TOKEN_BUCKET_PROMOTE`] OR
+/// fires when accumulated tokens cross [`TOKEN_BUCKET_PROMOTE`] or
 /// when an rdtsc tick crosses the quantum ([`heartbeat_ticks`]). Use for
 /// heterogeneous-per-iter workloads where the rdtsc-mask-based
 /// `collect_indexed_heartbeat` polls too rarely (heavy items) or
@@ -5040,8 +5042,8 @@ where
     // Entry gate identical to `collect_indexed_heartbeat`: skip the
     // token-bucket machinery if the caller's authoritative estimate
     // says the whole batch fits in one heartbeat tick (explicit-only
-    // for the same reason as the heartbeat entry: site-learned
-    // profile defaults also populate the estimate field).
+    // for the same reason as the heartbeat entry: profile defaults
+    // from the site's measured class also populate the estimate field).
     if plan.estimated_per_item_ns_explicit
         && let Some(total_ns) = plan.estimated_total_ns()
     {
@@ -5111,7 +5113,7 @@ where
 /// Token-bucket promotion threshold in caller-defined work units.
 /// Default sized so that ~20µs of work at "1 token = 1ns" accumulates
 /// before promotion. Tunable per workload; the caller's `tokens_fn`
-/// effectively chooses this value's meaning via the unit it picks.
+/// sets this value's meaning through the unit it counts in.
 const TOKEN_BUCKET_PROMOTE: u64 = 20_000;
 
 fn token_bucket_fill<R, F, W>(
@@ -5150,7 +5152,7 @@ where
             tokens_since_check.saturating_add(tokens_fn(idx) as u64);
         i += 1;
 
-        // Token threshold OR rdtsc tick: either signal triggers a
+        // Token threshold or rdtsc tick: either signal triggers a
         // promote-to-SLAW. Token check is cheap (one branch); rdtsc
         // check fires only every POLL_MASK+1 items to keep cost
         // amortized even when each token is small. The tick counts from
@@ -5416,7 +5418,7 @@ where
 }
 
 /// Which dispatch path [`reduce_chunks`] last selected. Exposed
-/// for the bench-audit test that verifies the observer-learned
+/// for the bench-audit test that verifies the observer-measured
 /// router actually routes each consumer to the right path
 /// (histogram -> Flat, word_count -> Bisect, etc.). Without this
 /// surface, "the adaptive routing works" is an unfalsifiable
@@ -5427,9 +5429,9 @@ pub enum ReduceChunksPath {
     /// tree-reduce). Picked when observer classifies reduce as
     /// trivial and input is large enough for clean chunks.
     Flat,
-    /// `reduce_inner` (recursive bisect). Default; picked when
-    /// observer hasn't converged yet OR observed reduce is
-    /// non-trivial OR input is too small.
+    /// `reduce_inner` (recursive bisect). Default; used when the
+    /// observer hasn't converged yet or observed reduce is
+    /// non-trivial or input is too small.
     Bisect,
     /// One thread folded the whole input in order, because the plan caps
     /// the call at one worker or because the pool would not make the call
@@ -5742,7 +5744,7 @@ mod tests {
     /// the span between them is a u64 subtraction: unguarded it panics
     /// in debug and wraps in release, and a wrapped span sets the
     /// collapse threshold that governs every dispatch on that host.
-    /// This is reachable from `calibrate_inline_collapse_threshold`,
+    /// This is called from `calibrate_inline_collapse_threshold`,
     /// which a consumer calls at startup.
     #[test]
     fn crossover_interpolation_survives_unordered_timings() {
@@ -5763,7 +5765,7 @@ mod tests {
              measurement rather than subtract past zero"
         );
 
-        // Equal costs are equally unordered: span zero carries nothing.
+        // Equal costs are equally unordered: span zero contributes nothing.
         assert_eq!(interpolate_crossover(Some((100, 40)), 100, -40), 100);
 
         // A gap that did not narrow is not a crossing either.
@@ -5829,7 +5831,7 @@ mod tests {
 
     #[test]
     fn for_each_chunk_small_input_runs_serial() {
-        // An input carrying an authoritative per-item cost whose total
+        // An input with an authoritative per-item cost whose total
         // falls below this host's collapse threshold runs on the
         // calling thread without entering the pool.
         //
@@ -5840,7 +5842,7 @@ mod tests {
         // working rather than failing. An assertion over that path
         // states a fact about the host at the moment it runs;
         // `for_each_chunk_small_input_without_an_estimate` covers that
-        // path with the invariant that does hold there.
+        // path with the invariant that is true there.
         //
         // Every call of op must come from the calling thread. That is
         // what separates inline-collapse from pool dispatch.
@@ -5901,7 +5903,7 @@ mod tests {
         // measures its first items and routes on what it finds, so
         // whether the work lands on the calling thread or in the pool
         // depends on the host at that moment, and neither outcome is a
-        // defect. What must hold either way is that the walk covers
+        // defect. What must be true either way is that the walk covers
         // the slice exactly once.
         use std::sync::atomic::{AtomicUsize, Ordering};
         crate::sched::adaptive_profile::migrate_dispatch_profile(
@@ -5956,7 +5958,7 @@ mod tests {
         assert!(sample_spread_per_mille(&scattered) > 2_000);
         assert!(
             sample_iqr_per_mille(&scattered) > 1_000,
-            "a spread that is real reaches the middle half too"
+            "a spread that is real shows in the middle half too"
         );
     }
 
@@ -5965,7 +5967,7 @@ mod tests {
     fn a_record_that_serves_is_one_the_refusal_will_never_be_offered() {
         use crate::sched::calibration_store::CpuCalibration;
 
-        // The decision the caller actually takes, which every other
+        // The check the caller actually runs, which every other
         // test of this feature skips by building a store and calling
         // the guard directly. A record that serves is returned before
         // the branch that offers one for comparison, so the refusal on
@@ -6027,7 +6029,7 @@ mod tests {
         let drawn_at = 1_000_000u64;
         let now = drawn_at + 3_600;
         // Built and then stamped, rather than through a struct update:
-        // the record carries a private padding field, so a functional
+        // the record has a private padding field, so a functional
         // update from outside its own module cannot name everything it
         // would have to.
         let mut aged = CpuCalibration::new(1_000, 70_000, 40_000, 41, 9, Some(990));
@@ -6036,7 +6038,7 @@ mod tests {
 
         assert!(
             stored_record_serves(&aged, Some(7_200), now),
-            "inside the bound it stands"
+            "inside the bound it is used"
         );
         assert!(
             !stored_record_serves(&aged, Some(1_800), now),
@@ -6056,7 +6058,7 @@ mod tests {
         future.confirmations = 1;
         assert!(
             stored_record_serves(&future, Some(60), now),
-            "a record stamped in the future ages to nothing and stands"
+            "a record stamped in the future ages to nothing and is used"
         );
     }
 
@@ -6092,7 +6094,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sampled_path_reaches_the_site_with_an_on_core_reading() {
+    fn the_sampled_path_gets_to_the_site_with_an_on_core_reading() {
         // The mechanism is worthless if it never populates, and a run
         // that measured nothing would report as a mechanism that did not
         // help. This asserts the whole chain the sampled path uses:
@@ -6102,7 +6104,7 @@ mod tests {
         let site = crate::sched::call_site::SiteRef::new(&SITE);
         assert_eq!(SITE.oncore_items(), 0, "a fresh site has taken no reading");
 
-        // Past FLUSH_THRESHOLD so the buffer reaches the site, with work
+        // Past FLUSH_THRESHOLD so the buffer gets to the site, with work
         // in each leaf the compiler cannot discard: a body optimized
         // away would leave a clock delta of zero, which is a reading a
         // starved thread can genuinely have.
@@ -6128,7 +6130,7 @@ mod tests {
             assert!(
                 SITE.oncore_items() > 0,
                 "this platform has a thread clock, so the sampled path must have \
-                 carried a reading to the site"
+                 passed a reading to the site"
             );
             assert!(
                 SITE.per_item_oncore_cv2_per_mille().is_some(),
@@ -6138,7 +6140,7 @@ mod tests {
             assert_eq!(
                 SITE.oncore_items(),
                 0,
-                "with no thread clock the site must hold no on-core items rather \
+                "with no thread clock the site must have no on-core items rather \
                  than a zero that reads as a measurement"
             );
             assert_eq!(SITE.per_item_oncore_cv2_per_mille(), None);
@@ -6194,12 +6196,12 @@ mod tests {
         // broken recorder rather than the arrangement this pins. The
         // cadence itself is asserted by
         // `one_call_in_the_stride_takes_the_bracket_and_the_rest_do_not`,
-        // which can reach it without the switch.
+        // which can get to it without the switch.
         static SITE: crate::sched::call_site::CallSiteState =
             crate::sched::call_site::CallSiteState::new();
         let site = crate::sched::call_site::SiteRef::new(&SITE);
 
-        // Past the buffer's flush threshold so the counts reach the
+        // Past the buffer's flush threshold so the counts get to the
         // site, with work in each leaf the compiler cannot discard.
         //
         // The estimate keeps every dispatch on the pool. Without one
@@ -6207,7 +6209,7 @@ mod tests {
         // under the host's collapse threshold alone, as one leaf, through
         // a recorder that never brackets.
         // The bracket is taken one leaf in the stride on each thread and
-        // a leaf reaches the site when its thread has batched four for
+        // a leaf gets to the site when its thread has batched four for
         // the site, so which dispatch first lands a bracketed leaf at
         // the site depends on how the leaves were spread over the
         // workers. The dispatches repeat until one has, up to a bound
@@ -6238,8 +6240,8 @@ mod tests {
         );
         assert!(
             SITE.oncore_items() > 0,
-            "the indexed entry reaches the bracket, which `oncore_spread` leaves on by \
-             default; no bracketed leaf reached the site in {dispatches} dispatches, so \
+            "the indexed entry gets to the bracket, which `oncore_spread` leaves on by \
+             default; no bracketed leaf got to the site in {dispatches} dispatches, so \
              the recorder never takes it"
         );
         // That the bracket is gated by the switch rather than taken
@@ -6255,14 +6257,14 @@ mod tests {
         // The same arrangement as the indexed entry, asserted separately
         // so a failure names which of the two changed. The triple
         // bisect is what the slice ops route through, so this covers
-        // the other half of the production call sites that reach the
+        // the other half of the production call sites that get to the
         // on-core switch.
         static SITE: crate::sched::call_site::CallSiteState =
             crate::sched::call_site::CallSiteState::new();
         let site = crate::sched::call_site::SiteRef::new(&SITE);
 
         // The estimate keeps every dispatch on the pool, and the
-        // dispatches repeat until a bracketed leaf has reached the site,
+        // dispatches repeat until a bracketed leaf has gotten to the site,
         // for the reasons the indexed test gives.
         let n = 4 * MIN_LEAF_ITEMS;
         let a: Vec<u64> = (0..n as u64).collect();
@@ -6299,8 +6301,8 @@ mod tests {
         );
         assert!(
             SITE.oncore_items() > 0,
-            "the triple entry reaches the bracket, which `oncore_spread` leaves on by \
-             default; no bracketed leaf reached the site in {dispatches} dispatches, so \
+            "the triple entry gets to the bracket, which `oncore_spread` leaves on by \
+             default; no bracketed leaf got to the site in {dispatches} dispatches, so \
              the recorder never takes it"
         );
         assert!(SITE.per_item_oncore_cv2_per_mille().is_some());
@@ -6323,7 +6325,7 @@ mod tests {
         );
         assert!(p.collapse_threshold_ns >= p.dispatch_cost_ns, "the collapse threshold is floored at the dispatch cost");
         assert!(p.jec_wake_threshold_ns > 0, "a measured wake threshold is positive");
-        assert_eq!(host_dispatch_profile(), p, "the query hands out the installed profile");
+        assert_eq!(host_dispatch_profile(), p, "the query returns the installed profile");
         assert_eq!(inline_collapse_threshold_ns(), p.collapse_threshold_ns);
         eprintln!(
             "host dispatch profile: dispatch cost {} ns, collapse threshold {} ns, wake threshold {} ns (measured in {cost:?})",
@@ -6401,7 +6403,7 @@ mod tests {
         );
         let onto_a_worker = JobPlan::new(0, 8).with_leaf_shape(crate::LeafShape::PortCompute);
         let (on_worker, ()) = crate::join(&onto_a_worker, host_dispatch_profile, || ());
-        assert_eq!(on_worker, expected, "a worker asking for the profile mid-draw gets the provisional one");
+        assert_eq!(on_worker, expected, "a worker reading the profile mid-draw gets the provisional one");
         HOLD_DRAW.store(false, Ordering::Release);
         let measured = host_dispatch_profile();
         assert!(measured.collapse_threshold_ns > 0, "the draw publishes once released");
@@ -6690,7 +6692,7 @@ mod tests {
     // moved to bench-driven validation (FLYNNEL_REDUCE_CHUNKS_CHUNKS=N
     // + multi-sample sweeps across the reduce_chunks call sites). The
     // [`ReduceChunksPath`] enum and [`last_reduce_chunks_path()`]
-    // accessor are kept as infrastructure for any future audit
+    // accessor are infrastructure for an audit
     // test that doesn't depend on calibration outcome (e.g., one
     // that directly drives the observer state via a test-only
     // setter).
@@ -6734,16 +6736,16 @@ mod tests {
             "no caller hint, so the floor has only the site to read"
         );
         // The floor is capped by the caller and otherwise sized so one
-        // leaf carries about a dispatch of work. Both bounds come from
+        // leaf has about a dispatch of work. Both bounds come from
         // a dispatch cost measured per process, which reads 900 to
         // 1100 ns unloaded and 2100 to 5500 ns loaded, so the contract
-        // is what holds on every host and an exact leaf count is not.
+        // is what is true on every host and an exact leaf count is not.
         let dispatch_ns = pool_dispatch_cost_ns();
         let measured_floor = adaptive_min_leaf(&plan, caller_floor);
         assert!(
             measured_floor > 1,
             "a site measuring {PER_ITEM_NS} ns an item must not collapse to one item per \
-             leaf, which would hand each of them a dispatch; got {measured_floor}"
+             leaf, which would give each of them a dispatch; got {measured_floor}"
         );
         assert!(
             measured_floor <= caller_floor,
@@ -6752,7 +6754,7 @@ mod tests {
         assert!(
             measured_floor == caller_floor
                 || (measured_floor as u64 + 1) * PER_ITEM_NS > dispatch_ns,
-            "a leaf carries about one dispatch of work unless the caller's floor caps it \
+            "a leaf has about one dispatch of work unless the caller's floor caps it \
              first, so one item fewer would not cover it: {measured_floor} items at \
              {PER_ITEM_NS} ns against a dispatch measured at {dispatch_ns} ns"
         );
@@ -6764,7 +6766,7 @@ mod tests {
         assert_eq!(
             adaptive_min_leaf(&bare, caller_floor),
             1,
-            "with nothing measured, use_smt still stands in for a per-item figure"
+            "with nothing measured, use_smt still acts as the per-item figure"
         );
     }
 
@@ -6882,7 +6884,7 @@ mod tests {
         let n = 8 * MIN_LEAF_ITEMS;
         let mut v: Vec<u32> = (0..n as u32).collect();
         let plan = JobPlan::new(6, n as u32).with_site(site).with_workers(1);
-        // Past the buffer's flush threshold, so the counts reach the
+        // Past the buffer's flush threshold, so the counts get to the
         // site and the global counters before the reads below.
         let dispatches = LocalLeafBuffer::FLUSH_THRESHOLD as usize * 4;
         let before = snapshot_leaf_stats();
@@ -6908,7 +6910,7 @@ mod tests {
         assert!(
             count >= LocalLeafBuffer::FLUSH_THRESHOLD,
             "{dispatches} single-leaf dispatches should have flushed at least one batch to \
-             the site, which holds {count} leaves"
+             the site, which has {count} leaves"
         );
         let sum_ns = SITE.leaf_sum_ns();
         assert!(
@@ -6928,7 +6930,7 @@ mod tests {
         );
 
         // The global half flushes on its own cadence from whatever
-        // residue this thread carried in, so its rise can trail the
+        // residue this thread brought in, so its rise can trail the
         // site's by one batch less a leaf, and neighbors' leaves can
         // only raise it.
         let global_count = after.count.wrapping_sub(before.count);
@@ -7029,14 +7031,14 @@ mod tests {
     }
 
     #[test]
-    fn the_first_rate_stored_stands() {
+    fn the_first_rate_stored_is_kept() {
         let standing = tsc_per_ns_16();
         assert_eq!(install_tsc_rate(standing + 1), standing);
         assert_eq!(tsc_per_ns_16(), standing);
     }
 
     #[test]
-    fn a_heartbeat_span_reaches_its_site_in_nanoseconds() {
+    fn a_heartbeat_span_gets_to_its_site_in_nanoseconds() {
         use std::sync::atomic::{AtomicU64, Ordering};
         // Twice MIN_LEAF_ITEMS, so fewer than that remain after the
         // first poll and the fill cannot promote: it records one span,
@@ -7094,7 +7096,7 @@ mod tests {
     }
 
     #[test]
-    fn a_token_bucket_span_reaches_its_site_in_nanoseconds() {
+    fn a_token_bucket_span_gets_to_its_site_in_nanoseconds() {
         use std::sync::atomic::{AtomicU64, Ordering};
         // Fewer items than one poll interval and no tokens, so the fill
         // checks neither trip and cannot promote: it records one span,
@@ -7127,11 +7129,11 @@ mod tests {
         assert_span_in_nanoseconds(&SITE, rate_16, wall_ns, inner_ns);
     }
 
-    /// Check that `site` holds `spans` spans of `items` items each and
-    /// nothing else, and that they reached it with their item counts:
+    /// Check that `site` has `spans` spans of `items` items each and
+    /// nothing else, and that they got to it with their item counts:
     /// the site has a per-item mean, and it is the site's summed time
     /// over every item the spans covered. Spans recorded without their
-    /// items leave a site holding only spans with no item count, and no
+    /// items leave a site with only spans with no item count, and no
     /// per-item mean at all.
     fn assert_spans_carry_items(
         site: &crate::sched::call_site::CallSiteState,
@@ -7145,7 +7147,7 @@ mod tests {
         );
         let per_item = site
             .per_item_ns()
-            .expect("spans that carry their items give the site a per-item mean");
+            .expect("spans that record their items give the site a per-item mean");
         let covered = spans * items;
         let sum_ns = site.leaf_sum_ns();
         assert!(
@@ -7156,10 +7158,10 @@ mod tests {
     }
 
     #[test]
-    fn a_span_carries_the_items_it_covered() {
+    fn a_span_records_the_items_it_covered() {
         use crate::sched::call_site::{CallSiteState, SiteRef};
         // Four fills or passes at each site, none able to promote or
-        // split, so each site holds four spans and nothing else.
+        // split, so each site has four spans and nothing else.
         const SPANS: u64 = 4;
 
         // More than MIN_LEAF_ITEMS, so the fill polls, and fewer than
@@ -7227,8 +7229,8 @@ mod tests {
             std::hint::black_box(acc)
         };
         let n = 1usize << 16;
-        // The filler asks for an item's tokens only while it fills
-        // serially, so the count of asks is the serial prefix's length.
+        // The filler reads an item's tokens only while it fills
+        // serially, so the count of reads is the serial prefix's length.
         let asked = AtomicUsize::new(0);
         let tokens = |_: usize| {
             asked.fetch_add(1, Ordering::Relaxed);
@@ -7563,6 +7565,12 @@ mod tests {
         }
     }
 
+    /// Whether a test that repeats `n` items in many ways runs them here.
+    /// Miri interprets every item, so it runs the short lists alone.
+    fn fits_miri(n: usize) -> bool {
+        !cfg!(miri) || n <= 300
+    }
+
     #[test]
     fn a_plan_that_turns_off_caller_runs_keeps_every_item_off_the_calling_thread() {
         use std::sync::atomic::AtomicUsize;
@@ -7575,7 +7583,7 @@ mod tests {
             }
         };
         for (name, _, run) in ENTRIES {
-            for n in [1usize, 8, 100, 20_000, 120_000] {
+            for n in [1usize, 8, 100, 20_000, 120_000].into_iter().filter(|n| fits_miri(*n)) {
                 for stated_ns in [None, Some(1), Some(10_000)] {
                     let mut plan = JobPlan::new(6, n as u32).with_site(fresh_site());
                     if let Some(ns) = stated_ns {
@@ -7604,7 +7612,7 @@ mod tests {
     fn fixed_chunks_have_the_given_size_and_start_at_its_multiples() {
         use std::sync::atomic::AtomicUsize;
         let sizes = [(10, 3), (64, 64), (65, 64), (200, 1), (1_000, 7), (5_000, 97), (20_000, 977), (30_000, 64)];
-        for (n, chunk) in sizes {
+        for (n, chunk) in sizes.into_iter().filter(|(n, _)| fits_miri(*n)) {
             for stated_ns in [None, Some(1), Some(10_000)] {
                 let mut plan = JobPlan::new(6, n as u32).with_site(fresh_site());
                 if let Some(ns) = stated_ns {
@@ -7662,7 +7670,7 @@ mod tests {
 
     #[test]
     fn a_reduction_folds_each_item_once_into_a_fresh_value_and_keeps_the_order() {
-        for n in [1usize, 2, 40, 300, 20_000] {
+        for n in [1usize, 2, 40, 300, 20_000].into_iter().filter(|n| fits_miri(*n)) {
             let items: Vec<u32> = (0..n as u32).collect();
             for stated_ns in [None, Some(1), Some(50_000)] {
                 let mut plan = JobPlan::new(6, n as u32).with_site(fresh_site());
@@ -7766,14 +7774,14 @@ mod tests {
 
     /// A worker cap of one runs the body on the calling thread at every
     /// data-parallel entry, each named here and each run under a plan
-    /// that carries its own per-item estimate and under one that does
+    /// that has its own per-item estimate and under one that does
     /// not, since several entries branch on the estimate first.
     #[test]
     fn a_worker_cap_of_one_keeps_every_entry_on_the_calling_thread() {
         use std::sync::atomic::AtomicUsize;
         let caller = std::thread::current().id();
         // Counters rather than the thread ids themselves: the assertion
-        // is that no body ran anywhere but here, and a count answers it.
+        // is that no body ran anywhere but here, and a count shows it.
         let bodies = AtomicUsize::new(0);
         let elsewhere = AtomicUsize::new(0);
         let note = || {
@@ -7947,7 +7955,7 @@ mod tests {
     /// A body the worker cap put on the calling thread says nothing
     /// about the caller's estimate, so however long it runs it leaves
     /// the site's collapse latch alone. The estimate here would admit
-    /// the collapse on its own, and the cap is what decided.
+    /// the collapse on its own, and the cap is what put it there.
     #[test]
     fn a_capped_body_past_the_collapse_threshold_leaves_the_latch_alone() {
         static SITE: crate::sched::call_site::CallSiteState =
@@ -7976,12 +7984,12 @@ mod tests {
         );
     }
 
-    /// The caller's own oversubscription factor decides the split
+    /// The caller's own oversubscription factor sets the split
     /// budget, in place of the process-global observer multiplier.
     /// The seed-depth route takes the caller's factor and nobody
-    /// else's, so a plan carrying one seeds that many more leaves and a
+    /// else's, so a plan with one seeds that many more leaves and a
     /// plan whose factor came from a profile seeds what the cost model
-    /// chose.
+    /// set.
     #[test]
     fn an_explicit_oversubscription_factor_shifts_the_seed_depth() {
         const ITEMS: usize = 65_536;
@@ -8006,7 +8014,7 @@ mod tests {
             );
         }
 
-        // A profile carries a factor as a routing default rather than as
+        // A profile has a factor as a routing default rather than as
         // the caller's opinion, so it leaves the depth where it was.
         let profiled = JobPlan::set_profile(
             6,
@@ -8036,13 +8044,13 @@ mod tests {
         // defers to the observer: only the caller's own value wins.
         let profiled = JobPlan::set_profile(
             6, 1024, crate::dispatch_profile::DispatchProfile::LatencyBound);
-        assert!(profiled.oversubscription_log2.is_some(), "the profile carries a default");
+        assert!(profiled.oversubscription_log2.is_some(), "the profile has a default");
         assert!(!profiled.oversubscription_log2_explicit, "but the caller set nothing");
         assert_eq!(profiled.effective_leaves_per_worker(), observer.max(1));
 
         // A declared shape is the caller describing the workload, so
-        // a factor the shape carries counts as theirs. The plan's own
-        // field cannot answer this: `JobPlan::new` already fills it
+        // a factor the shape has counts as theirs. The plan's own
+        // field cannot show this: `JobPlan::new` already fills it
         // from the classifier, so the shape's hints are what say
         // whether the shape contributed one.
         use crate::sched::workload_shape::WorkloadShape;
@@ -8057,12 +8065,12 @@ mod tests {
             match shape.hints().oversubscription_log2 {
                 Some(log2) => {
                     assert!(shaped.oversubscription_log2_explicit,
-                        "{shape:?} carries a factor, so it is the caller's");
+                        "{shape:?} has a factor, so it is the caller's");
                     assert_eq!(shaped.effective_leaves_per_worker(), 1usize << log2,
                         "{shape:?} sets the split budget");
                 }
                 None => assert!(!shaped.oversubscription_log2_explicit,
-                    "{shape:?} carries no factor, so the observer still decides"),
+                    "{shape:?} has no factor, so the observer still sets it"),
             }
         }
     }
@@ -8166,7 +8174,7 @@ mod tests {
     #[test]
     fn an_overhead_alone_is_inert_and_a_per_item_cost_alone_is_not() {
         let n = 4096usize;
-        // Both reach no model width, but they are not the same case and
+        // Both get to no model width, but they are not the same case and
         // the reporting treats them differently.
         let overhead_only = JobPlan::new(6, n as u32).with_task_overhead_ns(500);
         assert_eq!(model_leaf(&overhead_only, n), None);
@@ -8180,9 +8188,9 @@ mod tests {
         assert!(
             cost_only.task_overhead_ns.is_none(),
             "a cost alone leaves no overhead, which is not reported: the cost \
-             still steers the tier pick, the collapse decision and the leaf floor"
+             still sets the tier, the inline-collapse check and the leaf floor"
         );
-        // The cost alone does steer something, which is why it is not
+        // The cost alone does set something, which is why it is not
         // reported as a dropped hint.
         assert!(cost_only.estimated_total_ns().is_some());
     }
@@ -8192,7 +8200,7 @@ mod tests {
         let n = 4096usize;
         // set_profile fills estimated_per_item_ns from the profile's
         // default without marking it stated, which is the case that
-        // must not reach the model.
+        // must not get to the model.
         let plan = JobPlan::set_profile(
             6,
             n as u32,
@@ -8206,7 +8214,7 @@ mod tests {
         assert!(!plan.estimated_per_item_ns_explicit);
         assert_eq!(model_leaf(&plan, n), None);
 
-        // The same plan with the cost stated does reach the model.
+        // The same plan with the cost stated does get to the model.
         assert!(model_leaf(&plan.with_estimated_per_item_ns(50), n).is_some());
     }
 
@@ -8223,9 +8231,9 @@ mod tests {
             .expect("both hints are set")
         };
 
-        // A dearer chunk is worth fewer of, so each carries more items.
+        // A dearer chunk is worth fewer of, so each has more items.
         assert!(width(50, 5_000) > width(50, 500));
-        // A dearer item pays for a chunk sooner, so each carries fewer.
+        // A dearer item pays for a chunk sooner, so each has fewer.
         assert!(width(500, 500) < width(50, 500));
         // The span is the other half of a chunk's fixed cost and moves
         // the width the same way the overhead does.
@@ -8253,7 +8261,7 @@ mod tests {
         assert_eq!(one_chunk, n, "one chunk over n items is n items wide");
 
         // And the opposite end: a negligible overhead against the same
-        // items asks for a chunk per item.
+        // items calls for a chunk per item.
         let per_item = model_leaf(
             &JobPlan::new(6, n as u32)
                 .with_estimated_per_item_ns(100_000)
@@ -8278,10 +8286,10 @@ mod tests {
         assert_eq!(ran.load(Ordering::Relaxed), 0, "no leaf starts while a foreground dispatch runs");
         assert!(last_background_stopped(), "the stop is reported to the caller");
         // A plan not in the background runs every leaf beside the same
-        // count and leaves the background answer as it was.
+        // count and leaves the background flag as it was.
         for_each_chunk_indexed_min_leaf(&JobPlan::new(0, 256), &mut items, 1, count);
         assert_eq!(ran.load(Ordering::Relaxed), 256, "a foreground dispatch runs every item");
-        assert!(last_background_stopped(), "a foreground dispatch leaves the answer alone");
+        assert!(last_background_stopped(), "a foreground dispatch leaves the flag alone");
     }
 
     #[test]
@@ -8296,8 +8304,8 @@ mod tests {
         assert!(gate.stopped());
     }
 
-    /// Runs `n` items through a background dispatch whose boundaries ask
-    /// `foreground`, and answers whether it stopped with each item's run
+    /// Runs `n` items through a background dispatch whose boundaries call
+    /// `foreground`, and returns whether it stopped with each item's run
     /// count.
     fn background_run(n: usize, foreground: fn() -> bool) -> (bool, Vec<u32>) {
         let mut items = vec![0u32; n];
@@ -8312,7 +8320,7 @@ mod tests {
     }
 
     #[test]
-    fn a_background_dispatch_no_foreground_reaches_runs_every_item_once() {
+    fn a_background_dispatch_with_no_foreground_work_runs_every_item_once() {
         let (stopped, items) = background_run(1_000, || false);
         assert!(!stopped, "nothing stopped the dispatch");
         assert!(items.iter().all(|&runs| runs == 1), "every item ran once");
@@ -8334,8 +8342,8 @@ mod tests {
     }
 
     /// [`for_each_chunk_indexed_min_leaf`]'s background path over `n` items
-    /// of a plain plan, with boundaries that ask `foreground`, ending an open
-    /// scope at a stop as the entry does. Answers how many items ran.
+    /// of a plain plan, with boundaries that call `foreground`, ending an open
+    /// scope at a stop as the entry does. Returns how many items ran.
     fn scoped_background_run(n: usize, foreground: fn() -> bool) -> usize {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let ran = AtomicUsize::new(0);
@@ -8351,10 +8359,11 @@ mod tests {
     }
 
     #[test]
-    fn a_scope_no_foreground_reaches_answers_what_its_work_answers() {
-        let answer = in_background_scope(|| scoped_background_run(1_000, || false));
-        assert_eq!(answer, Ok(1_000), "every item ran and the scope answers the work's value");
-        assert!(!background_scope_open(), "the scope is closed once it has answered");
+    fn a_scope_with_no_foreground_work_returns_what_its_work_returns() {
+        let ran = in_background_scope(|| scoped_background_run(1_000, || false))
+            .expect("the scope stopped with no foreground work waiting");
+        assert_eq!(ran, 1_000, "every item ran and the scope returns the work's value");
+        assert!(!background_scope_open(), "the scope is closed once it has returned");
     }
 
     #[test]
@@ -8369,7 +8378,7 @@ mod tests {
         assert_eq!(answer, Err(BackgroundStopped), "the stop ends the scope");
         assert!(!reached, "the work after the stopped dispatch did not run");
         assert!(last_background_stopped(), "the stopped dispatch reported its stop");
-        assert!(!background_scope_open(), "the scope is closed once it has answered");
+        assert!(!background_scope_open(), "the scope is closed once it has returned");
     }
 
     #[test]
@@ -8425,7 +8434,7 @@ mod tests {
         let answer = in_background_scope(|| {
             let held = ScopesHeldShut::if_open();
             assert!(held.is_some(), "an open scope is held shut");
-            assert!(!background_scope_open(), "held shut, the scope reaches no dispatch");
+            assert!(!background_scope_open(), "held shut, the scope runs no dispatch");
             for_each_chunk_indexed_min_leaf(&JobPlan::new(0, 256), &mut items, 1, count);
             drop(held);
             background_scope_open()
@@ -8436,7 +8445,7 @@ mod tests {
     }
 
     #[test]
-    fn a_scope_until_stops_its_dispatch_at_the_first_boundary_its_condition_holds() {
+    fn a_scope_until_stops_its_dispatch_at_the_first_boundary_its_condition_is_true() {
         static BOUNDARIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let mut ran = usize::MAX;
         let answer = in_background_scope_until(
@@ -8452,7 +8461,7 @@ mod tests {
     }
 
     #[test]
-    fn a_scope_until_whose_condition_never_holds_answers_its_work() {
+    fn a_scope_until_whose_condition_is_never_true_returns_its_work() {
         let ran = in_background_scope_until(|| false, || scoped_background_run(1_000, || false))
             .expect("nothing stopped the dispatch");
         assert_eq!(ran, 1_000, "every item ran");
@@ -8483,7 +8492,7 @@ mod tests {
     }
 
     /// Runs one gated leaf of `n` items starting at item 10 in pieces of 3,
-    /// behind a gate that asks `foreground`, and answers each call's start
+    /// behind a gate that calls `foreground`, and returns each call's start
     /// and length, in call order.
     fn pieces_of(n: usize, foreground: fn() -> bool) -> Vec<(usize, usize)> {
         use std::sync::atomic::{AtomicUsize, Ordering};

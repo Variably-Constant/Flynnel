@@ -19,7 +19,7 @@ A statistic worth gating on is small where the medians reproduce and
 grows where they do not. One that stays large in both says nothing
 about either.
 
-Feed it a log carrying BOTH streams in order, since a draw is a pair of
+Feed it a log with both streams in order, since a draw is a pair of
 sweep lines followed by its profile:
 
   FLYNNEL_PROFILE_SAMPLES=1 profile_draws 5 0 2>&1 | tee quiet.log
@@ -36,7 +36,7 @@ from collections import defaultdict
 #
 # src/sched/par_iter.rs, the crossover sweep under FLYNNEL_PROFILE_SAMPLES.
 # The dispatch cost's own samples print as "profile point:" instead,
-# carry no spread or iqr, and gate nothing, so they are not read here.
+# have no spread or iqr, and gate nothing, so they are not read here.
 SWEEP = re.compile(
     r"^profile sweep:\s+min\s+(\d+)\s+median\s+(\d+)\s+max\s+(\d+)\s+"
     r"spread\s+(\d+)\s+iqr\s+(\d+)\s+per mille\s+samples\s+\[([0-9,\s]+)\]\s*$"
@@ -44,13 +44,13 @@ SWEEP = re.compile(
 # examples/profile_draws.rs, one line per draw on stdout.
 DRAW = re.compile(r"^draw\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+load=(\d+)\s*$")
 # examples/profile_draws.rs, once per process. Nonzero means the stored
-# record was handed back rather than measured, which a reader cannot
+# record was returned rather than measured, which a reader cannot
 # tell from a steady host.
 REPEATED = re.compile(r"^repeated_draws\s+(\d+)\s*$")
 # src/sched/calibration_store.rs, at the publish comparison, under
 # FLYNNEL_OCCUPANCY. The same quantity as a pair gap above, reported by
-# a running process, which is the one place a live process holds two
-# draws of its host at once. It carries no load label, because nothing
+# a running process, which is the one place a live process has two
+# draws of its host at once. It has no load label, because nothing
 # at that site knows what else the box was doing.
 FIELD = re.compile(
     r"^flynnel: this draw costs ([\d.]+)x the cheapest seen .*?"
@@ -79,14 +79,14 @@ def pairwise_per_mille(values):
     """Typical disagreement within a pair of draws, per thousand.
 
     What a calibration could afford to measure about itself: draw
-    twice, compare the medians, keep nothing else. Pairs are DISJOINT -
+    twice, compare the medians, keep nothing else. Pairs are disjoint -
     (1,2), (3,4), (5,6) - so each one is what a single process taking
     two draws would have seen, and no draw contributes to two of them.
     Overlapping pairs would share a draw and correlate, which is not
     the thing being tested.
 
     The figure is the median over those pairs, so one unlucky pair does
-    not set it - the same reason a draw keeps a median.
+    not set it - the same reason a draw records a median.
 
     Distinct from the spread over all of them, which needs as many
     draws as it has and is what this is being tested against.
@@ -103,11 +103,11 @@ def pairwise_per_mille(values):
 def pair_gaps_per_mille(values):
     """Every disjoint pair's disagreement, per thousand, not their median.
 
-    `pairwise_per_mille` answers what a typical pair looks like, which
+    `pairwise_per_mille` shows what a typical pair looks like, which
     is the right figure for a separation table. A bound is set by the
     ends instead: the worst pair a quiet host produces is what it has
-    to sit above, and the best pair a busy host produces is what it has
-    to sit below. A median hides both ends, which are the whole of the
+    to be above, and the best pair a busy host produces is what it has
+    to be below. A median hides both ends, which are the whole of the
     question.
     """
     if len(values) < 2:
@@ -148,7 +148,7 @@ def note(text):
     pointed at a rotation's worth of logs is the case where progress
     matters, and that is also the case where it is redirected to a file
     and held in a buffer until the end. A script that reports only its
-    result cannot be asked where it is while it runs.
+    result cannot tell anyone where it is while it runs.
     """
     print(text, file=sys.stderr, flush=True)
 
@@ -201,16 +201,16 @@ def main(paths):
     line_buffer_stdout()
     by_load, repeated = parse(paths)
     if not by_load:
-        print("NO DRAWS PARSED")
+        print("No draws parsed")
         return 1
     if repeated:
         print(
             f"{repeated} draw(s) returned the previous draw's figures: a stored record "
-            "answering rather than a measurement. Everything below is short by that many."
+            "returned rather than a measurement. Everything below is short by that many."
         )
 
     print()
-    print("ACROSS DRAWS - how far independent medians fall apart:")
+    print("Across draws - how far independent medians fall apart:")
     print(f"{'load':>5} {'n':>3} " + " ".join(f"{f:>12}" for f in FIGURES))
     print("-" * 50)
     for load in sorted(by_load):
@@ -238,16 +238,16 @@ def main(paths):
         print(f"{load:>5} {len(flat):>7} {rng:>10.0f} {iqr:>10.0f} {ratio:>10}")
     print("medians over every sweep at that load, in parts per thousand.")
     print("These are the two crossover sweeps, which is what the trust")
-    print("check reads: it keeps the larger of the collapse and wake")
+    print("check reads: it uses the larger of the collapse and wake")
     print("spreads. The dispatch cost's own samples print under a")
-    print("different label, carry no spread or iqr, and gate nothing.")
+    print("different label, have no spread or iqr, and gate nothing.")
 
     separation(by_load)
     admitted = candidate_bound(by_load) or {}
     field_gaps(paths, admitted)
 
     print()
-    print("READ IT THIS WAY. A statistic worth gating on is small where")
+    print("Read it this way. A statistic worth gating on is small where")
     print("the across-draw figures are small and grows with them. One")
     print("that is large at every load separates no condition, and a")
     print("bound on it refuses every record or none.")
@@ -264,7 +264,7 @@ def separation(by_load):
     tell the two conditions apart at any bound.
 
     Reported as a ratio between the extreme load levels, which needs at
-    least two of them. Nothing is chosen here and no bound is proposed.
+    least two of them. Nothing is set here and no bound is proposed.
     """
     loads = sorted(by_load)
     print()
@@ -297,8 +297,8 @@ def separation(by_load):
         rows.append((f"across draws, {f}", a, b, ratio(a, b)))
     # The one candidate a running calibration could afford. Five draws
     # is not something a process start can pay for; two is. If the
-    # disagreement between one consecutive PAIR tracks the scatter of
-    # all five above, then two draws carry the signal and the extra
+    # disagreement between one consecutive pair tracks the scatter of
+    # all five above, then two draws contain the signal and the extra
     # three are not buying anything.
     for f in FIGURES:
         a = pairwise_per_mille([d[f] for d in by_load[lo]["draws"]])
@@ -332,9 +332,9 @@ def candidate_bound(by_load):
     """What bound the data admits, if it admits one.
 
     A bound on two-draw disagreement has to clear two things at once.
-    It has to sit above every gap the quiet host produced, or a quiet
+    It has to be above every gap the quiet host produced, or a quiet
     host has its calibration refused and re-measures forever. It has to
-    sit at or below every gap the busy host produced, or a contended
+    be at or below every gap the busy host produced, or a contended
     draw is accepted and, because a passing record is permanent per
     stamp, stays accepted.
 
@@ -349,8 +349,8 @@ def candidate_bound(by_load):
     The pair counts print alongside, because an interval between two
     extremes is set by exactly one observation at each end. Read them
     before reading the interval: nothing here is refused for having too
-    few pairs, so a bound resting on two of them prints the same as one
-    resting on fifty and only the count says which it is.
+    few pairs, so a bound based on two of them prints the same as one
+    based on fifty and only the count says which it is.
     """
     admitted = {}
     loads = sorted(by_load)
@@ -376,7 +376,7 @@ def candidate_bound(by_load):
         best_busy = min(busy)
         if worst_quiet < best_busy:
             # Geometric rather than arithmetic: these are ratios, so a
-            # midpoint should sit proportionally between the ends
+            # midpoint should be proportionally between the ends
             # rather than be dragged by the larger one.
             pick = (worst_quiet * best_busy) ** 0.5 if worst_quiet > 0 else best_busy / 2.0
             admits = f"{worst_quiet:.0f} < b <= {best_busy:.0f}, try {pick:.0f}"
@@ -389,9 +389,9 @@ def candidate_bound(by_load):
             f"{len(busy):>11} {best_busy:>11.0f} {admits:>22}"
         )
     print()
-    print("'overlap by N' is the answer that matters: the quiet host's")
+    print("'overlap by N' is the figure that matters: the quiet host's")
     print("worst pair disagreed by N more than the busy host's best, so")
-    print("no bound tells them apart and the figure cannot carry the")
+    print("no bound tells them apart and the figure cannot support the")
     print("refusal however it is tuned. A figure that admits an interval")
     print("is one where a bound is a reading rather than a preference.")
     return admitted
@@ -401,12 +401,12 @@ def field_gaps(paths, admitted):
     """The same quantity as reported by running processes, and how a
     candidate bound would have fallen against it.
 
-    These carry no load label: the publish comparison knows what the two
+    These have no load label: the publish comparison knows what the two
     draws were, not what else the box was doing. So they cannot be split
     into a quiet side and a busy one and cannot derive a bound. What
     they can say is how often a bound derived above would have fired on
     traffic that actually happened, which is the question the derivation
-    cannot answer about itself.
+    cannot settle about itself.
 
     A bound that fires on almost everything or on almost nothing is one
     whose interval was set by the sweep's conditions rather than by the
@@ -431,12 +431,12 @@ def field_gaps(paths, admitted):
     if floors:
         floors.sort()
         print()
-        print("COST AGAINST THE STAMP'S FLOOR, from running processes:")
+        print("Cost against the stamp's floor, from running processes:")
         print(f"  n={len(floors)}  min={floors[0]:.1f}x  "
               f"median={median(floors):.1f}x  max={floors[-1]:.1f}x")
         print("  1.0x is a draw that matched the cheapest ever seen for")
         print("  this host. A figure far above it is a draw taken while")
-        print("  something else had the machine, and it says so without")
+        print("  something else had the machine, and it reports it without")
         print("  a threshold, which is what every spread statistic here")
         print("  failed to do.")
 

@@ -2,18 +2,18 @@
 //!
 //! The poller relaunches only once every block of the previous launch
 //! has exited. A block with nothing to do parks after `idle_exit_ns`;
-//! a block still running an op stays until that op returns, which a
-//! long op carries past the end of its quantum. A lane whose block has
+//! a block still running an op stays until that op returns, which for a
+//! long op is past the end of its quantum. A lane whose block has
 //! parked therefore has no server, and its next submit waits for the
 //! last working block to finish before anything can relaunch.
 //!
 //! The wait is bounded by the straggler's work rather than by the
-//! quantum: a feeder spinning longer than `quantum_ns` holds the
-//! parked lane for the whole spin.
+//! quantum: a feeder spinning longer than `quantum_ns` keeps the
+//! parked lane waiting for the whole spin.
 //!
 //! Two arms, identical but for the feeder:
-//!   feeder present - one lane is held resident by a long device-side
-//!                    spin while the timed lane sits idle past its
+//!   feeder present - one lane is kept resident by a long device-side
+//!                    spin while the timed lane is idle past its
 //!                    park threshold, then takes a timed submit
 //!   feeder absent  - the same timed submits with no lane held
 //!
@@ -87,7 +87,7 @@ fn report(label: &str, mut ms: Vec<f64>) {
     );
 }
 
-/// One arm. With `feeder`, every round holds [`FEEDER_LANE`] resident
+/// One arm. With `feeder`, every round keeps [`FEEDER_LANE`] resident
 /// for `spin_ns` across the idle gap and the timed submit.
 fn arm(peer: &mut GpuPeer, feeder: bool, spin_ns: u32) -> Vec<f64> {
     let mut out = Vec::with_capacity(ROUNDS);
@@ -201,7 +201,7 @@ fn main() {
     let h50 = pct(&h, 0.50);
     let h99 = pct(&h, 0.99);
     // A parked lane waited on the resident peer for the rest of that
-    // peer's work, so the held arm sits near the feeder's spin less the
+    // peer's work, so the feeder arm reads near the feeder's spin less the
     // gap already spent, and the control does not.
     let predicted = f64::from(spin_ms) - IDLE_GAP.as_secs_f64() * 1e3;
     let separation = h50 / c99.max(f64::MIN_POSITIVE);

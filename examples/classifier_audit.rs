@@ -1,9 +1,9 @@
-//! Print what the static classifier picks for each real_workloads bench.
+//! Print the class the static classifier sets for each real_workloads bench.
 //! Run with `cargo run --release --example _classifier_audit`.
 //!
-//! Compares the classifier's chosen WorkloadClass against the bench's
+//! Compares the classifier's WorkloadClass against the bench's
 //! actual workload shape (input size vs slot count, per-slot cost).
-//! Where the chosen class is wrong, that's a classifier-input bug
+//! Where that class is wrong, that's a classifier-input bug
 //! the bench is exposing: the JobPlan's batch_size + per_item_ns
 //! describe the input population, not the actual dispatch shape.
 

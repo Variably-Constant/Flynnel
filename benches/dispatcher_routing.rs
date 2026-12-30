@@ -22,7 +22,7 @@
 //!   surplus locks, no extra allocations, no JSON-style overhead.
 //! - The payload is the same `(I32, I32) -> u32` adder used by every
 //!   per-variant bench so numbers are directly comparable.
-//! - `dispatcher_pick_only` does NOT install any backend - it stresses
+//! - `dispatcher_pick_only` does not install any backend - it stresses
 //!   only the routing table itself, so the `pick_with_fallback` fallback
 //!   path returns `Err(BackendError::NotSupported)` for shapes whose
 //!   primary variant has no slot; the bench accepts that as the

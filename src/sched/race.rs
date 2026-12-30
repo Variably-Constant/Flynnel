@@ -18,15 +18,15 @@
 //! [`race_variants`] is first-past-the-post (right for Ziv-style
 //! speculation: any tolerable result, lowest latency).
 //! [`explore_select`] is its complement: every explorer completes
-//! and a caller comparator picks by result quality, which is the
+//! and a caller comparator ranks the results by quality, which is the
 //! contract for episode racing / population search.
 //!
-//! The races whose answer depends on which arm finishes first,
+//! The races whose result depends on which arm finishes first,
 //! [`race_variants`], [`race_any`], [`race_quorum`], [`race_refute`]
 //! and [`race_deadline`], fork on a copy of the plan with SMT on and its
 //! profile pinned, so no arm runs before the others start: the indexed
-//! walker does not time a first item alone, the tier pick does not run
-//! the forks inline, and a class the call site has learned does not
+//! walker does not time a first item alone, the tier step does not run
+//! the forks inline, and a class the call site has measured does not
 //! turn either back on. The fixed forks, [`race_variants`]' tiers,
 //! [`race_refute`]'s two sides and [`race_deadline`]'s clock beside its
 //! explorers, also drop the plan's worker cap, so a cap of one
@@ -106,7 +106,7 @@ impl Default for CancelToken {
 ///   safety net.
 ///
 /// Returns `(result, variant_that_won)`. The variant tag tells
-/// telemetry / calibration which tier produced the answer.
+/// telemetry / calibration which tier produced the result.
 ///
 /// # Determinism
 ///
@@ -126,7 +126,7 @@ pub fn race_variants<R, Ff, Fa, Fc>(
 where
     // R: Sync is needed because the shared SetOnce<(R, Variant)>
     // is accessed across worker threads (winning thread writes,
-    // losing threads observe via cancel). Send carries the value
+    // losing threads observe via cancel). Send lets the value move
     // into the closures; Sync allows reads of the cell across
     // threads even though only the winner writes.
     R: Send + Sync + 'static,
@@ -209,13 +209,13 @@ where
 }
 
 /// Parallel explore-and-select: MIMD dispatch where every explorer
-/// runs to completion and a caller comparator picks the winner by
-/// result quality. The complement of [`race_variants`] (see the
+/// runs to completion and a caller comparator ranks the results by
+/// quality to find the winner. The complement of [`race_variants`] (see the
 /// module docs' "Two racing contracts").
 ///
 /// - `explore(i)` produces explorer `i`'s result for `i` in `0..n`.
 ///   The index seeds per-explorer state (clone id, RNG stream, ...).
-/// - `better(a, b)` returns `true` when `a` is STRICTLY better than
+/// - `better(a, b)` returns `true` when `a` is strictly better than
 ///   `b`. It fully defines "best" - argmin, argmax, lexicographic,
 ///   tie-break - and sidesteps float-`Ord` friction. On ties
 ///   (neither strictly better) the earlier index is kept, so the
@@ -265,7 +265,7 @@ where
 /// variable - one of several replicas, one of several mirrors, one of
 /// several routes - firing a few and taking whichever returns first
 /// trims the slow tail. Every attempt holds a [`CancelToken`]; a
-/// loser that polls it can stop the moment a peer has answered, since
+/// loser that polls it can stop the moment a peer has finished, since
 /// its own result is now dead weight.
 ///
 /// Where does this differ from [`race_variants`]? There is no
@@ -276,8 +276,8 @@ where
 ///
 /// The call returns once every attempt has returned (losers via
 /// cancel). The win is that the losers quit early, not that the call
-/// hands back before them - the same join contract [`race_variants`]
-/// carries.
+/// returns before them - the same join contract [`race_variants`]
+/// has.
 #[track_caller]
 pub fn race_any<P, F>(plan: &JobPlan, n: usize, attempt: F) -> Option<(usize, P)>
 where
@@ -309,13 +309,13 @@ where
 /// Quorum racing: fire `n` attempts and return as soon as the first
 /// `k` have finished, canceling the stragglers.
 ///
-/// The shape behind a quorum read: ask several replicas, act on the
-/// first majority to answer, ignore the slow rest. `k` is clamped to
+/// The shape behind a quorum read: query several replicas, act on the
+/// first majority to respond, ignore the slow rest. `k` is clamped to
 /// `n`. Each attempt holds a [`CancelToken`] so a straggler stops
 /// once the quorum is met.
 ///
-/// Returns the `k` winners as `(index, result)` pairs in COMPLETION
-/// order, not index order - the caller learns which attempts were
+/// Returns the `k` winners as `(index, result)` pairs in completion
+/// order, not index order - the caller can see which attempts were
 /// fast, which is often the point. Same join contract as the other
 /// cancel-driven races: the call returns after every attempt returns,
 /// and the win is the stragglers quitting early.
@@ -334,7 +334,7 @@ where
     // completion order. It rides back with the result rather than
     // through shared storage, which keeps the payload bound at `Send`: a
     // shared slot array would have to be `Sync` as well, and a quorum
-    // replica's answer is not required to be.
+    // replica's result is not required to be.
     let claimed = Arc::new(AtomicUsize::new(0));
     let cancel_inner = Arc::clone(&cancel);
     let claimed_inner = Arc::clone(&claimed);
@@ -375,14 +375,14 @@ pub enum Settled<P, R> {
 /// ends the search. The same shape drives a capability probe, where
 /// one side tries to certify a property absent while the other tries
 /// to witness it present. The two sides return different types (a
-/// model is not a refutation), so the verdict carries both.
+/// model is not a refutation), so the verdict includes both.
 ///
 /// Each side returns `Some(_)` when it settles the question and
 /// `None` when it gives up. First `Some` wins and fires the shared
 /// cancel; if both give up, the result is [`Settled::Unsettled`].
 /// So this is not [`race_variants`] with two arms: there the tiers
-/// compute the same answer at different accuracies, whereas here the
-/// two sides seek OPPOSITE conclusions and either one is decisive.
+/// compute the same result at different accuracies, whereas here the
+/// two sides seek opposite conclusions and either one is decisive.
 #[track_caller]
 pub fn race_refute<P, R, FP, FR>(plan: &JobPlan, prove: FP, refute: FR) -> Settled<P, R>
 where
@@ -448,13 +448,13 @@ pub enum Agreement<R> {
 }
 
 /// Consensus racing: run `n` explorers on the same input, then keep
-/// the answer at least `threshold` of them agree on. Disagreement is
+/// the result at least `threshold` of them agree on. Disagreement is
 /// a detected fault, not noise.
 ///
 /// This is the trust-by-agreement contract. Compute a result three
 /// ways - three algorithms, three code paths, three implementations -
 /// and believe it only when they concur. Unlike [`race_variants`],
-/// which trusts the first tolerable answer, [`race_agree`] trusts
+/// which trusts the first tolerable result, [`race_agree`] trusts
 /// nothing until the votes line up, and it tells you when they don't.
 /// So a silent divergence between two supposedly-equivalent routines
 /// surfaces here instead of corrupting a result downstream.
@@ -531,7 +531,7 @@ impl<R> Anytime<R> {
 /// every other race in this module. The explorers do not finish; they
 /// improve. Think tree search under a move budget, or an iterative
 /// solver with a latency SLA: you always spend the whole budget and
-/// you always want the best answer found within it. Each explorer
+/// you always want the best result found within it. Each explorer
 /// loops - improve, [`Anytime::submit`], check [`Anytime::is_expired`]
 /// - until the deadline flips, then returns.
 ///
@@ -545,7 +545,7 @@ impl<R> Anytime<R> {
 /// granularity floor of 0.33 to 0.48 ms on Windows and 0.08 to 0.16 ms
 /// on Linux and FreeBSD, measured over 200 iterations at requests from
 /// 50 us to 2 ms, so a budget under about half a millisecond expires
-/// later than it asks for and the explorers run that much longer.
+/// later than requested and the explorers run that much longer.
 #[track_caller]
 pub fn race_deadline<R, F>(plan: &JobPlan, budget: Duration, n: usize, explore: F) -> Option<(f64, R)>
 where
@@ -681,7 +681,7 @@ pub struct StatOutcome {
     pub mean: f64,
     /// Samples spent on each candidate that was still alive at the end.
     pub samples_each: usize,
-    /// How many candidates were still standing when the race stopped.
+    /// How many candidates were still in the race when it stopped.
     pub survivors: usize,
 }
 
@@ -689,11 +689,11 @@ pub struct StatOutcome {
 /// the moment a confidence bound proves it dominated.
 ///
 /// The trials here are random, so wall-clock and single-result
-/// selection both lie - one lucky sample means nothing. Instead each
+/// selection both mislead - one lucky sample means nothing. Instead each
 /// candidate accumulates samples, and after each round a Hoeffding
-/// bound asks: is this candidate's optimistic estimate already worse
-/// than the leader's pessimistic one? If so, cut it and stop paying
-/// for it. This is how you pick among noisy estimators - a Monte
+/// bound checks whether this candidate's optimistic estimate is already
+/// worse than the leader's pessimistic one. If so, cut it and stop
+/// paying for it. This is how you pick among noisy estimators - a Monte
 /// Carlo variant, a stochastic policy, an A/B arm - without running
 /// every one to the full sample budget.
 ///
@@ -702,7 +702,7 @@ pub struct StatOutcome {
 /// running means and the shared radius
 /// `range * sqrt(ln(2/delta) / (2 * n_samples))`, and eliminates any
 /// survivor whose bound clears the leader's. It stops at one survivor
-/// or when `max_samples` is reached, whichever comes first. Returns
+/// or at `max_samples`, whichever comes first. Returns
 /// the winner, or `None` when `n == 0`.
 #[track_caller]
 pub fn race_statistical<F>(plan: &JobPlan, n: usize, opts: StatOpts, sample: F) -> Option<StatOutcome>
@@ -748,7 +748,7 @@ where
             if id == leader {
                 return true;
             }
-            // A candidate falls when its OPTIMISTIC bound is worse than
+            // A candidate falls when its optimistic bound is worse than
             // the leader's pessimistic one.
             let dominated = if opts.maximize {
                 mean(id) + radius < leader_bound
@@ -928,7 +928,7 @@ mod tests {
 
     #[test]
     fn explore_select_ties_keep_earliest_index() {
-        // All equal: no explorer is STRICTLY better, so the earliest
+        // All equal: no explorer is strictly better, so the earliest
         // index wins - deterministic given deterministic explorers.
         let plan = JobPlan::new(6, 5);
         let (idx, _best) =
@@ -1023,7 +1023,7 @@ mod tests {
     }
 
     #[test]
-    fn race_agree_reaches_and_misses_consensus() {
+    fn race_agree_finds_and_misses_consensus() {
         let plan = JobPlan::new(6, 5);
         // 4 of 5 agree on 42; threshold 3 -> consensus.
         let vals = [42u32, 42, 7, 42, 42];
@@ -1062,7 +1062,7 @@ mod tests {
 
     /// Under a worker cap of one the clock still runs beside the
     /// explorers, so the first explorer publishes inside the budget;
-    /// the explorers themselves run in turn, as the cap asks.
+    /// the explorers themselves run in turn, as the cap requires.
     #[test]
     fn a_worker_cap_of_one_keeps_race_deadline_s_clock_beside_its_explorers() {
         let plan = JobPlan::new(6, 8).with_workers(1);

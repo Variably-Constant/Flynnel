@@ -1,4 +1,4 @@
-# The flynnel crate's notes reach a session on the verbose stream of the
+# The flynnel crate's notes get to a session on the verbose stream of the
 # module's commands, and never on standard error.
 #
 # Each case runs in a PowerShell of its own with FLYNNEL_SERVE_POLICY set to
@@ -42,7 +42,7 @@ BeforeAll {
 }
 
 Describe 'the crate''s notes' {
-    It 'reach the verbose stream of the command that raised them, and not standard error' {
+    It 'go to the verbose stream of the command that raised them, and not standard error' {
         $r = Invoke-NotesChild
         $r.Finished | Should -BeTrue -Because "the child wrote: $($r.Lines) $($r.Errors)"
         $r.ExitCode | Should -Be 0 -Because ($r.Errors -join ' ')

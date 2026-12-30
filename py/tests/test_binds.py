@@ -1,11 +1,11 @@
 """Every exported name, and what it binds.
 
 The census reads ``__binds__`` to prove the package covers the crate, so
-these hold the table to what the package actually exports: no name the
-table lacks, no entry for a name that is not there, every name reachable
+these check the table against the package's actual exports: no name the
+table lacks, no entry for a name that is not there, every name available
 both as an attribute and through its submodule's import, and every path in
 the census's form. The last test fails on any member of an exported class
-that no test in this suite reaches.
+that no test in this suite uses.
 """
 
 import builtins
@@ -104,7 +104,7 @@ def suite_source():
     return text
 
 
-def test_every_member_the_package_exposes_is_reached_by_the_suite():
+def test_every_member_the_package_exposes_is_used_by_the_suite():
     corpus = suite_source()
     missing = []
     for cls, attr in members():
@@ -113,4 +113,4 @@ def test_every_member_the_package_exposes_is_reached_by_the_suite():
         as_option = re.search(r"[\"']" + re.escape(attr) + r"[\"']", corpus)
         if not (as_attribute or as_option):
             missing.append(f"{cls}.{attr}")
-    assert not missing, "exposed but reached by no test: " + ", ".join(sorted(missing))
+    assert not missing, "exposed but used by no test: " + ", ".join(sorted(missing))

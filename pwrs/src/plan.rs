@@ -1,7 +1,7 @@
-//! Job plans: what the scheduler decides before it dispatches
+//! Job plans: what the scheduler sets before it dispatches
 //! anything.
 //!
-//! A plan is a value. It carries what the caller asked for, nothing
+//! A plan is a value. It contains what the caller asked for, nothing
 //! derived, and it crosses into any cmdlet that takes `-Plan`:
 //!
 //!     $p = New-FlynnelPlan -KOuter 8 -BatchSize 100000 -Smt -Workers 4
@@ -9,21 +9,21 @@
 //!     Invoke-FlynnelMap -InputObject $x -Operation Sqrt -Plan $p
 //!
 //! A value and not a fluent object, because the binding framework
-//! cannot pass an object holding Rust-only state back into a cmdlet:
-//! such a class has no properties to rebuild it from and says so. The
+//! cannot pass an object with Rust-only state back into a cmdlet:
+//! such a class has no properties to rebuild it from and reports it. The
 //! choice is between chained builders that no cmdlet can accept and a
 //! value every cmdlet can, and a value is the more useful half. It is
 //! also the shape a PowerShell reader expects, since parameters are
 //! how this shell configures anything.
 //!
-//! `New-FlynnelPlan` takes the options a caller reaches for most.
-//! `Update-FlynnelPlan` takes every option there is and answers a
+//! `New-FlynnelPlan` takes the options a caller uses most.
+//! `Update-FlynnelPlan` takes every option there is and writes a
 //! modified copy, leaving the plan it was given alone.
 //!
-//! `Resolve-FlynnelPlan` is the one to reach for when the question is
-//! what a plan does on this host: it answers every resolved figure in
-//! one call, and those figures live there rather than on the plan
-//! because they are answers about a host, not things the caller said.
+//! `Resolve-FlynnelPlan` is the one to use when the question is
+//! what a plan does on this host: it writes every resolved figure in
+//! one call, and those figures are there rather than on the plan
+//! because they are facts about a host, not things the caller said.
 
 use pwrs::prelude::*;
 
@@ -45,7 +45,7 @@ fn arg_err(message: impl Into<String>) -> PsError {
 /// The shape of the work a plan describes.
 ///
 /// A shape is a name plus the numbers that name needs, so the numbers
-/// ride beside it and the plan refuses a shape whose numbers are
+/// are beside it and the plan refuses a shape whose numbers are
 /// absent rather than substituting a zero for them.
 #[psenum(name = "Flynnel.WorkloadShape")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,12 +73,12 @@ pub enum WorkloadShapeKind {
 /// caller has given about how the work should run.
 ///
 /// Every field is what the caller asked for. What the host resolves it
-/// to is Resolve-FlynnelPlan's answer, not a property here, so a plan
-/// never carries a figure that depends on which machine read it.
+/// to is what Resolve-FlynnelPlan returns, not a property here, so a plan
+/// never has a figure that depends on which machine read it.
 #[psclass(name = "Flynnel.JobPlan")]
 #[derive(Clone, Default)]
 pub struct Plan {
-    /// Log2 of the data size, which picks the tier band.
+    /// Log2 of the data size, which sets the tier band.
     pub k_outer: u8,
     /// How many items the dispatch covers.
     pub batch_size: u32,
@@ -96,7 +96,7 @@ pub struct Plan {
     /// Whether the plan's dispatches are background work, which stops
     /// between leaves once a foreground dispatch is running on the pool.
     /// A kernel whose dispatch stopped writes an OperationStopped error
-    /// in place of its answer.
+    /// in place of its result.
     pub background: bool,
     /// A pinned worker count, which stops the plan resolving one.
     pub workers: Option<u32>,
@@ -107,12 +107,12 @@ pub struct Plan {
     /// The accuracy variant the work is asked for.
     pub variant: Option<Variant>,
     /// The caller's leaf shape, which lets the classifier route
-    /// correctly on the first call rather than after it has learned.
+    /// correctly on the first call rather than after it has measured some.
     pub leaf_shape: Option<LeafShape>,
     /// The per-item cost estimate in nanoseconds. The leaf-width model
     /// needs this and TaskOverheadNs together.
     pub per_item_ns: Option<u32>,
-    /// What one task costs to hand off, in nanoseconds.
+    /// What one task costs to dispatch, in nanoseconds.
     pub task_overhead_ns: Option<u32>,
     /// How long one task runs, in nanoseconds.
     pub task_span_ns: Option<u32>,
@@ -152,9 +152,9 @@ pub struct Plan {
 impl Plan {
     /// The crate's own plan, built from what the caller asked for.
     ///
-    /// Rebuilt on each use rather than held, because the crate's
-    /// `JobPlan` also carries a per-call-site identity the scheduler
-    /// attaches itself, and a plan kept across calls would carry one
+    /// Rebuilt on each use rather than stored, because the crate's
+    /// `JobPlan` also has a per-call-site identity the scheduler
+    /// attaches itself, and a plan kept across calls would bring one
     /// site's identity into another's statistics.
     pub(crate) fn to_job_plan(&self) -> PsResult<flynnel::JobPlan> {
         let mut plan = match (self.bare, self.profile) {
@@ -233,7 +233,7 @@ impl Plan {
     }
 
     /// The crate's workload shape, refusing a shape whose numbers are
-    /// missing rather than standing a zero in for them.
+    /// missing rather than putting a zero in their place.
     fn workload_shape(
         &self,
         shape: WorkloadShapeKind,
@@ -276,7 +276,7 @@ impl Plan {
     ///
     /// KOuter and BatchSize are required, as they are on the cmdlet. The
     /// rest follow in the cmdlet's order and each is optional, so one
-    /// `new` answers every arity. It refuses what the cmdlet refuses:
+    /// `new` covers every arity. It refuses what the cmdlet refuses:
     /// Bare with a Profile, Workers 0, and anything the scheduler's own
     /// plan refuses. Having no pipeline, it cannot warn, so a PerItemNs
     /// without a TaskOverheadNs is built as asked; only New-FlynnelPlan
@@ -296,7 +296,7 @@ impl Plan {
         let bare = bare.unwrap_or(false);
         if bare && profile.is_some() {
             return Err(arg_err(
-                "Bare and Profile ask for different things: Bare takes none of the host's \
+                "Bare and Profile cannot both be given: Bare takes none of the host's \
                  adaptive state and Profile names one. Pass one or neither.",
             )
             .terminating());
@@ -333,7 +333,7 @@ pub struct ResolvedPlan {
     pub batch_size: u32,
     /// Whether a dispatch profile was named when the plan was built.
     ///
-    /// A plan does not retain the profile itself once it reaches the
+    /// A plan does not retain the profile itself once it gets to the
     /// scheduler. Naming one sets the SMT request, the cost estimate
     /// and the oversubscription and is then dissolved into them, so
     /// the profile is an input and what it did is read from those
@@ -350,12 +350,12 @@ pub struct ResolvedPlan {
     /// How many workers it resolves to.
     pub resolved_workers: u64,
     /// Whether the caller pinned the plan's tuning: a named profile, an
-    /// explicit per-item cost, or a declared leaf shape. A site's learned
+    /// explicit per-item cost, or a declared leaf shape. A site's measured
     /// class defers to a pinned plan. A pinned worker count is not tuning
     /// and does not set it.
     pub caller_pinned: bool,
-    /// Whether the SMT siblings are actually asked for, which the
-    /// profile can decide against the caller's request.
+    /// Whether the plan actually requests the SMT siblings. The profile
+    /// can overrule the caller's request.
     pub effective_use_smt: bool,
     /// The per-element cost in force, from the caller's estimate or
     /// the profile's default. Null when neither supplies one.
@@ -374,7 +374,7 @@ pub struct ResolvedPlan {
     /// The leaf count the width model recommends. Null when the model
     /// is unsolvable, which is not the same as a count of zero.
     pub optimal_chunk_count: Option<u32>,
-    /// The backend this plan picks.
+    /// The backend this plan uses.
     pub backend: String,
     /// The coherence tier the right-half push is pinned to, if any.
     pub deque_tier_hint: Option<DequeTier>,
@@ -384,8 +384,8 @@ pub struct ResolvedPlan {
 
 /// Builds a job plan.
 ///
-/// Takes the options a caller reaches for most. Update-FlynnelPlan
-/// takes every option there is, including these, and answers a
+/// Takes the options a caller uses most. Update-FlynnelPlan
+/// takes every option there is, including these, and writes a
 /// modified copy.
 ///
 /// # Examples
@@ -402,7 +402,7 @@ pub struct ResolvedPlan {
 )]
 #[derive(Default)]
 pub struct NewFlynnelPlan {
-    /// Log2 of the data size, which picks the tier band.
+    /// Log2 of the data size, which sets the tier band.
     #[param(mandatory, position = 0)]
     pub k_outer: u8,
     /// How many items the dispatch covers.
@@ -420,13 +420,13 @@ pub struct NewFlynnelPlan {
     /// TaskOverheadNs or the leaf-width model has nothing to solve.
     #[param]
     pub per_item_ns: Option<u32>,
-    /// What one task costs to hand off, in nanoseconds.
+    /// What one task costs to dispatch, in nanoseconds.
     #[param]
     pub task_overhead_ns: Option<u32>,
     /// The caller's leaf shape, which routes correctly on call one.
     #[param]
     pub leaf_shape: Option<LeafShape>,
-    /// Ask for the SMT siblings.
+    /// Request the SMT siblings.
     #[param]
     pub smt: bool,
     /// Pin the worker count rather than resolving one.
@@ -450,13 +450,13 @@ impl Cmdlet for NewFlynnelPlan {
         )?;
         // A per-item cost without the task overhead leaves the
         // leaf-width model unsolvable, and the plan then uses the
-        // minimum leaf. Saying so costs nothing and is the difference
+        // minimum leaf. Reporting it costs nothing and is the difference
         // between a tuned plan and one that looks tuned.
         if self.per_item_ns.is_some() != self.task_overhead_ns.is_some() {
             pwrs::warning!(
                 ps,
                 "the leaf-width model needs both PerItemNs and TaskOverheadNs; with one of \
-                 them the plan falls back to the minimum leaf and OptimalChunkCount answers \
+                 them the plan falls back to the minimum leaf and OptimalChunkCount reports \
                  nothing"
             )?;
         }
@@ -464,10 +464,10 @@ impl Cmdlet for NewFlynnelPlan {
     }
 }
 
-/// Answers a copy of a plan with the options given changed, and leaves
+/// Writes a copy of a plan with the options given changed, and leaves
 /// the plan it was given alone.
 ///
-/// Every option a plan can carry is here, including the ones
+/// Every option a plan can have is here, including the ones
 /// New-FlynnelPlan also takes. An option not given is left as it was,
 /// so this is a change rather than a rebuild. There is deliberately no
 /// way to clear an option: a plan built without it is the way back,
@@ -491,7 +491,7 @@ pub struct UpdateFlynnelPlan {
     /// The plan to copy and change.
     #[param(mandatory, position = 0, value_from_pipeline)]
     pub plan: Option<Plan>,
-    /// Ask for the SMT siblings, or stop asking.
+    /// Request the SMT siblings, or stop requesting them.
     #[param]
     pub smt: Option<bool>,
     /// Make the plan's dispatches background work, which gives way to a
@@ -516,7 +516,7 @@ pub struct UpdateFlynnelPlan {
     /// The per-item cost estimate in nanoseconds.
     #[param]
     pub per_item_ns: Option<u32>,
-    /// What one task costs to hand off, in nanoseconds.
+    /// What one task costs to dispatch, in nanoseconds.
     #[param]
     pub task_overhead_ns: Option<u32>,
     /// How long one task runs, in nanoseconds.
@@ -583,7 +583,7 @@ impl Cmdlet for UpdateFlynnelPlan {
             next.background = v;
         }
         // Each option is taken only when it was given, so an absent
-        // one leaves what the plan already carried.
+        // one leaves what the plan already had.
         if self.workers.is_some() {
             next.workers = self.workers;
         }
@@ -659,16 +659,16 @@ impl Cmdlet for UpdateFlynnelPlan {
     }
 }
 
-/// Answers everything a plan resolves to on this host in one object:
+/// Writes everything a plan resolves to on this host in one object:
 /// the workers, the tier, the leaf width, the backend and the rest.
 ///
 /// Reading these one at a time would be one crossing each; this is one
-/// crossing for all of them. They live here rather than on the plan
-/// because they are answers about a host, and a plan that carried them
+/// crossing for all of them. They are here rather than on the plan
+/// because they are facts about a host, and a plan that had them
 /// would be a different value on every machine that read it.
 ///
 /// Starts the arena if it is not already running, because the worker
-/// count and the backend are answers about a live pool.
+/// count and the backend are facts about a live pool.
 ///
 /// # Examples
 ///
@@ -725,7 +725,7 @@ impl Cmdlet for ResolveFlynnelPlan {
 /// Reads which scheduler tier a data size falls in before any other
 /// input is considered.
 ///
-/// This is the band alone. What a whole plan picks, after the batch,
+/// This is the band alone. What a whole plan sets, after the batch,
 /// the cost estimate, the hardware class and the topology have been
 /// taken into account, is the Tier on Resolve-FlynnelPlan.
 ///
@@ -756,7 +756,7 @@ impl Cmdlet for GetFlynnelKBand {
     }
 }
 
-/// One dispatch profile and the defaults it carries.
+/// One dispatch profile and the defaults it has.
 #[psclass(name = "Flynnel.ProfileRow")]
 #[derive(Clone, Default)]
 pub struct ProfileRow {
@@ -780,7 +780,7 @@ pub struct ProfileRow {
 /// estimate, the oversubscription, whether it wakes the SMT siblings
 /// and which deque tier it prefers.
 ///
-/// This is the table that decides SMT for every plan that does not
+/// This is the table that sets SMT for every plan that does not
 /// override it, so it is the first thing to read when a plan resolves
 /// its workers in a way that surprises you.
 ///

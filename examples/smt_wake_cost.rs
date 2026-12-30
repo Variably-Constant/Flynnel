@@ -2,7 +2,7 @@
 //!
 //! An SMT extension worker that finds no request parks in stages: a
 //! yield spin, then a sleep loop, then the parker. Where in that
-//! sequence a sibling sits when a request arrives decides how long the
+//! sequence a sibling is when a request arrives sets how long the
 //! dispatch runs without it - a sibling mid-sleep notices at the end of
 //! its sleep, a parked one is woken by the request itself. So the wall
 //! of one `with_smt` dispatch, taken after the pool has idled for a
@@ -44,7 +44,7 @@ fn work(seed: u64) -> u64 {
 
 fn usage() -> ! {
     eprintln!("usage: smt_wake_cost <idle_us> <window_s>");
-    eprintln!("  idle_us:  how long the pool sits idle before each dispatch");
+    eprintln!("  idle_us:  how long the pool is idle before each dispatch");
     eprintln!("  window_s: how long to keep dispatching");
     std::process::exit(2)
 }

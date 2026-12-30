@@ -77,8 +77,8 @@ pub enum DispatchProfile {
     MemoryBound,
 
     /// Streaming sequential memory work where the bottleneck is
-    /// SHARED memory bandwidth at the per-core level. SMT
-    /// siblings on the same physical core would COMPETE for the
+    /// shared memory bandwidth at the per-core level. SMT
+    /// siblings on the same physical core would compete for the
     /// same L2/L3 bandwidth instead of helping; both threads on
     /// the same core run at roughly half the bandwidth of one.
     ///

@@ -25,7 +25,7 @@ pub enum Variant {
     /// across replicas) uses this variant.
     #[default]
     Correct,
-    /// Faithfully-rounded result: within 1 ulp of the exact answer
+    /// Faithfully-rounded result: within 1 ulp of the exact result
     /// but not necessarily correctly rounded. Used when the caller
     /// can tolerate +/-1 ulp in exchange for ~2x throughput.
     Faithful,

@@ -7,7 +7,7 @@
 //! persisting, so its lines are preferentially retained while
 //! streaming traffic from a noisy co-runner cannot evict them. The
 //! VRAM pool already keeps a block device-resident; this keeps the
-//! HOTTEST block resident one level up, in L2.
+//! hottest block resident one level up, in L2.
 //!
 //! Every knob is measured, not assumed: [`L2Capability::query`]
 //! reports the device's set-aside ceiling and access-window ceiling,
@@ -19,7 +19,7 @@ use std::sync::Arc;
 use cudarc::driver::CudaContext;
 use cudarc::driver::sys as cu;
 
-use super::GpuPeerError;
+use super::{GpuPeerError, note_teardown};
 
 /// `CU_LIMIT_PERSISTING_L2_CACHE_SIZE`.
 const LIMIT_PERSISTING_L2: cu::CUlimit = cu::CUlimit::CU_LIMIT_PERSISTING_L2_CACHE_SIZE;
@@ -92,10 +92,14 @@ impl L2Persist {
         if r != cu::CUresult::CUDA_SUCCESS {
             return Err(GpuPeerError::Driver(format!("cuCtxSetLimit(persisting L2): {r:?}")));
         }
-        let mut got: usize = 0;
+        // From here on the drop of `persist` releases the set-aside.
+        let mut persist = Self { ctx: Arc::clone(ctx), cap, reserved: 0 };
         // SAFETY: valid limit enum; pvalue is a live local.
-        let _rc: cu::CUresult = unsafe { cu::cuCtxGetLimit(&mut got, LIMIT_PERSISTING_L2) };
-        Ok(Self { ctx: Arc::clone(ctx), cap, reserved: got })
+        let r = unsafe { cu::cuCtxGetLimit(&mut persist.reserved, LIMIT_PERSISTING_L2) };
+        if r != cu::CUresult::CUDA_SUCCESS {
+            return Err(GpuPeerError::Driver(format!("cuCtxGetLimit(persisting L2): {r:?}")));
+        }
+        Ok(persist)
     }
 
     /// The device's L2-persistence ceilings.
@@ -178,7 +182,10 @@ impl L2Persist {
             .bind_to_thread()
             .map_err(|e| GpuPeerError::Driver(format!("bind_to_thread: {e:?}")))?;
         // SAFETY: context current; no arguments.
-        let _rc: cu::CUresult = unsafe { cu::cuCtxResetPersistingL2Cache() };
+        let r = unsafe { cu::cuCtxResetPersistingL2Cache() };
+        if r != cu::CUresult::CUDA_SUCCESS {
+            return Err(GpuPeerError::Driver(format!("cuCtxResetPersistingL2Cache: {r:?}")));
+        }
         Ok(())
     }
 }
@@ -186,11 +193,13 @@ impl L2Persist {
 impl Drop for L2Persist {
     fn drop(&mut self) {
         if self.ctx.bind_to_thread().is_ok() {
-            // Release the set-aside back to general L2. Teardown
-            // failure is unactionable.
+            // Release the set-aside back to general L2.
             // SAFETY: context current; valid limit enum.
-            let _rc: cu::CUresult = unsafe { cu::cuCtxSetLimit(LIMIT_PERSISTING_L2, 0) };
-            let _rc2: cu::CUresult = unsafe { cu::cuCtxResetPersistingL2Cache() };
+            note_teardown("cuCtxSetLimit(persisting L2)", unsafe {
+                cu::cuCtxSetLimit(LIMIT_PERSISTING_L2, 0)
+            });
+            // SAFETY: context current; no arguments.
+            note_teardown("cuCtxResetPersistingL2Cache", unsafe { cu::cuCtxResetPersistingL2Cache() });
         }
     }
 }
@@ -254,7 +263,7 @@ pub fn benchmark(
     let r = unsafe { cu::cuModuleGetFunction(&mut func, module, fname.as_ptr()) };
     if r != cu::CUresult::CUDA_SUCCESS {
         // SAFETY: module handle valid.
-        let _u: cu::CUresult = unsafe { cu::cuModuleUnload(module) };
+        note_teardown("cuModuleUnload", unsafe { cu::cuModuleUnload(module) });
         return Err(GpuPeerError::Driver(format!("cuModuleGetFunction: {r:?}")));
     }
 
@@ -313,12 +322,7 @@ pub fn benchmark(
         } else {
             l2.clear_window(&stream)?;
         }
-        // Warm up (prime the window / caches).
-        let _warm: cu::CUresult = launch(func);
-        // SAFETY: valid stream.
-        let _sy: cu::CUresult = unsafe { cu::cuStreamSynchronize(s) };
-        let mut best = f64::INFINITY;
-        for _ in 0..runs.max(1) {
+        let run = || -> Result<f64, GpuPeerError> {
             let t0 = Instant::now();
             let lr = launch(func);
             // SAFETY: valid stream.
@@ -326,7 +330,13 @@ pub fn benchmark(
             if lr != cu::CUresult::CUDA_SUCCESS || sy != cu::CUresult::CUDA_SUCCESS {
                 return Err(GpuPeerError::Driver(format!("l2 launch: {lr:?} / sync {sy:?}")));
             }
-            best = best.min(t0.elapsed().as_secs_f64() * 1e6);
+            Ok(t0.elapsed().as_secs_f64() * 1e6)
+        };
+        // Warm up (prime the window / caches).
+        run()?;
+        let mut best = f64::INFINITY;
+        for _ in 0..runs.max(1) {
+            best = best.min(run()?);
         }
         Ok(best)
     };
@@ -336,20 +346,24 @@ pub fn benchmark(
 
     let mut host_out: u64 = 0;
     // SAFETY: out is 8 live device bytes; host_out is a live local.
-    let _cp: cu::CUresult = unsafe {
+    let copied = unsafe {
         cu::cuMemcpyDtoH_v2((&mut host_out) as *mut u64 as *mut core::ffi::c_void, out, 8)
     };
 
     // Clear the window and free everything.
-    let _w: Result<(), GpuPeerError> = l2.clear_window(&stream);
+    let cleared = l2.clear_window(&stream);
     // SAFETY: all handles allocated/loaded above, unused hereafter.
     unsafe {
-        let _f1: cu::CUresult = cu::cuMemFree_v2(hot);
-        let _f2: cu::CUresult = cu::cuMemFree_v2(pol);
-        let _f3: cu::CUresult = cu::cuMemFree_v2(out);
-        let _u: cu::CUresult = cu::cuModuleUnload(module);
+        note_teardown("cuMemFree of the hot set", cu::cuMemFree_v2(hot));
+        note_teardown("cuMemFree of the polluter", cu::cuMemFree_v2(pol));
+        note_teardown("cuMemFree of the result", cu::cuMemFree_v2(out));
+        note_teardown("cuModuleUnload", cu::cuModuleUnload(module));
     }
 
+    cleared?;
+    if copied != cu::CUresult::CUDA_SUCCESS {
+        return Err(GpuPeerError::Driver(format!("cuMemcpyDtoH of the l2 result: {copied:?}")));
+    }
     if host_out == 0 {
         return Err(GpuPeerError::Driver("l2 hammer produced zero (reads elided?)".into()));
     }

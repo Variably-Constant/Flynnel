@@ -9,7 +9,7 @@
 
 use pwrs::prelude::*;
 
-/// The pool as it stands.
+/// The pool's current state.
 #[psclass(name = "Flynnel.Pool")]
 #[derive(Clone, Default)]
 pub struct Pool {
@@ -22,7 +22,7 @@ pub struct Pool {
     pub total_workers: u64,
     /// Primary workers, one per physical core.
     pub primary_workers: u64,
-    /// SMT extension workers, which park until a dispatch asks for
+    /// SMT extension workers, which park until a dispatch requests
     /// them.
     pub smt_extension_workers: u64,
     /// Workers in the node the calling thread is on.
@@ -38,7 +38,7 @@ pub struct Pool {
     /// Whether a foreground dispatch is running on the pool at the
     /// read: one from a thread outside the pool, with a plan not in the
     /// background, that took the pool's workers. A dispatch whose plan
-    /// is in the background starts no further leaf while this holds.
+    /// is in the background starts no further leaf while this is true.
     pub foreground_waiting: bool,
 }
 
@@ -100,11 +100,11 @@ impl Cmdlet for StartFlynnelPool {
     }
 }
 
-/// Reads the worker pool as it stands.
+/// Reads the worker pool's current state.
 ///
-/// Starts the pool if nothing has dispatched yet, because there is no
-/// honest answer about a pool that does not exist; Start-FlynnelPool
-/// is the same call under a name that says so.
+/// Starts the pool if nothing has dispatched yet, because nothing honest
+/// can be reported about a pool that does not exist; Start-FlynnelPool
+/// is the same call under a name that shows it.
 ///
 /// # Examples
 ///
@@ -183,7 +183,7 @@ pub struct WorkerStat {
 #[derive(Default)]
 pub struct GetFlynnelWorker {
     /// Also write the external slots a foreign thread pushes through.
-    /// They sit past the workers in the same table and are not
+    /// They come after the workers in the same table and are not
     /// workers; IsWorker tells them apart.
     #[param]
     pub include_external_slot: bool,
@@ -200,7 +200,7 @@ pub struct GetFlynnelWorker {
 /// unless asked for.
 ///
 /// Built here rather than inside the cmdlet so the Flynnel drive's
-/// `pool\workers` level answers the same rows, and builds the whole
+/// `pool\workers` level returns the same rows, and builds the whole
 /// level in one pass rather than one call into Rust per child.
 pub(crate) fn worker_rows(include_external_slot: bool) -> Vec<WorkerStat> {
     use std::sync::atomic::Ordering::Relaxed;
@@ -247,14 +247,14 @@ pub struct SpinState {
     pub window_rounds: u32,
     /// Yields the pool has made since the counter was last reset.
     pub total_idle_yields: u64,
-    /// Whether the adaptive controller is deciding the window. False
+    /// Whether the adaptive controller is setting the window. False
     /// means WindowRounds is pinned where someone set it.
     pub adaptive: bool,
-    /// Times the controller has reached a decision, counted from
-    /// process start and never reset. Zero while Adaptive is true says
-    /// the workload never parked often enough to gather the evidence,
-    /// which is a different state from a controller that decided and
-    /// left the window where it found it.
+    /// Times the controller has recomputed the spin window, counted from
+    /// process start and never reset. Zero while Adaptive is true means the
+    /// workload never parked often enough for the controller to run, which
+    /// is a different state from a controller that recomputed the window
+    /// and got the value it already had.
     pub adapt_decisions: u64,
     /// Join waits that parked in the kernel rather than yielding, under
     /// either join-park lever, counted from process start. Zero with
@@ -272,8 +272,8 @@ pub struct SpinState {
     /// LongYields.
     pub yield_histogram: Vec<u64>,
     /// Workers that committed to a park, since process start or the last
-    /// Reset-FlynnelSpinStats. With the adaptive controller on, each of
-    /// its decisions restarts this count as well, so a script reading it
+    /// Reset-FlynnelSpinStats. With the adaptive controller on, each
+    /// window it sets restarts this count as well, so a script reading it
     /// as a total runs with the controller off, which is the default.
     pub park_events: u64,
     /// Workers that found work inside the spin window after going sleepy,
@@ -288,7 +288,7 @@ pub struct SpinState {
     pub sleepless_backoffs: u64,
     /// Idle rounds spent in a monitor wait, counted from process start.
     /// Zero unless the spin_monitor lever is on and the host's monitor
-    /// holds, so it tells a run that engaged the monitor from one that
+    /// wait works, so it tells a run that engaged the monitor from one that
     /// did not.
     pub monitor_rounds: u64,
 }
@@ -338,8 +338,8 @@ impl Cmdlet for GetFlynnelSpinWindow {
 /// Sets the spin window, in yield rounds, and writes back what is now
 /// in force.
 ///
-/// Pinning the window takes the adaptive controller out of the
-/// decision. That matters when the controller is what you were
+/// Pinning the window stops the adaptive controller from changing
+/// it. That matters when the controller is what you were
 /// measuring: pinned, both arms of such a comparison are the same arm.
 /// Set-FlynnelSpinAdaptive turns the controller back on.
 ///
@@ -549,7 +549,7 @@ impl Cmdlet for GetFlynnelSplitMultiplier {
 ///
 /// The value is clamped to between one and eight. With the observer
 /// running, it overwrites this on its next window, so a pinned
-/// multiplier only holds while the observer is not started.
+/// multiplier stays in effect only while the observer is not started.
 ///
 /// This is process-wide.
 ///
@@ -695,7 +695,7 @@ pub struct IoPool {
 impl IoPool {
     /// A pool of WorkerCount threads for blocking work.
     ///
-    /// A script reaches this as `[Flynnel.IoPool]::new(4)`.
+    /// A script gets to this as `[Flynnel.IoPool]::new(4)`.
     /// New-FlynnelIoPool builds its pool here as well, so the two routes
     /// make the same object, and nothing submits to either:
     /// New-FlynnelIoPool's help says why.
@@ -743,11 +743,11 @@ fn at_least_one_worker(value: &PsObject) -> PsResult<()> {
 /// -UseIoPool` reads its files off one instead of off the arena. It
 /// uses the process-wide pool from `global_io_pool()`, which is not
 /// the object this cmdlet returns, so a pool made here starts threads
-/// that sit idle however the kernels are called.
+/// that stay idle however the kernels are called.
 ///
 /// The switch cannot be pointed at that object either. The Rust pool
-/// it holds is a skipped field, which is what stops a value copy
-/// carrying the handle, and a class with one cannot be taken as a
+/// it owns is a skipped field, which is what stops a value copy from
+/// including the handle, and a class with one cannot be taken as a
 /// typed cmdlet parameter.
 ///
 /// The process-wide pool is built from the environment before the
@@ -757,7 +757,7 @@ fn at_least_one_worker(value: &PsObject) -> PsResult<()> {
 /// What this cmdlet is good for, then, is starting a pool and reading
 /// the width it actually got. It is said plainly because the
 /// alternative is a script that creates a pool, sees the worker count
-/// it asked for, passes `-UseIoPool`, and concludes the two are
+/// it set, passes `-UseIoPool`, and concludes the two are
 /// connected.
 ///
 /// A script block could not be submitted in any case: it runs only on

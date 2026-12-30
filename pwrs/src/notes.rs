@@ -96,7 +96,7 @@ impl Notes {
         let mut newest = self.newest.load(Ordering::Relaxed);
         loop {
             // SAFETY: `kept` came from Box::into_raw above and no other
-            // thread reaches it until the exchange publishes it.
+            // thread gets to it until the exchange publishes it.
             unsafe { (*kept).older = newest };
             match self.newest.compare_exchange_weak(
                 newest,
@@ -263,8 +263,8 @@ mod tests {
 
         keep("before the command");
         {
-            // SAFETY: the fake host is installed, and this thread stands in
-            // for the pipeline thread for the token's one phase.
+            // SAFETY: the fake host is installed, and this thread acts as
+            // the pipeline thread for the token's one phase.
             let ps = unsafe { Pipeline::new(PsHandle::NULL, &stopping, &scratch) };
             let _said = say(&ps).expect("say");
             assert_eq!(testing::take_streams(), [line("before the command")]);

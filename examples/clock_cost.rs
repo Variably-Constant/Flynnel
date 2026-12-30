@@ -68,7 +68,7 @@ const ELAPSED_CALL: &str = "instant_elapsed";
 fn median(v: &mut [f64]) -> f64 {
     // A total order rather than a partial one: an elapsed time cannot
     // be NaN, and sorting on a comparison that can fail would put the
-    // panic on a path nothing here can reach.
+    // panic on a path nothing here can take.
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
 }

@@ -8,9 +8,9 @@
 #
 # The package is made by `cargo pwrs publish --release --folder <merged>
 # --dry-run`, which builds nothing and packages the joined folder as it
-# stands. It refuses the folder unless every platform's build record,
+# is. It refuses the folder unless every platform's build record,
 # runtimes/<rid>/pwrs-build.json, is a release build whose manifest has
-# no placeholder, whose crates all carry a license text, and whose
+# no placeholder, whose crates all have a license text, and whose
 # native library requires no cpu feature the manifest does not declare.
 # A host whose cargo config sets target-cpu=native therefore builds
 # both folders with RUSTFLAGS="-C target-cpu=x86-64". -CargoPwrs is
@@ -18,7 +18,7 @@
 # names, invoked by path, and both folders must have been built by it.
 #
 # The merge is strict, and its refusals are the point:
-#   - each folder must hold exactly one .psd1
+#   - each folder must contain exactly one .psd1
 #   - the two manifests must be identical text, character for
 #     character, which is what proves both were built from one
 #     checkout by one cargo-pwrs
@@ -72,7 +72,7 @@ function Get-SingleManifest {
     }
     $found = @(Get-ChildItem -Path $Dir -Filter *.psd1 -File)
     if ($found.Count -ne 1) {
-        Say ("BAD_$Which {0} holds {1} psd1 files; a module folder has one" -f $Dir, $found.Count)
+        Say ("BAD_$Which {0} contains {1} psd1 files; a module folder has one" -f $Dir, $found.Count)
         return $null
     }
     $found[0]
@@ -111,13 +111,13 @@ if (-not $same) {
 }
 Say 'MANIFEST_IDENTICAL both platforms agree byte for byte'
 
-# The runtime ids each side carries, before anything is copied.
+# The runtime ids each side has, before anything is copied.
 function Get-Rids { param([string]$Dir)
     $r = Join-Path $Dir 'runtimes'
     if (-not (Test-Path $r)) { return @() }
     # The leading comma is load-bearing. A function returning a
-    # one-element array hands back the element instead, so a folder
-    # with one runtime gave a STRING, and `$winRids + $linRids`
+    # one-element array returns the element instead, so a folder
+    # with one runtime gave a string, and `$winRids + $linRids`
     # concatenated two strings into "win-x64linux-x64" rather than
     # making a two-element array. The merge was correct and the check
     # over it was not.
@@ -128,12 +128,12 @@ $linRids = Get-Rids $LinuxModule
 Say ("WINDOWS_RIDS " + $(if ($winRids) { $winRids -join ',' } else { 'none' }))
 Say ("LINUX_RIDS   " + $(if ($linRids) { $linRids -join ',' } else { 'none' }))
 if (-not $winRids -or -not $linRids) {
-    Say 'PACK_DONE refused: a module folder with no runtimes carries no native library'
+    Say 'PACK_DONE refused: a module folder with no runtimes contains no native library'
     exit 4
 }
 $clash = @($winRids | Where-Object { $linRids -contains $_ })
 if ($clash) {
-    Say ("RID_CLASH both sides carry " + ($clash -join ',') + "; the merge refuses a duplicate rather than overwriting")
+    Say ("RID_CLASH both sides contain " + ($clash -join ',') + "; the merge refuses a duplicate rather than overwriting")
     Say 'PACK_DONE refused'
     exit 5
 }
@@ -155,12 +155,12 @@ $mergedRids = Get-Rids $merged
 Say ("MERGED_RIDS " + ($mergedRids -join ','))
 # Each side joined in its own statement. A comparison and a -join in
 # one expression bind in an order that compares a string to an array
-# and then joins the answer, which is the other half of how the first
+# and then joins the result, which is the other half of how the first
 # version reported a complete merge as incomplete.
 $wantedJoined = ((@($winRids) + @($linRids)) | Sort-Object) -join ','
 $gotJoined = (@($mergedRids) | Sort-Object) -join ','
 if ($gotJoined -ne $wantedJoined) {
-    Say "MERGE_INCOMPLETE expected $wantedJoined and the folder carries $gotJoined"
+    Say "MERGE_INCOMPLETE expected $wantedJoined and the folder contains $gotJoined"
     Say 'PACK_DONE refused'
     exit 6
 }
@@ -186,15 +186,15 @@ if ($SkipLinkCheck) {
 } elseif ($LinkCheck -and (Test-Path $LinkCheck)) {
     # Called with no arguments on purpose. Test-ManifestLink reads the
     # crate's Cargo.toml, where the gallery metadata is authored, and
-    # defaults to the one beside its own directory - so a copy sitting
-    # in a tree checks that tree. Handing it the generated psd1 would
-    # be handing it a file it does not parse.
+    # defaults to the one beside its own directory - so a copy in a
+    # tree checks that tree. Passing it the generated psd1 would be
+    # passing it a file it does not parse.
     #
-    # The check prints its answer as a table, whose records are format
+    # The check prints its result as a table, whose records are format
     # objects that read as their type names when added to a string, so
     # they are rendered to lines first. It leaves the exit code alone
     # when every link resolves, so the code is cleared before the call
-    # and `LINK_EXIT` is the check's own answer rather than the merge's.
+    # and `LINK_EXIT` is the check's own exit code rather than the merge's.
     $global:LASTEXITCODE = 0
     & $LinkCheck *>&1 | Out-String -Stream -Width 400 |
         Where-Object { $_.Trim() } | ForEach-Object { Say ("LINK " + $_) }

@@ -5,6 +5,61 @@ measurements from `benches/` and `tests/` on the two bench hosts, an
 RTX 3070 with a Ryzen 7 2700 (16 threads) and an RTX 5070 with a
 Ryzen 9 7900X (24 threads); the wiki has the full tables.
 
+## 0.9.0
+
+This version fixes errors in how threads share data. Some of them could
+make a program wait without end or give a wrong result. A few types and
+functions changed for this, and the section Changed names them.
+
+### Fixed
+
+- **Two threads can no longer use one receiver of an MPSC ring at the same time.** `MpscConsumer` is made for one thread at a time, but the compiler accepted a program that shared it between two threads. Both threads could then take the same item. The compiler now rejects such a program. The same is true for both handles of the SPSC ring and for `Worker`, the owner's half of the Chase-Lev deque. The compiled code of a push or a pop is the same.
+
+- **A call from outside the pool always returns.** `cooperative_join_n` could wait without end when its work finished in the moment in which the calling thread went to sleep. `join` could do the same while more than 32 threads outside the pool called it.
+
+- **A pipeline ends when one of its stages panics.** `pipeline::run` and `par_map_serial_reduce` waited without end after a panic in some stages.
+
+- **A queue with sleeping receivers wakes every receiver.** A receiver of a `NotifyHub` that registered during `shutdown` could sleep without end. A receiver above the number given to `NotifyHub::new` was never woken. It now looks for items every 10 ms.
+
+- **`VerifyChain::finalize` always returns.** On ARM processors it could miss the end of the last block. It also waited without end when the hasher had panicked, or when two clones of a chain called it at the same time. After a panic of the hasher, `finalize` now panics too, because a block is missing from the result.
+
+- **Every handler and every binding that a thread adds is kept.** When two threads called `pass_registry::register`, or bound kernels to one operation, at the same time, one of the two could be lost.
+
+- **A call to a worker process never gets the result of another call.** When more calls waited than the file of results had places, a new call used the place of an older one. Each place now belongs to one call until its result is read.
+
+- **`dispatch_kernel_sync` of the shared-memory backends waits.** It returned before the worker process had run the function.
+
+- **`NumaAlloc::alloc_bytes` returns zeroed memory on every system.** On macOS, FreeBSD and Linux on ARM the memory had random contents.
+
+- **A thief of a deque reads only finished data on ARM processors.** The order of two memory accesses in the worker deque and in the Chase-Lev deque was too weak. On x86-64 processors the error could not appear.
+
+- **The hazard pointers of `sched::hazard` free nothing that is still read.** Two threads that cleaned up at the same time could free a value while a third thread read it.
+
+- **PowerShell: a command returns when a thread cannot start.** A command that waited for a thread of the module waited without end when the system refused to start it.
+
+### Changed
+
+- **The files of the shared-memory backends have separate handles for the two sides.** `MmfChaseLevDeque::open` returns a `MmfChaseLevStealer`, and `MmfKhlDeque::open` returns a `MmfKhlStealer`. Only the process that made the file can add items. `stealer()` returns such a handle in the same process.
+
+- **`MmfLatchArena::alloc` returns a `Result`.** The error `LatchError::NoFreeCell` means that every place belongs to a call whose result was not read. `LatchError` has the new values `NoFreeCell`, `ReplyTaken`, `BadState` and `FailedWithoutReply`, and no longer has `NotResetable`. `PushError` has the new value `NoReplyCell`.
+
+- **`DispatchHandle` has no public fields.** `latch_offset()` returns the position of the result. A handle reads its result once.
+
+- **The functions of `sched::hazard` that read a protected pointer are `unsafe`.** These are `protect`, `protect_any`, `protect_local`, `with_local` and `release_reader`. Their documentation lists what the caller has to ensure.
+
+- **The number of handlers in `pass_registry` has no limit.** Before, `register` panicked after 256 handlers.
+
+- **Calls to a worker process take less time.** These are the times of a call, its execution and the reading of its result, all on one thread of an AMD Ryzen 9 7900X:
+
+  | Backend | 0.8.0 | Now |
+  |---|---|---|
+  | `SharedMemoryChaseLevBackend`, one call | 103 ns | 86 ns |
+  | `SharedMemoryLohBackend`, one call | 122 ns | 96 ns |
+  | `SharedMemoryUrdBackend`, three calls | 283 ns | 246 ns |
+  | `SharedMemoryKhpdBackend`, three calls | 278 ns | 241 ns |
+
+- **Finding a registered backend takes less time.** On an AMD Ryzen 9 7900X, `with_backend_by_id` took 8.6 ns and now takes 4.6 ns.
+
 ## 0.8.0
 
 ### Added

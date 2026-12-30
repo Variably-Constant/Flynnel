@@ -21,9 +21,10 @@
 //! So this compares the poller's parameter list on both sides. It
 //! needs no device and no toolkit - both files are text, and both are
 //! in the repository. The relocatable poller that `user_ops_ptx` links
-//! against, `kernels/gpu_peer_linked.ptx`, is held to the same source,
-//! and `kernels/flynnel_wave.cuh`'s copies of the poller's typedefs,
-//! clock read and yield value are held to `kernels/gpu_peer.cu`.
+//! against, `kernels/gpu_peer_linked.ptx`, is compared with the same
+//! source, and `kernels/flynnel_wave.cuh`'s copies of the poller's
+//! typedefs, clock read and yield value are compared with
+//! `kernels/gpu_peer.cu`.
 
 /// Parameter width, which is all PTX records: every pointer and every
 /// 64-bit scalar is `.u64`, every 32-bit scalar `.u32`.
@@ -42,7 +43,7 @@ fn widths_from_cuda(src: &str) -> Vec<Width> {
     let body = &src[start..];
     let end = body.find(')').expect("the parameter list must close");
 
-    // Several of these parameters carry a trailing `// ...` comment.
+    // Several of these parameters have a trailing `// ...` comment.
     // A comment runs to the end of its line, and the comma that ends
     // the parameter comes before it, so the comment text would lead the
     // next comma-separated chunk. Drop the comments line by line first.
@@ -96,7 +97,7 @@ fn widths_from_ptx(ptx: &str) -> Vec<Width> {
 /// The two parameter lists agree in length and in order.
 ///
 /// Order matters as much as length: swapping two adjacent parameters of
-/// different widths leaves the count alone and still hands the kernel
+/// different widths leaves the count alone and still passes the kernel
 /// its arguments in the wrong slots.
 #[test]
 fn the_shipped_ptx_declares_the_same_poller_parameters_as_the_cuda_source() {

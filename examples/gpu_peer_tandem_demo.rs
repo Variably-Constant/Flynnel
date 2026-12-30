@@ -1,5 +1,5 @@
-//! MIMT tandem demo: CPU workers and the GPU peer drain ONE workload
-//! together, with the split share learned from measured throughput.
+//! MIMT tandem demo: CPU workers and the GPU peer drain one workload
+//! together, with the split share set from measured throughput.
 //!
 //! Run with:
 //!   cargo run --release --features gpu-peer --example gpu_peer_tandem_demo
@@ -9,7 +9,7 @@
 //! work-stealing pool, the GPU half through doorbell-dispatched peer
 //! lanes with a pipelined submission window. The share drifts by
 //! measured per-side throughput (the same EWMA-style rule the hybrid
-//! split uses), and the FULL buffer is verified every round.
+//! split uses), and the full buffer is verified every round.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};

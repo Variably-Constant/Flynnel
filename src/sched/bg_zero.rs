@@ -4,7 +4,7 @@
 //! many MB of mantissa) hit OS page-zeroing on first touch.
 //! The thread that writes first pays the kernel's page-zero
 //! cost in line with its own computation. A background thread
-//! can pre-allocate + zero + first-touch the NEXT expected
+//! can pre-allocate + zero + first-touch the next expected
 //! operand on the right NUMA node ahead of compute so the
 //! compute thread only sees an already-resident buffer.
 //!
@@ -34,7 +34,7 @@ pub struct Handle {
 struct HandleInner {
     /// Null until the worker publishes, and null again once a reader
     /// has swapped the buffer out. One producer stores it, one
-    /// consumer takes it, and `ready` carries the edge between them.
+    /// consumer takes it, and `ready` marks the edge between them.
     buffer: AtomicPtr<Vec<u8>>,
     ready: AtomicBool,
 }
@@ -45,7 +45,7 @@ impl Drop for HandleInner {
         if !p.is_null() {
             // SAFETY: the pointer came from Box::into_raw in the
             // worker, and this is the last owner of the inner, so
-            // nothing else can reach it.
+            // nothing else can get to it.
             drop(unsafe { Box::from_raw(p) });
         }
     }

@@ -1,8 +1,7 @@
 //! Parameter sweep across (N, per_item_ns) covering the small-N +
-//! heavy-per-item corner of the parameter space (the region where
-//! commits d63aac8 + a054d9b fixed the bisect MIN_LEAF floor and
-//! the probe-and-decide tail-consumption after external users
-//! reported serial-shaped runs at parallelizable workloads).
+//! heavy-per-item corner of the parameter space: the region where the
+//! bisect MIN_LEAF floor and the probe path's tail consumption set
+//! whether a parallelizable workload runs in parallel or serially.
 //!
 //! This sweep covers:
 //!   N           = 1, 2, 4, 8, 16, 32, 64, 128, 1024, 10000
@@ -18,7 +17,7 @@ use rayon::prelude::*;
 
 /// Per-item compute load. Tunes the chained-sqrt-count to produce
 /// roughly the target nanoseconds on x86_64 (Zen3 ~4 GHz: ~12ns/sqrt).
-/// Returns the FLOAT result so the compiler can not elide the chain.
+/// Returns the float result so the compiler can not elide the chain.
 #[inline(never)]
 fn sqrt_chain(seed: f64, iters: u32) -> f64 {
     let mut x = seed;
@@ -28,7 +27,7 @@ fn sqrt_chain(seed: f64, iters: u32) -> f64 {
     x
 }
 
-/// Workload profile: (label, sqrt_iters_to_reach_target_ns, nominal_ns).
+/// Workload profile: (label, sqrt_iters_for_target_ns, nominal_ns).
 /// Calibrated for Zen3 ~4 GHz where one sqrt ~= 12 ns.
 struct WorkloadProfile {
     label: &'static str,

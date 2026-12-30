@@ -1,5 +1,5 @@
 //! A buffer another API exported, imported into a GPU peer: user ops, the
-//! built-in copy, wide kernels and the bulk copies reach it, the bytes
+//! built-in copy, wide kernels and the bulk copies get to it, the bytes
 //! land in the exporter's own memory, and a handle is refused once its
 //! buffer is released.
 //!
@@ -256,7 +256,7 @@ impl Exported {
         assert!(offset + len <= self.size);
         self.ctx.bind_to_thread().expect("bind the context");
         let mut out = vec![0u8; len];
-        // SAFETY: `out` holds `len` bytes and the range lies in the mapping.
+        // SAFETY: `out` holds `len` bytes and the range is in the mapping.
         ok(
             unsafe {
                 cu::cuMemcpyDtoH_v2(out.as_mut_ptr().cast(), self.va + offset as u64, len)
@@ -326,10 +326,10 @@ fn a_user_op_fills_an_imported_buffer_and_the_bytes_are_the_exporters() {
 }
 
 /// A built-in op writes a pool block, and the copy op, on the block's
-/// lane behind it, carries the result into the buffer at an offset; once
+/// lane behind it, copies the result into the buffer at an offset; once
 /// with both ends eight-byte aligned and once with neither.
 #[test]
-fn the_copy_op_carries_a_built_in_ops_result_into_the_buffer() {
+fn the_copy_op_moves_a_built_in_ops_result_into_the_buffer() {
     let _device = common::device();
     let mut peer =
         GpuPeer::init(GpuPeerConfig::default()).expect("a CUDA device is required for this test");
@@ -353,7 +353,7 @@ fn the_copy_op_carries_a_built_in_ops_result_into_the_buffer() {
         let at = offset as usize;
         assert!(
             exported.read(at, plus_one.len()) == plus_one,
-            "the copy at offset {offset} carried the block as the add left it"
+            "the copy at offset {offset} has the block as the add left it"
         );
         assert!(
             exported.read(at - 8, 8).iter().all(|&b| b == 0)
@@ -373,7 +373,7 @@ fn the_copy_op_carries_a_built_in_ops_result_into_the_buffer() {
 }
 
 #[test]
-fn a_wide_kernel_reaches_the_buffer_through_its_address() {
+fn a_wide_kernel_uses_the_buffer_through_its_address() {
     let _device = common::device();
     let mut peer =
         GpuPeer::init(GpuPeerConfig::default()).expect("a CUDA device is required for this test");
@@ -388,7 +388,7 @@ fn a_wide_kernel_reaches_the_buffer_through_its_address() {
     peer.unpin(buffer).expect("release the import");
 }
 
-/// A task that cannot finish until the host says so holds the buffer: the
+/// A task that cannot finish until the host lets it holds the buffer: the
 /// release is refused while it runs and succeeds once it has.
 #[test]
 fn a_buffer_is_not_released_while_a_task_on_it_runs() {
@@ -442,7 +442,7 @@ fn a_released_or_foreign_handle_is_refused() {
 }
 
 #[test]
-fn the_slot_path_and_raw_submits_do_not_reach_an_imported_buffer() {
+fn the_slot_path_and_raw_submits_do_not_use_an_imported_buffer() {
     let _device = common::device();
     let mut peer =
         GpuPeer::init(GpuPeerConfig::default()).expect("a CUDA device is required for this test");

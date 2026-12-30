@@ -43,10 +43,10 @@ use flynnel::gpu_peer::{GpuPeer, GpuPeerConfig, ResidentHandle, STATUS_DONE, lay
 /// `PROBE_OP` token, so the two cannot disagree.
 const PROBE_OP: u32 = layout::OP_USER_BASE + 50;
 
-/// Argument and result space the op is handed, in bytes.
+/// Argument and result space the op is given, in bytes.
 const ARGS_BYTES: usize = 64;
 
-/// The kernel hands the op its payload advanced past this many bytes of
+/// The kernel passes the op its payload advanced past this many bytes of
 /// resident parameters, so host offsets into a read-back slot are shifted
 /// by it.
 const RESIDENT_PREFIX: usize = 8;
@@ -80,7 +80,7 @@ const GEN_DEADLINE_US: u32 = 2_000;
 const WORKS_US: [u32; 2] = [0, 250];
 const SPREADS_PERMILLE: [u32; 2] = [0, 1_000];
 
-/// Windows' documented TDR defaults when the registry carries no value:
+/// Windows' documented TDR defaults when the registry has no value:
 /// level 3 recovers the adapter, after a delay of 2 seconds. Only the
 /// Windows watchdog reads them.
 #[cfg(windows)]
@@ -169,7 +169,7 @@ extern "C" __device__ unsigned flynnel_user_op(
 "#;
 
 /// An argument that was not supplied takes the default. One that was
-/// supplied and does not parse stops the run and says so, so a typo cannot
+/// supplied and does not parse stops the run and reports it, so a typo cannot
 /// select the default while the reader credits the value they typed.
 fn arg<T>(n: usize, default: T) -> T
 where
@@ -234,7 +234,7 @@ struct Slot {
 struct Watchdog {
     /// Its delay, when one applies.
     limit_ns: Option<u64>,
-    /// What was read to reach that, printed with the run.
+    /// What was read to get to that, printed with the run.
     basis: String,
 }
 
@@ -287,7 +287,7 @@ fn driver_model() -> Result<(String, String), String> {
 }
 
 /// Windows' TDR level and delay in seconds, each taking its documented
-/// default when the registry carries no value.
+/// default when the registry has no value.
 #[cfg(windows)]
 fn tdr_settings() -> Result<(u32, u32), String> {
     let text = command_output(
@@ -314,7 +314,7 @@ fn tdr_settings() -> Result<(u32, u32), String> {
 
 /// TDR covers WDDM and MCDM devices unless its level is 0, and does not
 /// cover TCC devices. When the settings cannot be read, the documented
-/// default delay is taken and the basis says so.
+/// default delay is taken and the basis reports it.
 #[cfg(windows)]
 fn detect_watchdog() -> Watchdog {
     let (model_text, is_tcc) = match driver_model() {
@@ -377,7 +377,7 @@ fn worst_slot_ns(generations: u32, kernel_deadline_ns: u64) -> u64 {
 }
 
 /// Powers of two from one block up to twice the card's SM count, so the
-/// sweep reaches the card's width and one step past it.
+/// sweep gets to the card's width and one step past it.
 fn auto_teams(sm_count: u32) -> Vec<u32> {
     let cap = sm_count.saturating_mul(2);
     let mut teams = Vec::new();

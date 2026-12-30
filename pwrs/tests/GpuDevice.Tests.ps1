@@ -5,7 +5,7 @@
 # CPU reference of every linear-algebra cmdlet runs and every device
 # cmdlet refuses with no peer running. On a host with a loadable CUDA
 # driver one peer is started for the device arm and torn down after it,
-# and each device answer is checked against the CPU reference or against
+# and each device result is checked against the CPU reference or against
 # arithmetic done here.
 
 BeforeAll {
@@ -258,7 +258,7 @@ Describe 'the CPU reference, on any host' {
         $spec.OutputSize | Should -Be 30
     }
 
-    It 'runs each linear-algebra cmdlet as a job and answers as inline' {
+    It 'runs each linear-algebra cmdlet as a job and writes what it writes inline' {
         $a = [double[]](4, 3, 6, 3)
         $run = {
             param($Job)
@@ -320,7 +320,7 @@ Describe 'device cmdlets with no peer running' {
         $Call | Should -Throw -ExpectedMessage '*New-FlynnelGpuPeer starts one*'
     }
 
-    It 'refuses <Name> under WhatIf as well, before it asks' -TestCases @(
+    It 'refuses <Name> under WhatIf as well, before ShouldProcess' -TestCases @(
         @{ Name = 'New-FlynnelGpuRecipe'; Call = { New-FlynnelGpuRecipe -Op 100 -Bytes 8 -HostScript {} -WhatIf } }
         @{ Name = 'Remove-FlynnelGpuRecipe'; Call = { Remove-FlynnelGpuRecipe -Op 100 -WhatIf } }
         @{ Name = 'Submit-FlynnelGpuOp -UserOp'; Call = { Submit-FlynnelGpuOp -UserOp 100 -WhatIf } }
@@ -403,7 +403,7 @@ Describe 'work on a running peer' {
 
     It 'imports an allocation another API exported, copies a pool buffer into it, and releases it once' {
         if ($PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows) {
-            Set-ItResult -Skipped -Because 'the exporter here is CUDA handing out a Win32 handle'
+            Set-ItResult -Skipped -Because 'the exporter here is CUDA exporting a Win32 handle'
             return
         }
         Add-FlynnelTestCudaExporter
@@ -440,7 +440,7 @@ Describe 'work on a running peer' {
         $t = Submit-FlynnelGpuOp -Op SumU32 -Payload (U32Bytes 1, 2, 3, 40)
         $t.Epoch | Should -Be $script:Peer.Epoch
         $t.PSObject.TypeNames | Should -Contain 'Flynnel.GpuTicket'
-        # Test-FlynnelGpuOp only reads; it may answer false before the
+        # Test-FlynnelGpuOp only reads; it may write false before the
         # poller has run the slot, and true afterwards.
         $deadline = [DateTime]::UtcNow.AddSeconds(5)
         do { $done = Test-FlynnelGpuOp -Ticket $t } until ($done -or [DateTime]::UtcNow -gt $deadline)
@@ -498,7 +498,7 @@ Describe 'work on a running peer' {
         (Get-FlynnelGpuLane | Measure-Object Outstanding -Sum).Sum | Should -Be 0
     }
 
-    It 'holds bytes in bulk, overwrites at an offset, reads them back and frees them once' {
+    It 'stores bytes in bulk, overwrites at an offset, reads them back and frees them once' {
         $data = [byte[]](0..255)
         $buf = New-FlynnelGpuResident -Data $data
         $buf.Bytes | Should -Be 256
@@ -528,7 +528,7 @@ Describe 'work on a running peer' {
         { New-FlynnelGpuResident -Data $data -Shared -Lane 1 } | Should -Throw -ExpectedMessage '*do not go with -Shared*'
     }
 
-    It 'runs a resident op where the buffer lies' {
+    It 'runs a resident op where the buffer is' {
         $buf = New-FlynnelGpuResident -Data (F32Bytes 1, 2, 3, 4)
         try {
             Submit-FlynnelGpuOp -Resident $buf -ResidentOp Add1F32 | Wait-FlynnelGpuOp | Out-Null
@@ -610,7 +610,7 @@ Describe 'work on a running peer' {
         $s.PSObject.TypeNames | Should -Contain 'Flynnel.GpuWaveStats'
         $s.Failed | Should -BeFalse
         # No user op runs here, so no wave has been calibrated on this
-        # device unless a stored record says otherwise; either answer is
+        # device unless a stored record says otherwise; either result is
         # a reading, and a warning when there is none.
         $costs = @(Get-FlynnelGpuWaveCost -WarningAction SilentlyContinue)
         foreach ($c in $costs) { $c.PSObject.TypeNames | Should -Contain 'Flynnel.GpuWaveCosts' }
@@ -656,7 +656,7 @@ Describe 'work on a running peer' {
         }
     }
 
-    It 'steps a mirror on whichever side the site has learned, and reads its bytes' {
+    It 'steps a mirror on whichever side the site has measured to be cheaper, and reads its bytes' {
         $m = New-FlynnelGpuMirror -Data (F32Bytes 1, 2)
         try {
             $step = Invoke-FlynnelGpuMirror -Mirror $m
@@ -684,7 +684,7 @@ Describe 'work on a running peer' {
         }
     }
 
-    It 'submits, holds, writes and frees nothing under WhatIf' {
+    It 'submits, allocates, writes and frees nothing under WhatIf' {
         $outstanding = (Get-FlynnelGpuLane | Measure-Object Outstanding -Sum).Sum
         @(Submit-FlynnelGpuOp -Op Nop -WhatIf).Count | Should -Be 0
         @(New-FlynnelGpuResident -Data ([byte[]](0..15)) -WhatIf).Count | Should -Be 0
@@ -726,7 +726,7 @@ Describe 'work on a running peer' {
         }
     }
 
-    It 'answers GEMM, LU and einsum bit for bit as the CPU reference does' {
+    It 'gives GEMM, LU and einsum results bit for bit as the CPU reference does' {
         $a = RandomDoubles (8 * 6 * 5) 11
         $b = RandomDoubles (8 * 5 * 7) 12
         $dev = Invoke-FlynnelGpuGemm -A $a -B $b -Batch 8 -M 6 -N 7 -K 5
@@ -742,7 +742,7 @@ Describe 'work on a running peer' {
         MaxAbsDiff $ed.Values $ec.Values | Should -Be 0
     }
 
-    It 'answers eigenvalues and singular values within rounding of the CPU reference' {
+    It 'gives eigenvalues and singular values within rounding of the CPU reference' {
         $s = SymmetricBatch 32 8 21
         $ed = Invoke-FlynnelGpuEigen -A $s -Batch 32 -N 8 -Sorted
         $ec = Invoke-FlynnelGpuEigen -A $s -Batch 32 -N 8 -Sorted -OnCpu
@@ -753,7 +753,7 @@ Describe 'work on a running peer' {
         MaxAbsDiff $sd.Sigma $sc.Sigma | Should -BeLessThan 1e-10
     }
 
-    It 'answers an Ozaki GEMM within its stated error bound' {
+    It 'gives an Ozaki GEMM result within its stated error bound' {
         $a = RandomDoubles (32 * 32) 31
         $b = RandomDoubles (32 * 32) 32
         $oz = Invoke-FlynnelGpuGemm -A $a -B $b -Batch 1 -M 32 -N 32 -K 32 -Method Ozaki -ErrorBound
@@ -763,7 +763,7 @@ Describe 'work on a running peer' {
     }
 
     It 'shows the lanes on the drive as Get-FlynnelGpuLane writes them' {
-        # The leaf holds every row as one object; Get-Content streams them.
+        # The leaf contains every row as one object; Get-Content streams them.
         $drive = @(Get-Content 'Flynnel:\peer\lanes')
         $cmd = @(Get-FlynnelGpuLane)
         $drive.Count | Should -Be $cmd.Count
@@ -922,7 +922,7 @@ extern "C" __device__ unsigned flynnel_user_op(
         Remove-FlynnelGpuResident -Resident $buf
     }
 
-    It 'pins a recipe holding its host script''s bytes, on every call' {
+    It 'pins a recipe containing its host script''s bytes, on every call' {
         $source = Rounding 512
         $want = [byte[]]::new($source.Length)
         & $script:SquareTwin @(, $source) ([byte[]]@()) $want
@@ -961,7 +961,7 @@ extern "C" __device__ unsigned flynnel_user_op(
         Remove-FlynnelGpuResident -Resident $ha
     }
 
-    It 'refuses an op whose bytes differ from its script, until it is forgotten' {
+    It 'refuses an op whose bytes differ from its script, until its recipe is removed' {
         $source = Rounding 256
         $x = New-FlynnelGpuResident -Data $source
         $before = (Get-FlynnelGpuPeer).PoolFreeBlocks
@@ -988,7 +988,7 @@ extern "C" __device__ unsigned flynnel_user_op(
         Remove-FlynnelGpuResident -Resident $x
     }
 
-    It 'lets a host script reach the peer while the call waits on it' {
+    It 'lets a host script use the peer while the call waits on it' {
         $source = Rounding 64
         $x = New-FlynnelGpuResident -Data $source
         Remove-FlynnelGpuRecipe -Op 100

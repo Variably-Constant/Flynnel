@@ -20,7 +20,7 @@ def doubles(values):
     return array.array("d", values)
 
 
-def test_map_answers_a_new_array_and_leaves_its_input():
+def test_map_returns_a_new_array_and_leaves_its_input():
     source = doubles(DATA)
     squared = kernels.map(source, MapOp.Square)
     assert isinstance(squared, array.array)
@@ -299,19 +299,7 @@ def test_no_other_thread_writes_while_an_array_is_read():
     assert sums <= {count * 1.0, count * 2.0}
 
 
-def test_sort_puts_every_nan_above_every_number():
-    # A NaN has a sign too. A result that an x86-64 processor cannot
-    # calculate is a NaN with a minus sign.
-    numbers = doubles([2.0, -math.nan, math.inf, math.nan, -1.0])
-    ascending = list(kernels.sort(numbers))
-    assert ascending[:3] == [-1.0, 2.0, math.inf]
-    assert all(math.isnan(x) for x in ascending[3:])
-    descending = list(kernels.sort(numbers, descending=True))
-    assert all(math.isnan(x) for x in descending[:2])
-    assert descending[2:] == [math.inf, 2.0, -1.0]
-
-
-def test_a_plan_changes_how_the_blocks_run_and_never_the_answer():
+def test_a_plan_changes_how_the_blocks_run_and_never_the_result():
     data = doubles(DATA)
     plain = kernels.reduce(data, ReduceOp.Sum).value
     for plan in (

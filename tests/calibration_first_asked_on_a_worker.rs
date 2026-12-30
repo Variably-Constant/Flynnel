@@ -1,10 +1,10 @@
 //! A draw of the host dispatch profile made on a pool worker whose peers
 //! have parked. The dispatch cost it ends up with must be a dispatch: a
-//! job handed to another thread and a latch waited on, not the worker's
+//! job passed to another thread and a latch waited on, not the worker's
 //! own inline pass, which pops the half it just pushed.
 //!
 //! The pool's start draws the profile on a thread of its own, so a
-//! worker reaches the draw by calling `calibrate_host_dispatch`, as a
+//! worker gets to the draw by calling `calibrate_host_dispatch`, as a
 //! job on the pool may; the join here makes that call on a worker, once
 //! the start's draw has been installed.
 //!
@@ -12,7 +12,7 @@
 //! directory are per process, and another test's queries would race the
 //! draws this one makes.
 //!
-//! Its assertion compares two timings, so it holds only in an optimized
+//! Its assertion compares two timings, so it is valid only in an optimized
 //! build: in a debug build a worker's inline pass costs about what a
 //! dispatch does, and the two cannot be told apart. The gate runs it
 //! under the release-test profile.
@@ -26,7 +26,7 @@ use flynnel::sched::par_iter::{
 use flynnel::{JobPlan, LeafShape};
 
 #[test]
-fn a_profile_first_asked_for_on_a_worker_whose_peers_parked_is_a_dispatch() {
+fn a_profile_first_requested_on_a_worker_whose_peers_parked_is_a_dispatch() {
     // A calibration directory of this test's own, so no stored record
     // serves and the query below has to measure.
     let dir = std::env::temp_dir().join(format!("flynnel-cal-first-on-worker-{}", std::process::id()));
@@ -39,12 +39,12 @@ fn a_profile_first_asked_for_on_a_worker_whose_peers_parked_is_a_dispatch() {
     }
 
     let workers = flynnel::sched::arena::global_local_arena().local_worker_count();
-    // The start's draw, waited for: an outside caller asking while it is
+    // The start's draw, waited for: an outside caller querying while it is
     // in flight waits for it to be installed.
     host_dispatch_profile();
     let before = measured_collapse_threshold_ns();
     // Long past any spin window, so every worker has parked, as they have
-    // in a process whose pool sat idle before its first dispatch.
+    // in a process whose pool was idle before its first dispatch.
     std::thread::sleep(Duration::from_millis(500));
 
     // The chunk runner's outer plan: an explicit leaf shape with a batch
@@ -79,7 +79,7 @@ fn a_profile_first_asked_for_on_a_worker_whose_peers_parked_is_a_dispatch() {
 
     assert!(before.is_some(), "the pool's start drew the profile on a thread of its own");
     if workers < 2 {
-        println!("FIRST_ON_PARKED_WORKER_UNREACHED the pool has {workers} worker, so no join is handed to another");
+        println!("FIRST_ON_PARKED_WORKER_UNREACHED the pool has {workers} worker, so no join is passed to another");
         return;
     }
     // A worker that timed its own inline pass would draw the control's

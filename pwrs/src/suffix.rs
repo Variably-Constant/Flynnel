@@ -18,7 +18,7 @@
 //! multipliers are binary, as in PowerShell: 1KB is 1024.
 //!
 //! Each transform costs one boundary crossing whenever its parameter is
-//! bound, whatever the value, which is why only these parameters carry
+//! bound, whatever the value, which is why only these parameters have
 //! one.
 
 use pwrs::prelude::*;
@@ -28,7 +28,7 @@ use pwrs::sys::PS_TYPE_STRING;
 ///
 /// A whole number stays an Int64 while the product fits one, and
 /// becomes a double past that or when the number has a fraction or an
-/// exponent, which is what pwsh 7 hands its binder for the same text.
+/// exponent, which is what pwsh 7 passes its binder for the same text.
 /// The binder then coerces it to the parameter's type, rounding a
 /// fraction and refusing a value out of range, the same on both
 /// editions.
@@ -118,11 +118,11 @@ fn read_size(text: &str) -> Option<Size> {
 /// The value of text that is_real or all_digits has already admitted.
 fn real(text: &str) -> f64 {
     text.parse::<f64>()
-        .expect("only text the grammar admits reaches here, and f64 parses all of it")
+        .expect("only text the grammar admits gets here, and f64 parses all of it")
 }
 
-/// Reads a size-suffixed string into the number it stands for, and
-/// hands every other value back unchanged.
+/// Reads a size-suffixed string into the number it represents, and
+/// returns every other value unchanged.
 pub(crate) fn size_suffix(value: &PsObject) -> PsResult<PsObject> {
     if value.is_null() || value.type_tag()? != PS_TYPE_STRING {
         return value.clone().into_ps();
@@ -204,7 +204,7 @@ mod tests {
     /// back to the binder unchanged: the first stay refused on both
     /// editions and the second bind on 7 as they did.
     #[test]
-    fn hands_back_what_it_does_not_read() {
+    fn passes_back_what_it_does_not_read() {
         for text in [
             "2EB", "1,000KB", "2MBs", "MB", "2 MB", "0x10KB", "0x10", "3000000000", "1d", "2MBl",
             "1_000", "2e3", "", "KB", ".KB", "1eKB", "1e+KB", "e3KB", "1.2.3KB", "- 2MB", "2ΜΒ",

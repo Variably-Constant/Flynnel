@@ -47,7 +47,7 @@ where
 
 /// Variant of [`k_join`] that takes an explicit [`JobPlan`].
 /// Useful when the caller needs to pin `hw_class` / `variant` /
-/// `numa_hint` (the default plan picks `Scalar` / `Faithful` /
+/// `numa_hint` (the default plan uses `Scalar` / `Faithful` /
 /// no hint).
 pub fn k_join_with_plan<const K: u32, A, B, RA, RB>(
     plan: &JobPlan,

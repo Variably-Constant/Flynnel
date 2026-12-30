@@ -711,7 +711,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "Miri does not run the pool")]
     fn a_sort_on_the_pool_returns_what_the_standard_library_returns() {
         returns_what_the_standard_library_returns(on_the_pool);
     }

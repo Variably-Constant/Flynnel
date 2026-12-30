@@ -6,7 +6,7 @@
 //! scheduling-relevant property the work-stealing pool needs at
 //! dispatch time: [`OpClass::is_latency_bound`].
 //!
-//! Each domain decides per-op whether SMT siblings help (latency-
+//! Each domain sets per op whether SMT siblings help (latency-
 //! bound, branch-divergent, memory-stall-heavy ops where siblings
 //! hide stalls) or hurt (IMUL/FMA/vector-issue-port saturated ops
 //! where siblings contest the same port).
@@ -18,7 +18,7 @@
 //! oversubscription factor in addition to SMT) map their variants to
 //! [`crate::dispatch_profile::DispatchProfile`] and call
 //! [`crate::sched::JobPlan::set_profile`] instead. Other op-specific
-//! reasoning (cost models, kernel selection) lives in domain-specific
+//! reasoning (cost models, kernel selection) is in domain-specific
 //! dispatch tables that callers can layer on top.
 
 use core::fmt::Debug;

@@ -3,8 +3,8 @@
 //!
 //! Each peer owns its own region, lanes, calibration, and resident
 //! pool (per-device constants stay per-device: a group spanning a
-//! PCIe card and a coherent-link card carries BOTH calibrations).
-//! The group adds placement across peers: unified `pin` picks the
+//! PCIe card and a coherent-link card has both calibrations).
+//! The group adds placement across peers: unified `pin` uses the
 //! peer with the most free blocks, `migrate` moves a resident block
 //! between peers through the host bridge (fetch from the source
 //! region, pin into the destination), and every [`GroupHandle`]
@@ -31,7 +31,7 @@ pub struct PeerGroup {
 
 impl PeerGroup {
     /// Initialize one peer per config (e.g. one per device ordinal).
-    /// Fails if ANY peer fails - a group with silently missing
+    /// Fails if any peer fails - a group with silently missing
     /// members would skew placement.
     pub fn init(configs: Vec<GpuPeerConfig>) -> Result<Self, GpuPeerError> {
         let mut peers = Vec::with_capacity(configs.len());

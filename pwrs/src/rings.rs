@@ -1,22 +1,22 @@
 //! Flynnel's in-process rings, instantiated over a byte payload.
 //!
-//! Six ring shapes live in the crate and every one of them is generic
+//! The crate has six ring shapes, and every one of them is generic
 //! over `T: Send`. A script has no Rust type to offer, so each is bound
 //! here at one concrete instantiation: an item is a `byte[]`. That is
-//! the same answer the sibling SubEtha module reached, and it is what
+//! the same choice the sibling SubEtha module made, and it is what
 //! lets a staged pipeline put arbitrary payloads between stages without
 //! the ring knowing what they are.
 //!
 //! # A ring refuses; it does not park
 //!
 //! Every push here returns an outcome rather than waiting. A full ring
-//! hands the item back and the caller decides whether to retry, back
-//! off, or drop it. This is the crate's contract and it is the thing to
+//! returns the item, and the caller then retries, backs off or drops
+//! it. This is the crate's contract and it is the thing to
 //! know before designing a staged pipeline on top: there is no
 //! back-pressure that blocks a producer, so a slow stage does not slow
 //! its upstream by itself.
 //!
-//! The crate does carry blocking forms - `FlynnelRing::push_blocking`,
+//! The crate does have blocking forms - `FlynnelRing::push_blocking`,
 //! `FlynnelRing::pop_blocking`, `Injector::push`, `NotifySender::send`
 //! and `NotifyReceiver::recv`. None of them is bound, and the reason is
 //! not taste. Each waits inside Rust with no way to observe the
@@ -40,20 +40,19 @@
 //! - As a part of an array of 16,000 bytes: about 0.02 us for `Push` and
 //!   `Pop` together.
 //!
-//! # Where the Rust handle lives
+//! # Where the Rust handle is
 //!
-//! Inside the object. Every class here holds its handle and its
+//! Inside the object. Every class here stores its handle and its
 //! counters as a Rust-only field, so disposing the object, or its
 //! collection, drops the handle and frees the ring.
 //!
-//! The SPSC, composed and grid handles are single-owner by
-//! construction: they carry a plain `Cell` cursor and no
-//! synchronization, because the crate expects exactly one thread on
-//! each. The object's gate keeps that true when a script drives one
+//! The SPSC, composed and grid handles and the MPSC consumer are for
+//! one thread at a time: they have no synchronization, and their types
+//! are not `Sync`. The object's gate keeps that true when a script drives one
 //! object from two runspaces: it admits one call into the object at a
 //! time, and a second runspace's call waits for the first to return.
 //! `Send-FlynnelItem` and `Receive-FlynnelItem` take any of the eleven
-//! classes, read `Kind` off the object they were handed, and borrow it
+//! classes, read `Kind` off the object they are passed, and borrow it
 //! through that gate.
 //!
 //! A batch holds the gate for the whole batch: a `PushMany` of ten
@@ -71,7 +70,7 @@
 //! nothing. Disposing drops the object, which drops its guard, which
 //! removes the table entry and frees the ring - so the ordinary
 //! PowerShell idiom is the one that works, and a handle a script
-//! forgets is freed when the garbage collector reaches it.
+//! never disposes is freed when the garbage collector gets to it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -123,7 +122,7 @@ pub enum PushKind {
     Full,
     /// The hub has been shut down and gave the item back. Terminal: no
     /// later push on this handle can succeed. Only a notify sender
-    /// answers this; the other shapes have nothing to close.
+    /// returns this; the other shapes have nothing to close.
     Closed,
 }
 
@@ -137,22 +136,22 @@ pub enum PopKind {
     /// Nothing was there. Transient.
     Empty,
     /// Contention refused the read and the caller may try again. The
-    /// crate's own rings never answer this: their pop loops on
+    /// crate's own rings never return this: their pop loops on
     /// contention internally. It exists because the Chase-Lev steal
-    /// protocol the injector mirrors carries the arm, so a script
+    /// protocol the injector mirrors has the arm, so a script
     /// written against the full three-way shape stays correct if a ring
     /// ever starts using it.
     Retry,
     /// The pop side is shut down and drained.
     ///
-    /// No pop in this module answers this, and the reason is worth
+    /// No pop in this module returns this, and the reason is worth
     /// knowing before writing a poll loop against it. A notify hub's
     /// shutdown flag is private and has no reader; the one call that
     /// would distinguish a closed hub from an empty one is a send,
     /// which on a live hub enqueues the probe and delivers a phantom
-    /// item to whichever consumer reaches it. So an exhausted hub reads
-    /// as Empty here. A script learns of the shutdown from its own
-    /// Shutdown call, or from a send answering Closed.
+    /// item to whichever consumer gets to it. So an exhausted hub reads
+    /// as Empty here. A script sees the shutdown only through its own
+    /// Shutdown call, or a send that returns Closed.
     Closed,
 }
 
@@ -251,7 +250,7 @@ impl PopOutcome {
     }
 }
 
-/// What a ring holds and what it has refused.
+/// What a ring contains and what it has refused.
 #[psclass(name = "Flynnel.RingStat")]
 #[derive(Clone, Default)]
 pub struct RingStat {
@@ -283,7 +282,7 @@ pub struct RingStat {
     /// Items this handle has popped.
     pub popped: u64,
     /// Pops that found nothing. Against Popped, this is how much of a
-    /// consumer's time goes on asking rather than working.
+    /// consumer's time goes on polling rather than working.
     pub empty_pops: u64,
 }
 
@@ -307,7 +306,7 @@ enum Handle {
 }
 
 impl Handle {
-    /// Pushes, or hands the item straight back when this handle has no
+    /// Pushes, or returns the item straight back when this handle has no
     /// push side. The item comes back rather than being dropped so the
     /// caller can say how much did not go in.
     fn push(&self, item: Payload) -> Result<PushOutcome, Payload> {
@@ -345,7 +344,7 @@ impl Handle {
         })
     }
 
-    /// Pops, or answers None when this handle has no pop side.
+    /// Pops, or returns None when this handle has no pop side.
     fn pop(&self) -> Option<PopOutcome> {
         Some(match self {
             Handle::Ring(r) => match r.pop() {
@@ -388,11 +387,11 @@ impl Handle {
 
     /// The depth, and the capacity where the shape has a reader for it.
     ///
-    /// Only three of the eleven shapes expose either. The rest answer
+    /// Only three of the eleven shapes expose either. The rest return
     /// `None`, which is what DepthKnown reports, because a zero from a
     /// shape that cannot count reads exactly like an empty ring. A
     /// capacity of zero means the shape counts depth and not slots, and
-    /// the caller's own request stands in.
+    /// the caller's own request is used instead.
     fn depth_and_capacity(&self) -> Option<(u64, u64)> {
         match self {
             Handle::Ring(r) => Some((r.len() as u64, r.capacity() as u64)),
@@ -407,8 +406,8 @@ impl Handle {
 
 /// One object's handle and the counters for what went through it.
 ///
-/// Every ring object holds its own as a Rust-only field. The handles
-/// that carry a `Cell` cursor - GridProducer, GridConsumer and
+/// Every ring object stores its own as a Rust-only field. The handles
+/// that have a `Cell` cursor - GridProducer, GridConsumer and
 /// ComposedMpscConsumer - are `Send` and not `Sync`, which is the
 /// single-owner discipline the SPSC rings behind them need, and the
 /// object's gate admits one call into it at a time: a script driving
@@ -429,7 +428,7 @@ struct RingState {
 /// it.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// A new object's id and the state it holds `handle` in.
+/// A new object's id and the state it stores `handle` in.
 fn register(handle: Handle) -> (u64, RingState) {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let state = RingState { handle, pushed: 0, full_refusals: 0, popped: 0, empty_pops: 0 };
@@ -467,8 +466,8 @@ fn wrong_side_pop(id: u64) -> PsError {
 ///
 /// Terminating, as the module's other argument refusals are: a script
 /// that passed a capacity, a count or a ring object this cannot take
-/// holds nothing to carry on with, and a non-terminating error would let
-/// it carry on holding nothing. A push refused at the wrong side is the
+/// has nothing to continue with, and a non-terminating error would let
+/// it continue with nothing. A push refused at the wrong side is the
 /// per-item error, and stays non-terminating.
 fn arg_err(message: impl Into<String>) -> PsError {
     PsError::new(ErrorCategory::InvalidArgument, "FlynnelArgument", message.into()).terminating()
@@ -498,9 +497,9 @@ impl RingState {
     /// Pushes a whole batch, stopping at the first refusal.
     ///
     /// It stops rather than skipping, because a ring is ordered and
-    /// carrying on past a refusal would deliver later items ahead of an
+    /// continuing past a refusal would deliver later items ahead of an
     /// earlier one. The outcomes come back one per item attempted, so
-    /// their count says how far it got and the last one carries the
+    /// their count says how far it got and the last one has the
     /// refused item.
     fn push_batch(&mut self, id: u64, items: Vec<Payload>) -> PsResult<Vec<PushOutcome>> {
         let mut out = Vec::with_capacity(items.len());
@@ -530,12 +529,13 @@ impl RingState {
         Ok(outcome)
     }
 
-    /// Pops up to `count` items, stopping when the ring stops answering.
+    /// Pops up to `count` items, stopping at the first pop that finds the
+    /// ring empty.
     fn pop_batch(&mut self, id: u64, count: i64) -> PsResult<Vec<Vec<u8>>> {
         let n = checked_count(count)?;
         // Bounded, because Count may be a script's ceiling rather than
         // its expectation and reserving it outright would allocate for
-        // items the ring does not hold.
+        // items the ring does not contain.
         let mut out = Vec::with_capacity(n.min(1024));
         for _ in 0..n {
             let outcome = self.handle.pop().ok_or_else(|| wrong_side_pop(id))?;
@@ -577,13 +577,13 @@ impl RingState {
 
 /// Refuses a count a pop cannot honor.
 ///
-/// Zero is refused rather than answered with an empty array, because a
-/// script asking for zero items has a bug in the expression that
+/// Zero is refused rather than given an empty array, because a script
+/// that passes a count of zero has a bug in the expression that
 /// computed the count and an empty result hides it.
 fn checked_count(count: i64) -> PsResult<usize> {
     if count <= 0 {
         return Err(arg_err(format!(
-            "Count must be at least one; {count} asks the ring for nothing"
+            "Count must be at least one; {count} requests nothing from the ring"
         )));
     }
     Ok(count as usize)
@@ -592,7 +592,7 @@ fn checked_count(count: i64) -> PsResult<usize> {
 /// Refuses a capacity the ring cannot take.
 ///
 /// The crate rounds up to a power of two and clamps to a floor of two,
-/// so a request of one is silently a two. Saying so here is cheaper
+/// so a request of one is silently a two. Reporting it here is cheaper
 /// than a script wondering why Capacity disagrees with the request.
 fn checked_capacity(capacity: i64) -> PsResult<usize> {
     if capacity < 1 {
@@ -606,7 +606,7 @@ fn checked_capacity(capacity: i64) -> PsResult<usize> {
 /// Refuses a handle count of zero.
 ///
 /// The crate clamps it to one with `max(1)`, which turns a script's
-/// arithmetic mistake into a working ring carrying one producer where
+/// arithmetic mistake into a working ring with one producer where
 /// the script expected none.
 fn checked_handles(n: i64, what: &str) -> PsResult<usize> {
     if n < 1 {
@@ -623,8 +623,8 @@ fn checked_handles(n: i64, what: &str) -> PsResult<usize> {
 ///
 /// The most general shape and the most expensive: every push and pop is
 /// a compare-and-swap on a shared sequence, which the SPSC shape avoids
-/// entirely. Reach for it when the producer and consumer counts are
-/// unknown or change; reach for New-FlynnelSpscRing when they are one
+/// entirely. Use it when the producer and consumer counts are
+/// unknown or change; use New-FlynnelSpscRing when they are one
 /// and one.
 #[psclass(name = "Flynnel.Ring", mode = proxy)]
 pub struct Ring {
@@ -635,7 +635,7 @@ pub struct Ring {
     /// Slots, rounded up to a power of two.
     pub capacity: u64,
     /// Which of the module's ring objects this is, which Send-FlynnelItem
-    /// and Receive-FlynnelItem read to reach its handle.
+    /// and Receive-FlynnelItem read to get to its handle.
     pub kind: RingKind,
     #[psfield(skip)]
     state: RingState,
@@ -646,7 +646,7 @@ pub struct Ring {
 impl Ring {
     /// A ring of at least Capacity slots, rounded up to a power of two.
     ///
-    /// A script reaches this as `[Flynnel.Ring]::new(1024)`.
+    /// A script gets to this as `[Flynnel.Ring]::new(1024)`.
     /// New-FlynnelRing builds its ring here as well, so the two routes
     /// make the same object.
     pub fn new(capacity: i64) -> PsResult<Ring> {
@@ -657,7 +657,7 @@ impl Ring {
         Ok(Ring { id, role: RingRole::Ring, capacity, kind: RingKind::Ring, state })
     }
 
-    /// Pushes one item, answering whether the ring took it.
+    /// Pushes one item and returns whether the ring took it.
     ///
     /// Costs a boundary crossing per item. Use PushMany for more than a
     /// handful.
@@ -711,7 +711,7 @@ impl Ring {
 /// The capacity is rounded up to a power of two, so Capacity on the
 /// returned object is what the ring has and may exceed the request.
 ///
-/// A full ring refuses and hands the item back; it never blocks.
+/// A full ring refuses and returns the item; it never blocks.
 ///
 /// # Examples
 ///
@@ -763,7 +763,7 @@ pub struct SpscProducer {
     /// Slots the ring was asked for.
     pub capacity: u64,
     /// Which of the module's ring objects this is, which Send-FlynnelItem
-    /// and Receive-FlynnelItem read to reach its handle.
+    /// and Receive-FlynnelItem read to get to its handle.
     pub kind: RingKind,
     #[psfield(skip)]
     state: RingState,
@@ -784,7 +784,7 @@ impl SpscProducer {
 
     /// This handle's counters. An SPSC producer exposes no reader for
     /// the ring behind it, so DepthKnown is false and the consumer's
-    /// row carries no depth either.
+    /// row has no depth either.
     pub fn stat(&self) -> PsResult<RingStat> {
         Ok(self.state.stat_row(self.id, self.role, self.capacity))
     }
@@ -800,7 +800,7 @@ pub struct SpscConsumer {
     /// Slots the ring was asked for.
     pub capacity: u64,
     /// Which of the module's ring objects this is, which Send-FlynnelItem
-    /// and Receive-FlynnelItem read to reach its handle.
+    /// and Receive-FlynnelItem read to get to its handle.
     pub kind: RingKind,
     #[psfield(skip)]
     state: RingState,
@@ -829,8 +829,8 @@ impl SpscConsumer {
 /// ends: the producer first, then the consumer.
 ///
 /// Two objects rather than one, because the ring is only correct with
-/// one thread on each end, and two objects put that in the script's
-/// hands rather than in a doc comment.
+/// one thread on each end, and two objects make the script's own
+/// structure follow that rule rather than leaving it to a doc comment.
 ///
 /// # Examples
 ///
@@ -906,7 +906,7 @@ pub struct MpscProducerHandle {
     /// Slots in the shared ring, as asked for.
     pub capacity: u64,
     /// Which of the module's ring objects this is, which Send-FlynnelItem
-    /// and Receive-FlynnelItem read to reach its handle.
+    /// and Receive-FlynnelItem read to get to its handle.
     pub kind: RingKind,
     #[psfield(skip)]
     state: RingState,
@@ -923,7 +923,7 @@ impl MpscProducerHandle {
     /// Pushes every item in one crossing, stopping at the first refusal.
     ///
     /// Only this producer's items are ordered against each other. Two
-    /// producers interleave in whatever order they reach the ring,
+    /// producers interleave in whatever order they get to the ring,
     /// which is what multi-producer means.
     pub fn push_many(&mut self, items: Vec<PsObject>) -> PsResult<Vec<PushOutcome>> {
         self.state.push_batch(self.id, bytes_of_each(&items, "Each item")?)
@@ -945,7 +945,7 @@ pub struct MpscConsumerHandle {
     /// Slots in the shared ring, as asked for.
     pub capacity: u64,
     /// Which of the module's ring objects this is, which Send-FlynnelItem
-    /// and Receive-FlynnelItem read to reach its handle.
+    /// and Receive-FlynnelItem read to get to its handle.
     pub kind: RingKind,
     #[psfield(skip)]
     state: RingState,
@@ -1066,7 +1066,7 @@ pub struct ComposedConsumer {
     /// Slots in each of those rings, as asked for.
     pub capacity: u64,
     /// Which of the module's ring objects this is, which Send-FlynnelItem
-    /// and Receive-FlynnelItem read to reach its handle.
+    /// and Receive-FlynnelItem read to get to its handle.
     pub kind: RingKind,
     #[psfield(skip)]
     state: RingState,
@@ -1075,7 +1075,7 @@ pub struct ComposedConsumer {
 /// The operations of a `Flynnel.ComposedConsumer`.
 #[psmethods]
 impl ComposedConsumer {
-    /// Pops one item from whichever ring the cursor reaches next.
+    /// Pops one item from whichever ring the cursor gets to next.
     ///
     /// Empty means every one of the per-producer rings was empty, not
     /// that the one it looked at was.
@@ -1105,7 +1105,7 @@ impl ComposedConsumer {
 ///
 /// No producer contends with another, because no two share a ring. The
 /// cost is that Capacity is per producer rather than shared, so a
-/// lopsided workload fills one producer's ring while the others sit
+/// lopsided workload fills one producer's ring while the others stay
 /// empty.
 ///
 /// The producers are the same `Flynnel.SpscProducer` objects a plain
@@ -1189,7 +1189,7 @@ fn composed_mpsc_ends(
 // Composed MPMC: an N by M grid of dedicated SPSC rings
 // ---------------------------------------------------------------------
 
-/// One producer's side of an MPMC grid. Holds one dedicated ring per
+/// One producer's side of an MPMC grid. Has one dedicated ring per
 /// consumer and round-robins across them.
 #[psclass(name = "Flynnel.GridProducer", mode = proxy)]
 pub struct GridProducerHandle {
@@ -1204,7 +1204,7 @@ pub struct GridProducerHandle {
     /// Slots in each of its rings, as asked for.
     pub capacity: u64,
     /// Which of the module's ring objects this is, which Send-FlynnelItem
-    /// and Receive-FlynnelItem read to reach its handle.
+    /// and Receive-FlynnelItem read to get to its handle.
     pub kind: RingKind,
     #[psfield(skip)]
     state: RingState,
@@ -1237,7 +1237,7 @@ impl GridProducerHandle {
     }
 }
 
-/// One consumer's side of an MPMC grid. Holds one dedicated ring per
+/// One consumer's side of an MPMC grid. Has one dedicated ring per
 /// producer and round-robins across them.
 #[psclass(name = "Flynnel.GridConsumer", mode = proxy)]
 pub struct GridConsumerHandle {
@@ -1252,7 +1252,7 @@ pub struct GridConsumerHandle {
     /// Slots in each of its rings, as asked for.
     pub capacity: u64,
     /// Which of the module's ring objects this is, which Send-FlynnelItem
-    /// and Receive-FlynnelItem read to reach its handle.
+    /// and Receive-FlynnelItem read to get to its handle.
     pub kind: RingKind,
     #[psfield(skip)]
     state: RingState,
@@ -1261,7 +1261,7 @@ pub struct GridConsumerHandle {
 /// The operations of a `Flynnel.GridConsumer`.
 #[psmethods]
 impl GridConsumerHandle {
-    /// Pops one item from whichever producer row the cursor reaches.
+    /// Pops one item from whichever producer row the cursor gets to.
     pub fn pop(&mut self) -> PsResult<PopOutcome> {
         self.state.pop_one(self.id)
     }
@@ -1281,7 +1281,7 @@ impl GridConsumerHandle {
 /// Makes an N-by-M grid of dedicated SPSC rings, one per producer and
 /// consumer pair. Writes the producers first, then the consumers.
 ///
-/// Every object carries Role and Index, so a script splits the stream
+/// Every object has Role and Index, so a script splits the stream
 /// by Role rather than by counting.
 ///
 /// Rings are Producers times Consumers, each of Capacity slots, so the
@@ -1386,10 +1386,10 @@ fn composed_mpmc_ends(
 // The injector
 // ---------------------------------------------------------------------
 
-/// The global fork queue, one per arena in the crate and free-standing
-/// here.
+/// The global fork queue, one per arena in the crate and a separate
+/// object here.
 ///
-/// A ring under a steal-shaped interface: the pop answers Success,
+/// A ring under a steal-shaped interface: the pop returns Success,
 /// Empty or Retry, matching the Chase-Lev owner-deque protocol so one
 /// match covers both. Retry never comes back, because the ring's pop
 /// loops on contention internally.
@@ -1402,7 +1402,7 @@ pub struct Injector {
     /// Slots, rounded up to a power of two.
     pub capacity: u64,
     /// Which of the module's ring objects this is, which Send-FlynnelItem
-    /// and Receive-FlynnelItem read to reach its handle.
+    /// and Receive-FlynnelItem read to get to its handle.
     pub kind: RingKind,
     #[psfield(skip)]
     state: RingState,
@@ -1411,10 +1411,10 @@ pub struct Injector {
 /// The operations of a `Flynnel.Injector`.
 #[psmethods]
 impl Injector {
-    /// A free-standing injector of at least Capacity slots, or of the
+    /// A separate injector of at least Capacity slots, or of the
     /// crate's own 4096 when Capacity is omitted.
     ///
-    /// A script reaches this as `[Flynnel.Injector]::new()` or
+    /// A script gets to this as `[Flynnel.Injector]::new()` or
     /// `[Flynnel.Injector]::new(65536)`. New-FlynnelInjector builds its
     /// queue here as well, so the two routes make the same object.
     pub fn new(capacity: Option<i64>) -> PsResult<Injector> {
@@ -1428,7 +1428,7 @@ impl Injector {
         Ok(Injector { id, role: RingRole::Ring, capacity, kind: RingKind::Injector, state })
     }
 
-    /// Pushes one item, answering whether the queue took it.
+    /// Pushes one item and returns whether the queue took it.
     ///
     /// This is the crate's `try_push`. Its `push` is not bound: that one
     /// spins until a slot frees, which on a queue nobody is draining
@@ -1442,7 +1442,7 @@ impl Injector {
         self.state.push_batch(self.id, bytes_of_each(&items, "Each item")?)
     }
 
-    /// Takes one item, under the steal protocol's three-way answer.
+    /// Takes one item, with the steal protocol's three-way result.
     pub fn pop(&mut self) -> PsResult<PopOutcome> {
         self.state.pop_one(self.id)
     }
@@ -1474,10 +1474,10 @@ impl Injector {
     }
 }
 
-/// Makes a free-standing injector queue.
+/// Makes a separate injector queue.
 ///
-/// Free-standing: this is not the arena's injector, and work pushed here
-/// does not reach the worker pool. It is the queue's data structure on
+/// It is not the arena's injector, and work pushed here
+/// does not get to the worker pool. It is the queue's data structure on
 /// its own, for a script building a fan-in of its own.
 ///
 /// # Examples
@@ -1532,7 +1532,7 @@ pub struct NotifySender {
     /// Slots in the shared ring, as asked for.
     pub capacity: u64,
     /// Which of the module's ring objects this is, which Send-FlynnelItem
-    /// and Receive-FlynnelItem read to reach its handle.
+    /// and Receive-FlynnelItem read to get to its handle.
     pub kind: RingKind,
     #[psfield(skip)]
     state: RingState,
@@ -1541,7 +1541,7 @@ pub struct NotifySender {
 /// The operations of a `Flynnel.NotifySender`.
 #[psmethods]
 impl NotifySender {
-    /// Sends one item and wakes one consumer, answering Ok, Full or
+    /// Sends one item, wakes one consumer, and returns Ok, Full or
     /// Closed.
     ///
     /// This is the crate's `try_send`. Its `send` is not bound: that one
@@ -1570,7 +1570,7 @@ impl NotifySender {
         Ok(self.stat()?.is_empty)
     }
 
-    /// Shuts the hub down: later sends answer Closed, and every parked
+    /// Shuts the hub down: later sends return Closed, and every parked
     /// consumer wakes to drain what is left. Safe to call twice.
     pub fn shutdown(&self) -> PsResult<()> {
         match &self.state.handle {
@@ -1611,7 +1611,7 @@ pub struct NotifyReceiver {
     /// Slots in the shared ring, as asked for.
     pub capacity: u64,
     /// Which of the module's ring objects this is, which Send-FlynnelItem
-    /// and Receive-FlynnelItem read to reach its handle.
+    /// and Receive-FlynnelItem read to get to its handle.
     pub kind: RingKind,
     #[psfield(skip)]
     state: RingState,
@@ -1622,7 +1622,7 @@ pub struct NotifyReceiver {
 impl NotifyReceiver {
     /// Takes one item without waiting.
     ///
-    /// A drained hub that has been shut down answers Empty, the same as
+    /// A drained hub that has been shut down returns Empty, the same as
     /// one that is merely idle: PopKind.Closed says why nothing can
     /// tell them apart from outside. A script that owns the sender
     /// knows from its own Shutdown call. The crate's blocking `recv` is
@@ -1745,7 +1745,7 @@ fn notify_ends(capacity: i64, consumers: i64) -> PsResult<(NotifySender, Vec<Not
 /// one object each and have constructors of their own,
 /// `[Flynnel.Ring]::new(...)` and `[Flynnel.Injector]::new(...)`.
 ///
-/// Nothing makes a Rings object. The type carries only these statics.
+/// Nothing makes a Rings object. The type has only these statics.
 #[psclass(name = "Flynnel.Rings", mode = proxy)]
 pub struct Rings {}
 
@@ -1811,7 +1811,7 @@ fn one_then_many<A: IntoPs, B: IntoPs>(first: A, rest: Vec<B>) -> PsResult<Vec<P
 // ---------------------------------------------------------------------
 
 /// Reads which ring object the caller passed, so a cmdlet that takes
-/// any of the eleven can reach the one it was handed.
+/// any of the eleven can get to the one it was passed.
 fn ring_kind(obj: &PsObject, parameter: &str) -> PsResult<RingKind> {
     if obj.is_null() {
         return Err(arg_err(format!(
@@ -1915,7 +1915,7 @@ pub struct SendFlynnelItem {
     /// path this cmdlet exists to keep short. Cleared in `begin`, so a
     /// second invocation of the same instance resolves its own.
     ///
-    /// It carries no `#[param]`, which is what keeps it out of the
+    /// It has no `#[param]`, which is what leaves it out of the
     /// parameter block: the macro walks the fields and skips every one
     /// that is not annotated.
     resolved: Option<RingKind>,
@@ -1943,7 +1943,7 @@ impl Cmdlet for SendFlynnelItem {
             return Ok(());
         }
         // PsArray rather than the bare Vec, so one refused item is one
-        // record holding a byte[] instead of one record per byte.
+        // record that contains a byte[] instead of one record per byte.
         ps.write(PsArray(outcome.item))
     }
 }
@@ -1990,7 +1990,7 @@ impl Cmdlet for ReceiveFlynnelItem {
         };
         for _ in 0..limit {
             // One borrow per item, ended before the record is written: the
-            // next command runs on this thread, and one that reaches this
+            // next command runs on this thread, and one that gets to this
             // object while the borrow is held is refused as a re-entry.
             let outcome = with_ring(&self.from, kind, |id, state| state.pop_one(id))?;
             if !outcome.got_item {

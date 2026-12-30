@@ -1,7 +1,7 @@
 //! What the K_inner width buys on this host, per matmul shape.
 //!
-//! `JobPlan::with_k_inner_log2` asks the batched CPU matmul to carry
-//! `2^log2` output cells through each k-iteration instead of one. The
+//! `JobPlan::with_k_inner_log2` has the batched CPU matmul compute
+//! `2^log2` output cells in each k-iteration instead of one. The
 //! arithmetic is identical either way - every cell accumulates over `k`
 //! in the same order against the same operands - so the only thing to
 //! measure is time, and the width that pays is a property of the host's
@@ -47,7 +47,7 @@ fn operands(batch: usize, m: usize, n: usize, k: usize) -> (Vec<f64>, Vec<f64>) 
 }
 
 fn main() {
-    // Square shapes across the range a tandem split actually hands the
+    // Square shapes across the range a tandem split actually gives the
     // CPU half, plus one tall-thin and one short-wide, because the
     // width blocks the column loop and a matrix with few columns is
     // the case where it cannot.

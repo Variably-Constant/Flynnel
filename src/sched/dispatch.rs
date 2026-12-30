@@ -57,7 +57,7 @@ use crate::sched::adaptive_profile::{
 use crate::sched::k_gating::KGating;
 use crate::sched::workload_shape::WorkloadShape;
 
-/// User-facing adaptive dispatcher. Carries the WorkloadShape hint
+/// User-facing adaptive dispatcher. Stores the WorkloadShape hint
 /// and routes the dispatch through the matching Flynn-axis
 /// primitive.
 pub struct AdaptiveDispatcher {
@@ -147,7 +147,7 @@ impl AdaptiveDispatcher {
         // according to the active class. The explicit flag mirrors
         // whether the caller supplied a workload class: a
         // with_workload_class dispatcher is pinned; one consulting
-        // the global default stays overridable by per-site learning.
+        // the global default stays overridable by per-site measurement.
         let mut plan = JobPlan::set_profile_with(
             self.k_outer,
             batch_size,
@@ -182,7 +182,7 @@ impl AdaptiveDispatcher {
     }
 
     /// SIMC/MIMC dispatch with mailbox routing: variant of
-    /// `execute_cooperative` that hands each closure directly to
+    /// `execute_cooperative` that passes each closure directly to
     /// a specific worker's mailbox (URD-style owner-directed
     /// distribution), for uniform-cost closures. Mailbox mode starts
     /// at 32 times the worker count; a narrower call runs in deque
@@ -254,7 +254,7 @@ impl AdaptiveDispatcher {
     /// Migrate the active K_gating across all workers in the
     /// global LocalArena. Each worker moves its own per-tier deques
     /// the next time it goes idle, and an external slot when a caller
-    /// next claims it, so a busy worker keeps its backing until then
+    /// next claims it, so a busy worker uses its current backing until then
     /// and no job already pushed is left where nobody looks.
     ///
     /// Use this when the application observes a workload shift
@@ -340,7 +340,7 @@ impl AdaptiveDispatcher {
     #[inline]
     pub fn with_workload_class(mut self, class: WorkloadClass) -> Self {
         // Stash the explicit class in the variant tag's high bits
-        // via a sibling field. The implementation keeps the field
+        // via a sibling field. The implementation treats the field
         // strictly as a hint, applied in build_plan when present.
         self.explicit_class = Some(class);
         self

@@ -3,11 +3,11 @@
 //!
 //! A throughput window measures dispatches completed in a stretch of
 //! wall time, which is the quantity a busy machine destroys: on a host
-//! carrying other builds the trial-to-trial spread reached ten times,
+//! running other builds the trial-to-trial spread was up to ten times,
 //! against differences under test of a fraction of a percent.
 //!
 //! The trace stamps every `LeafStart` and `LeafEnd` with a TSC read, so
-//! the gap from one leaf ending to the next starting IS the per-leaf
+//! the gap from one leaf ending to the next starting is the per-leaf
 //! dispatch overhead, and one dispatch yields as many samples as it has
 //! leaves. Background load can only make a gap longer, never shorter,
 //! so the smallest gap over hundreds of leaves is the overhead with the
@@ -135,7 +135,7 @@ fn main() {
     }
 
     // The workers hold their own buffers, so a dump of this thread alone
-    // would carry only the leaves the caller ran.
+    // would contain only the leaves the caller ran.
     flynnel::sched::trace::request_worker_flush();
     std::thread::sleep(std::time::Duration::from_millis(200));
     flynnel::sched::trace::dump_to_stderr("caller");

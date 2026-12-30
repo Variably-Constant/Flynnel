@@ -11,7 +11,7 @@
 //! `fatbinary`.
 //!
 //! Requires a CUDA device and NVRTC. The fatbinary cases also need the
-//! toolkit's `fatbinary`, and say so when they cannot run.
+//! toolkit's `fatbinary`, and report it when they cannot run.
 #![cfg(feature = "gpu-peer")]
 
 use std::time::Duration;

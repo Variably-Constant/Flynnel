@@ -1,7 +1,7 @@
 //! `IoPool`: SMT-sibling thread pool for non-compute roles.
 //!
 //! With `physical_cores = 8` on Zen+ R7 2700, CPUs 8..15 (SMT siblings
-//! of cores 0..7) sit idle when the compute pool runs at the default
+//! of cores 0..7) stay idle when the compute pool runs at the default
 //! 8-physical-cores-only count. This module provides a separate
 //! thread pool that, when enabled, parks one worker per physical core
 //! on the SMT sibling and uses it for **non-compute** roles:
@@ -69,7 +69,7 @@ impl IoPool {
     /// Pass `n_workers = physical_cores` for the default
     /// "one IO sibling per physical core" pattern.
     ///
-    /// The pool is held in an `Arc` so callers can reach it from
+    /// The pool is held in an `Arc` so callers can get to it from
     /// any thread; the workers reference-count this Arc.
     pub fn new(n_workers: usize) -> Arc<Self> {
         let n = n_workers.max(1);
@@ -100,7 +100,7 @@ impl IoPool {
     }
 
     /// Submit a closure to run on one of the IO workers. Returns
-    /// immediately; the closure is queued and picked up by the
+    /// immediately; the closure is queued and run by the
     /// first available IO worker.
     ///
     /// Use this for async / non-compute work:
@@ -111,7 +111,7 @@ impl IoPool {
     /// - GPU event polling on the CUDA host-side
     /// - Cross-node MPI/D-UMPA send/recv
     ///
-    /// Do NOT submit compute work here - the IO workers are on
+    /// Do not submit compute work here - the IO workers are on
     /// SMT siblings of the compute cores and would contest the
     /// IMUL/FMA pipes.
     pub fn submit<F: FnOnce() + Send + 'static>(&self, task: F) {
@@ -149,7 +149,7 @@ fn io_worker_loop(_idx: usize, hub: NotifyHub<IoTask>, shutdown: Arc<AtomicBool>
         match rx.recv() {
             Some(task) => {
                 // Run the task. Closure panics propagate up here -
-                // we deliberately do NOT catch_unwind because IO
+                // we deliberately do not catch_unwind because IO
                 // tasks should be designed not to panic; if one
                 // does, surfacing it loudly during testing is the
                 // right behavior.
@@ -170,9 +170,9 @@ fn io_worker_loop(_idx: usize, hub: NotifyHub<IoTask>, shutdown: Arc<AtomicBool>
 ///
 /// Worker count = physical core count from
 /// [`crate::cpu_info`]. On Zen+ R7 2700 that's 8 IO
-/// workers, sitting on SMT siblings of the 8 compute cores.
+/// workers, on SMT siblings of the 8 compute cores.
 ///
-/// First calls that meet each build a pool; the first published stands,
+/// First calls that meet each build a pool; the first published is the one used,
 /// and each other one shuts its own workers down as it drops, so no call
 /// waits on another's build.
 pub fn global_io_pool() -> Option<&'static Arc<IoPool>> {
@@ -202,7 +202,7 @@ pub fn global_io_pool() -> Option<&'static Arc<IoPool>> {
 /// behavior is correct either way.
 ///
 /// Inline-fallback is sound for tasks that are independent of the
-/// caller's subsequent work; for tasks where you NEED async (e.g.,
+/// caller's subsequent work; for tasks where you need async (e.g.,
 /// to overlap compute and prefetch), check `global_io_pool()
 /// .is_some()` first and pick a different strategy when no IO
 /// pool is available.

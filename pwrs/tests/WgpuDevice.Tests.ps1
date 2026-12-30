@@ -48,7 +48,7 @@ BeforeAll {
         $out
     }
 
-    # The HASH kernel's arithmetic on the CPU.
+    # The hash kernel's arithmetic on the CPU.
     function Get-CpuHash {
         param([uint32[]]$Words, [int]$Rounds)
         $mask = [uint64]4294967295
@@ -112,7 +112,7 @@ Describe 'the types this family exports' {
         foreach ($type in 'Flynnel.WgpuDevice', 'Flynnel.WgpuLimit', 'Flynnel.WgpuBuffer',
                           'Flynnel.WgpuKernelBinding', 'Flynnel.WgpuKernel', 'Flynnel.WgpuLaunch') {
             @(Get-FlynnelTypeProperty -TypeName $type).Count |
-                Should -BeGreaterThan 0 -Because "$type must carry something"
+                Should -BeGreaterThan 0 -Because "$type must have something"
         }
     }
 
@@ -178,7 +178,7 @@ Describe 'a device and what it reports' {
         }
     }
 
-    It 'sets how launches reach the queue, and -WhatIf leaves it' {
+    It 'sets how launches get to the queue, and -WhatIf leaves it' {
         if (-not $script:Devices) { Set-ItResult -Skipped -Because $script:NoDevice; return }
         foreach ($d in $script:Devices) {
             $opened = $d.SubmitMode()

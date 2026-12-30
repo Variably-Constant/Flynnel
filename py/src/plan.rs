@@ -1,8 +1,9 @@
-//! Job plans: what the scheduler decides before it dispatches anything.
+//! Job plans: the settings a caller gives the scheduler for dispatching a
+//! job.
 //!
-//! A plan is a value. It carries what the caller asked for and nothing
-//! derived, and it is rebuilt into the crate's own `JobPlan` on each use,
-//! because the crate's plan also carries a per-call-site identity the
+//! A plan is a value. It contains what the caller requested and nothing
+//! derived. It is rebuilt into the crate's own `JobPlan` on each use,
+//! because the crate's plan also has a per-call-site identity that the
 //! scheduler attaches itself:
 //!
 //! ```python
@@ -11,10 +12,10 @@
 //! resolved = plan.resolve()
 //! ```
 //!
-//! `JobPlan.replace` answers a changed copy and leaves the plan it was
-//! called on alone. `JobPlan.resolve` answers what the plan does on this
-//! host. Those figures live there rather than on the plan because they are
-//! answers about a host, not things the caller said.
+//! `JobPlan.replace` returns a changed copy and leaves the plan it was
+//! called on alone. `JobPlan.resolve` returns what the plan does on this
+//! host. Those figures are on the resolution rather than on the plan,
+//! because they describe a host, not what the caller requested.
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -26,7 +27,7 @@ use crate::types::{
 };
 
 /// The shape of the work a plan describes: a name plus the numbers that name
-/// needs, which ride beside it on the plan.
+/// needs, which are separate fields of the plan.
 #[pyclass(
     module = "flynnel.sched.workload_shape",
     name = "WorkloadShape",
@@ -59,12 +60,12 @@ pub enum WorkloadShapeKind {
 /// has given about how the work should run.
 ///
 /// Built as `JobPlan(k_outer, batch_size, **options)`, with every option a
-/// keyword. Every field is what the caller asked for; what this host
-/// resolves it to is `resolve()`'s answer.
+/// keyword. Every field is what the caller requested; `resolve()` returns
+/// what this host resolves it to.
 #[pyclass(module = "flynnel", name = "JobPlan", frozen, eq)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
-    /// Log2 of the data size, which picks the tier band.
+    /// Log2 of the data size, which sets the tier band.
     #[pyo3(get)]
     pub k_outer: u8,
     /// How many items the dispatch covers.
@@ -78,7 +79,7 @@ pub struct Plan {
     /// a measurement whose subject is that state.
     #[pyo3(get)]
     pub bare: bool,
-    /// Whether the caller asked for the SMT siblings. What the plan does
+    /// Whether the caller requested the SMT siblings. What the plan does
     /// with them is `effective_use_smt` on the resolution, because a profile
     /// can overrule the request.
     #[pyo3(get)]
@@ -96,18 +97,18 @@ pub struct Plan {
     /// The kernel target class.
     #[pyo3(get)]
     pub hw_class: Option<HwClass>,
-    /// The accuracy variant the work is asked for.
+    /// The accuracy variant requested for the work.
     #[pyo3(get)]
     pub variant: Option<Variant>,
     /// The caller's leaf shape, which lets the classifier route correctly on
-    /// the first call rather than after it has learned.
+    /// the first call rather than after it has taken measurements.
     #[pyo3(get)]
     pub leaf_shape: Option<LeafShape>,
     /// The per-item cost estimate in nanoseconds. The leaf-width model needs
     /// this and task_overhead_ns together.
     #[pyo3(get)]
     pub per_item_ns: Option<u32>,
-    /// What one task costs to hand off, in nanoseconds.
+    /// The overhead of one task, in nanoseconds.
     #[pyo3(get)]
     pub task_overhead_ns: Option<u32>,
     /// How long one task runs, in nanoseconds.
@@ -223,7 +224,7 @@ impl Plan {
     fn check(&self) -> PyResult<()> {
         if self.bare && self.profile.is_some() {
             return Err(PyValueError::new_err(
-                "bare and profile ask for different things: bare takes none of the host's \
+                "bare and profile cannot both be given: bare takes none of the host's \
                  adaptive state and profile names one. Pass one or neither.",
             ));
         }
@@ -234,7 +235,7 @@ impl Plan {
         Ok(())
     }
 
-    /// The crate's own plan, built from what the caller asked for.
+    /// The crate's own plan, built from what the caller requested.
     pub(crate) fn to_job_plan(&self) -> PyResult<flynnel::JobPlan> {
         let mut plan = match (self.bare, self.profile) {
             (true, _) => flynnel::JobPlan::bare(self.k_outer, self.batch_size),
@@ -312,7 +313,7 @@ impl Plan {
     }
 
     /// The crate's workload shape, refusing a shape whose numbers are missing
-    /// rather than standing a zero in for them.
+    /// rather than putting a zero in their place.
     fn workload_shape(
         &self,
         shape: WorkloadShapeKind,
@@ -346,7 +347,8 @@ impl Plan {
     }
 
     /// Everything the plan resolves to on this host. Runs without the GIL:
-    /// resolving reads the live pool, and starts it when it is not running.
+    /// resolving reads the process's pool, and starts it when it is not
+    /// running.
     fn resolved(&self) -> PyResult<ResolvedPlan> {
         let p = self.to_job_plan()?;
         let workers = p.resolved_workers();
@@ -393,7 +395,7 @@ impl Plan {
     }
 
     /// A copy of this plan with the options given changed, leaving this plan
-    /// alone. An option not given keeps its value; None clears one.
+    /// alone. An option not given is left unchanged; None clears one.
     #[pyo3(signature = (**changes))]
     fn replace(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
         let mut next = self.clone();
@@ -421,8 +423,9 @@ pub struct ResolvedPlan {
     #[pyo3(get)]
     pub batch_size: u32,
     /// Whether a dispatch profile was named when the plan was built. The
-    /// crate's plan dissolves a named profile into the SMT request, the cost
-    /// estimate and the oversubscription, so what it did is read from those.
+    /// crate's plan does not store the profile: it applies it to the SMT
+    /// request, the cost estimate and the oversubscription, so the profile's
+    /// effect is read from those.
     #[pyo3(get)]
     pub profile_explicit: bool,
     /// The accuracy variant in force.
@@ -441,13 +444,13 @@ pub struct ResolvedPlan {
     #[pyo3(get)]
     pub resolved_workers: u64,
     /// Whether the caller pinned the plan's tuning: a named profile, an
-    /// explicit per-item cost, or a declared leaf shape. A site's learned
-    /// class defers to a pinned plan. A pinned worker count is not tuning
-    /// and does not set it.
+    /// explicit per-item cost, or a declared leaf shape. A pinned plan
+    /// overrides a site's measured class. A pinned worker count is not
+    /// tuning and does not set it.
     #[pyo3(get)]
     pub caller_pinned: bool,
-    /// Whether the SMT siblings are actually asked for, which the profile can
-    /// decide against the caller's request.
+    /// Whether the SMT siblings are actually requested. The profile can
+    /// override the caller's request.
     #[pyo3(get)]
     pub effective_use_smt: bool,
     /// The per-element cost in force, from the caller's estimate or the
@@ -474,7 +477,7 @@ pub struct ResolvedPlan {
     /// unsolvable, which is not the same as a count of zero.
     #[pyo3(get)]
     pub optimal_chunk_count: Option<u32>,
-    /// The backend this plan picks.
+    /// The backend this plan uses.
     #[pyo3(get)]
     pub backend: String,
     /// The coherence tier the right-half push is pinned to, if any.
@@ -486,7 +489,7 @@ pub struct ResolvedPlan {
 }
 
 /// Which scheduler tier a data size falls in before any other input is
-/// considered. What a whole plan picks is `JobPlan.resolve().tier`.
+/// considered. The tier a whole plan resolves to is `JobPlan.resolve().tier`.
 #[pyfunction]
 fn kband_for(k_outer: u8) -> SchedTier {
     flynnel::sched::plan::kband_for(k_outer).into()

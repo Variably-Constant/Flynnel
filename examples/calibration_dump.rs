@@ -1,15 +1,15 @@
 //! What this host's calibration store holds, without measuring anything.
 //!
-//! The store decides how every dispatch on the machine routes, and
-//! until now nothing could show what was in it. Answering "is the
+//! The store sets how every dispatch on the machine routes, and
+//! until now nothing could show what was in it. Settling "is the
 //! stored record any good" meant decoding the file by hand at known
 //! byte offsets, which is how a record here was called contended for a
 //! day on the strength of when it was written rather than what it said.
 //!
 //! Reads and never writes. `CalibrationStore::open_or_create` would lay
 //! out a fresh table where none exists, so the path is tested first: a
-//! diagnostic that creates the thing it reports on answers a question
-//! about itself.
+//! diagnostic that creates the thing it reports on reports on
+//! itself.
 //!
 //! Other stamps' files are listed but not decoded. A different stamp is
 //! a different table, drawn by a different core count or layout, and
@@ -46,7 +46,7 @@ fn main() {
     );
 
     // Every table in the directory, so a reader can see that this host's
-    // stamp is one of several and which one answers for it.
+    // stamp is one of several and which one is used for it.
     match std::fs::read_dir(&dir) {
         Ok(entries) => {
             for entry in entries {

@@ -513,9 +513,11 @@ On OpenGL ES its buffers are GL buffers it makes itself, read with the driver's 
 
 This backend sends work to one or more worker processes. Its Cargo feature is `shared-memory-worker-reference`. The processes share two files that are mapped into memory: a queue of jobs, and a table that shows which jobs are done.
 
-- A job contains the number of a function, 48 bytes of arguments and the place in the table where its end is recorded.
+- A job contains the number of a function, 48 bytes of arguments and the place in the table where its result goes. A place belongs to one job until its result is read. When every place is taken, `dispatch_marshal` returns an error.
 - Each worker process registers its functions with `pass_registry::register` when it starts. The number of a function is calculated from its name with `hash_name`, so every process gets the same number for the same name. No code is sent from one process to another.
-- `dispatch_kernel` sends a job. Several worker processes can take jobs from the same queue.
+- `dispatch_marshal` sends a job and returns a `DispatchHandle`. `poll_handle` and `wait_handle` read its result, once for each handle.
+- `dispatch_kernel` sends a job whose result is not kept. `dispatch_kernel_sync` waits until the function has ended, and returns its error if it has one.
+- Several worker processes can take jobs from the same queue.
 - `dispatch_one` panics, and `dispatch_parallel_for` runs nothing, because a Rust closure cannot be sent to another process.
 
 On an AMD Ryzen 7 2700, one call took 342 to 881 ns, depending on which two processor cores the processes ran on.

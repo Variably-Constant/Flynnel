@@ -1,15 +1,15 @@
 //! Cooperative N-way fork-join with adaptive dispatch.
 //!
-//! [`cooperative_join_n`] picks a shape from N: tree (balanced
-//! binary `sched::join` recursion, depth log2(N)) below N = 12,
-//! flat fan-out (one StackJob per closure, critical-path depth 1)
-//! at N >= 12. Tree amortizes per-StackJob overhead for short
-//! closures; flat wins once log2(N) nesting extends the wait for
-//! the slowest closure. The N = 12 crossover gave the same routing
-//! decision on every workload measured across Zen+ R7 2700, Xeon
-//! Cascade Lake, and Genoa EPYC 9B14; a timed probe was rejected
-//! because it adds one closure of serial latency (~2ms on a 4.7ms
-//! large-N total). [`cooperative_join_n_tree`] and
+//! [`cooperative_join_n`] sets its shape from N and the calling node's
+//! worker count: tree (balanced binary `sched::join` recursion, depth
+//! log2(N)) when N is below the worker count, flat fan-out (one
+//! StackJob per closure, critical-path depth 1) at or above it. The
+//! flat path fans out through the deques below 32 times the worker
+//! count and through the mailboxes at or above it. Tree amortizes
+//! per-StackJob overhead for short closures; flat wins once log2(N)
+//! nesting extends the wait for the slowest closure. A timed probe is
+//! not used because it adds one closure of serial latency (~2ms on a
+//! 4.7ms large-N total). [`cooperative_join_n_tree`] and
 //! [`cooperative_join_n_flat`] bypass the heuristic.
 //!
 //! The returned `Vec<R>` is in caller-supplied order regardless of
@@ -91,7 +91,7 @@ where
     }
     let n = closures.len();
     if n < 3 {
-        // Inline / 2-way fast paths live inside the tree variant.
+        // Inline / 2-way fast paths are inside the tree variant.
         return cooperative_join_n_tree(plan, closures);
     }
     // N >= 3: resolve the dispatch shape through the precedence chain.
@@ -137,11 +137,11 @@ where
 /// How many jobs a deque fan-out buffers before it publishes, wakes,
 /// and switches to the refusing push.
 ///
-/// One slot's worth, so the first publication carries a full
+/// One slot's worth, so the first publication contains a full
 /// cache-line batch rather than a single job.
 ///
-/// Everything before this point sits in the owner's accumulator, so a
-/// fan-out that never reaches it is published by the flush below the
+/// Everything before this point stays in the owner's accumulator, so a
+/// fan-out that never gets to it is published by the flush below the
 /// push loop exactly as before. Everything after is pushed with a
 /// bounded push whose refusal the caller runs inline, because the ring
 /// holds `ADAPTIVE_SLOT_CAPACITY * 3` jobs and a wider fan-out than
@@ -151,12 +151,12 @@ where
 /// fan-out exceeds by 255.
 const DEQUE_FIRST_BURST: usize = crate::sched::arena_local::JOBS_PER_SLOT;
 
-/// How many times the worker count a fan-out must reach before
+/// How many times the worker count a fan-out must span before
 /// owner-directed mailbox distribution beats random peer-steal.
 ///
 /// Measured on a 24-worker Zen 4, every width run in both registration
 /// orders, comparing the deque fan-out against the routed entry point a
-/// caller actually reaches:
+/// caller actually calls:
 ///
 /// ```text
 ///    N   xpool   deque    routed   faster
@@ -167,22 +167,22 @@ const DEQUE_FIRST_BURST: usize = crate::sched::arena_local::JOBS_PER_SLOT;
 /// 1024     43   384.93   322.43   routed  by 19.4%
 /// ```
 ///
-/// Microseconds, mean of both orders. The crossing lies between 640 and
+/// Microseconds, mean of both orders. The crossing is between 640 and
 /// 768, so the gate is the first measured width past it. Below it the
 /// mailbox path costs 10 to 22 percent at every width from the pool
 /// count through 256.
 ///
 /// A multiple of the pool rather than a constant: the crossing is a
-/// property of how many workers have to be reached before directed
+/// property of how many workers have to be targeted before directed
 /// placement repays its cost, so it moves with the pool. The multiple
 /// itself is measured on one host and one workload shape, and a host
 /// whose sync costs differ will put it elsewhere.
 const MAILBOX_GATE_POOL_MULTIPLE: usize = 32;
 
-/// The fan-out width at or above which mailbox mode is chosen.
+/// The fan-out width at or above which mailbox mode is used.
 ///
 /// Saturating, so a pool count large enough to overflow the multiply
-/// yields a gate no fan-out can reach - which selects the deque path,
+/// yields a gate no fan-out can meet, which selects the deque path,
 /// the one that is faster everywhere below the crossing.
 #[inline]
 fn mailbox_gate(n_workers: usize) -> usize {
@@ -196,9 +196,9 @@ fn run_on_caller<R>(closures: Vec<Box<dyn FnOnce() -> R + Send>>) -> Vec<R> {
 }
 
 /// Tree-shape cooperative fork-join: balanced binary bisect of
-/// `sched::join` calls, depth `log2(N)`. Pick this directly when
-/// you know per-closure work is short (sub-100us) and want to
-/// skip the probe cost.
+/// `sched::join` calls, depth `log2(N)`. Call this directly when
+/// you know per-closure work is short (sub-100us) and want the
+/// tree shape at every N.
 ///
 /// # Determinism contract
 ///
@@ -330,7 +330,7 @@ where
 }
 
 /// Mailbox-distribute variant of [`cooperative_join_n_flat`]. Each
-/// child closure routes directly to a SPECIFIC peer's mailbox via
+/// child closure routes directly to a specific peer's mailbox via
 /// owner-directed distribution (URD-style); the target worker
 /// drains its mailbox at the head of `find_work`, so each closure starts
 /// on its assigned core with zero shared-deque CAS contention.
@@ -383,7 +383,7 @@ where
     if !ctx_ptr.is_null() {
         // SAFETY: same as cooperative_join_n_flat.
         let ctx = unsafe { &*ctx_ptr };
-        // Mailbox-distribute reaches only the workers it targets, and
+        // Mailbox-distribute goes only to the workers it targets, and
         // peer-steal reads deques rather than mailboxes, so a fan-out
         // that does not clear the gate leaves the parent and the
         // untargeted workers idle for the wait. Deque mode keeps them
@@ -401,10 +401,10 @@ where
         return fan_out_in_worker(ctx, plan, closures, mode);
     }
     // External path: no worker context yet, so the worker count is not
-    // reachable here. `fan_out_in_worker` applies `mailbox_gate` when
+    // known here. `fan_out_in_worker` applies `mailbox_gate` when
     // the wrapper lands on a worker and demotes this to Deque itself
-    // below it, which is why asking for Mailbox unconditionally here is
-    // a request rather than a decision.
+    // below it, which is why passing Mailbox unconditionally here is
+    // only a request.
     fan_out_external(plan, closures, FanOutMode::Mailbox)
 }
 
@@ -419,7 +419,7 @@ pub enum FanOutMode {
     /// [`cooperative_join_n_flat`] before the mailbox variant
     /// shipped.
     Deque,
-    /// Each closure pushed directly to a SPECIFIC peer worker's
+    /// Each closure pushed directly to a specific peer worker's
     /// mailbox via `WorkerCtx::push_to_mailbox`. Target rotates
     /// starting at `caller.index + 1` (the SMT sibling on the
     /// standard enumeration), skipping self, wrapping around.
@@ -442,8 +442,8 @@ pub enum FanOutMode {
 type WrappedClosure<R> = Box<dyn FnOnce(bool) -> R + Send>;
 
 /// Type alias for one StackJobShared in the flat fan-out path. All
-/// N-1 share the same `Arc<CountLatch>` so the parent waits on ONE
-/// atomic count reaching zero rather than walking N-1 latches.
+/// N-1 share the same `Arc<CountLatch>` so the parent waits on one
+/// atomic count getting to zero rather than walking N-1 latches.
 type FanOutStackJob<R> =
     crate::sched::job::StackJobShared<CountLatch, WrappedClosure<R>, R>;
 
@@ -469,8 +469,8 @@ where
     // StackJob+latch round-trip for it.
     let last_closure = closures.pop().expect("n >= 2 checked");
 
-    // Build ONE shared CountLatch with count == N-1 (the inline
-    // last_closure does NOT decrement; only the dispatched N-1
+    // Build one shared CountLatch with count == N-1 (the inline
+    // last_closure does not decrement; only the dispatched N-1
     // siblings do). The parent waits on the calling worker's own
     // Parker via this latch.
     //
@@ -503,11 +503,11 @@ where
 
     let numa_hint_byte = plan.numa_hint.unwrap_or(NUMA_HINT_ANY as u32) as u8;
     // The count of threads that drain a mailbox, which is the worker
-    // count and not `ctx.stealers.len()`. The stealer table carries
+    // count and not `ctx.stealers.len()`. The stealer table has
     // `EXTERNAL_SLOT_COUNT` further entries for external submitters;
     // a mailbox at one of those indices is popped only by a thread
     // that has claimed that slot, and `find_work` pops `self.mailbox`
-    // alone, so a job routed there is not reachable by peer-steal.
+    // alone, so a job routed there is not visible to peer-steal.
     //
     // Both uses below depend on this being the worker count. The
     // round-robin takes its modulus from it, so a larger value spreads
@@ -521,7 +521,7 @@ where
     // 16-worker Ryzen 7 2700 runs 4.4x the deque variant.
     //
     // This is the backstop for the external path, which cannot read a
-    // worker count before landing on a worker and so arrives asking for
+    // worker count before landing on a worker and so arrives requesting
     // Mailbox at every width.
     let effective_mode = match mode {
         FanOutMode::Mailbox if n < mailbox_gate(n_workers) => FanOutMode::Deque,
@@ -536,7 +536,7 @@ where
     //   since the last flush. A deque fan-out's entire wake is that
     //   call, and it is guarded by `DISPATCH_USE_JEC_WAKE`.
     //
-    // - Mailbox mode: the scope holds `DISPATCH_USE_JEC_WAKE` false
+    // - Mailbox mode: the scope sets `DISPATCH_USE_JEC_WAKE` to false
     //   across the pushes and the flush, so `push_to_mailbox` stays
     //   silent and `flush_all` does not broadcast either; the one
     //   broadcast is issued explicitly after the scope drops. Each
@@ -553,13 +553,13 @@ where
             // Use new_if_change so we skip the TLS write+drop when
             // the cell already holds `false` (e.g., nested mailbox
             // scopes). Wraps the Option in another Option but the
-            // outer Option carries None when the inner is None too.
+            // outer Option is None when the inner is None too.
             crate::sched::arena_local::DispatchScope::new_if_change(false)
         }
         FanOutMode::Deque => None,
     };
     let n_to_push = stack_jobs.len();
-    // SAFETY: each StackJob lives in a Box on the heap; the Box
+    // SAFETY: each StackJob is in a Box on the heap; the Box
     // is owned by `stack_jobs` which outlives the latch-wait loop
     // below. Each `as_job_ref` returns a JobRef pointing at the
     // StackJob's stable heap address.
@@ -629,7 +629,7 @@ where
     }
     // Publishes accumulated bursts so thieves see them as 3-per-slot
     // batches, and in Deque mode issues the fan-out's only wake.
-    // Mailbox mode reaches here inside the scope, so this publishes its
+    // Mailbox mode gets here inside the scope, so this publishes its
     // self-push bursts (the target == ctx.index case) without waking;
     // its mailbox pushes are direct and need no flush.
     ctx.flush_all();
@@ -706,7 +706,7 @@ where
 {
     let arena = global_local_arena();
     // Acquire SMT-sibling guards for the lifetime of the dispatch
-    // when the plan asks for SMT participation, the same as
+    // when the plan requests SMT participation, the same as
     // `external_dispatch` does for the 2-way join.
     let _smt_guards: Vec<crate::sched::arena_local::SmtGuard> = if plan.effective_use_smt() {
         arena.acquire_smt()
@@ -716,7 +716,7 @@ where
 
     // A LockLatch, so the foreign caller blocks on the wrapper's
     // completion instead of polling with park_timeout. Same wiring as
-    // arena::external_dispatch: the worker running the wrapper holds a
+    // arena::external_dispatch: the worker running the wrapper occupies a
     // core through the fan-out while the caller waits on the latch.
     let plan_copy = *plan;
     let wrapper = StackJob::new(
@@ -727,7 +727,7 @@ where
                 "fan_out_external wrapper must run on a worker thread"
             );
             // SAFETY: ctx_ptr was set by worker_loop on the worker
-            // that picked up this wrapper; valid until that
+            // that took this wrapper; valid until that
             // worker_loop returns.
             let ctx = unsafe { &*ctx_ptr };
             fan_out_in_worker(ctx, &plan_copy, closures, mode)
@@ -736,7 +736,7 @@ where
     );
 
     let numa_hint_byte = plan.numa_hint.unwrap_or(NUMA_HINT_ANY as u32) as u8;
-    // SAFETY: the wrapper lives on this stack frame; we wait on
+    // SAFETY: the wrapper is on this stack frame; we wait on
     // its latch before returning.
     unsafe {
         let r = wrapper.as_job_ref(plan.k_outer, numa_hint_byte, plan.variant);
@@ -871,7 +871,7 @@ mod tests {
     fn flat_twelve_closures_match_xeon_simc_shape() {
         // Same N as the Xeon SIMC bench (`2 * physical_cores = 12`
         // on the 6-physical Xeon). The flat variant is the
-        // recommended pick for this shape; the body is large
+        // recommended variant for this shape; the body is large
         // enough (~5ms per closure in the real bench) that the
         // per-StackJob overhead amortizes and the lower
         // critical-path depth wins.
@@ -969,9 +969,9 @@ mod tests {
     fn a_deque_fan_out_wider_than_the_ring_completes() {
         // The ring holds ADAPTIVE_SLOT_CAPACITY * 3 jobs per tier per
         // worker, 768 at 256 slots. A deque fan-out pushes N-1 onto one
-        // worker's tier, and the wake sits below the push loop, so a
-        // width past that once left the producer spinning in `publish`
-        // for a consumer nobody had woken. Observed at 1024: every one
+        // worker's tier, and the wake is below the push loop, so without
+        // the refusing push a width past that would leave the producer
+        // spinning in `publish` for a consumer nobody had woken. Observed at 1024: every one
         // of the 1024 closures unstarted, all 24 workers parked, one
         // thread at exactly one core.
         //
@@ -999,16 +999,16 @@ mod tests {
                 .expect("the test thread holds the receiver until it times out");
         });
         let results = rx
-            .recv_timeout(std::time::Duration::from_secs(60))
+            .recv_timeout(std::time::Duration::from_secs(if cfg!(miri) { 3_600 } else { 60 }))
             .expect("a deque fan-out wider than the ring must complete");
         assert_eq!(results, (0..n as u32).collect::<Vec<_>>());
     }
 
     #[test]
-    fn the_mailbox_gate_sits_where_the_crossing_was_measured() {
+    fn the_mailbox_gate_is_where_the_crossing_was_measured() {
         // The band between the pool count and the gate is the one the
         // deque fan-out wins, by 2 to 22 percent across every width
-        // measured in it. A gate at the pool count hands that band to
+        // measured in it. A gate at the pool count gives that band to
         // the mailbox path, which is what this pins against.
         assert_eq!(mailbox_gate(24), 768, "24 workers, the measured host");
         assert!(
@@ -1017,7 +1017,7 @@ mod tests {
         );
 
         // Saturating rather than wrapping: an overflowing pool count
-        // must yield a gate no fan-out reaches, which selects deque -
+        // must yield a gate no fan-out meets, which selects deque:
         // the mode that is faster everywhere below the crossing. A wrap
         // would yield a small gate and select mailbox everywhere.
         assert_eq!(mailbox_gate(usize::MAX), usize::MAX);
@@ -1029,7 +1029,7 @@ mod tests {
         // to one worker's mailbox. `find_work` pops only the worker's
         // own mailbox and peer-steal reads deques, so a closure routed
         // to an index past the last worker is never executed and the
-        // join's CountLatch never reaches zero.
+        // join's CountLatch never gets to zero.
         //
         // N clears the gate and also clears the stealer table's width,
         // which is where a round-robin first covers every external slot.
@@ -1054,21 +1054,22 @@ mod tests {
                 .expect("the test thread holds the receiver until it times out");
         });
         let results = rx
-            .recv_timeout(std::time::Duration::from_secs(60))
+            .recv_timeout(std::time::Duration::from_secs(if cfg!(miri) { 3_600 } else { 60 }))
             .expect("mailbox fan-out at N >= worker count must complete");
         assert_eq!(results, (0..n as u32).collect::<Vec<_>>());
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri rejects the borrows of crossbeam-epoch, which rayon uses")]
     fn flat_mailbox_completes_after_a_foreign_pool_has_run() {
         // A mailbox fan-out completes only when every targeted worker
         // drains its own mailbox: peer-steal reads deques and cannot
-        // reach a closure sitting in one, so a worker that does not run
+        // get to a closure in one, so a worker that does not run
         // leaves the join's CountLatch permanently short.
         //
         // rayon::scope brings up its own pool sized to the machine,
         // which competes with this arena's workers for cores. N is the
-        // gate itself, the narrowest width that reaches mailbox mode.
+        // gate itself, the narrowest width that enters mailbox mode.
         //
         // The join runs on its own thread so a failure to complete is a
         // timeout rather than a hung test binary.
@@ -1112,7 +1113,7 @@ mod tests {
         assert_ne!(
             pick_tier(&uncapped, numa_topology()),
             SchedTier::Inline,
-            "without its cap the plan must reach the pool, or this test cannot see the cap"
+            "without its cap the plan must get to the pool, or this test cannot see the cap"
         );
         let capped = uncapped.with_workers(1);
         let caller = std::thread::current().id();

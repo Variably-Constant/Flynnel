@@ -1,11 +1,11 @@
 //! Running the crate's linear-algebra accelerator ops from a script:
 //! one dispatch routed to the CPU implementation or a bound device kernel
-//! by the place the call site has learned to prefer.
+//! by the call site's measured placement.
 //!
 //! # A device context, held while something uses it
 //!
 //! An op is a CPU implementation plus kernels bound against a backend.
-//! For the crate's three linear-algebra ops the module keeps one context
+//! For the crate's three linear-algebra ops the module has one context
 //! per CUDA device: the device's `CudaBackend`, registered, and the
 //! crate's three linear-algebra ops, registered and bound to it. A
 //! context lives exactly as long as something holds it. A
@@ -18,16 +18,16 @@
 //! registered under its id, and the backend is dropped, which joins its
 //! worker thread and releases its context.
 //!
-//! On a host with no CUDA device the context holds the three ops with no
+//! On a host with no CUDA device the context has the three ops with no
 //! backend and no kernel bound, so every dispatch runs the CPU
-//! implementation and its row says so.
+//! implementation and its row reports it.
 //!
 //! # Where the operands go
 //!
 //! Each call uploads its operands into the context's backend's own device
-//! buffers, which the call frees on return, and hands the crate the host
+//! buffers, which the call frees on return, and passes the crate the host
 //! arrays and those buffers as the op's two views. No device address
-//! reaches a script, and a call needs no GPU peer.
+//! gets to a script, and a call needs no GPU peer.
 
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Weak};
@@ -69,7 +69,7 @@ struct DeviceContext {
     /// The CUDA device, or `None` for the CPU-only context.
     device_id: Option<u32>,
     cuda: Option<Arc<CudaBackend>>,
-    /// The same backend as the registry holds it, so the context installs
+    /// The same backend as the registry stores it, so the context installs
     /// and removes only its own.
     backend: Option<BackendRef>,
     ops: LinalgAccelOps,
@@ -142,8 +142,8 @@ impl Drop for DeviceContext {
 /// One device's place among the contexts: the device, `None` for the
 /// CPU-only context, and the context some holder has alive, if any.
 ///
-/// A place is made the first time its device is asked for and kept for
-/// the process, so there is one per device ever asked for, and a reader
+/// A place is made the first time a call names its device, and kept for
+/// the process, so there is one per device ever named, and a reader
 /// walking the list never meets a freed one.
 struct ContextPlace {
     device: Option<u32>,
@@ -173,7 +173,7 @@ const RETIRED: usize = 64;
 /// replaced, freed once no read holds them.
 static REPLACED: HazardDomain<Weak<DeviceContext>, READERS, RETIRED> = HazardDomain::new();
 
-/// The place for `device`, made now if no caller has asked for it yet.
+/// The place for `device`, made now if no earlier call has named it.
 fn place_for(device: Option<u32>) -> &'static ContextPlace {
     let mut head = PLACES.load(Ordering::Acquire);
     let mut spare: Option<Box<ContextPlace>> = None;
@@ -220,9 +220,12 @@ fn context_for(device: Option<u32>) -> PsResult<Arc<DeviceContext>> {
         // The guard is held across the build and the exchange, so the
         // `Weak` it read cannot be freed and its address reused by a later
         // publish before the exchange compares against it.
-        let guard = REPLACED.protect_any(&place.live);
+        //
+        // SAFETY: a place holds null or a box, and the exchange below, which
+        // alone takes one out, retires it here.
+        let guard = unsafe { REPLACED.protect_any(&place.live) };
         if let Some(live) = guard.get().and_then(Weak::upgrade) {
-            drop(guard);
+            guard.release_from(&place.live);
             live.install();
             return Ok(live);
         }
@@ -240,12 +243,12 @@ fn context_for(device: Option<u32>) -> PsResult<Arc<DeviceContext>> {
             place
                 .live
                 .compare_exchange(seen, offered, Ordering::SeqCst, Ordering::Acquire);
-        drop(guard);
+        guard.release_from(&place.live);
         match exchanged {
             Ok(replaced) => {
                 // SAFETY: `replaced` came from Box::into_raw or is null,
                 // this exchange removed it from the only place a read
-                // reaches, and it is retired once.
+                // looks, and it is retired once.
                 unsafe { REPLACED.retire(replaced) };
                 made.install();
                 return Ok(made);
@@ -259,9 +262,9 @@ fn context_for(device: Option<u32>) -> PsResult<Arc<DeviceContext>> {
     }
 }
 
-/// The device a call or an object asks for: a CUDA device when the host
+/// The device a call or an object names: a CUDA device when the host
 /// has a loadable driver and the device exists, the CPU-only context when
-/// it has no driver and asked for no device, refused otherwise.
+/// it has no driver and no device was named, refused otherwise.
 fn resolve_device(asked: Option<u32>) -> PsResult<Option<u32>> {
     if !detect::cuda_available() {
         return match asked {
@@ -314,7 +317,7 @@ pub struct AccelDevice {
     /// CPU-only context, and empty when the driver would not say, which
     /// a warning reports.
     pub device_name: Option<String>,
-    /// The ops this context holds, by their registered names.
+    /// The ops this context has, by their registered names.
     pub operations: Vec<String>,
     #[psfield(skip)]
     context: Arc<DeviceContext>,
@@ -331,7 +334,7 @@ pub struct AccelDevice {
 /// backend and loading the kernels, which a call without -Device does
 /// for itself whenever no holder has the context open.
 ///
-/// On a host with no CUDA driver this holds the ops alone, Kind is Cpu,
+/// On a host with no CUDA driver this has the ops alone, Kind is Cpu,
 /// and every dispatch runs the CPU implementation.
 ///
 /// # Examples
@@ -398,7 +401,7 @@ impl Cmdlet for NewFlynnelAccelDevice {
 // One dispatch
 // ---------------------------------------------------------------------
 
-/// Which side's answer a row carries.
+/// Which side's result a row has.
 #[psenum(name = "Flynnel.AccelSide")]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum AccelSide {
@@ -410,13 +413,13 @@ pub enum AccelSide {
 }
 
 /// One accelerator-op dispatch: where it ran, what each side cost, and
-/// the answer.
+/// the result.
 #[psclass(name = "Flynnel.AccelRun")]
 #[derive(Clone, Default)]
 pub struct AccelRun {
     /// The op's registered name.
     pub name: String,
-    /// Where the call site's learned placement sent it. Race means the
+    /// Where the call site's measured placement sent it. Race means the
     /// kernel ran and then the CPU implementation, one after the other,
     /// and both were timed.
     pub placement: PlacementKind,
@@ -433,20 +436,20 @@ pub struct AccelRun {
     /// Wall time of the kernel dispatch, empty when it did not run or
     /// failed.
     pub backend_ns: Option<u64>,
-    /// The cost gate kept the dispatch on the CPU. Only a plan carrying
+    /// The cost gate kept the dispatch on the CPU. Only a plan with
     /// an explicit per-item estimate is gated.
     pub gate_blocked: bool,
     /// A kernel launch failed and the CPU implementation covered it.
     pub fell_back: bool,
     /// The failed launch's error, empty unless FellBack.
     pub fallback_error: Option<String>,
-    /// Whose answer Values, Vectors and U hold: the device kernel's when
+    /// Whose result is in Values, Vectors and U: the device kernel's when
     /// it ran, the CPU implementation's otherwise.
     pub result_from: AccelSide,
     /// The largest absolute difference between the two sides' Values,
     /// when both ran; empty when one did. Vectors and U are left out: a
-    /// vector and its negation are the same answer, and the two solvers
-    /// may each pick either.
+    /// vector and its negation are the same result, and the two solvers
+    /// may each return either.
     pub max_abs_difference: Option<f64>,
     /// Matrices in the batch.
     pub batch: u32,
@@ -498,9 +501,9 @@ struct Answer {
     u: Vec<f64>,
 }
 
-/// The largest absolute difference between two answers' values. Vectors
-/// are left out: a vector and its negation are the same answer, and two
-/// solvers may each pick either.
+/// The largest absolute difference between two results' values. Vectors
+/// are left out: a vector and its negation are the same result, and two
+/// solvers may each return either.
 fn max_abs_difference(a: &Answer, b: &Answer) -> f64 {
     a.values
         .iter()
@@ -509,16 +512,16 @@ fn max_abs_difference(a: &Answer, b: &Answer) -> f64 {
         .fold(0.0, f64::max)
 }
 
-/// An eigen answer in canonical order: each matrix's eigenvalues
+/// An eigen result in canonical order: each matrix's eigenvalues
 /// ascending, its eigenvectors moved with them. The device's Jacobi and
 /// the CPU's rotate in different orders and leave the same values in
-/// different places; this is the order both are answered in.
+/// different places; this is the order both are returned in.
 fn canonical_eigen(answer: &mut Answer, n: usize, vectors: bool) {
     let v = if vectors { Some(answer.vectors.as_mut_slice()) } else { None };
     sort_eigenpairs_ascending(&mut answer.values, v, n);
 }
 
-/// An SVD answer in canonical order: each matrix's singular values
+/// An SVD result in canonical order: each matrix's singular values
 /// descending, its left and right vectors moved with them.
 fn canonical_svd(answer: &mut Answer, m: usize, n: usize, vectors: bool) {
     let v = if vectors { Some(answer.vectors.as_mut_slice()) } else { None };
@@ -534,7 +537,7 @@ struct Shape {
     k: u32,
 }
 
-/// The row for one dispatch, taking the device's answer when the kernel
+/// The row for one dispatch, taking the device's result when the kernel
 /// ran and the host's otherwise.
 fn run_row(name: &str, report: AccelReport, host: Answer, device: Option<Answer>, shape: Shape) -> AccelRun {
     let (backend, device_id) = match report.backend {
@@ -589,7 +592,7 @@ fn optional_output(cuda: &CudaBackend, wanted: bool, len: usize, what: &str) -> 
     cuda.alloc_zeroed::<f64>(len).map(Some).map_err(|e| backend_err(what, e))
 }
 
-/// Runs one dispatch of the batched GEMM and answers its row.
+/// Runs one dispatch of the batched GEMM and returns its row.
 fn dispatch_gemm(
     context: &DeviceContext,
     plan: &flynnel::JobPlan,
@@ -642,7 +645,7 @@ fn dispatch_gemm(
     Ok(run_row(GEMM, report, host, device, shape))
 }
 
-/// Runs one dispatch of the batched symmetric eigen and answers its row.
+/// Runs one dispatch of the batched symmetric eigen and returns its row.
 fn dispatch_syev(
     context: &DeviceContext,
     plan: &flynnel::JobPlan,
@@ -703,7 +706,7 @@ fn dispatch_syev(
     Ok(run_row(SYEV, report, host, device, shape))
 }
 
-/// Runs one dispatch of the batched SVD and answers its row. The CPU
+/// Runs one dispatch of the batched SVD and returns its row. The CPU
 /// side overwrites its A with U, so it gets a copy and the caller's
 /// array is left as it was.
 fn dispatch_gesvd(
@@ -770,9 +773,9 @@ fn dispatch_gesvd(
     Ok(run_row(GESVD, report, host, device, shape))
 }
 
-/// The keyed site an op learns its placement at on one context, so the
-/// three ops, and a device's against the CPU-only context's, each learn
-/// apart.
+/// The keyed site where an op records its placement measurements on one
+/// context, so the three ops, and a device's against the CPU-only
+/// context's, are each measured separately.
 pub(crate) fn site_key(op: &str, device: Option<u32>) -> u64 {
     let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
     for byte in op.bytes() {
@@ -782,8 +785,8 @@ pub(crate) fn site_key(op: &str, device: Option<u32>) -> u64 {
 }
 
 /// Runs one of the crate's linear-algebra accelerator ops, routed to the
-/// CPU implementation or the device kernel by where this op's call site
-/// has learned to send a batch of this size.
+/// CPU implementation or the device kernel by the measured placement of
+/// this op's call site for a batch of this size.
 ///
 /// The three ops are the crate's batched GEMM (`-A`, `-B`, `-M`, `-N`,
 /// `-K`), symmetric eigen (`-A`, `-N`) and SVD (`-A`, `-M`, `-N`, with
@@ -792,9 +795,9 @@ pub(crate) fn site_key(op: &str, device: Option<u32>) -> u64 {
 /// `-Sweeps` for the Jacobi sweep budget.
 ///
 /// A cold size bucket races: the kernel runs, then the CPU
-/// implementation, both are timed, and the row carries both times and
-/// MaxAbsDifference between their answers. A warm bucket runs on the
-/// side it learned is faster. The placement is learned per op and per
+/// implementation, both are timed, and the row includes both times and
+/// MaxAbsDifference between their results. A warm bucket runs on the
+/// side measured as faster. The placement is measured per op and per
 /// device, at sites of this module's own.
 ///
 /// `-Device` uses that object's context. Without it the call holds the
@@ -847,7 +850,7 @@ pub struct InvokeFlynnelAccelOp {
     /// GEMM's inner dimension. Not taken by eigen or SVD.
     #[param(validate_with = above_zero_u32)]
     pub k: Option<u32>,
-    /// Answer the right vectors as well, for eigen and SVD.
+    /// Include the right vectors as well, for eigen and SVD.
     #[param]
     pub vectors: bool,
     /// The Jacobi sweep budget for eigen and SVD. The crate's default for
@@ -861,14 +864,14 @@ pub struct InvokeFlynnelAccelOp {
     /// The CUDA device when -Device is unset. Device zero when unset.
     #[param]
     pub device_id: Option<u32>,
-    /// The plan the dispatch runs under. A plan carrying an explicit
-    /// per-item estimate is held to the cost gate; one carrying its own
-    /// site learns there instead of at the op's.
+    /// The plan the dispatch runs under. A plan with an explicit
+    /// per-item estimate is checked against the cost gate; one with its
+    /// own site records its measurements there instead of at the op's.
     #[param]
     pub plan: Option<crate::plan::Plan>,
 }
 
-/// Each record reaches a job's thread as a clone, and a proxy has no
+/// Each record gets to a job's thread as a clone, and a proxy has no
 /// clone of its own, so the copy holds a second proxy over the same
 /// device object.
 impl Clone for InvokeFlynnelAccelOp {
@@ -898,7 +901,7 @@ fn same_device(device: &PsProxy<AccelDevice>) -> PsProxy<AccelDevice> {
     }
     match PsProxy::from_ps(device.object()) {
         Ok(proxy) => proxy,
-        // from_ps refuses a null object, answered above, and a class not
+        // from_ps refuses a null object, checked above, and a class not
         // declared as a proxy, and AccelDevice is declared as one.
         Err(refused) => {
             unreachable!("an AccelDevice proxy's own object converts back to one: {refused}")
@@ -947,7 +950,7 @@ impl InvokeFlynnelAccelOp {
         if self.a.iter().any(|x| !x.is_finite()) {
             return Err(needs(
                 "eigen and SVD need every element of A finite; a NaN or an infinity leaves \
-                 values with no order to answer them in",
+                 values with no order to return them in",
             ));
         }
         let m = if op == SYEV {

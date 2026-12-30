@@ -10,7 +10,7 @@
 //!
 //! - `cpu`: the loop on the calling thread.
 //! - `host`: one doorbell op per sweep on a one-block lane; the host reads
-//!   the sweep's largest change and decides whether to submit another.
+//!   the sweep's largest change and from it submits another or stops.
 //! - `in_op`: the whole loop inside one op on a one-block lane.
 //! - `wave_1`, `wave_4`: a wave with one segment per row, on a lane of one
 //!   block and on a lane of four. A generation is one sweep; its segments
@@ -238,7 +238,7 @@ impl Offsets {
         Self { x0: 4 * (n * n + n), report, len: report + 24 }
     }
 
-    /// Where x sits after `sweeps` sweeps: sweep k writes x1 when k is even
+    /// Where x is after `sweeps` sweeps: sweep k writes x1 when k is even
     /// and x0 when it is odd.
     fn x_after(&self, n: usize, sweeps: u32) -> usize {
         if sweeps % 2 == 1 { self.x0 + 4 * n } else { self.x0 }

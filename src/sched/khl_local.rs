@@ -6,10 +6,10 @@
 //! publication contention across an array of per-slot `seq` atomics:
 //!
 //! - **Counter-only gating (Fcl, Chase-Lev)**: every thief loads the
-//!   same `bottom` cache line to learn what is publishable. All
+//!   same `bottom` cache line to read what is publishable. All
 //!   coherence traffic concentrates on one line.
 //! - **Per-slot gating (KHL)**: thieves load `slot[t].seq` (a
-//!   different line per slot index) to learn that slot's
+//!   different line per slot index) to read that slot's
 //!   publication state. Coherence traffic spreads across many lines,
 //!   exploiting store-buffer parallelism on the producer side.
 //!
@@ -30,13 +30,13 @@
 //!   spin until slot.seq.load(Acquire) == r      // last round released
 //!   write slot.body                              // items + metadata
 //!   slot.seq.store(r + 1, Release)               // publish
-//!   bottom.store(b + 1, Relaxed)                 // emptiness hint
+//!   bottom.store(b + 1, Release)
 //!
 //! Thief steal:
-//!   t = head.load(Acquire)
-//!   b = bottom.load(Acquire)
-//!   if t >= b: return Empty                      // emptiness hint
-//!   if head.cas(t, t+1, Acquire, Relaxed) fails: return Retry
+//!   t = head.load(SeqCst)
+//!   b = bottom.load(SeqCst)
+//!   if t >= b: return Empty
+//!   if head.cas(t, t+1, SeqCst, Relaxed) fails: return Retry
 //!   r = t - (t mod cap)
 //!   spin until slot[t].seq.load(Acquire) == r + 1   // wait for publish
 //!   items = read slot[t].body
@@ -44,10 +44,12 @@
 //!   return Success(items)
 //! ```
 //!
-//! The `bottom` Acquire-load on the thief side is a hint, not a
-//! synchronization point - the per-slot `seq` is the true
-//! publication signal. The `bottom` load lets thieves bail out
-//! cheaply when the deque is empty without paying the head CAS.
+//! `seq` publishes a body. `bottom` has two uses beside it, because the
+//! owner's pop takes the newest index and gives it back for the next push:
+//! the SeqCst order keeps a thief from an index the owner has popped, and
+//! the Release store makes a thief that reads the new `bottom` read the
+//! `seq` of the body that is there now. A thief on an empty deque returns
+//! after the two loads, without the exchange on `head`.
 //!
 //! A slot's `seq` counts rounds of the ring rather than indices, so
 //! all-zero bytes are an empty ring ready for its first round and a
@@ -407,7 +409,8 @@ impl SchedKhlDeque {
             (*slot.body.get()).write(body);
         }
         slot.seq.store(round + 1, Ordering::Release);
-        h.bottom.store(b + 1, Ordering::Relaxed);
+        // Release, for the reason given in `publish`.
+        h.bottom.store(b + 1, Ordering::Release);
         Ok(())
     }
 
@@ -424,7 +427,8 @@ impl SchedKhlDeque {
         // M-after-S (shared->modified upgrade) when we write below.
         // Saves the read-for-ownership round-trip when a thief's
         // recent body-read left the line in S state on this core.
-        #[cfg(target_arch = "x86_64")]
+        // It is only a hint, and Miri does not run inline assembly.
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
         unsafe {
             core::arch::asm!(
                 "prefetchw [{addr}]",
@@ -448,7 +452,7 @@ impl SchedKhlDeque {
             spins = spins.wrapping_add(1);
             if spins & 63 == 0 {
                 // Yield without preempting if no other thread is
-                // runnable on this core; otherwise hand off a
+                // runnable on this core; otherwise give a
                 // time slice to a thief.
                 std::thread::yield_now();
             } else {
@@ -462,9 +466,11 @@ impl SchedKhlDeque {
             (*slot.body.get()).write(body);
         }
         slot.seq.store(round + 1, Ordering::Release);
-        // Bottom advances (Relaxed - seq is the true publication
-        // signal; bottom is just an emptiness hint for thieves).
-        h.bottom.store(b + 1, Ordering::Relaxed);
+        // An owner's pop gives its index back, so one index can be
+        // published twice with the same `seq`. The Release store makes a
+        // thief that reads this `bottom` read this `seq` too, and not the
+        // one of the first time.
+        h.bottom.store(b + 1, Ordering::Release);
     }
 
     /// Owner-side pop. Drains the accumulator first (LIFO across
@@ -567,13 +573,17 @@ impl KhlStealer {
     #[inline]
     pub fn steal(&self) -> KhlSteal {
         let h = &*self.inner;
-        let t = h.head.load(Ordering::Acquire);
-        let b = h.bottom.load(Ordering::Acquire);
+        // The owner's pop lowers `bottom` and then reads `head`. These
+        // three are SeqCst as those two are, so all of them have one
+        // order: a thief that reads a `head` moved up to an index the pop
+        // took reads the lowered `bottom` too, and takes nothing.
+        let t = h.head.load(Ordering::SeqCst);
+        let b = h.bottom.load(Ordering::SeqCst);
         if t >= b {
             return KhlSteal::Empty;
         }
         if h.head
-            .compare_exchange(t, t + 1, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(t, t + 1, Ordering::SeqCst, Ordering::Relaxed)
             .is_err()
         {
             return KhlSteal::Retry;
@@ -670,7 +680,7 @@ mod tests {
         let jobs: Vec<_> =
             (0..64).map(|_| StackJob::new(add_one as fn(bool), CoreLatch::new())).collect();
         // A stolen slot is released into the next round, so past four
-        // bodies the owner publishes on slots a thief handed back.
+        // bodies the owner publishes on slots a thief released.
         for job in &jobs {
             // SAFETY: each job outlives its run below, and runs once.
             deque.push_one(unsafe { job.as_job_ref(0, 0, Variant::Faithful) });
@@ -778,8 +788,9 @@ mod tests {
     fn pop_newest_with_concurrent_thieves_runs_each_job_once() {
         use core::sync::atomic::{AtomicBool, AtomicUsize};
         use std::time::{Duration, Instant};
-        const N: usize = 20_000;
-        let (deque, stealer) = new_khl(64);
+        // Miri runs each step slowly, and its deadline is the same.
+        const N: usize = if cfg!(miri) { 400 } else { 20_000 };
+        let (deque, stealer) = new_khl(if cfg!(miri) { 8 } else { 64 });
         let ran = Arc::new(AtomicUsize::new(0));
         let done = Arc::new(AtomicBool::new(false));
         let jobs: Vec<_> = (0..N)
@@ -836,8 +847,8 @@ mod tests {
         assert!(jobs.iter().all(|j| j.latch.is_set()));
     }
 
-    /// A full ring with no consumer refuses the next push and hands
-    /// the job back; one steal makes the same push succeed.
+    /// A full ring with no consumer refuses the next push and returns
+    /// the job; one steal makes the same push succeed.
     #[test]
     fn try_push_one_refuses_when_ring_full() {
         let (deque, stealer) = new_khl(4);

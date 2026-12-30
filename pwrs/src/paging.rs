@@ -1,12 +1,12 @@
-//! Paging for the listing cmdlets: the rows a call answers, written
+//! Paging for the listing cmdlets: the rows a call returns, written
 //! within the caller's -Skip and -First, after the total count when
-//! -IncludeTotalCount asks for it.
+//! -IncludeTotalCount is given.
 
 use pwrs::prelude::*;
 
 /// Writes `rows` within the caller's -Skip and -First, and first the
 /// total count of `rows` when -IncludeTotalCount is given. The count is
-/// exact: every listing here holds all of its rows before it writes one.
+/// exact: every listing here has all of its rows before it writes one.
 pub(crate) fn write_paged<T: IntoPs>(ps: &Pipeline<'_>, rows: Vec<T>) -> PsResult<()> {
     let paging = ps.paging()?;
     let total = rows.len() as u64;

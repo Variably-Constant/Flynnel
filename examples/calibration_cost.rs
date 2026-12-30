@@ -1,7 +1,7 @@
 //! What a calibration costs: the draw, and the read that follows it.
 //!
 //! The age bound makes a record expire, and a process whose record has
-//! expired draws again. How much that costs decides whether a day is a
+//! expired draws again. How much that costs shows whether a day is a
 //! reasonable bound or an expensive one, and the figure was asserted in
 //! a doc comment before anyone measured it.
 //!
@@ -28,7 +28,7 @@ use flynnel::sched::par_iter::calibrate_host_dispatch;
 /// Files directly under `dir`, or a reason it could not be counted.
 ///
 /// An entry that will not read is reported rather than skipped: the
-/// count decides whether the first calibration call draws or reads, so
+/// count sets whether the first calibration call draws or reads, so
 /// a directory that looks emptier than it is would make this run report
 /// a read as a draw.
 fn count_entries(dir: &std::path::Path) -> Result<usize, String> {

@@ -1,6 +1,6 @@
-//! Does the on-core bracket reach the indexed and triple entries?
+//! Does the on-core bracket get to the indexed and triple entries?
 //!
-//! One question, asked of the two dispatch entries that most production
+//! One question about the two dispatch entries that most production
 //! op sites route through. With `FLYNNEL_LEVER_ONCORE_SPREAD` on, a run
 //! through each entry must report a nonzero `oncore_items`; with it off,
 //! both must report zero.
@@ -12,14 +12,14 @@
 //!
 //! Why the off arm is run at all. A harness that only ever printed a
 //! nonzero count could be printing its own bug. The off arm establishes
-//! that this binary reports zero when nothing asked for the bracket, so
+//! that this binary reports zero when nothing requested the bracket, so
 //! a nonzero count on the other arm is the switch and not the harness.
 //!
-//! The exit code carries what a reader would otherwise have to spot in
+//! The exit code reports what a reader would otherwise have to spot in
 //! the text: 3 when the switch is on and an entry bracketed nothing, 4
 //! when it is off and an entry bracketed something, 5 when an entry
-//! recorded no leaves at all, which is a broken recorder rather than an
-//! answer either way.
+//! recorded no leaves at all, which is a broken recorder rather than a
+//! result either way.
 //!
 //! ```sh
 //! FLYNNEL_LEVER_ONCORE_SPREAD=1 oncore_reach
@@ -37,7 +37,7 @@ static TRIPLE: CallSiteState = CallSiteState::new();
 const ITEMS: usize = 1 << 16;
 const MIN_LEAF: usize = 256;
 
-/// Enough dispatches to carry the per-thread leaf buffers past their
+/// Enough dispatches to push the per-thread leaf buffers past their
 /// flush threshold many times over. A count that never left a buffer
 /// reads at the site as a count that was never taken.
 const ROUNDS: usize = 64;
@@ -78,8 +78,8 @@ fn run_triple(out: &mut [u64], a: &[u64], b: &[u64]) {
     }
 }
 
-/// The count each entry ended with, and whether it is what the switch
-/// asked for.
+/// The count each entry ended with, and whether it matches the switch's
+/// setting.
 ///
 /// Returns the exit code this entry earns, or zero.
 fn report(name: &str, site: &CallSiteState, switch: bool) -> i32 {
@@ -91,7 +91,7 @@ fn report(name: &str, site: &CallSiteState, switch: bool) -> i32 {
          oncore_items={oncore} oncore_cv2_per_mille={cv2:?}"
     );
     if leaves == 0 {
-        eprintln!("{name}: recorded no leaves, so neither answer is available from this run");
+        eprintln!("{name}: recorded no leaves, so neither result is available from this run");
         return 5;
     }
     if switch && oncore == 0 {

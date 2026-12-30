@@ -3,7 +3,7 @@
 //!
 //! Flynnel's parallel primitives take Rust closures. A script has none
 //! to give, and this module never runs a script block on a worker, so
-//! the way a shell reaches the scheduler's workers is to name a body the
+//! the way a shell gets to the scheduler's workers is to name a body the
 //! module already owns. Each cmdlet here is one such body over one
 //! substrate: arrays and numbers, files, or text.
 //!
@@ -12,12 +12,12 @@
 //! Every kernel's partition, per-block work and combine is
 //! `flynnel::kernels`, plain Rust with no pool behind it. A cmdlet here
 //! resolves its managed input, builds the crate's job for it, runs the
-//! job's blocks on this module's pool, and writes the answer as this
+//! job's blocks on this module's pool, and writes the result as this
 //! module's own classes. A library that links the crate runs the same
 //! jobs through `flynnel_run_chunks_v1` on this module's pool, so the two
-//! answer alike to the bit: a job cuts its input from the input alone and
-//! folds its blocks in block order, so neither the worker count nor the
-//! plan reaches an answer.
+//! give the same result to the bit: a job cuts its input from the input
+//! alone and folds its blocks in block order, so neither the worker count
+//! nor the plan can change a result.
 //!
 //! # A kernel body calls nothing managed, and the compiler only
 //! catches half of that
@@ -29,7 +29,7 @@
 //! of that for the life of the process.
 //!
 //! Half of this the type system enforces. `Pipeline` is `!Send` and
-//! `!Sync` by construction, so no closure handed to a parallel
+//! `!Sync` by construction, so no closure passed to a parallel
 //! primitive can capture it: the stream calls, the stopping check, the
 //! session state and a script block are all refused at compile time.
 //!
@@ -40,14 +40,14 @@
 //! capture one and call either, and that compiles.
 //!
 //! So the rule is a rule rather than a guarantee: **resolve every
-//! managed value before the parallel section and hand the job plain Rust
+//! managed value before the parallel section and pass the job plain Rust
 //! data.** Pinning is where this is easy to get wrong, because `pin` is
 //! exactly what a kernel wants when its input is a shell `double[]`, and
 //! calling it inside a block instead of before the job reads naturally
 //! and attaches every worker that runs the block.
 //!
-//! Every body below keeps to it: the jobs see `&mut [f64]`, `&[u8]`,
-//! strings and indices, and every `ps.write` sits outside the parallel
+//! Every body below follows it: the jobs see `&mut [f64]`, `&[u8]`,
+//! strings and indices, and every `ps.write` is outside the parallel
 //! section.
 //!
 //! # Arrays pass whole in both directions
@@ -75,10 +75,10 @@
 //! band so a single-NUMA host collapses it to Local rather than
 //! federating work it has one node for. With one, the caller's plan
 //! governs how the job's blocks are dispatched. It does not change the
-//! blocks, so it does not change the answer.
+//! blocks, so it does not change the result.
 //!
 //! `-Verbose` reports the plan that ran the work, the workers it
-//! resolved to and the leaves it asked for.
+//! resolved to and the leaves per worker it set.
 //!
 //! An input that cannot be read is a non-terminating error record
 //! naming it, and the count of those refusals is written at the end, so
@@ -127,7 +127,7 @@ pub(crate) fn background_stopped_err() -> PsError {
         ErrorCategory::OperationStopped,
         "FlynnelBackgroundStopped",
         "the plan is in the background and a foreground dispatch began before every block had \
-         run, so the kernel stopped and answers nothing",
+         run, so the kernel stopped and writes nothing",
     )
 }
 
@@ -140,10 +140,10 @@ pub(crate) fn background_stopped_err() -> PsError {
 ///
 /// Flynnel reads `k_outer` as log2 of the data size and bands it:
 /// 0 to 4 inline, 5 to 7 local, 8 to 10 hierarchical, 11 and over
-/// federated. The cap is at 10 because the tier pick collapses
+/// federated. The cap is at 10 because the tier step collapses
 /// Hierarchical to Local on a single-NUMA host and has no such
 /// collapse for Federated, so a box with one node would otherwise be
-/// asked for per-node arenas it does not have.
+/// given a plan that needs per-node arenas it does not have.
 pub(crate) fn band_for(n: usize) -> u8 {
     if n <= 1 {
         return 0;
@@ -155,7 +155,7 @@ pub(crate) fn band_for(n: usize) -> u8 {
 /// The plan this dispatch runs under: the caller's if they gave one,
 /// otherwise one sized to the input.
 ///
-/// A caller's plan is built into the crate's own here rather than held
+/// A caller's plan is built into the crate's own here rather than stored
 /// as one, so a shape whose numbers are missing is refused at the
 /// kernel that would have run it.
 pub(crate) fn kernel_plan(caller: Option<&Plan>, n: usize) -> PsResult<flynnel::JobPlan> {
@@ -237,9 +237,9 @@ pub enum MapOp {
     Abs,
     /// `-x`.
     Negate,
-    /// `1 / x`, which answers an infinity at zero.
+    /// `1 / x`, which gives an infinity at zero.
     Reciprocal,
-    /// The square root, which answers NaN below zero.
+    /// The square root, which gives NaN below zero.
     Sqrt,
     /// The natural logarithm, NaN below zero and negative infinity at
     /// zero.
@@ -254,7 +254,7 @@ pub enum MapOp {
     Floor,
     /// To the smallest integer at or above x.
     Ceiling,
-    /// Held within Min and Max, both of which are required.
+    /// Limited to the range Min to Max, both of which are required.
     Clamp,
     /// Multiplied by Factor.
     Scale,
@@ -295,7 +295,7 @@ pub enum ZipOp {
     Subtract,
     /// `left * right`.
     Multiply,
-    /// `left / right`, which answers an infinity where right is zero.
+    /// `left / right`, which gives an infinity where right is zero.
     Divide,
     /// The smaller of the two.
     Min,
@@ -336,7 +336,7 @@ pub enum ReduceOp {
     Variance,
     /// The product of every element.
     Product,
-    /// How many elements sit within Min and Max inclusive.
+    /// How many elements are between Min and Max, inclusive.
     CountMatching,
 }
 
@@ -355,7 +355,7 @@ impl ReduceOp {
     }
 }
 
-/// What a reduction answered.
+/// What a reduction returned.
 #[psclass(name = "Flynnel.Reduction")]
 #[derive(Clone, Default)]
 pub struct Reduction {
@@ -363,7 +363,7 @@ pub struct Reduction {
     pub operation: ReduceOp,
     /// How many elements it read.
     pub count: u64,
-    /// The answer. Null for a reduction with no defined value over an
+    /// The result. Null for a reduction with no defined value over an
     /// empty input, which is every one of them except Sum, Product and
     /// CountMatching.
     pub value: Option<f64>,
@@ -398,7 +398,7 @@ impl From<kernels::HistogramBin> for HistogramBin {
 #[psmethods]
 impl HistogramBin {
     /// One HistogramBin per position of the columns, which must all have
-    /// the same length: a whole histogram handed over in one call and
+    /// the same length: a whole histogram passed in one call and
     /// built by this module.
     pub fn from_columns(
         index: Vec<u32>,
@@ -443,9 +443,9 @@ pub struct Histogram {
     /// which puts all of them in the first bin.
     pub width: f64,
     /// How many elements landed in each bin, in bin order. As long as
-    /// Bins asked for.
+    /// Bins says.
     ///
-    /// Plural because every PowerShell object answers an intrinsic
+    /// Plural because every PowerShell object has an intrinsic
     /// Count of one, so a property named Count that failed to resolve
     /// would read as a histogram of a single bin rather than as an
     /// error.
@@ -500,7 +500,7 @@ pub struct InvokeFlynnelMap {
 }
 
 /// The operands a map operation needs, read once rather than per
-/// element, so a closure carries plain numbers and a missing operand is
+/// element, so a closure captures plain numbers and a missing operand is
 /// refused before any work is dispatched. The crate's own type, so the
 /// hybrid and racing families and the kernels read operands alike.
 pub(crate) type MapOperands = kernels::MapOperands;
@@ -515,7 +515,7 @@ pub(crate) type ElementBody = Box<dyn Fn(&mut f64) + Send + Sync>;
 /// The per-element body of one declared operation, with its operands
 /// already read. Every family that runs a declared map goes through
 /// this, and it applies the crate's own element operation, so no two of
-/// them can answer differently for the same operation.
+/// them can give different results for the same operation.
 pub(crate) fn map_each(op: MapOp, operands: MapOperands) -> PsResult<ElementBody> {
     let element = kernels::Element::new(op.to_kernel(), operands).map_err(refusal_err)?;
     Ok(Box::new(move |x: &mut f64| *x = element.apply(*x)))
@@ -542,7 +542,7 @@ impl CmdletJob for InvokeFlynnelMap {
 }
 
 impl InvokeFlynnelMap {
-    /// Maps one record's array and writes the answer to `out`: the
+    /// Maps one record's array and writes the result to `out`: the
     /// pipeline, or the command's job under -AsJob.
     fn work(&mut self, out: &impl Streams) -> PsResult<()> {
         let _said = crate::notes::say(out)?;
@@ -622,8 +622,8 @@ impl Cmdlet for UpdateFlynnelArray {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let _said = crate::notes::say(ps)?;
         // Pinned rather than copied. Silently copying instead would
-        // answer correctly and cost exactly what this cmdlet exists to
-        // avoid.
+        // give the right result and cost exactly what this cmdlet exists
+        // to avoid.
         //
         // The pin checks the element type as well as its width, so an
         // array of another eight-byte value is refused here rather than
@@ -632,7 +632,7 @@ impl Cmdlet for UpdateFlynnelArray {
             arg_err(format!(
                 "InputObject must be a typed double array to be updated in place: {e}. \
                  Cast it once with [double[]]$x, or use Invoke-FlynnelMap, which takes any \
-                 collection and answers a new array."
+                 collection and returns a new array."
             ))
             .terminating()
         })?;
@@ -695,7 +695,7 @@ impl CmdletJob for InvokeFlynnelZip {
 }
 
 impl InvokeFlynnelZip {
-    /// Zips the two arrays and writes the answer to `out`: the pipeline,
+    /// Zips the two arrays and writes the result to `out`: the pipeline,
     /// or the command's job under -AsJob.
     fn work(&mut self, out: &impl Streams) -> PsResult<()> {
         let _said = crate::notes::say(out)?;
@@ -761,7 +761,7 @@ impl CmdletJob for MeasureFlynnelReduce {
 }
 
 impl MeasureFlynnelReduce {
-    /// Reduces one record's array and writes the answer to `out`: the
+    /// Reduces one record's array and writes the result to `out`: the
     /// pipeline, or the command's job under -AsJob.
     fn work(&mut self, out: &impl Streams) -> PsResult<()> {
         let _said = crate::notes::say(out)?;
@@ -828,7 +828,7 @@ impl Cmdlet for GetFlynnelPrefixSum {
 /// Without Min and Max the range comes from the data, in one parallel
 /// pass before the binning pass.
 ///
-/// Answers one record per bin, which suits filtering and formatting,
+/// Writes one record per bin, which suits filtering and formatting,
 /// or with AsArray one record for the whole histogram, which suits a
 /// bin count high enough that a record each would cost more than the
 /// binning.
@@ -861,12 +861,12 @@ pub struct GetFlynnelHistogram {
     /// The top of the range. Absent, the largest element.
     #[param]
     pub max: Option<f64>,
-    /// Answer one Flynnel.Histogram, whose Count is the whole array of
-    /// counts and which carries the range beside it, instead of one
+    /// Write one Flynnel.Histogram, whose Counts is the whole array of
+    /// counts and which has the range beside it, instead of one
     /// Flynnel.HistogramBin record per bin.
     ///
     /// One record crosses the boundary once. A bin per record crosses
-    /// it once per bin, which is what Bins asks for and nothing else
+    /// it once per bin, which is what Bins sets and nothing else
     /// bounds.
     #[param]
     pub as_array: bool,
@@ -952,8 +952,8 @@ impl Cmdlet for GetFlynnelDotProduct {
 /// NaN counts as higher than every number, and 0 as higher than -0.
 ///
 /// Sort is not one of PowerShell's approved verbs, so the cmdlet takes
-/// Invoke, as Invoke-FlynnelMap and Invoke-FlynnelZip do, and answers
-/// to Sort-FlynnelArray and Sort-FlyArray as aliases as well.
+/// Invoke, as Invoke-FlynnelMap and Invoke-FlynnelZip do, and can also
+/// be called by its aliases Sort-FlynnelArray and Sort-FlyArray.
 ///
 /// # Examples
 ///
@@ -994,7 +994,7 @@ impl CmdletJob for InvokeFlynnelSort {
 }
 
 impl InvokeFlynnelSort {
-    /// Sorts one record's array and writes the answer to `out`: the
+    /// Sorts one record's array and writes the result to `out`: the
     /// pipeline, or the command's job under -AsJob.
     fn work(&mut self, out: &impl Streams) -> PsResult<()> {
         let _said = crate::notes::say(out)?;
@@ -1037,7 +1037,7 @@ impl From<kernels::FileHash> for FileHash {
 #[psmethods]
 impl FileHash {
     /// One FileHash per position of the columns, which must all have the
-    /// same length: a whole answer handed over in one call and built by
+    /// same length: a whole result passed in one call and built by
     /// this module.
     pub fn from_columns(
         path: Vec<String>,
@@ -1089,7 +1089,7 @@ impl From<kernels::HashCheck> for HashCheck {
 #[psmethods]
 impl HashCheck {
     /// One HashCheck per position of the columns, which must all have the
-    /// same length. An empty Actual stands for a file that could not be
+    /// same length. An empty Actual means a file that could not be
     /// read and becomes null: a real root is never empty.
     pub fn from_columns(
         path: Vec<String>,
@@ -1143,7 +1143,7 @@ impl From<kernels::FileMatch> for FileMatch {
 #[psmethods]
 impl FileMatch {
     /// One FileMatch per position of the columns, which must all have the
-    /// same length: a whole answer handed over in one call and built by
+    /// same length: a whole result passed in one call and built by
     /// this module.
     pub fn from_columns(
         path: Vec<String>,
@@ -1174,9 +1174,9 @@ impl FileMatch {
 pub struct FileMeasure {
     /// The file this describes.
     pub path: String,
-    /// How many lines it holds. A final line with no terminator counts.
+    /// How many lines it contains. A final line with no terminator counts.
     pub lines: u64,
-    /// How many bytes it holds.
+    /// How many bytes it contains.
     pub bytes: u64,
 }
 
@@ -1193,7 +1193,7 @@ impl From<kernels::FileMeasure> for FileMeasure {
 #[psmethods]
 impl FileMeasure {
     /// One FileMeasure per position of the columns, which must all have
-    /// the same length: a whole answer handed over in one call and built
+    /// the same length: a whole result passed in one call and built
     /// by this module.
     pub fn from_columns(
         path: Vec<String>,
@@ -1252,8 +1252,8 @@ fn write_rows<R, W: IntoPs>(
 /// The paths are cloned because `IoPool::submit` takes a `'static`
 /// closure. That is one allocation per file, on top of the read, and
 /// it is the cost this route has to earn back. Each file streams
-/// through the crate's one-file hash, so this route answers the root
-/// the kernel does.
+/// through the crate's one-file hash, so this route gives the same root
+/// as the kernel.
 fn hash_files_on_io_pool(paths: &[String]) -> Option<Vec<Result<kernels::FileHash, Refusal>>> {
     let pool = flynnel::sched::io_pool::global_io_pool()?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1278,7 +1278,7 @@ fn hash_files_on_io_pool(paths: &[String]) -> Option<Vec<Result<kernels::FileHas
     }
     // Every slot is filled unless a task panicked, which the pool does
     // not catch. Reported as a refusal for that path rather than
-    // silently standing in a value.
+    // silently putting a value in its place.
     Some(
         out.into_iter()
             .enumerate()
@@ -1335,7 +1335,7 @@ pub struct MeasureFlynnelFileHash {
     #[param]
     pub plan: Option<Plan>,
     /// Read the files on the process-wide IO pool rather than on the
-    /// scheduler's own workers, so a blocking read does not hold a
+    /// scheduler's own workers, so a blocking read does not occupy a
     /// worker that compute could be using.
     ///
     /// Warns and uses the workers when no such pool exists, which is
@@ -1607,8 +1607,8 @@ impl MeasureFlynnelFileLine {
 /// Reads the byte length of files on Flynnel's workers, one task per
 /// file.
 ///
-/// This is a metadata read rather than a content read, so it answers
-/// for a file too large to hold in memory. The Lines column is zero
+/// This is a metadata read rather than a content read, so it works
+/// for a file too large to fit in memory. The Lines column is zero
 /// because no line was counted; Measure-FlynnelFileLine is the cmdlet
 /// that counts them.
 ///
@@ -1696,7 +1696,7 @@ impl From<kernels::TextMatch> for TextMatch {
 #[psmethods]
 impl TextMatch {
     /// One TextMatch per position of the columns, which must all have the
-    /// same length: a whole answer handed over in one call and built by
+    /// same length: a whole result passed in one call and built by
     /// this module.
     pub fn from_columns(
         index: Vec<u64>,
@@ -1721,15 +1721,15 @@ impl TextMatch {
     }
 }
 
-/// What a text measurement answered.
+/// What a text measurement returned.
 #[psclass(name = "Flynnel.TextMeasure")]
 #[derive(Clone, Default)]
 pub struct TextMeasure {
-    /// How many bytes the text holds.
+    /// How many bytes the text contains.
     pub bytes: u64,
-    /// How many lines it holds.
+    /// How many lines it contains.
     pub lines: u64,
-    /// How many whitespace-separated words it holds.
+    /// How many whitespace-separated words it contains.
     pub words: u64,
     /// How many times the pattern occurs, counting non-overlapping
     /// occurrences. Null when no pattern was given.
@@ -1757,7 +1757,7 @@ pub struct TextMeasure {
 )]
 #[derive(Default, Clone)]
 pub struct SearchFlynnelText {
-    /// The text to search. An empty text is searched and holds no match.
+    /// The text to search. An empty text is searched and contains no match.
     #[param(mandatory, position = 0, value_from_pipeline, allow_empty_string)]
     pub text: String,
     /// The literal string to look for.
@@ -1841,7 +1841,7 @@ impl CmdletJob for MeasureFlynnelTextCount {
 }
 
 impl MeasureFlynnelTextCount {
-    /// Measures one record's text and writes the answer to `out`: the
+    /// Measures one record's text and writes the result to `out`: the
     /// pipeline, or the command's job under -AsJob.
     fn work(&mut self, out: &impl Streams) -> PsResult<()> {
         let _said = crate::notes::say(out)?;
@@ -1862,7 +1862,7 @@ impl MeasureFlynnelTextCount {
 /// Splits one large string on a literal separator, found in parallel
 /// on Flynnel's workers.
 ///
-/// The whole answer crosses back in one call.
+/// The whole result crosses back in one call.
 ///
 /// # Examples
 ///
@@ -1943,15 +1943,15 @@ impl TextTransform {
     }
 }
 
-/// Rewrites one large string on Flynnel's workers and answers the
+/// Rewrites one large string on Flynnel's workers and writes the
 /// whole result in one call.
 ///
 /// Replace finds every occurrence in parallel and then builds the
-/// answer once, so the search scales and the copy is a single pass.
+/// result once, so the search scales and the copy is a single pass.
 /// The case transforms run per piece. ToUpper splits on character
 /// boundaries; ToLower splits only after an ASCII whitespace
 /// character, because lower-casing a capital sigma depends on the
-/// letters either side of it, and no piece boundary may stand between
+/// letters either side of it, and no piece boundary may be between
 /// them.
 ///
 /// # Examples
@@ -1968,7 +1968,7 @@ impl TextTransform {
 )]
 #[derive(Default)]
 pub struct UpdateFlynnelText {
-    /// The text to rewrite. An empty text is answered with an empty text.
+    /// The text to rewrite. An empty text gives an empty text.
     #[param(mandatory, position = 0, value_from_pipeline, allow_empty_string)]
     pub text: String,
     /// What to do to it.
@@ -2012,8 +2012,8 @@ impl Cmdlet for UpdateFlynnelText {
 #[psenum(name = "Flynnel.Primitive")]
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Primitive {
-    /// `reduce_chunks`: per-chunk sums folded into one, split as the
-    /// pool chooses. It records the path it took on the calling thread,
+    /// `reduce_chunks`: per-chunk sums folded into one, split the way
+    /// the pool uses. It records the path it took on the calling thread,
     /// which Get-FlynnelReducePath reads.
     #[default]
     ReduceChunks,
@@ -2027,7 +2027,7 @@ pub enum Primitive {
     CollectIndexed,
 }
 
-/// What one run of a pool primitive answered.
+/// What one run of a pool primitive returned.
 #[psclass(name = "Flynnel.PrimitiveRun")]
 #[derive(Clone, Default)]
 pub struct PrimitiveRun {
@@ -2037,9 +2037,9 @@ pub struct PrimitiveRun {
     pub operation: MapOp,
     /// How many elements it read.
     pub count: u64,
-    /// The operation's results added together. The primitive chooses its
+    /// The operation's results added together. The primitive sets its
     /// own split, so the last bits of this sum can differ between
-    /// primitives and between hosts, which the declared kernels' answers
+    /// primitives and between hosts, which the declared kernels' results
     /// do not.
     pub sum: f64,
     /// Nanoseconds the primitive's own call took, the serial sum after an
@@ -2048,12 +2048,12 @@ pub struct PrimitiveRun {
 }
 
 /// Runs one declared element operation through one of the pool's own
-/// primitives and answers the sum of the results, for measuring the
+/// primitives and writes the sum of the results, for measuring the
 /// primitives against each other on the same body.
 ///
 /// The declared kernels run on blocks they cut themselves, dispatched
 /// through the entry `flynnel_run_chunks_v1` uses, so none of them
-/// reaches these primitives; this cmdlet is how a script does. After a
+/// calls these primitives; this cmdlet is how a script does. After a
 /// ReduceChunks run, Get-FlynnelReducePath reports the path the fold
 /// took.
 ///
@@ -2339,16 +2339,16 @@ mod tests {
     }
 
     #[test]
-    fn a_background_kernel_a_foreground_dispatch_stops_answers_the_stop() {
+    fn a_background_kernel_a_foreground_dispatch_stops_returns_the_stop() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let release = AtomicBool::new(false);
         let holding = AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 // A foreground dispatch from outside the pool, held open
-                // until the background kernel below has run. Its plan asks
-                // for the siblings, so no entry probe runs an item before
-                // the dispatch holds its slot.
+                // until the background kernel below has run. Its plan
+                // requests the siblings, so no entry probe runs an item
+                // before the dispatch holds its slot.
                 let mut items = vec![(); 2];
                 let plan = flynnel::JobPlan::new(0, 2).with_smt();
                 flynnel::sched::par_iter::for_each_chunk_indexed_min_leaf(&plan, &mut items, 1, |_, _| {
@@ -2370,7 +2370,7 @@ mod tests {
                     assert_eq!(e.error_id, "FlynnelBackgroundStopped", "{}", e.message);
                     assert!(!e.terminating, "the stop is a record, not the end of the pipeline");
                 }
-                Ok(_) => panic!("a background kernel answered while a foreground dispatch ran"),
+                Ok(_) => panic!("a background kernel returned a result while a foreground dispatch ran"),
             }
         });
     }

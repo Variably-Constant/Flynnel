@@ -3,13 +3,14 @@
 //!
 //! A kernel runs as a [`Job`]: one or more phases, each a set of blocks
 //! that do not depend on one another, with a serial combine between
-//! phases. A job decides every block from its input alone and never from
+//! phases. A job derives every block from its input alone and never from
 //! the pool that runs it, and folds per-block results in block order, so
-//! which worker ran which block cannot reach an answer. Two callers that
-//! drive the same job over the same input answer alike to the bit, on any
-//! host, at any instruction-set level and with any number of workers, but
-//! for a NaN in an answer, which is a NaN everywhere with its sign and
-//! payload unspecified, as Rust leaves them for floating-point arithmetic.
+//! which worker ran which block cannot change a result. Two callers that
+//! drive the same job over the same input get the same result to the bit,
+//! on any host, at any instruction-set level and with any number of
+//! workers, except for a NaN in a result, which is a NaN everywhere with
+//! its sign and payload unspecified, as Rust leaves them for
+//! floating-point arithmetic.
 //!
 //! Nothing here starts a pool, reads a [`crate::JobPlan`] or touches the
 //! scheduler's global state. [`crate::run_job`] runs a job's blocks on this
@@ -48,7 +49,7 @@
 //! A job refuses with the words and identifiers the module's cmdlets
 //! write: an argument it cannot take from its constructor, a range the
 //! data does not have from [`Job::end_phase`], and an input it could not
-//! read as a row of its answer, so a run over a thousand files reports
+//! read as a row of its result, so a run over a thousand files reports
 //! the nine it could not open rather than stopping at the first.
 
 use std::cell::UnsafeCell;
@@ -92,10 +93,11 @@ pub use text::{
     UpdateTextJob, search_text, split_text, text_count, update_text,
 };
 
-/// The revision of the kernels' answers.
+/// The revision of the kernels' results.
 ///
-/// Raised whenever a change here can change what any kernel answers for
-/// some input, so two builds that report the same revision answer alike.
+/// Raised whenever a change here can change what any kernel returns for
+/// some input, so two builds that report the same revision return the
+/// same results.
 /// The module reports it beside its native entry points, which is how a
 /// library driving these jobs on the module's pool can tell that the
 /// module's cmdlets were built from the same kernels it links.
@@ -171,8 +173,8 @@ impl Refusal {
     }
 
     /// A state the kernel's own arithmetic says cannot arise. A refusal
-    /// rather than a fallback value, because a fallback would read as an
-    /// answer.
+    /// rather than a fallback value, because a fallback would read as a
+    /// result.
     pub(crate) fn internal(what: impl fmt::Display) -> Self {
         Self {
             id: RefusalId::Internal,
@@ -181,7 +183,7 @@ impl Refusal {
     }
 
     /// A job driven out of its protocol: a phase ended before its blocks
-    /// finished, or an answer asked for before its phases ended.
+    /// finished, or a result requested before its phases ended.
     pub(crate) fn misdriven(what: impl fmt::Display) -> Self {
         Self {
             id: RefusalId::Internal,
@@ -212,7 +214,7 @@ pub fn refusal_tally(refused: usize, total: usize) -> Option<String> {
 // The job protocol
 // ---------------------------------------------------------------------
 
-/// Where one block of the open phase stands.
+/// The state of one block of the open phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BlockState {
     /// Not yet claimed; running it now runs it.
@@ -227,32 +229,32 @@ pub enum BlockState {
 /// A block run outside the protocol. Never a property of the data: a
 /// kernel's own refusals come from its constructor and
 /// [`Job::end_phase`], and an input it could not read is a row of its
-/// answer.
+/// result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BlockError {
     /// The block was already claimed in this phase, so this call did
     /// nothing.
     AlreadyRan {
-        /// The phase asked for.
+        /// The phase requested.
         phase: usize,
-        /// The block asked for.
+        /// The block requested.
         block: usize,
         /// Where the claim found it: started by another call and not
         /// finished, or finished.
         found: BlockState,
     },
-    /// The phase asked for is not the open one.
+    /// The phase requested is not the open one.
     NotThisPhase {
-        /// The phase asked for.
+        /// The phase requested.
         phase: usize,
         /// The phase open now, or `None` once every phase has ended.
         open: Option<usize>,
     },
-    /// The phase has fewer blocks than the one asked for.
+    /// The phase has fewer blocks than the one requested.
     OutOfRange {
-        /// The phase asked for.
+        /// The phase requested.
         phase: usize,
-        /// The block asked for.
+        /// The block requested.
         block: usize,
         /// How many blocks the phase has.
         blocks: usize,
@@ -273,9 +275,9 @@ impl fmt::Display for BlockError {
             Self::NotThisPhase {
                 phase,
                 open: Some(open),
-            } => write!(f, "phase {phase} was asked for while phase {open} is open"),
+            } => write!(f, "phase {phase} was requested while phase {open} is open"),
             Self::NotThisPhase { phase, open: None } => {
-                write!(f, "phase {phase} was asked for after every phase ended")
+                write!(f, "phase {phase} was requested after every phase ended")
             }
             Self::OutOfRange {
                 phase,
@@ -283,7 +285,7 @@ impl fmt::Display for BlockError {
                 blocks,
             } => write!(
                 f,
-                "block {block} of phase {phase} was asked for and the phase has {blocks}"
+                "block {block} of phase {phase} was requested and the phase has {blocks}"
             ),
         }
     }
@@ -292,31 +294,31 @@ impl fmt::Display for BlockError {
 impl std::error::Error for BlockError {}
 
 /// One kernel run over one input: phases of blocks, a serial combine
-/// between phases, and an answer at the end.
+/// between phases, and a result at the end.
 ///
 /// The protocol, which every job checks rather than assumes:
 ///
-/// 1. For phase 0, 1, 2 and on, while [`Job::blocks`] answers `Some(n)`,
+/// 1. For phase 0, 1, 2 and on, while [`Job::blocks`] returns `Some(n)`,
 ///    run each block `0..n` once with [`Job::run`], in any order and on
 ///    any threads, then close the phase with [`Job::end_phase`].
-/// 2. Once `blocks` answers `None`, take the answer with
+/// 2. Once `blocks` returns `None`, take the result with
 ///    [`Job::finish`].
 ///
 /// `Sync`, because `run` takes `&self` from several threads at once.
 pub trait Job: Sync {
-    /// What the kernel answers.
+    /// What the kernel returns.
     type Answer: Send;
 
     /// How many blocks `phase` has, or `None` when `phase` is not the
     /// open one, which after the last phase ends is every phase.
     fn blocks(&self, phase: usize) -> Option<usize>;
 
-    /// Where block `block` of `phase` stands, or `None` when `phase` is
+    /// The state of block `block` of `phase`, or `None` when `phase` is
     /// not open or has no such block.
     fn state(&self, phase: usize, block: usize) -> Option<BlockState>;
 
     /// Run block `block` of `phase`. The block is claimed before any of
-    /// its work, so a second call for it answers
+    /// its work, so a second call for it returns
     /// [`BlockError::AlreadyRan`] and does nothing.
     fn run(&self, phase: usize, block: usize) -> Result<(), BlockError>;
 
@@ -324,17 +326,17 @@ pub trait Job: Sync {
     /// finished, then fold the phase's results in block order.
     fn end_phase(&mut self, phase: usize) -> Result<(), Refusal>;
 
-    /// The answer, once every phase has ended.
+    /// The result, once every phase has ended.
     fn finish(self) -> Result<Self::Answer, Refusal>
     where
         Self: Sized;
 }
 
-/// Run `job` to its answer, handing each phase's blocks to `run_blocks`.
+/// Run `job` to its result, passing each phase's blocks to `run_blocks`.
 ///
 /// `run_blocks(n, body)` must call `body(b)` for every `b` in `0..n`
-/// before it returns, on whatever threads it likes, and answer the first
-/// error a body answered. A block it failed to run is caught by
+/// before it returns, on whatever threads it likes, and return the first
+/// error a body returned. A block it failed to run is caught by
 /// [`Job::end_phase`], which names it.
 pub fn drive<J, R>(mut job: J, mut run_blocks: R) -> Result<J::Answer, Refusal>
 where
@@ -356,7 +358,7 @@ where
     job.finish()
 }
 
-/// Run `job` to its answer on the calling thread, each phase's blocks in
+/// Run `job` to its result on the calling thread, each phase's blocks in
 /// order.
 pub fn drive_serial<J: Job>(job: J) -> Result<J::Answer, Refusal> {
     drive(job, |n, body| {
@@ -374,7 +376,7 @@ pub fn drive_serial<J: Job>(job: J) -> Result<J::Answer, Refusal> {
 /// How an input of `n` items is cut into blocks: at least `min_len`
 /// items a block where the input has that many, at most `max_blocks`
 /// blocks, every block the same length but the last. It depends on
-/// nothing else, which is what keeps an answer the same on every host.
+/// nothing else, which is what keeps a result the same on every host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Blocks {
     n: usize,
@@ -450,7 +452,7 @@ fn fresh(n: usize) -> Vec<AtomicU8> {
         .collect()
 }
 
-/// The open phase of a job, where each of its blocks stands, and the
+/// The open phase of a job, the state of each of its blocks, and the
 /// instruction-set level every block of the job runs at.
 pub(crate) struct Tracker {
     phase: usize,
@@ -590,7 +592,7 @@ impl Tracker {
         match self.open() {
             None => Ok(()),
             Some(open) => Err(Refusal::misdriven(format!(
-                "the answer was asked for while phase {open} is open"
+                "the result was requested while phase {open} is open"
             ))),
         }
     }
@@ -653,9 +655,9 @@ struct Part<T> {
     held: AtomicBool,
 }
 
-// SAFETY: a part's elements are reached only through the guard `take`
-// hands out, and `held` admits one guard per part at a time, so no two
-// threads reach the same element. Parts are disjoint ranges of one
+// SAFETY: a part's elements are accessed only through the guard `take`
+// gives out, and `held` admits one guard per part at a time, so no two
+// threads get to the same element. Parts are disjoint ranges of one
 // slice borrowed mutably for 'a. `T: Send` because a block writes its
 // elements from whichever thread runs it.
 unsafe impl<T: Send> Sync for Parts<'_, T> {}
@@ -765,7 +767,7 @@ impl<T> Deref for PartGuard<'_, T> {
 impl<T> DerefMut for PartGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut [T] {
         // SAFETY: as for deref, and `&mut self` makes this the only
-        // reference the guard hands out.
+        // reference the guard gives out.
         unsafe { std::slice::from_raw_parts_mut(self.part.start, self.part.len) }
     }
 }
@@ -776,7 +778,7 @@ impl<T> Drop for PartGuard<'_, T> {
     }
 }
 
-/// The three [`Job`] methods every job answers from its tracker, a block
+/// The three [`Job`] methods every job implements from its tracker, a block
 /// run through the job's own [`Block`] implementation.
 macro_rules! tracked {
     () => {
@@ -874,7 +876,7 @@ mod tests {
             t.run(0, 0, &OneCopy(|_phase, _block| panic!("mid-block")))
         }));
         match outcome {
-            Ok(returned) => panic!("the block's panic did not reach the caller: {returned:?}"),
+            Ok(returned) => panic!("the block's panic did not get to the caller: {returned:?}"),
             Err(payload) => assert_eq!(payload.downcast_ref::<&str>(), Some(&"mid-block")),
         }
         assert_eq!(t.state(0, 0), Some(BlockState::Started));

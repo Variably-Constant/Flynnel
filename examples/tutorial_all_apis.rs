@@ -132,7 +132,7 @@ fn section_for_each_chunk_hinted() {
     header("for_each_chunk with explicit per-item ns hint (production shape)");
     let mut data: Vec<f64> = (0..10_000).map(|i| i as f64).collect();
     // Estimate: ~50 ns per element for a sqrt chain. The hint lets
-    // the tier picker sizing decision skip the probe path and go
+    // the tier step's sizing skip the probe path and go
     // straight to bisect with min_leaf tuned to the leaf-work
     // overhead target (5us default).
     let plan = JobPlan::new(6, data.len() as u32)

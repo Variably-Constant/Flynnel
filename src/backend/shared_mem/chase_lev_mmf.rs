@@ -4,7 +4,7 @@
 //! Mirrors the classic Chase-Lev protocol (PPoPP 2005) - one owner
 //! pushes and pops one end without atomics, any number of thieves
 //! CAS the other end - except the underlying storage is an MMF so
-//! a thief can live in a different OS process from the owner.
+//! a thief can run in a different OS process from the owner.
 //!
 //! The asymmetry is load-bearing: the owner pushes / pops one end
 //! with `Relaxed` / `Release` stores on `bottom`; only thieves CAS
@@ -41,7 +41,7 @@
 //! Owner pop (LIFO end; races with thieves at b == t):
 //! ```text
 //!   b = bottom.load(Relaxed) - 1
-//!   bottom.store(b, Relaxed)
+//!   bottom.store(b, Release)
 //!   atomic::fence(SeqCst)
 //!   t = top.load(Relaxed)
 //!   if t > b: bottom = b + 1; return Empty
@@ -71,19 +71,24 @@
 //! on `top` linearizes competing thieves in any process.
 //!
 //! Not provided: resize (push returns [`PushError::Full`] at
-//! capacity), environment-capturing closures (slots carry
+//! capacity), environment-capturing closures (slots store
 //! `(closure_id, args)` by value; peers register handlers in
 //! [`super::pass_registry`] first), and wake notification (the
 //! [`crate::sched::dual_deque`] integration handles waking).
 
 #![allow(clippy::missing_errors_doc)]
 
+use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::marker::PhantomData;
 use std::path::Path;
+use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering, fence};
 
-use memmap2::{MmapMut, MmapOptions};
+use super::map::{MmapMut, map_file};
+use super::words::Wait;
 
 /// Magic byte sequence marking a valid Chase-Lev deque file. Reads
 /// as ASCII "FLCL" then a version byte. Distinct from the latch
@@ -99,7 +104,7 @@ pub const SLOT_SIZE: usize = 64;
 /// + reserved_tag u32 = 16 bytes; see [`RemoteJobSlot`]).
 pub const ARGS_INLINE_BYTES: usize = SLOT_SIZE - 16;
 
-/// Header sits at file offset 0; cache-line aligned so `top` and
+/// Header is at file offset 0; cache-line aligned so `top` and
 /// `bottom` get dedicated lines and never share with the magic /
 /// capacity / pid metadata.
 #[repr(C, align(64))]
@@ -189,6 +194,10 @@ pub enum PushError {
     Full,
     /// Args payload exceeds [`ARGS_INLINE_BYTES`].
     PayloadTooLarge,
+    /// The call got no cell for its reply, because every cell of the latch
+    /// arena is taken. The deque itself never returns this;
+    /// [`crate::sched::dual_deque::DualDeque::push_marshal`] does.
+    NoReplyCell,
 }
 
 /// Outcome of [`MmfChaseLevDeque::pop`] / [`MmfChaseLevDeque::steal`].
@@ -205,22 +214,46 @@ pub enum Steal {
     Retry,
 }
 
-/// MMF-backed Chase-Lev deque. Single owner (the process that
-/// created the file), arbitrarily many thieves across processes.
-pub struct MmfChaseLevDeque {
+/// The mapped file of a deque, open as long as one handle uses it.
+struct Mapping {
     _file: File,
     mmap: MmapMut,
-    capacity: usize,
-    capacity_mask: i64,
 }
 
-// SAFETY: Same justification as the other MMF-backed types in this
-// module - the underlying mmap handle is Send+Sync per memmap2, and
-// every slot/header access is gated by the Chase-Lev protocol's
-// per-atomic ordering pairs.
-unsafe impl Send for MmfChaseLevDeque {}
-// SAFETY: Same justification as the `Send` impl directly above.
-unsafe impl Sync for MmfChaseLevDeque {}
+/// Where the header and the slots of a deque are. Every handle has one.
+#[derive(Clone)]
+struct Ring {
+    /// The first byte of the mapping.
+    base: NonNull<u8>,
+    capacity: usize,
+    capacity_mask: i64,
+    mapping: Arc<Mapping>,
+}
+
+// SAFETY: `base` points into the mapping that `mapping` keeps, and the
+// mapping can be used from every thread. The counters are atomics. Only the
+// owner's handle writes slots, and a thief uses its copy of a slot only
+// after an exchange on `top` that shows nobody wrote the slot meanwhile.
+unsafe impl Send for Ring {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for Ring {}
+
+/// The owner's handle of a deque, which [`Self::create`] returns. It is
+/// `Send` and not `Sync`, so one thread at a time pushes and pops. A thief
+/// has a [`MmfChaseLevStealer`]: in this process from [`Self::stealer`], in
+/// another one from [`Self::open`].
+pub struct MmfChaseLevDeque {
+    ring: Ring,
+    /// Keeps the handle from being `Sync`.
+    _one_thread: PhantomData<Cell<()>>,
+}
+
+/// A thief's handle of a deque. Any number of threads and processes can
+/// have one.
+#[derive(Clone)]
+pub struct MmfChaseLevStealer {
+    ring: Ring,
+}
 
 impl MmfChaseLevDeque {
     /// Create a fresh deque file at `path` with `capacity` slots
@@ -247,7 +280,7 @@ impl MmfChaseLevDeque {
         // push / pop, thief steal) is required to follow; the file
         // size is fixed by `file.set_len` immediately above and never
         // shrunk for the lifetime of any mapping.
-        let mut mmap = unsafe { MmapOptions::new().len(size).map_mut(&file)? };
+        let mut mmap = unsafe { map_file(&file, size)? };
 
         let header_ptr = mmap.as_mut_ptr() as *mut DequeHeader;
         // SAFETY: mmap is page-aligned (well above the 64-byte
@@ -282,18 +315,13 @@ impl MmfChaseLevDeque {
 
         mmap.flush()?;
 
-        Ok(Self {
-            _file: file,
-            mmap,
-            capacity,
-            capacity_mask: (capacity as i64) - 1,
-        })
+        Ok(Self { ring: Ring::new(file, mmap, capacity), _one_thread: PhantomData })
     }
 
-    /// Open an existing deque file at `path`. Validates magic +
+    /// Open an existing deque file at `path` as a thief. Validates magic +
     /// capacity headers. Use this in peer processes that want to
     /// steal from a deque some other process created.
-    pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+    pub fn open<P: AsRef<Path>>(path: P) -> io::Result<MmfChaseLevStealer> {
         let file = OpenOptions::new().read(true).write(true).open(path.as_ref())?;
         let size = file.metadata()?.len() as usize;
         if size < std::mem::size_of::<DequeHeader>() {
@@ -304,7 +332,7 @@ impl MmfChaseLevDeque {
         }
 
         // SAFETY: Same justification as `create` - protocol access only.
-        let mmap = unsafe { MmapOptions::new().len(size).map_mut(&file)? };
+        let mmap = unsafe { map_file(&file, size)? };
 
         let header_ptr = mmap.as_ptr() as *const DequeHeader;
         // SAFETY: map size verified to cover header; mmap alignment
@@ -331,84 +359,66 @@ impl MmfChaseLevDeque {
             ));
         }
 
-        Ok(Self {
-            _file: file,
-            mmap,
-            capacity,
-            capacity_mask: (capacity as i64) - 1,
-        })
+        Ok(MmfChaseLevStealer { ring: Ring::new(file, mmap, capacity) })
+    }
+
+    /// A thief's handle of this deque, for another thread of this process.
+    pub fn stealer(&self) -> MmfChaseLevStealer {
+        MmfChaseLevStealer { ring: self.ring.clone() }
     }
 
     /// Slot count of this deque (always a power of two).
     pub fn capacity(&self) -> usize {
-        self.capacity
+        self.ring.capacity
     }
 
     /// Pid of the owner process at create time, or 0 if cleared.
     pub fn owner_pid(&self) -> u64 {
-        self.header().owner_pid.load(Ordering::Acquire)
+        self.ring.header().owner_pid.load(Ordering::Acquire)
     }
 
     /// Current epoch (informational; advanced by the owner on
     /// shutdown).
     pub fn epoch(&self) -> u64 {
-        self.header().epoch.load(Ordering::Acquire)
+        self.ring.header().epoch.load(Ordering::Acquire)
     }
 
     /// Advance the epoch and zero the owner pid. Called by the
     /// owner before dropping the deque to let peers detect
     /// abandonment.
     pub fn close_owner(&self) {
-        self.header().owner_pid.store(0, Ordering::Release);
-        self.header().epoch.fetch_add(1, Ordering::Release);
-    }
-
-    fn header(&self) -> &DequeHeader {
-        // SAFETY: map is sized to cover the header; alignment
-        // satisfied by mmap's page alignment.
-        unsafe { &*(self.mmap.as_ptr() as *const DequeHeader) }
-    }
-
-    fn slot_ptr(&self, idx: i64) -> *mut RemoteJobSlot {
-        let slot_idx = (idx & self.capacity_mask) as usize;
-        let off = std::mem::size_of::<DequeHeader>() + slot_idx * SLOT_SIZE;
-        // SAFETY: `slot_idx` is in [0, capacity); `off` is within
-        // the mapped region and 64-byte aligned.
-        unsafe { self.mmap.as_ptr().add(off) as *mut RemoteJobSlot }
+        self.ring.header().owner_pid.store(0, Ordering::Release);
+        self.ring.header().epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Snapshot the current `(top, bottom, size)` for tests / debug.
     /// Both loads are `Acquire` for consistency with the steal path.
     pub fn snapshot_size(&self) -> (i64, i64, i64) {
-        let h = self.header();
-        let t = h.top.load(Ordering::Acquire);
-        let b = h.bottom.load(Ordering::Acquire);
-        (t, b, b - t)
+        self.ring.snapshot_size()
     }
 
-    /// Owner-side push. **Only the owner process may call this.**
-    /// Calling it from a non-owner process violates Chase-Lev's
-    /// single-pusher invariant and corrupts the deque.
+    /// Owner-side push. A slot whose `args_len` is more than
+    /// [`ARGS_INLINE_BYTES`] is refused with [`PushError::PayloadTooLarge`].
     pub fn push(&self, slot: RemoteJobSlot) -> Result<(), PushError> {
-        let h = self.header();
+        if slot.args_len as usize > ARGS_INLINE_BYTES {
+            return Err(PushError::PayloadTooLarge);
+        }
+        let h = self.ring.header();
         let b = h.bottom.load(Ordering::Relaxed);
         let t = h.top.load(Ordering::Acquire);
         let size = b - t;
-        if size >= self.capacity as i64 {
+        if size >= self.ring.capacity as i64 {
             return Err(PushError::Full);
         }
         // Write the slot bytes, then Release-store `bottom` so a
         // thief's Acquire-load of `bottom` synchronizes-with this
         // store and sees the slot bytes.
         //
-        // SAFETY: `slot_ptr(b)` is the in-bounds aligned pointer to
-        // an UnsafeCell-equivalent slot whose access is gated by the
-        // Chase-Lev protocol. Until the Release-store of `b+1`
-        // below, no thief observes `bottom > b` and therefore no
-        // thief reads this slot.
-        unsafe {
-            std::ptr::write(self.slot_ptr(b), slot);
-        }
+        // SAFETY: `slot_ptr` returns an in-bounds, aligned pointer into
+        // the mapping. Only a thief that read `top` before other thieves
+        // moved it past this slot can still read here, and its exchange on
+        // `top` fails, so it drops the integers it read.
+        unsafe { self.ring.slot_ptr(b).write(slot) };
         h.bottom.store(b + 1, Ordering::Release);
         Ok(())
     }
@@ -416,18 +426,17 @@ impl MmfChaseLevDeque {
     /// Owner-side pop (LIFO; same end the owner pushes to). Races
     /// with thieves at `b == t`; the embedded SeqCst fence + CAS
     /// linearize the race.
-    ///
-    /// **Only the owner process may call this.** Non-owner callers
-    /// must use [`Self::steal`].
     pub fn pop(&self) -> Steal {
-        let h = self.header();
+        let h = self.ring.header();
         let b = h.bottom.load(Ordering::Relaxed) - 1;
         // Reserve our slot by writing `bottom = b` (the to-be-popped
-        // index). Thieves see `top..bottom` shrinking by one.
-        h.bottom.store(b, Ordering::Relaxed);
-        // The SeqCst fence linearizes with thieves' SeqCst-loads on
-        // top below (in the steal path) so this fence + the
-        // subsequent top.load see a consistent (top, bottom) pair.
+        // index). Thieves see `top..bottom` shrinking by one. The store
+        // is a Release, because a thief that reads this `b` then reads
+        // the slots below it.
+        h.bottom.store(b, Ordering::Release);
+        // The SeqCst fence linearizes with the thieves' fence between
+        // their loads of `top` and `bottom`, so either this call sees
+        // that a thief moved `top`, or the thief sees the lower `bottom`.
         fence(Ordering::SeqCst);
         let t = h.top.load(Ordering::Relaxed);
         if t > b {
@@ -435,68 +444,52 @@ impl MmfChaseLevDeque {
             h.bottom.store(b + 1, Ordering::Relaxed);
             return Steal::Empty;
         }
-        // SAFETY: `slot_ptr(b)` is in-bounds; the byte-copy below is
-        // the standard Chase-Lev "owner reads its own write" path.
-        // Until we either succeed the CAS (t == b case) or simply
-        // return Success (t < b case), no other writer can touch
-        // the slot.
-        let slot = unsafe { std::ptr::read(self.slot_ptr(b)) };
-        if t < b {
-            // Multiple items in the deque: no race possible; we own
-            // the slot at b.
-            return Steal::Success(slot);
+        // Copied before the exchange, because a load after it waits for it.
+        //
+        // SAFETY: `slot_ptr` returns an in-bounds, aligned pointer into
+        // the mapping. This handle wrote the slot, thieves only read it,
+        // and nothing writes it again before this handle's next push.
+        let slot = unsafe { self.ring.slot_ptr(b).read() };
+        if t == b {
+            // The last slot, which a thief may be taking as well. The
+            // exchange succeeds for one thread only.
+            let won = h
+                .top
+                .compare_exchange(t, t + 1, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok();
+            h.bottom.store(b + 1, Ordering::Relaxed);
+            if !won {
+                return Steal::Empty;
+            }
         }
-        // t == b: single-item race against thieves. Try to claim
-        // it by CAS-ing top from t -> t+1.
-        let won = h
-            .top
-            .compare_exchange(t, t + 1, Ordering::SeqCst, Ordering::Relaxed)
-            .is_ok();
-        // In every case below, restore bottom to b+1 (we either took
-        // the slot via CAS, or a thief took it via their own CAS).
-        h.bottom.store(b + 1, Ordering::Relaxed);
-        if won {
-            Steal::Success(slot)
-        } else {
-            // The slot we read may be stale (the winning thief read
-            // its own copy too); we still return Empty because the
-            // logical owner-side pop yielded nothing.
-            Steal::Empty
-        }
+        Steal::Success(slot)
     }
 
-    /// Thief-side steal (FIFO; opposite end from owner push/pop).
-    /// Any process / thread may call this. Returns
-    /// [`Steal::Retry`] when a competing thief beat us on the CAS;
-    /// the caller's outer steal loop should retry.
+    /// [`MmfChaseLevStealer::steal`] on the owner's handle.
     pub fn steal(&self) -> Steal {
-        let h = self.header();
-        let t = h.top.load(Ordering::Acquire);
-        fence(Ordering::SeqCst);
-        let b = h.bottom.load(Ordering::Acquire);
-        if t >= b {
-            return Steal::Empty;
-        }
-        // SAFETY: t is in [top, bottom); slot_ptr(t) is in-bounds.
-        // The Acquire load of `bottom` above synchronizes-with the
-        // owner's Release-store after writing the slot, so the
-        // bytes we read here are the bytes the owner wrote.
-        let slot = unsafe { std::ptr::read(self.slot_ptr(t)) };
-        let won = h
-            .top
-            .compare_exchange(t, t + 1, Ordering::SeqCst, Ordering::Relaxed)
-            .is_ok();
-        if won {
-            Steal::Success(slot)
-        } else {
-            Steal::Retry
-        }
+        self.ring.steal()
     }
 
     /// Force any dirty pages to disk. Only meaningful for durable
     /// deques; tmpfs / disposable deques no-op.
     pub fn flush(&self) -> io::Result<()> {
-        self.mmap.flush()
+        self.ring.mapping.mmap.flush()
+    }
+
+    /// [`MmfChaseLevStealer::prefetch_for_steal`] on the owner's handle.
+    #[inline]
+    pub fn prefetch_for_steal(&self) {
+        self.ring.prefetch_for_steal();
+    }
+}
+
+impl MmfChaseLevStealer {
+    /// Thief-side steal (FIFO; opposite end from owner push/pop).
+    /// Any process / thread may call this. Returns
+    /// [`Steal::Retry`] when a competing thief beat us on the CAS;
+    /// the caller's outer steal loop should retry.
+    pub fn steal(&self) -> Steal {
+        self.ring.steal()
     }
 
     /// Hint that a steal at the current `top` is upcoming. Issues
@@ -516,6 +509,94 @@ impl MmfChaseLevDeque {
     /// no-op intrinsic.
     #[inline]
     pub fn prefetch_for_steal(&self) {
+        self.ring.prefetch_for_steal();
+    }
+
+    /// Slot count of this deque (always a power of two).
+    pub fn capacity(&self) -> usize {
+        self.ring.capacity
+    }
+
+    /// Pid of the owner process at create time, or 0 if cleared.
+    pub fn owner_pid(&self) -> u64 {
+        self.ring.header().owner_pid.load(Ordering::Acquire)
+    }
+
+    /// Current epoch (informational; advanced by the owner on
+    /// shutdown).
+    pub fn epoch(&self) -> u64 {
+        self.ring.header().epoch.load(Ordering::Acquire)
+    }
+
+    /// Snapshot the current `(top, bottom, size)` for tests / debug.
+    pub fn snapshot_size(&self) -> (i64, i64, i64) {
+        self.ring.snapshot_size()
+    }
+}
+
+impl Ring {
+    /// The ring in `mmap`, which covers a header and `capacity` slots.
+    fn new(file: File, mut mmap: MmapMut, capacity: usize) -> Self {
+        let base = NonNull::new(mmap.as_mut_ptr()).expect("a mapping has an address");
+        Self {
+            base,
+            capacity,
+            capacity_mask: (capacity as i64) - 1,
+            mapping: Arc::new(Mapping { _file: file, mmap }),
+        }
+    }
+
+    fn header(&self) -> &DequeHeader {
+        // SAFETY: map is sized to cover the header; alignment
+        // satisfied by mmap's page alignment.
+        unsafe { self.base.cast::<DequeHeader>().as_ref() }
+    }
+
+    fn slot_ptr(&self, idx: i64) -> *mut RemoteJobSlot {
+        let slot_idx = (idx & self.capacity_mask) as usize;
+        let off = std::mem::size_of::<DequeHeader>() + slot_idx * SLOT_SIZE;
+        // SAFETY: `slot_idx` is in [0, capacity); `off` is within
+        // the mapped region and 64-byte aligned.
+        unsafe { self.base.add(off).cast::<RemoteJobSlot>().as_ptr() }
+    }
+
+    fn snapshot_size(&self) -> (i64, i64, i64) {
+        let h = self.header();
+        let t = h.top.load(Ordering::Acquire);
+        let b = h.bottom.load(Ordering::Acquire);
+        (t, b, b - t)
+    }
+
+    fn steal(&self) -> Steal {
+        let h = self.header();
+        let t = h.top.load(Ordering::Acquire);
+        fence(Ordering::SeqCst);
+        let b = h.bottom.load(Ordering::Acquire);
+        if t >= b {
+            return Steal::Empty;
+        }
+        // The Acquire load of `bottom` above synchronizes-with the
+        // owner's Release-store after writing the slot. When other
+        // thieves have moved `top` past `t`, the owner may write this
+        // slot again during the copy. The exchange below then fails, and
+        // the copy is dropped.
+        //
+        // SAFETY: `slot_ptr` returns an in-bounds, aligned pointer into
+        // the mapping, and every bit pattern is a slot.
+        let slot = unsafe { self.slot_ptr(t).read() };
+        let won = h
+            .top
+            .compare_exchange(t, t + 1, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok();
+        if won {
+            Steal::Success(slot)
+        } else {
+            Steal::Retry
+        }
+    }
+
+    #[inline]
+    fn prefetch_for_steal(&self) {
         // Relaxed load: we are issuing a hint, not synchronizing. If
         // the read races with a concurrent thief's CAS the worst case
         // is that we prefetch a slot that gets claimed by someone
@@ -546,6 +627,118 @@ impl MmfChaseLevDeque {
             // has no stable cross-platform intrinsic.
             std::hint::black_box(slot);
         }
+    }
+}
+
+/// The owner's side of a deque for every thread of the owning process.
+///
+/// A push takes the next index from `next`, writes that slot, and moves
+/// `bottom` past it after every push with a lower index has done so. So two
+/// pushes never write one slot, and `bottom` never passes a slot that is not
+/// written. A pop takes the whole side: it leaves the complement of the
+/// index in `next`, waits for the pushes that already have an index, and
+/// puts the new index back.
+pub(super) struct SharedOwner {
+    deque: MmfChaseLevDeque,
+    side: Side,
+}
+
+/// On a cache line of its own, which only the owning process uses.
+#[repr(align(64))]
+struct Side {
+    /// The index of the next push, or its complement during a pop.
+    next: AtomicI64,
+    /// How often a pop has lowered `bottom`.
+    lowered: AtomicU64,
+}
+
+// SAFETY: only `push` and `pop` use the owner's half of the deque, and the
+// exchanges on `next` give each slot to one push and `bottom` to one caller
+// at a time.
+unsafe impl Sync for SharedOwner {}
+
+impl SharedOwner {
+    /// The owner's side of a deque that nothing has been pushed to.
+    pub(super) fn new(deque: MmfChaseLevDeque) -> Self {
+        let next = AtomicI64::new(deque.ring.header().bottom.load(Ordering::Acquire));
+        Self { deque, side: Side { next, lowered: AtomicU64::new(0) } }
+    }
+
+    /// Pushes `slot` from any thread.
+    pub(super) fn push(&self, slot: &RemoteJobSlot) -> Result<(), PushError> {
+        let ring = &self.deque.ring;
+        let h = ring.header();
+        let mut wait = Wait::new();
+        let mut next = self.side.next.load(Ordering::Relaxed);
+        let index = loop {
+            if next < 0 {
+                wait.step();
+                next = self.side.next.load(Ordering::Relaxed);
+                continue;
+            }
+            if next - h.top.load(Ordering::Acquire) >= ring.capacity as i64 {
+                return Err(PushError::Full);
+            }
+            match self.side.next.compare_exchange_weak(
+                next,
+                next + 1,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(index) => break index,
+                Err(now) => next = now,
+            }
+        };
+        // SAFETY: `slot_ptr` returns an in-bounds, aligned pointer into
+        // the mapping, and the exchange gave this index to this push alone.
+        // For a late thief it is as in `MmfChaseLevDeque::push`.
+        unsafe { ring.slot_ptr(index).write(*slot) };
+        while h.bottom.load(Ordering::Acquire) != index {
+            wait.step();
+        }
+        h.bottom.store(index + 1, Ordering::Release);
+        Ok(())
+    }
+
+    /// Pops the newest slot from any thread.
+    pub(super) fn pop(&self) -> Steal {
+        let mut wait = Wait::new();
+        let next = loop {
+            let next = self.side.next.load(Ordering::Relaxed);
+            if next >= 0
+                && self
+                    .side
+                    .next
+                    .compare_exchange_weak(next, !next, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
+                break next;
+            }
+            wait.step();
+        };
+        let bottom = &self.deque.ring.header().bottom;
+        while bottom.load(Ordering::Acquire) != next {
+            wait.step();
+        }
+        let popped = self.deque.pop();
+        let after = bottom.load(Ordering::Relaxed);
+        if after < next {
+            self.side.lowered.store(self.side.lowered.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        }
+        self.side.next.store(after, Ordering::Release);
+        popped
+    }
+
+    /// How many slots have been pushed.
+    pub(super) fn pushed(&self) -> u64 {
+        let next = self.side.next.load(Ordering::Acquire);
+        let next = if next < 0 { !next } else { next };
+        next as u64 + self.side.lowered.load(Ordering::Relaxed)
+    }
+
+    /// A thief's handle of the deque.
+    pub(super) fn stealer(&self) -> MmfChaseLevStealer {
+        self.deque.stealer()
     }
 }
 
@@ -756,6 +949,71 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// Every slot of four pushing threads is taken once, by the threads
+    /// that also pop or by the thieves. Under Miri the ring has room for
+    /// every push, because the copy of a thief that loses its exchange may
+    /// overlap a later write of the slot.
+    #[test]
+    fn a_shared_owner_loses_no_slot_and_gives_none_out_twice() {
+        const PUSHERS: usize = 4;
+        const EACH: usize = if cfg!(miri) { 15 } else { 5_000 };
+        let path = temp_path("shared_owner");
+        let owner = SharedOwner::new(MmfChaseLevDeque::create(&path, 64).expect("create"));
+        let times: Vec<AtomicUsize> = (0..PUSHERS * EACH).map(|_| AtomicUsize::new(0)).collect();
+        let taken = AtomicUsize::new(0);
+        let count = |slot: RemoteJobSlot| {
+            times[slot.closure_id as usize].fetch_add(1, O::Relaxed);
+            taken.fetch_add(1, O::Relaxed);
+        };
+        thread::scope(|scope| {
+            for pusher in 0..PUSHERS {
+                let (owner, count) = (&owner, &count);
+                scope.spawn(move || {
+                    for i in pusher * EACH..(pusher + 1) * EACH {
+                        let slot = dummy_slot(i as u32, 0);
+                        while let Err(refused) = owner.push(&slot) {
+                            assert_eq!(refused, PushError::Full);
+                            if let Steal::Success(slot) = owner.pop() {
+                                count(slot);
+                            }
+                        }
+                        if i % 3 == 0
+                            && let Steal::Success(slot) = owner.pop()
+                        {
+                            count(slot);
+                        }
+                    }
+                });
+            }
+            for _ in 0..2 {
+                let (thief, taken, count) = (owner.stealer(), &taken, &count);
+                scope.spawn(move || {
+                    while taken.load(O::Relaxed) < PUSHERS * EACH {
+                        match thief.steal() {
+                            Steal::Success(slot) => count(slot),
+                            Steal::Empty | Steal::Retry => std::thread::yield_now(),
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(owner.pushed(), (PUSHERS * EACH) as u64);
+        for (slot, times) in times.iter().enumerate() {
+            assert_eq!(times.load(O::Relaxed), 1, "slot {slot}");
+        }
+        std::fs::remove_file(&path).expect("the deque's file is removed");
+    }
+
+    #[test]
+    fn a_slot_with_a_wrong_length_is_refused() {
+        let path = temp_path("wrong_length");
+        let d = MmfChaseLevDeque::create(&path, 4).expect("create");
+        let slot = RemoteJobSlot { args_len: ARGS_INLINE_BYTES as u32 + 1, ..dummy_slot(1, 0) };
+        assert_eq!(d.push(slot), Err(PushError::PayloadTooLarge));
+        assert_eq!(d.pop(), Steal::Empty);
+        std::fs::remove_file(&path).expect("the deque's file is removed");
+    }
+
     #[test]
     fn owner_push_with_concurrent_thieves_no_double_take() {
         // The hardest invariant: across N owner pushes and many
@@ -763,8 +1021,8 @@ mod tests {
         // owner pop + thief steal). Run a stress loop and check
         // sums match.
         let path = temp_path("concurrent_no_double_take");
-        let d = Arc::new(MmfChaseLevDeque::create(&path, 64).expect("create"));
-        let n = 5_000usize;
+        let d = MmfChaseLevDeque::create(&path, 64).expect("create");
+        let n = if cfg!(miri) { 60 } else { 5_000usize };
 
         let consumed = Arc::new(AtomicUsize::new(0));
         let sum = Arc::new(AtomicUsize::new(0));
@@ -772,7 +1030,7 @@ mod tests {
         // Two thief threads.
         let mut thieves = Vec::new();
         for _ in 0..2 {
-            let d = Arc::clone(&d);
+            let d = d.stealer();
             let consumed = Arc::clone(&consumed);
             let sum = Arc::clone(&sum);
             thieves.push(thread::spawn(move || {

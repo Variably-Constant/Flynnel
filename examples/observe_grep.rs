@@ -1,7 +1,7 @@
 //! E2E proof: run a streaming byte-scan (grep) through the
 //! flynnel scheduler and watch the closing-loop observer migrate
 //! the global active WorkloadClass from the startup default
-//! (PortBound) to whatever the auto-classifier picks based on
+//! (PortBound) to whatever class the auto-classifier sets from
 //! observed per-leaf time + cv^2.
 //!
 //! Run with:
@@ -110,7 +110,7 @@ fn main() {
     println!("If the active class shifted away from PortBound during");
     println!("the run, the closing-loop observer is working: it saw");
     println!("the leaf-time signal of a streaming byte scan and");
-    println!("re-routed the global routing decision via the atomic-");
+    println!("re-routed the global routing setting via the atomic-");
     println!("swap surface in adaptive_profile.rs -- without any");
     println!("application-side classify-or-migrate call.");
 }

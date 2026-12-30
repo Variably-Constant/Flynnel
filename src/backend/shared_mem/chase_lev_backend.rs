@@ -14,7 +14,7 @@
 //! - [`super::pass_registry`] for handler resolution. Each peer
 //!   registers `closure_id -> handler` at startup under the
 //!   deterministic [`super::pass_registry::hash_name`] of the same
-//!   string; the slot carries `(closure_id, args_inline[..])`.
+//!   string; the slot stores `(closure_id, args_inline[..])`.
 //!
 //! ## Per-call round-trip cost
 //!
@@ -38,11 +38,12 @@
 #![allow(clippy::missing_errors_doc)]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::chase_lev_mmf::{ARGS_INLINE_BYTES, MmfChaseLevDeque, RemoteJobSlot, Steal};
-use super::latch_mmf::{ERR, MmfLatchArena, SET, UNSET, spin_phase};
-use super::pass_registry::{self, Pass};
+use super::chase_lev_mmf::{
+    ARGS_INLINE_BYTES, MmfChaseLevDeque, MmfChaseLevStealer, RemoteJobSlot, SharedOwner, Steal,
+};
+use super::latch_mmf::{LatchError, MmfLatchArena, NO_REPLY, ReplyCell, spin_phase};
+use super::pass_registry;
 use super::wire;
 
 use crate::backend::{
@@ -50,25 +51,53 @@ use crate::backend::{
 };
 
 /// `DispatchBackend` impl over an MMF Chase-Lev deque + MMF latch
-/// arena.
+/// arena. Any number of threads can send and drain through one backend.
 pub struct SharedMemoryChaseLevBackend {
-    deque: MmfChaseLevDeque,
+    /// The sending side, in the process that created the files.
+    owner: Option<SharedOwner>,
+    thief: MmfChaseLevStealer,
     latches: MmfLatchArena,
     backend_id: u32,
     deque_path: PathBuf,
     latches_path: PathBuf,
     caps: BackendCapabilities,
-    dispatched: AtomicU64,
 }
 
 /// Handle to an in-flight dispatch. The originator passes this to
 /// [`SharedMemoryChaseLevBackend::wait_handle`] (or
 /// [`SharedMemoryChaseLevBackend::poll_handle`]) to retrieve the
 /// peer-published result.
-#[derive(Debug, Clone, Copy)]
+///
+/// The call has a cell of the latch arena until its reply is read. A handle
+/// whose reply nobody reads keeps its cell for good, and a backend with no
+/// free cell refuses further calls. A reply is read once: a second read with
+/// the same handle is an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DispatchHandle {
-    /// Byte offset of the latch cell within the latch arena.
-    pub latch_offset: u32,
+    pub(super) cell: ReplyCell,
+}
+
+impl DispatchHandle {
+    /// Byte offset of the call's cell within the latch arena.
+    pub fn latch_offset(&self) -> u32 {
+        self.cell.offset
+    }
+}
+
+/// Polls of the reply cell with which a kernel call that waits for its
+/// completion begins its wait.
+pub(super) const SYNC_POLLS: u32 = 4096;
+
+/// The error of a call that got no reply cell.
+pub(super) fn no_cell(error: LatchError) -> BackendError {
+    BackendError::Launch(match error {
+        LatchError::NoFreeCell => {
+            "every reply cell is taken by a call whose reply was not read yet: read replies, or \
+             create the backend with a larger latch capacity"
+                .to_string()
+        }
+        other => format!("latch alloc: {other:?}"),
+    })
 }
 
 impl SharedMemoryChaseLevBackend {
@@ -90,20 +119,21 @@ impl SharedMemoryChaseLevBackend {
         let latches = MmfLatchArena::create(&latches_path, latch_capacity)
             .map_err(|e| BackendError::Memory(format!("create latch arena: {e}")))?;
         let caps = Self::caps_for(deque.capacity());
+        let owner = SharedOwner::new(deque);
         Ok(Self {
-            deque,
+            thief: owner.stealer(),
+            owner: Some(owner),
             latches,
             backend_id,
             deque_path,
             latches_path,
             caps,
-            dispatched: AtomicU64::new(0),
         })
     }
 
     /// Attach to an existing deque + latch arena. The opening
-    /// process becomes a peer (drains; never owns the deque-side
-    /// push/pop).
+    /// process becomes a peer: it drains, and a dispatch from it is an
+    /// error.
     pub fn open(
         backend_id: u32,
         deque_path: impl Into<PathBuf>,
@@ -111,19 +141,19 @@ impl SharedMemoryChaseLevBackend {
     ) -> Result<Self, BackendError> {
         let deque_path = deque_path.into();
         let latches_path = latches_path.into();
-        let deque = MmfChaseLevDeque::open(&deque_path)
+        let thief = MmfChaseLevDeque::open(&deque_path)
             .map_err(|e| BackendError::Memory(format!("open chase-lev deque: {e}")))?;
         let latches = MmfLatchArena::open(&latches_path)
             .map_err(|e| BackendError::Memory(format!("open latch arena: {e}")))?;
-        let caps = Self::caps_for(deque.capacity());
+        let caps = Self::caps_for(thief.capacity());
         Ok(Self {
-            deque,
+            owner: None,
+            thief,
             latches,
             backend_id,
             deque_path,
             latches_path,
             caps,
-            dispatched: AtomicU64::new(0),
         })
     }
 
@@ -148,7 +178,7 @@ impl SharedMemoryChaseLevBackend {
 
     /// Total dispatches issued through this backend since creation.
     pub fn dispatched(&self) -> u64 {
-        self.dispatched.load(Ordering::Relaxed)
+        self.owner.as_ref().map_or(0, SharedOwner::pushed)
     }
 
     /// Owner-side: allocate a latch cell + push a Marshal-shaped
@@ -167,15 +197,47 @@ impl SharedMemoryChaseLevBackend {
                 ARGS_INLINE_BYTES
             )));
         }
-        let latch_offset = self.latches.alloc();
+        // A process that cannot send takes no cell.
+        self.owner()?;
+        let cell = self.latches.take_cell().map_err(no_cell)?;
+        match self.push(closure_id, cell.offset, args) {
+            Ok(()) => Ok(DispatchHandle { cell }),
+            Err(error) => {
+                self.latches.give_back(&[cell]);
+                Err(error)
+            }
+        }
+    }
+
+    /// Pushes one call whose reply goes to `latch_offset`.
+    fn push(&self, closure_id: u32, latch_offset: u32, args: &[u8]) -> Result<(), BackendError> {
         let slot = RemoteJobSlot::new(closure_id, latch_offset, args).map_err(|e| {
             BackendError::Launch(format!("build slot for closure_id={closure_id}: {e:?}"))
         })?;
-        self.deque.push(slot).map_err(|e| {
-            BackendError::Launch(format!("chase-lev push failed: {e:?}"))
-        })?;
-        self.dispatched.fetch_add(1, Ordering::Relaxed);
-        Ok(DispatchHandle { latch_offset })
+        self.owner()?
+            .push(&slot)
+            .map_err(|e| BackendError::Launch(format!("chase-lev push failed: {e:?}")))
+    }
+
+    /// The sending side, which only the process that created the files has.
+    #[inline]
+    fn owner(&self) -> Result<&SharedOwner, BackendError> {
+        self.owner.as_ref().ok_or_else(|| {
+            BackendError::Launch(format!(
+                "this process opened {}, and only the process that created it sends calls",
+                self.deque_path.display()
+            ))
+        })
+    }
+
+    /// Runs the handler of `slot` and publishes its reply or error.
+    fn run(&self, slot: &RemoteJobSlot) -> Result<(), BackendError> {
+        self.latches
+            .publish_reply(
+                slot.latch_offset,
+                &pass_registry::execute_args(slot.closure_id, slot.args()),
+            )
+            .map_err(|e| BackendError::Launch(format!("latch publish failed: {e:?}")))
     }
 
     /// Peer-side: steal a slot, execute its registered handler,
@@ -189,20 +251,13 @@ impl SharedMemoryChaseLevBackend {
     /// re-loops until either `Empty` or `Success`.
     pub fn drain_one(&self) -> Result<Option<()>, BackendError> {
         let slot = loop {
-            match self.deque.steal() {
+            match self.thief.steal() {
                 Steal::Success(s) => break s,
                 Steal::Empty => return Ok(None),
                 Steal::Retry => continue,
             }
         };
-        let pass = Pass {
-            closure_id: slot.closure_id,
-            args: slot.args().to_vec(),
-        };
-        self.latches
-            .publish_reply(slot.latch_offset, &pass_registry::execute(&pass))
-            .map_err(|e| BackendError::Launch(format!("latch publish failed: {e:?}")))?;
-        Ok(Some(()))
+        self.run(&slot).map(Some)
     }
 
     /// Same as [`Self::drain_one`] but issues a `prefetch_for_steal`
@@ -228,7 +283,7 @@ impl SharedMemoryChaseLevBackend {
     /// preferable.
     pub fn drain_one_prefetched(&self) -> Result<Option<()>, BackendError> {
         let r = self.drain_one()?;
-        // Trailing hint: warm the slot the NEXT drain call will
+        // Trailing hint: warm the slot the next drain call will
         // claim. The CPU starts a coherence fill for this line now;
         // by the time the caller loops back into drain_one and the
         // steal() does its slot load, the fill has had several
@@ -245,7 +300,7 @@ impl SharedMemoryChaseLevBackend {
         // restores parity in the empty-deque case and gains in the
         // producer-fast (deque-rarely-empty) case.
         if r.is_some() {
-            self.deque.prefetch_for_steal();
+            self.thief.prefetch_for_steal();
         }
         Ok(r)
     }
@@ -255,22 +310,13 @@ impl SharedMemoryChaseLevBackend {
     /// deque worker that runs the owner-side pop loop concurrently
     /// with peer thieves.
     pub fn drain_owner(&self) -> Result<Option<()>, BackendError> {
-        let slot = match self.deque.pop() {
+        let slot = match self.owner()?.pop() {
             Steal::Success(s) => s,
-            Steal::Empty => return Ok(None),
-            Steal::Retry => {
-                // pop never returns Retry; treat defensively as Empty.
-                return Ok(None);
-            }
+            // An owner's pop returns no Retry; a thief that got the last
+            // slot leaves it Empty.
+            Steal::Empty | Steal::Retry => return Ok(None),
         };
-        let pass = Pass {
-            closure_id: slot.closure_id,
-            args: slot.args().to_vec(),
-        };
-        self.latches
-            .publish_reply(slot.latch_offset, &pass_registry::execute(&pass))
-            .map_err(|e| BackendError::Launch(format!("latch publish failed: {e:?}")))?;
-        Ok(Some(()))
+        self.run(&slot).map(Some)
     }
 
     /// Originator-side: non-blocking check for handle completion.
@@ -281,29 +327,9 @@ impl SharedMemoryChaseLevBackend {
         &self,
         handle: DispatchHandle,
     ) -> Result<Option<Result<Vec<u8>, String>>, BackendError> {
-        let is_set = self.latches.is_set(handle.latch_offset).map_err(|e| {
-            BackendError::Launch(format!("latch poll: {e:?}"))
-        })?;
-        if !is_set {
-            return Ok(None);
-        }
-        let mut buf = Vec::new();
-        let state = self.latches.read_result(handle.latch_offset, &mut buf).map_err(|e| {
-            BackendError::Launch(format!("latch read: {e:?}"))
-        })?;
-        // Reset the cell so the bump-allocator can reuse it without
-        // a wrap-around hazard.
-        self.latches.reset(handle.latch_offset).map_err(|e| {
-            BackendError::Launch(format!("latch reset: {e:?}"))
-        })?;
-        match state {
-            SET => Ok(Some(Ok(buf))),
-            ERR => Ok(Some(Err(String::from_utf8_lossy(&buf).into_owned()))),
-            UNSET => Ok(None), // raced with is_set; treat as not-yet-set
-            other => Err(BackendError::Launch(format!(
-                "latch read returned unexpected state: {other}"
-            ))),
-        }
+        self.latches
+            .take_reply(handle.cell)
+            .map_err(|e| BackendError::Launch(format!("latch read: {e:?}")))
     }
 
     /// Originator-side: blocking wait. [`spin_phase`] over `iter_budget`
@@ -316,7 +342,7 @@ impl SharedMemoryChaseLevBackend {
     ) -> Result<Result<Vec<u8>, String>, BackendError> {
         let spun = spin_phase(
             &self.latches,
-            handle.latch_offset,
+            handle.latch_offset(),
             iter_budget,
             crate::sched::levers::backend_spin_monitor(),
             |e| BackendError::Launch(format!("latch line: {e:?}")),
@@ -376,7 +402,22 @@ impl DispatchBackend for SharedMemoryChaseLevBackend {
     ) -> Result<(), BackendError> {
         let closure_id = handle.0 as u32;
         let args_blob = wire::encode_args(args)?;
-        self.dispatch_marshal(closure_id, &args_blob).map(|_handle| ())
+        self.push(closure_id, NO_REPLY, &args_blob)
+    }
+
+    fn dispatch_kernel_sync(
+        &self,
+        handle: KernelHandle,
+        _count: u32,
+        args: &[KernelArg<'_>],
+    ) -> Result<(), BackendError> {
+        let closure_id = handle.0 as u32;
+        let args_blob = wire::encode_args(args)?;
+        let call = self.dispatch_marshal(closure_id, &args_blob)?;
+        match self.wait_handle(call, SYNC_POLLS)? {
+            Ok(_reply) => Ok(()),
+            Err(failed) => Err(BackendError::Launch(failed)),
+        }
     }
 }
 
@@ -399,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn id_carries_backend_id() {
+    fn id_includes_backend_id() {
         let (d, l) = temp_paths("id");
         let be = SharedMemoryChaseLevBackend::create(11, &d, &l, 4, 4).expect("create");
         match be.id() {
@@ -410,12 +451,140 @@ mod tests {
         std::fs::remove_file(&l).ok();
     }
 
+    /// Each of four threads gets the reply to its own calls, while two
+    /// other threads run the calls.
+    #[test]
+    fn threads_that_send_through_one_backend_lose_no_call() {
+        const SENDERS: u32 = 4;
+        const EACH: u32 = if cfg!(miri) { 12 } else { 500 };
+        const REPLIES: usize = if cfg!(miri) { 64 } else { 4096 };
+        let (d, l) = temp_paths("senders");
+        let be = SharedMemoryChaseLevBackend::create(0, &d, &l, 64, REPLIES).expect("create");
+        let id = hash_name("chase_lev_backend::echo");
+        register(id, |args: &[u8]| Ok(args.to_vec()));
+        let done = std::sync::atomic::AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for sender in 0..SENDERS {
+                let (be, done) = (&be, &done);
+                scope.spawn(move || {
+                    for i in 0..EACH {
+                        let sent = (sender * EACH + i).to_le_bytes();
+                        let handle = loop {
+                            match be.dispatch_marshal(id, &sent) {
+                                Ok(handle) => break handle,
+                                Err(full) => {
+                                    assert!(full.to_string().contains("Full"), "{full}");
+                                    std::thread::yield_now();
+                                }
+                            }
+                        };
+                        let reply = be.wait_handle(handle, 64).expect("the cell is valid");
+                        assert_eq!(reply.expect("the handler has a reply"), sent);
+                    }
+                    done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                });
+            }
+            for _ in 0..2 {
+                let (be, done) = (&be, &done);
+                scope.spawn(move || {
+                    while done.load(std::sync::atomic::Ordering::Acquire) < SENDERS {
+                        if be.drain_one().expect("the slot is valid").is_none() {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(be.dispatched(), u64::from(SENDERS * EACH));
+        assert!(unregister(id).is_some(), "the handler was registered");
+        drop(be);
+        std::fs::remove_file(&d).expect("the deque's file is removed");
+        std::fs::remove_file(&l).expect("the arena's file is removed");
+    }
+
+    /// With two reply cells, a third call is refused until a reply was read.
+    /// Every caller reads the reply to its own call.
+    #[test]
+    fn a_call_without_a_free_reply_cell_is_refused() {
+        let (d, l) = temp_paths("few_cells");
+        let be = SharedMemoryChaseLevBackend::create(0, &d, &l, 64, 2).expect("create");
+        let id = hash_name("chase_lev_backend::few_cells");
+        register(id, |args: &[u8]| Ok(args.to_vec()));
+        let first = be.dispatch_marshal(id, b"first").expect("sent");
+        let second = be.dispatch_marshal(id, b"second").expect("sent");
+        let refused = be.dispatch_marshal(id, b"third").expect_err("both cells are taken");
+        assert!(refused.to_string().contains("reply cell"), "{refused}");
+        while be.drain_one().expect("the calls run").is_some() {}
+        assert_eq!(be.dispatched(), 2, "the refused call was not sent");
+        assert_eq!(be.wait_handle(second, 1).expect("a cell"), Ok(b"second".to_vec()));
+        let third = be.dispatch_marshal(id, b"third").expect("a cell is free");
+        assert!(be.poll_handle(second).is_err(), "the reply was read before");
+        assert_eq!(be.wait_handle(first, 1).expect("a cell"), Ok(b"first".to_vec()));
+        be.drain_one().expect("the call runs").expect("a call");
+        assert_eq!(be.wait_handle(third, 1).expect("a cell"), Ok(b"third".to_vec()));
+        assert!(unregister(id).is_some(), "the handler was registered");
+        drop(be);
+        std::fs::remove_file(&d).expect("the deque's file is removed");
+        std::fs::remove_file(&l).expect("the arena's file is removed");
+    }
+
+    /// `dispatch_kernel_sync` returns after the kernel has run, with its
+    /// error. `dispatch_kernel` takes no reply cell, and the process that
+    /// runs the call gets its error.
+    #[test]
+    fn a_synchronous_kernel_call_has_run_when_it_returns() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        let (d, l) = temp_paths("sync_kernel");
+        let be = SharedMemoryChaseLevBackend::create(0, &d, &l, 64, 2).expect("create");
+        let ran = std::sync::Arc::new(AtomicU32::new(0));
+        let count = std::sync::Arc::clone(&ran);
+        let id = hash_name("chase_lev_backend::sync_kernel");
+        register(id, move |_args: &[u8]| {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            if count.fetch_add(1, Ordering::Relaxed) < 3 {
+                Ok(Vec::new())
+            } else {
+                Err(pass_registry::PassError::ExecutionError("the fourth fails".to_string()))
+            }
+        });
+        let handle = KernelHandle(u64::from(id));
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    if be.drain_one().expect("the calls run").is_none() {
+                        std::thread::yield_now();
+                    }
+                }
+            });
+            for calls in 1..=3 {
+                be.dispatch_kernel_sync(handle, 1, &[]).expect("the kernel runs");
+                assert_eq!(ran.load(Ordering::Relaxed), calls, "it has run");
+            }
+            let failed = be.dispatch_kernel_sync(handle, 1, &[]).expect_err("the kernel fails");
+            assert!(failed.to_string().contains("the fourth fails"), "{failed}");
+            done.store(true, Ordering::Release);
+        });
+        for _ in 0..5 {
+            be.dispatch_kernel(handle, 1, &[]).expect("sent without a reply cell");
+        }
+        let failed = be.drain_one().expect_err("nobody else sees this error");
+        assert!(failed.to_string().contains("the fourth fails"), "{failed}");
+        assert!(unregister(id).is_some(), "the handler was registered");
+        drop(be);
+        std::fs::remove_file(&d).expect("the deque's file is removed");
+        std::fs::remove_file(&l).expect("the arena's file is removed");
+    }
+
     #[test]
     fn open_attaches_to_existing_files() {
         let (d, l) = temp_paths("open");
         let _creator = SharedMemoryChaseLevBackend::create(0, &d, &l, 8, 8).expect("create");
         let attached = SharedMemoryChaseLevBackend::open(0, &d, &l).expect("open");
-        assert_eq!(attached.deque.capacity(), 8);
+        assert_eq!(attached.thief.capacity(), 8);
+        let refused = attached.dispatch_marshal(1, &[]).expect_err("a peer does not send");
+        assert!(refused.to_string().contains("only the process that created it"), "{refused}");
+        assert_eq!(attached.dispatched(), 0);
         std::fs::remove_file(&d).ok();
         std::fs::remove_file(&l).ok();
     }
@@ -555,8 +724,8 @@ mod tests {
 
         let handle = be.dispatch_marshal(id, &payload).expect("dispatch");
         // First call pays the cold-slot miss; trailing prefetch
-        // warms the NEXT slot (which is empty here, but the call
-        // itself MUST succeed and produce the same Some(()) result
+        // warms the next slot (which is empty here, but the call
+        // itself must succeed and produce the same Some(()) result
         // shape as plain drain_one.
         let r = be.drain_one_prefetched().expect("drain prefetched");
         assert!(r.is_some(), "drain_one_prefetched returned None on populated deque");

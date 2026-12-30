@@ -79,12 +79,12 @@ pub struct CpuInfo {
     /// user-mode monitor wait. A report alone does not mean they run.
     pub has_waitpkg: bool,
     /// Whether the three ran once in this process without a fault,
-    /// tried where a fault cannot end it: what decides whether the
-    /// scheduler uses them. False where CPUID reports them and a
+    /// tried where a fault cannot end it. The scheduler uses them only
+    /// when this is true. False where CPUID reports them and a
     /// hypervisor has not enabled them for its guest.
     pub waitpkg_runs: bool,
     /// Whether MONITORX and MWAITX are present: AMD's user-mode
-    /// monitor wait, which every Zen carries unless a hypervisor masks
+    /// monitor wait, which every Zen has unless a hypervisor masks
     /// it, and which the parker takes where WAITPKG does not run.
     ///
     /// No AMD part has WAITPKG, which is why the two are separate
@@ -118,7 +118,7 @@ pub struct GetFlynnelCpuInfo {}
 /// This host's processor facts, as one row.
 ///
 /// Built here rather than inside the cmdlet so the Flynnel drive's
-/// `host\cpu` leaf can answer the same object rather than a second
+/// `host\cpu` leaf can return the same object rather than a second
 /// rendering of it. Two renderings of one reading drift, and a script
 /// comparing them would be comparing this module against itself.
 pub(crate) fn cpu_info_row() -> CpuInfo {
@@ -157,7 +157,7 @@ pub enum NumaSource {
     LinuxSysfs,
     /// `GetLogicalProcessorInformationEx` on Windows.
     WindowsGlpiEx,
-    /// Neither probe ran: one node holding every CPU.
+    /// Neither probe ran: one node with every CPU.
     #[default]
     Fallback,
 }
@@ -306,7 +306,7 @@ pub struct GetFlynnelNumaDistance {
     /// The node to measure from. With it absent, every pair is written.
     #[param(position = 0, validate_with = a_node_of_this_host)]
     pub from: Option<u32>,
-    /// The node to measure to. With it absent, every node reachable
+    /// The node to measure to. With it absent, every node that can be measured
     /// from From is written.
     #[param(position = 1, validate_with = a_node_of_this_host)]
     pub to: Option<u32>,
@@ -402,7 +402,7 @@ impl Cmdlet for GetFlynnelNodeCpu {
 // Measured inter-core latency
 // ---------------------------------------------------------------------
 
-/// The measured cost of one cache line changing hands between cores.
+/// The measured cost of one cache line moving between cores.
 #[psclass(name = "Flynnel.LatencyTable")]
 #[derive(Clone, Default)]
 pub struct LatencyTable {
@@ -453,8 +453,8 @@ pub struct GetFlynnelLatencyTable {}
 /// could not run.
 ///
 /// Built here rather than inside the cmdlet so the Flynnel drive's
-/// `host\latency` leaf answers the same object. None is the honest
-/// answer and each caller says so in its own idiom: the cmdlet warns
+/// `host\latency` leaf returns the same object. None is the honest
+/// result, and each caller reports it in its own way: the cmdlet warns
 /// and writes nothing, the drive reports a leaf that exists and is
 /// empty.
 pub(crate) fn latency_table_row() -> Option<LatencyTable> {
@@ -514,7 +514,7 @@ pub struct HwClassInfo {
 /// tile class that has to be entered as a mode region.
 ///
 /// This is the list of targets, not a probe of this machine: what the
-/// host can actually reach is what Get-FlynnelBackend reports, because
+/// host can actually use is what Get-FlynnelBackend reports, because
 /// a class is a kernel selector and a backend is a device.
 ///
 /// # Examples
@@ -597,7 +597,7 @@ pub struct GetFlynnelCacheAllocation {}
 /// What this host can carve out of its last-level cache, as one row.
 ///
 /// Built here rather than inside the cmdlet so the Flynnel drive's
-/// `host\cache` leaf answers the same object.
+/// `host\cache` leaf returns the same object.
 pub(crate) fn cache_allocation_row() -> CacheAllocation {
     let cap = flynnel::sched::cat::CatCapability::detect();
     CacheAllocation {
@@ -619,9 +619,9 @@ impl Cmdlet for GetFlynnelCacheAllocation {
 /// A live reservation of L3 ways, with this process bound to it.
 ///
 /// The ways are given back when the object is released, disposed or
-/// collected, which is what makes it safe to hand to a script: a
+/// collected, which is what makes it safe to return to a script: a
 /// session that ends without releasing does not leave a class of
-/// service standing.
+/// service in place.
 #[psclass(name = "Flynnel.CacheReservation", mode = proxy)]
 pub struct CacheReservation {
     /// The resctrl group the ways were taken in.
@@ -640,7 +640,7 @@ impl CacheReservation {
     /// Reserves NumWays contiguous L3 ways starting at FirstWay in the
     /// resctrl group Name, and binds this process to it.
     ///
-    /// A script reaches this as
+    /// A script gets to this as
     /// `[Flynnel.CacheReservation]::new('hot', 0, 4)`.
     /// New-FlynnelCacheReservation reserves here as well, so the two
     /// routes make the same object and refuse the same requests.

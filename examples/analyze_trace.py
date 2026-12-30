@@ -60,14 +60,14 @@ def parse_trace(path, prefix='TRACE,'):
 
 def parse_rayon_dispatch_window(path):
     """Find the measured-rayon-dispatch TSC window. Approach: the
-    comment line `# rayon dispatch elapsed: <us> us` marks the END
+    comment line `# rayon dispatch elapsed: <us> us` marks the end
     of the measured rayon dispatch. We don't have an exact start
-    TSC for it; estimate by finding the LAST cluster of rayon push
+    TSC for it; estimate by finding the last cluster of rayon push
     events (event 5) that precedes the elapsed comment, and use
     its earliest event as start and latest as end."""
     tsc_start = 0
     tsc_end = 0
-    # Find the elapsed line - it's printed AFTER the measured dispatch
+    # Find the elapsed line - it's printed after the measured dispatch
     # by the example binary. We use it as a sanity check rather than
     # for the window itself.
     return tsc_start, tsc_end
@@ -80,7 +80,7 @@ def rayon_summary(path):
     rows = parse_trace(path, prefix='RAYON_TRACE,')
     if not rows:
         return
-    print(f'\n# RAYON trace ({len(rows)} events):')
+    print(f'\n# Rayon trace ({len(rows)} events):')
     by_event = defaultdict(int)
     by_worker_pushes = defaultdict(int)
     by_worker_wakes = defaultdict(int)
@@ -119,7 +119,8 @@ def find_measured_window(rows):
     exits = [r[3] for r in main_events if r[1] == DISPATCH_EXIT]
     if not enters or not exits:
         return 0, 0
-    # MEASURED is the first pair; WAKE-UP is second (if present).
+    # The first pair is the measured dispatch; the second, if present,
+    # is the wake-up.
     return enters[0], exits[0]
 
 

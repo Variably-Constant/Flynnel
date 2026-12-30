@@ -34,7 +34,7 @@ use std::thread::{self, Thread};
 /// [`WaitStrategy::Waitpkg`] where [`crate::cpu_info::waitpkg_runs`],
 /// otherwise [`WaitStrategy::Monitorx`] where CPUID reports MONITORX,
 /// as every AMD part from Excavator on does unless a hypervisor masks
-/// it. [`WaitStrategy::pick`] answers which applies now.
+/// it. [`WaitStrategy::pick`] returns which applies now.
 ///
 /// The strategy is observable via [`Parker::wait_strategy`] for
 /// diagnostics + per-host bench gating.
@@ -54,49 +54,49 @@ pub enum WaitStrategy {
     ///
     /// MWAITX takes a relative count of cycles in EBX where UMWAIT
     /// takes an absolute TSC deadline in EDX:EAX. The two are not the
-    /// same quantity, and how far one EBX unit reaches is a property
+    /// same quantity, and how much time one EBX unit covers is a property
     /// of the part rather than a constant: on a Ryzen 9 7900X one unit
     /// measures half an RDTSC cycle. Nothing in CPUID reports that
     /// ratio, and a busy host also returns from MWAITX early by an
     /// amount that varies between runs.
     /// [`Parker::wait_via_monitor`] therefore re-arms toward its own
-    /// deadline rather than trusting one instruction to reach it,
+    /// deadline rather than trusting one instruction to get to it,
     /// which is what makes the arm indifferent to both.
     Monitorx,
 }
 
-/// Waits that found the monitor not holding, since process start.
+/// Waits that found the monitor not staying armed, since process start.
 ///
 /// Each such wait ended in its own fallback: the kernel park for a
-/// parker, and `TPAUSE` slices for a WAITPKG wait that stands in for a
+/// parker, and `TPAUSE` slices for a WAITPKG wait that replaces a
 /// spin. None changes how a later wait starts.
 static MONITOR_DOUBTS: AtomicU32 = AtomicU32::new(0);
 
 /// How long the judged arms took in the most recent wait that found
-/// the monitor not holding, in RDTSC cycles.
+/// the monitor not staying armed, in RDTSC cycles.
 static LAST_DOUBT_CYCLES: AtomicU64 = AtomicU64::new(0);
 
 /// Arms a wait issues, each coming back with its line unchanged,
-/// before it judges whether the monitor holds.
+/// before it judges whether the monitor stays armed.
 #[cfg(target_arch = "x86_64")]
 const ARMS_BEFORE_JUDGING: u32 = 4;
 
 /// Below this many RDTSC cycles across the judged arms, the monitor did
-/// not hold. Measured on AMD: four arms on a monitor that never armed
+/// not stay armed. Measured on AMD: four arms on a monitor that never armed
 /// took 9,476 cycles on a Ryzen 9 7900X and 6,424 on a Ryzen 7 2700,
 /// and four that armed and were cut short under load took 420,791 on
 /// the 7900X. No WAITPKG part has been measured.
 #[cfg(target_arch = "x86_64")]
 const ARMS_TOO_FAST_CYCLES: u64 = 50_000;
 
-/// Record one wait that found the monitor not holding.
+/// Record one wait that found the monitor not staying armed.
 #[cfg(target_arch = "x86_64")]
 fn note_monitor_does_not_hold(span_cycles: u64) {
     LAST_DOUBT_CYCLES.store(span_cycles, Ordering::Relaxed);
     MONITOR_DOUBTS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Waits that have found the monitor not holding, and how long the
+/// Waits that have found the monitor not staying armed, and how long the
 /// judged arms took in the most recent of them, in RDTSC cycles.
 ///
 /// For benches and diagnostics. A span near four times the instruction
@@ -117,7 +117,7 @@ pub fn monitor_doubts() -> (u32, u64) {
 /// counted by [`monitor_doubts`], which is what to read instead.
 #[deprecated(
     note = "no wait gives the monitor up for the process; read monitor_doubts(), \
-            which counts the waits that found it not holding"
+            which counts the waits that found it not staying armed"
 )]
 pub fn monitor_wait_held() -> bool {
     true
@@ -142,10 +142,10 @@ static LATCH_MONITOR_WAITS: AtomicU64 = AtomicU64::new(0);
 
 /// Monitor armings issued inside those waits, since process start.
 ///
-/// A wait that reached the monitor rung is one thing and the number of
+/// A wait that got to the monitor rung is one thing and the number of
 /// times it armed the monitor is another: the rung is a loop, so a
 /// single wait can arm once or thousands of times depending on how its
-/// per-wait budget divides into the span it stands in for. Each arming
+/// per-wait budget divides into the span it replaces. Each arming
 /// is a MONITORX and an MWAITX and the two reads of the clock around
 /// them, so this over [`total_latch_monitor_waits`] is what the rung
 /// costs per wait, and it is not visible from the wait count alone.
@@ -163,7 +163,7 @@ pub(crate) fn note_latch_monitor_arm() {
     LATCH_MONITOR_ARMS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Waits on a shared-memory backend's result cell that reached the
+/// Waits on a shared-memory backend's result cell that got to the
 /// monitor rung of their spin phase, since process start. Zero unless
 /// [`crate::sched::levers::backend_spin_monitor`] is on and the host has
 /// a monitor that holds, which is what a harness reads to tell an arm
@@ -183,7 +183,7 @@ pub fn total_backend_monitor_arms() -> u64 {
 
 static BACKEND_MONITOR_ARMS: AtomicU64 = AtomicU64::new(0);
 
-/// Record that one backend wait reached its monitor rung.
+/// Record that one backend wait got to its monitor rung.
 #[cfg(feature = "shared-memory-worker-reference")]
 #[inline]
 pub(crate) fn note_backend_monitor_wait() {
@@ -198,7 +198,7 @@ pub(crate) fn note_backend_monitor_arm() {
     BACKEND_MONITOR_ARMS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Record that one latch wait reached its monitor rung, and trace it
+/// Record that one latch wait got to its monitor rung, and trace it
 /// where tracing is on. `slot` distinguishes the slot path's wait from
 /// a `LockLatch`'s, which take the same rung at different call sites.
 #[inline]
@@ -253,7 +253,7 @@ pub(crate) fn monitor_trace_code() -> u32 {
     }
 }
 
-/// Arms `pair`'s monitor on the line holding `line`.
+/// Arms `pair`'s monitor on the cache line that contains `line`.
 ///
 /// # Safety
 ///
@@ -270,9 +270,9 @@ unsafe fn arm(pair: Monitor, line: *const u8) {
                 options(nostack, preserves_flags),
             );
         },
-        // SAFETY: the caller's contract. ECX and EDX carry the only
+        // SAFETY: the caller's contract. ECX and EDX hold the only
         // defined values, zero and zero, as operands rather than
-        // through `xor`, which would write the flags this block keeps.
+        // through `xor`, which would write the flags this block preserves.
         // Encoded as bytes because the mnemonic needs a target feature
         // this crate does not set.
         Monitor::Monitorx => unsafe {
@@ -289,7 +289,7 @@ unsafe fn arm(pair: Monitor, line: *const u8) {
 
 /// Waits on the monitor [`arm`] set until a store to its line, an
 /// interrupt, or `deadline` on the TSC, in the lightest state each pair
-/// offers: C0.1 for `UMWAIT`, C0 for `MWAITX`. Answers whether the
+/// offers: C0.1 for `UMWAIT`, C0 for `MWAITX`. Returns whether the
 /// operating system's limit ended the wait, which only `UMWAIT`
 /// reports. `MWAITX`'s count is taken from `now`, a TSC reading from
 /// before the call.
@@ -322,14 +322,14 @@ unsafe fn wait_armed(pair: Monitor, now: u64, deadline: u64) -> bool {
             // The remaining TSC cycles, unscaled: an EBX unit is never
             // longer than a cycle, half of one on a Ryzen 9 7900X, so
             // the wait ends at or before the deadline. EBX is 32 bits,
-            // so a longer span asks for the most it can hold. Never
+            // so a longer span requests the most it can hold. Never
             // zero: a zero count with the timer bit set is an unbounded
             // wait on Zen 1 and Zen+.
             let ask = u32::try_from(deadline.saturating_sub(now))
                 .unwrap_or(u32::MAX)
                 .max(1);
             // SAFETY: the caller's contract. EAX[7:4] is the requested
-            // C-state minus one, so 0xF0 asks for C0; ECX bit 1 enables
+            // C-state minus one, so 0xF0 requests C0; ECX bit 1 enables
             // the EBX timer. rbx is reserved by LLVM and cannot be an
             // operand, so it is saved and restored inside the block,
             // which therefore does not claim `nostack`.
@@ -369,11 +369,11 @@ unsafe fn pause_until(deadline: u64) {
     }
 }
 
-/// One wait that stands in for a spin on one line.
+/// One wait that replaces a spin on one line.
 ///
 /// On a WAITPKG host the wait judges its first arms. An arm that
-/// reached its deadline, or that `UMWAIT` reports the operating
-/// system's limit ended, held; [`ARMS_BEFORE_JUDGING`] arms that came
+/// got to its deadline, or that `UMWAIT` reports the operating
+/// system's limit ended, stayed armed; [`ARMS_BEFORE_JUDGING`] arms that came
 /// back early with the line unchanged, taking fewer than
 /// [`ARMS_TOO_FAST_CYCLES`] between them, mean `UMONITOR` did not arm,
 /// and the rest of the wait sleeps in `TPAUSE` slices, each as long as
@@ -381,8 +381,8 @@ unsafe fn pause_until(deadline: u64) {
 ///
 /// A MONITORX wait is not judged and re-arms through its span. `MWAITX`
 /// counts units no CPUID leaf sizes, half a TSC cycle on a Ryzen 9
-/// 7900X, so a short arm that held ends at its own timer and cannot be
-/// told from one that never armed.
+/// 7900X, so a short arm that stayed armed ends at its own timer and
+/// cannot be told from one that never armed.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LineWait {
@@ -396,7 +396,7 @@ pub(crate) struct LineWait {
     stage: LineStage,
 }
 
-/// Where a [`LineWait`] stands.
+/// The stage a [`LineWait`] is in.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineStage {
@@ -441,10 +441,10 @@ impl LineWait {
         }
     }
 
-    /// One step of the wait on the line holding `line`, ending by
-    /// `deadline` on the TSC.
+    /// One step of the wait on the cache line that contains `line`,
+    /// ending by `deadline` on the TSC.
     ///
-    /// `changed` answers whether the awaited store has landed. It runs
+    /// `changed` returns whether the awaited store has landed. It runs
     /// between arming and waiting, so a store that landed before the
     /// arm is not waited past, and again after an arm still being
     /// judged, so a wake is not counted as an arm that did not hold.
@@ -465,7 +465,7 @@ impl LineWait {
         }
         if self.stage == LineStage::Pausing {
             let slice = now.wrapping_sub(self.start).max(1);
-            // SAFETY: only a WAITPKG wait is judged, so only one reaches
+            // SAFETY: only a WAITPKG wait is judged, so only one gets to
             // Pausing, and this host runs WAITPKG by the contract of
             // `on`.
             unsafe { pause_until(now.saturating_add(slice).min(deadline)) };
@@ -498,7 +498,7 @@ impl LineWait {
     }
 
     /// Counts one arm of a WAITPKG wait toward the judgment: `held`
-    /// when it reached its deadline or the operating system's limit,
+    /// when it got to its deadline or the operating system's limit,
     /// `changed` when the awaited store landed, and otherwise an early
     /// return taking `arm_cycles`. Settles the judgment once enough
     /// early returns are in.
@@ -531,7 +531,7 @@ thread_local! {
     static IDLE_WAIT: core::cell::Cell<Option<LineWait>> = const { core::cell::Cell::new(None) };
 }
 
-/// One idle round's wait on the line holding `line`, for at most
+/// One idle round's wait on the cache line that contains `line`, for at most
 /// `budget_cycles`, judged across the rounds of the episode that
 /// `fresh` starts. `None` where the host has no monitor wait.
 ///
@@ -564,10 +564,10 @@ impl WaitStrategy {
     /// monitor wait and is therefore the floor a measurement has to
     /// beat.
     ///
-    /// A monitor wait is reached only by [`wait_controller`] measuring
+    /// A monitor wait is entered only by [`wait_controller`] measuring
     /// it cheaper here, because whether it is cheaper depends on the
     /// load and not only on the part. Wake latency, unpark to
-    /// observable return, in microseconds, with MWAITX asking for C1:
+    /// observable return, in microseconds, with MWAITX requesting C1:
     ///
     /// ```text
     ///                 7900X                  2700
@@ -580,8 +580,8 @@ impl WaitStrategy {
     ///
     /// Better on the 7900X everywhere, better on an idle 2700 by five
     /// to nine times, and twenty times worse on a loaded one. No
-    /// property of the host settles that, which is why the choice is
-    /// measured per process and revisited rather than decided here.
+    /// property of the host settles that, which is why the strategy is
+    /// measured per process and revisited rather than fixed here.
     /// No WAITPKG part has been measured.
     pub fn baseline() -> Self {
         Self::StdPark
@@ -590,9 +590,9 @@ impl WaitStrategy {
     /// The strategy to use for the next park on this host.
     ///
     /// [`Self::baseline`] until the controller has measured something
-    /// cheaper. Kept as the name the rest of the crate calls, so a
+    /// cheaper. It is the name the rest of the crate calls, so a
     /// caller that just wants "the right one" is unaffected by where
-    /// the answer comes from.
+    /// the value comes from.
     pub fn pick() -> Self {
         wait_controller().choose()
     }
@@ -600,7 +600,7 @@ impl WaitStrategy {
     /// This strategy as a trace payload.
     ///
     /// A number rather than the `Debug` name because a trace row
-    /// carries one `u32` and is read by a script.
+    /// has one `u32` and is read by a script.
     fn trace_code(self) -> u32 {
         match self {
             Self::StdPark => 0,
@@ -610,10 +610,10 @@ impl WaitStrategy {
     }
 }
 
-/// Which wait is cheapest on this host right now, learned by timing
+/// Which wait is cheapest on this host right now, measured by timing
 /// the waits the scheduler was going to do anyway.
 ///
-/// # Why this is measured rather than decided
+/// # Why this is measured rather than fixed
 ///
 /// A monitor wait beats a kernel park on some parts and loses on
 /// others, and on at least one part it does both depending on how
@@ -636,13 +636,13 @@ impl WaitStrategy {
 /// so readings gathered over different stretches would compare the
 /// machine's mood and not the waits.
 ///
-/// **The pair is also what decides.** Each one credits a point to
-/// whichever arm was cheaper in it, and the running count is the
-/// verdict. Comparing the two means instead answers to their largest
+/// **The pair is also what sets the verdict.** Each one credits a point
+/// to whichever arm was cheaper in it, and the running count is the
+/// verdict. Comparing the two means instead is driven by their largest
 /// draws, and a wake latency has a long tail: on a 7900X this
 /// controller read its challenger at 17939 ns over 100 samples while
 /// a pinned arm measured the same wait at 888 ns under the same
-/// conditions, because a handful of draws near 340 us carried the
+/// conditions, because a handful of draws near 340 us dominated the
 /// average, and it declined a wait nearly seven times cheaper. The
 /// means are still kept, and reported, because the tail is worth
 /// seeing; they are not what moves the process.
@@ -653,9 +653,9 @@ impl WaitStrategy {
 ///
 /// What does change is how often. Each probe spends one park on the
 /// arm not in use, which on a host that settled against the monitor
-/// wait is a park costing twenty times what the chosen one costs, so
-/// a fixed rate is a standing tax for the life of the process. The
-/// interval doubles toward [`PROBE_EVERY_MAX`] while the answer keeps
+/// wait is a park costing twenty times what the one in use costs, so
+/// a fixed rate is a cost paid for the life of the process. The
+/// interval doubles toward [`PROBE_EVERY_MAX`] while the result keeps
 /// coming back the same and collapses to [`PROBE_EVERY_MIN`] the
 /// moment the two means fall within the margin of each other, which
 /// happens before the order flips rather than after.
@@ -695,7 +695,7 @@ pub struct WaitController {
 /// How far the running score can run in either direction.
 ///
 /// It is what bounds recovery: a host that changes character has to
-/// win this many pairs back before the count even reaches zero, so a
+/// win this many pairs back before the count even gets to zero, so a
 /// cap far above [`SWITCH_AT`] would buy confidence with a verdict
 /// that takes too long to leave.
 const SCORE_CAP: i32 = 64;
@@ -715,12 +715,12 @@ const SWITCH_AT: i32 = 24;
 /// spread thin.
 const PROBE_EVERY_MIN: u32 = 64;
 
-/// Parks between probes once the same answer has come back several
+/// Parks between probes once the same result has come back several
 /// times running.
 ///
 /// A probe spends one park on the arm not in use, and on a host where
 /// that arm is far worse the difference lands on the pool's park
-/// latency. The measured spread here reaches twenty times, so at the
+/// latency. The measured spread here is up to twenty times, so at the
 /// close rate that is a sixth of every park, forever, on a host that
 /// settled against the monitor wait in the first place. Widening to
 /// this leaves a fortieth of that, which is under the run-to-run
@@ -782,7 +782,7 @@ const SAMPLES_BEFORE_EWMA: u32 = 32;
 /// How much cheaper the challenger must be before the process moves.
 ///
 /// A switch costs nothing directly, but a strategy that flaps spends
-/// its life exploring, and two means within noise of each other carry
+/// its life exploring, and two means within noise of each other contain
 /// no information worth acting on. A fifth is well outside the spread
 /// seen between repeat runs on both hosts and well inside the four to
 /// fourteen times the arms actually differ by when they differ.
@@ -822,7 +822,7 @@ impl WaitController {
     /// Whether this park should be timed, and which slot it will
     /// report against. Called once per park, before the wait.
     ///
-    /// This is also what drives exploration: the park it asks for is
+    /// This is also what drives exploration: the park it requests is
     /// the arm being measured, not the arm the verdict prefers, so a
     /// probe is the only thing that ever runs the losing wait.
     ///
@@ -902,7 +902,7 @@ impl WaitController {
     }
 
     /// Note that a slot of the open pair has produced its reading,
-    /// and hand back the partner reading once both are in.
+    /// and return the partner reading once both are in.
     ///
     /// The pair closes only when both have reported, and the interval
     /// to the next one is counted from there.
@@ -930,7 +930,7 @@ impl WaitController {
     }
 
     /// Fold one timed wake into a slot's mean, score the pair it
-    /// completes, and re-decide.
+    /// completes, and update the verdict.
     fn record(&self, slot: u32, wake_ns: u64) {
         if let Some(partner_ns) = Self::probe_served(slot, wake_ns) {
             let (base, chal) = if slot == SLOT_CHALLENGER {
@@ -968,12 +968,12 @@ impl WaitController {
     /// A pair is one comparison, not two measurements: both readings
     /// were taken by one thread moments apart, so the slower of them
     /// is the slower wait under the conditions that applied to both.
-    /// Counting those outcomes is what keeps a tail from deciding.
-    /// A wake latency has a long one, and a mean over it answers to
-    /// its largest draws: on a 7900X the controller read its
+    /// Counting those outcomes is what keeps a tail from setting the
+    /// verdict. A wake latency has a long one, and a mean over it is
+    /// driven by its largest draws: on a 7900X the controller read its
     /// challenger at 17939 ns over 100 samples while a pinned arm
     /// measured the same wait at 888 ns under the same conditions,
-    /// because a handful of draws near 340 us carried the average.
+    /// because a handful of draws near 340 us dominated the average.
     /// It declined a wait almost seven times cheaper on that.
     fn score_pair(&self, base_ns: u64, chal_ns: u64) {
         let step = if chal_ns * 100 < base_ns * (100 - MARGIN_PER_CENT) {
@@ -1015,7 +1015,7 @@ impl WaitController {
             }
         }
 
-        // How soon to look again follows how settled the answer is,
+        // How soon to look again follows how settled the result is,
         // because a probe spends one park on the arm not in use and
         // that park costs what it costs. A saturated score is an arm
         // that has won every recent pair, and a score back inside
@@ -1052,7 +1052,7 @@ impl WaitController {
     }
 }
 
-/// What [`WaitController::report`] answers.
+/// What [`WaitController::report`] returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WaitControllerReport {
     /// Mean wake cost of the baseline wait, nanoseconds, 0 if untried.
@@ -1067,14 +1067,14 @@ pub struct WaitControllerReport {
     pub in_use: WaitStrategy,
     /// Times the verdict changed which strategy is in use.
     pub switches: u64,
-    /// Parks a thread currently takes between probes. Sits at
-    /// [`PROBE_EVERY_MIN`] while the answer is unsettled and reaches
+    /// Parks a thread currently takes between probes. Stays at
+    /// [`PROBE_EVERY_MIN`] while the result is unsettled and grows to
     /// [`PROBE_EVERY_MAX`] once it stops changing.
     pub probe_every: u32,
     /// Pairs the monitor wait has won less those the baseline has
-    /// won, saturating at [`SCORE_CAP`]. This is what decides; the
-    /// two means above are what it cost, and they can disagree
-    /// because a mean answers to its largest draws and this does
+    /// won, saturating at [`SCORE_CAP`]. This is what sets the verdict;
+    /// the two means above are what it cost, and they can disagree
+    /// because a mean is driven by its largest draws and this is
     /// not.
     pub score: i32,
 }
@@ -1084,7 +1084,7 @@ pub struct WaitControllerReport {
 /// Never the wall clock: this times a span of microseconds between
 /// two threads on one host, which is what a cycle counter is for, and
 /// the crate already assumes an invariant TSC elsewhere.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline(always)]
 fn tsc_now() -> u64 {
     // SAFETY: `_rdtsc` is a no-side-effect read of the TSC counter,
@@ -1092,7 +1092,7 @@ fn tsc_now() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(any(not(target_arch = "x86_64"), miri))]
 #[inline(always)]
 fn tsc_now() -> u64 {
     0
@@ -1143,9 +1143,9 @@ fn challenger() -> Option<WaitStrategy> {
 /// add, and the wait is `std::thread::park()`.
 ///
 /// One cache line per parker, because a monitor wait watches the line
-/// `wake_counter` sits in and wakes on any store to it. Without this
+/// `wake_counter` is in and wakes on any store to it. Without this
 /// two parkers share a line and each one's unpark fires the other's
-/// monitor, and an `Arc`'s refcounts sit immediately before the data
+/// monitor, and an `Arc`'s refcounts are immediately before the data
 /// so every clone and drop fires it too. Both read as the monitor
 /// failing to hold.
 #[derive(Debug)]
@@ -1169,8 +1169,8 @@ pub struct Parker {
     /// [`wait_controller`] currently measures cheapest.
     ///
     /// Pinned only by [`Self::with_strategy`], which exists so a
-    /// bench can hold one arm still. A worker built by [`Self::new`]
-    /// follows the controller, so a verdict reached while it is
+    /// bench can pin one arm. A worker built by [`Self::new`]
+    /// follows the controller, so a verdict made while it is
     /// parked applies to its next park.
     pinned: Option<WaitStrategy>,
     /// When a park is being timed, the unparker stamps its TSC here
@@ -1192,7 +1192,7 @@ impl Parker {
     /// the current `Thread` handle for later cross-thread unpark.
     ///
     /// Follows [`wait_controller`] rather than fixing a strategy, so
-    /// a verdict reached after this worker started applies to it.
+    /// a verdict made after this worker started applies to it.
     pub fn new(spin_rounds: u32) -> Self {
         Self {
             thread: thread::current(),
@@ -1206,8 +1206,8 @@ impl Parker {
 
     /// Construct a Parker pinned to one wait strategy, which the
     /// controller will not move. Used by benches and tests that need
-    /// one arm held still, and pinned to [`WaitStrategy::StdPark`] by
-    /// every park whose wait must leave the core rather than hold it:
+    /// one arm pinned, and pinned to [`WaitStrategy::StdPark`] by
+    /// every park whose wait must leave the core rather than occupy it:
     /// each worker's join parker and its own park, and every notify
     /// hub consumer.
     ///
@@ -1246,14 +1246,14 @@ impl Parker {
     /// 1. Loop `spin_rounds` times calling `thread::yield_now()`
     ///    between polls. Cheapest path: a worker about to receive
     ///    work via unpark stays out of the parker.
-    /// 2. After the spin floor, `thread::park()` ONCE. If we wake
+    /// 2. After the spin floor, `thread::park()` once. If we wake
     ///    via unpark (regardless of predicate state) we return
     ///    `true` and let the caller re-attempt the work search.
     ///    This is important when the caller has out-of-band signals
     ///    (e.g., wake-on-push from a peer) that don't update the
     ///    predicate's observed state - the peer's deque might have
     ///    work but the predicate doesn't see it. Returning on
-    ///    unpark hands control back to the caller, which then walks
+    ///    unpark returns control to the caller, which then walks
     ///    the peer stealers in its main loop.
     pub fn park_until<F: FnMut() -> bool>(&self, mut is_ready: F) -> bool {
         // Snapshot wake_counter ahead of the spin floor so the waitpkg
@@ -1279,7 +1279,7 @@ impl Parker {
 
         // The strategy for this park, and whether it is one of the
         // sampled ones. A pinned parker is never sampled: it exists
-        // so a bench can hold an arm still, and feeding its timings
+        // so a bench can pin an arm, and feeding its timings
         // to the controller would let the bench move the default it
         // is measuring.
         let (strategy, sampling) = match self.pinned {
@@ -1297,7 +1297,7 @@ impl Parker {
         // rather than reasoned about.
         //
         // The switch is read before the payload is built. Rust
-        // evaluates arguments before the call, so handing the payload
+        // evaluates arguments before the call, so passing the payload
         // to `emit` directly computes it on every park and discards it
         // when tracing is off, which is unconditional cost on the
         // shipped path and is the thing the switch exists to gate.
@@ -1417,9 +1417,9 @@ impl Parker {
     }
 
     /// The monitor wait behind [`WaitStrategy::Waitpkg`] and
-    /// [`WaitStrategy::Monitorx`]: arms `pair`'s monitor on the line
-    /// holding `wake_counter`, and re-arms toward its own deadline of
-    /// about 10 ms rather than trusting one instruction to reach it.
+    /// [`WaitStrategy::Monitorx`]: arms `pair`'s monitor on the cache
+    /// line that contains `wake_counter`, and re-arms toward its own deadline of
+    /// about 10 ms rather than trusting one instruction to get to it.
     /// `MWAITX` counts EBX units, whose length no CPUID leaf reports,
     /// `UMWAIT` returns at the operating system's limit, 100,000 TSC
     /// cycles by default on Linux, and a busy host ends either early.
@@ -1427,8 +1427,8 @@ impl Parker {
     /// [`ARMS_BEFORE_JUDGING`] arms inside [`ARMS_TOO_FAST_CYCLES`] mean
     /// the monitor did not hold, and the wait ends in `thread::park`; an
     /// arm `UMWAIT` reports the operating system's limit ended held. Each
-    /// arm asks for the rest of the deadline, so an arm that held is long
-    /// whatever the pair. Nothing carries over to the next wait.
+    /// arm requests the rest of the deadline, so an arm that held is long
+    /// whatever the pair. Nothing persists to the next wait.
     ///
     /// Returning does not mean `wake_counter` changed: the deadline can
     /// pass and the monitor can fire on an unrelated store to the line.
@@ -1545,7 +1545,7 @@ mod tests {
                 value
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
-                "{what} did not reach the parked thread within {PARK_DEADLINE:?}, \
+                "{what} did not get to the parked thread within {PARK_DEADLINE:?}, \
                  which is the lost wakeup this test exists to catch"
             ),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1715,8 +1715,8 @@ mod tests {
         assert_eq!(WaitStrategy::baseline(), WaitStrategy::StdPark);
     }
 
-    /// A controller of its own, so a test can drive the decision
-    /// without moving the one the process parks on.
+    /// A controller of its own, so a test can drive which strategy it
+    /// sets without moving the one the process parks on.
     fn fresh_controller() -> WaitController {
         WaitController {
             mean_ns: [AtomicU64::new(0), AtomicU64::new(0)],
@@ -1730,7 +1730,7 @@ mod tests {
     }
 
     #[test]
-    fn evidence_short_of_the_gate_decides_nothing() {
+    fn evidence_short_of_the_gate_changes_nothing() {
         // One arm looking wonderful over three samples must not move
         // a process off the wait it shipped with. A wake latency has
         // a long tail and a handful of samples is mostly tail.
@@ -1746,7 +1746,7 @@ mod tests {
 
     #[test]
     fn a_clear_win_moves_the_verdict_and_a_clear_loss_moves_it_back() {
-        // The whole point: the choice follows the measurement in both
+        // The whole point: the strategy follows the measurement in both
         // directions. A controller that could only adopt would be the
         // permanent verdict again, wearing a mean.
         let c = fresh_controller();
@@ -1790,7 +1790,7 @@ mod tests {
     fn a_mean_follows_its_samples_down_as_well_as_up() {
         // Every other gate here feeds an arm one number, which a mean
         // that only rose would also satisfy, because a constant never
-        // asks it to fall. An arm whose first timed park is slow and
+        // makes it fall. An arm whose first timed park is slow and
         // whose next thirty-one are fast has to read as mostly fast.
         let c = fresh_controller();
         c.record(SLOT_CHALLENGER, 300_000);
@@ -1810,8 +1810,8 @@ mod tests {
     #[test]
     fn a_win_survives_the_spread_a_real_wake_has() {
         // A wake latency arrives with a tail on both arms. The verdict
-        // has to come from where the two sit against each other over
-        // their samples, not from whichever drew the worst park.
+        // has to come from how the two compare over their samples, not
+        // from whichever drew the worst park.
         let c = fresh_controller();
         let base = [5_000u64, 6_500, 5_200, 40_000, 5_800, 6_100];
         let chal = [1_100u64, 1_400, 1_200, 30_000, 1_300, 1_250];
@@ -1824,15 +1824,15 @@ mod tests {
     }
 
     #[test]
-    fn a_rare_enormous_draw_does_not_decide_against_an_arm() {
+    fn a_rare_enormous_draw_does_not_count_against_an_arm() {
         // Measured on a 7900X: the controller read its challenger at
         // 17939 ns over 100 samples while a pinned arm measured the
         // same wait at 888 ns under the same conditions, and it
         // declined a wait nearly seven times cheaper. A handful of
-        // draws near 340 us carried that average, which is what a
+        // draws near 340 us dominated that average, which is what a
         // mean does with a long tail.
         //
-        // The pair is what answers it: the challenger loses the rare
+        // The pair is what fixes it: the challenger loses the rare
         // pair it stalls in and wins every other, and the count of
         // those outcomes does not care how large the loss was.
         let c = fresh_controller();
@@ -1845,7 +1845,7 @@ mod tests {
             c.record(SLOT_CHALLENGER, chal);
         }
         assert_eq!(c.current.load(Ordering::Relaxed), SLOT_CHALLENGER);
-        // The mean it reports still carries the tail, which is why
+        // The mean it reports still includes the tail, which is why
         // it is reported and not obeyed.
         assert!(
             c.mean_ns[SLOT_CHALLENGER as usize].load(Ordering::Relaxed)
@@ -1887,7 +1887,7 @@ mod tests {
     fn a_cold_controller_starts_on_the_baseline() {
         // Before anything is measured the process must behave as it
         // did before the controller existed, whatever the host can
-        // execute. A monitor wait is reached by evidence or not at
+        // execute. A monitor wait is entered on evidence or not at
         // all.
         let r = wait_controller().report();
         if r.switches == 0 {
@@ -1898,8 +1898,8 @@ mod tests {
     #[test]
     fn the_controller_never_offers_a_wait_this_host_cannot_execute() {
         // Its verdict names an instruction, so a wrong one is a `#UD`
-        // on the idle path. Read from the answer toward the probe,
-        // which is the direction that catches a challenger chosen for
+        // on the idle path. Read from the verdict toward the probe,
+        // which is the direction that catches a challenger set for
         // a host that does not have it.
         match WaitStrategy::pick() {
             WaitStrategy::Waitpkg => assert!(crate::cpu_info::waitpkg_runs()),
@@ -1925,9 +1925,9 @@ mod tests {
 
     #[test]
     fn a_pinned_parker_ignores_the_controller() {
-        // The benches hold one arm still to measure it. A pinned
+        // The benches pin one arm to measure it. A pinned
         // parker that drifted onto the controller's verdict would
-        // measure whatever the controller had decided, which is the
+        // measure whatever the controller had set, which is the
         // thing the bench is trying to inform.
         let p = Parker::with_strategy(0, WaitStrategy::StdPark);
         assert_eq!(p.wait_strategy(), WaitStrategy::StdPark);
@@ -1940,7 +1940,7 @@ mod tests {
 
     #[test]
     fn no_two_parkers_can_share_a_cache_line() {
-        // A monitor wait watches the line wake_counter sits in, so a
+        // A monitor wait watches the line wake_counter is in, so a
         // neighbor sharing it turns that neighbor's every unpark
         // into a wake here. Pinned by alignment rather than by size,
         // because adding a field must not be able to undo it.
@@ -1965,9 +1965,9 @@ mod tests {
         // The other wake tests name a strategy, so on a host whose
         // pick() differs from all of them the arm that actually runs
         // in production goes unexercised. This one parks on whatever
-        // this host chose, which is the only test here that executes
+        // this host uses, which is the only test here that executes
         // the MONITORX path on a MONITORX host.
-        // Constructed on the thread that parks, and handed back over
+        // Constructed on the thread that parks, and sent back over
         // a channel. A Parker captures `thread::current()` at
         // construction and unparks that handle, so one built here and
         // parked over there sends the permit to this thread and the
@@ -2019,7 +2019,7 @@ mod tests {
     #[test]
     fn unpark_increments_wake_counter() {
         // Verify the WAITPKG observer mechanism is wired: every
-        // unpark MUST bump wake_counter so the WAITPKG path's
+        // unpark must bump wake_counter so the WAITPKG path's
         // double-check after UMONITOR catches the wake.
         let p = Parker::new(8);
         let before = p.wake_counter.load(Ordering::Acquire);
@@ -2088,7 +2088,7 @@ mod tests {
 
     #[test]
     fn shutdown_unparks_so_blocked_thread_exits() {
-        // Parker MUST be constructed inside the thread that will
+        // Parker must be constructed inside the thread that will
         // park on it, because `Parker::new` captures
         // `thread::current()` for the unpark target. A Parker
         // built in main and parked-on by a spawned thread would
@@ -2098,10 +2098,8 @@ mod tests {
         // join, so the wait for it can be bounded. A join cannot: the
         // one failure this test exists to catch is a shutdown that does
         // not wake the parked thread, and against that a join blocks
-        // for as long as the suite is allowed to run. Observed in a
-        // virtual machine, where the whole suite sat in futex_wait_queue for over
-        // four hours and reported nothing, so the defect presented as a
-        // hung build rather than as a failure naming itself.
+        // for as long as the suite is allowed to run, with the whole
+        // suite waiting in futex_wait_queue and reporting nothing.
         let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
         let owner = thread::spawn(move || {
             let p = Arc::new(Parker::new(8));
@@ -2145,7 +2143,7 @@ mod tests {
     }
 
     /// An arm cut short by an interrupt is a monitor that held, a woken
-    /// one is no evidence either way, and one that reached its deadline
+    /// one is no evidence either way, and one that got to its deadline
     /// or the operating system's limit held.
     #[cfg(target_arch = "x86_64")]
     #[test]

@@ -18,12 +18,12 @@
 //!
 //! Single-push call sites (classic `join(a, b)` where the parent
 //! pushes a single right-half then runs the left half inline) get no
-//! batching benefit. The single right-half sits unflushed in the
+//! batching benefit. The single right-half stays unflushed in the
 //! owner buffer where thieves cannot see it; we provide an explicit
 //! [`SchedFclDeque::flush`] for sites that know to publish before
 //! waiting.
 //!
-//! The adaptive WorkerCtx carries both Fcl and KHL backings and
+//! The adaptive WorkerCtx has both Fcl and KHL backings and
 //! swaps by tag.
 //!
 //! ## Slot layout (exactly 64 bytes)
@@ -230,7 +230,7 @@ impl SchedFclDeque {
     ///
     /// Back-pressure rationale: the inner deque is owner-private,
     /// sized at construction. The only way it fills is if thieves
-    /// cannot keep up; spinning at the push site hands time
+    /// cannot keep up; spinning at the push site gives time
     /// naturally to thieves. The bench harness sizes inner
     /// capacity to absorb typical bursts.
     ///
@@ -351,8 +351,7 @@ impl Drop for SchedFclDeque {
         // Drop the accumulator's FatSlot in place so any held items
         // run their destructors (compact refs are pointer-only and
         // have no Drop; the slot itself is POD-shaped, so this is
-        // mostly hygiene for the future where slots might carry
-        // owned data).
+        // hygiene against slots that contain owned data).
         //
         // SAFETY: owner-private accumulator; we hold &mut self so no
         // concurrent access is possible.
@@ -363,7 +362,7 @@ impl Drop for SchedFclDeque {
 }
 
 impl FclStealer {
-    /// Steal one slot's worth of work. The slot may carry 1-3
+    /// Steal one slot's worth of work. The slot may contain 1-3
     /// items; caller honors `n_items`.
     #[inline]
     pub fn steal(&self) -> chase_lev_local::Steal<PoppedSlot> {
@@ -421,7 +420,7 @@ mod tests {
     use crate::foundation::Variant;
 
     /// A full inner deque with no consumer refuses the next push
-    /// and hands the job back; one steal makes the same push
+    /// and returns the job; one steal makes the same push
     /// succeed.
     #[test]
     fn try_push_one_refuses_when_inner_full() {
@@ -459,7 +458,7 @@ mod tests {
         let job = StackJob::new(|_stolen| 7u32, CoreLatch::new());
         let r = unsafe { job.as_job_ref(8, 0, Variant::Faithful) };
         deque.push(r);
-        // Without flush, the item sits in the accumulator; steal
+        // Without flush, the item stays in the accumulator; steal
         // sees nothing.
         assert!(matches!(stealer.steal(), chase_lev_local::Steal::Empty));
         deque.flush();

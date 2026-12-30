@@ -36,8 +36,9 @@ def test_the_controller_switch_reads_back():
 
 
 def test_a_reset_zeroes_the_idle_park_and_rescue_counts():
-    # With the controller off, as its decisions restart the park count,
-    # and the pool left idle long enough for its workers to settle.
+    # The controller is off, because each recompute of the spin window
+    # restarts the park count, and the pool is left idle long enough for its
+    # workers to stop spinning.
     flynnel.set_spin_adaptive(False)
     time.sleep(0.05)
     flynnel.reset_spin_stats()

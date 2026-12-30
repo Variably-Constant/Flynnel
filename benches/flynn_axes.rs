@@ -24,9 +24,9 @@
 //!
 //! Each axis is a `BenchmarkGroup` so criterion's report HTML groups
 //! the contenders side-by-side. The SIMT group reports the per-iter
-//! H2D+D2H variant AND the persistent-device-buffer variant
+//! H2D+D2H variant and the persistent-device-buffer variant
 //! (allocated once outside the timing loop, kernel-launch+sync only
-//! inside) AND the warp-cooperative variant, so each gap is measured.
+//! inside) and the warp-cooperative variant, so each gap is measured.
 //!
 //! Run with:
 //!
@@ -58,7 +58,7 @@ const KERNEL_PTX: &str = include_str!("../kernels/newton_sqrt.ptx");
 /// a 32-lane butterfly max-reduce of the per-iter Newton residual,
 /// then takes a warp-wide early-exit branch when the warp-max falls
 /// below epsilon. Bundled as already-compiled PTX so the bench does
-/// NOT need NVRTC at runtime - only the CUDA driver. The .cu source
+/// not need NVRTC at runtime - only the CUDA driver. The .cu source
 /// ships alongside the .ptx in the kernels/ directory for review.
 const KERNEL_PTX_WARP: &str = include_str!("../kernels/newton_sqrt_warp.ptx");
 
@@ -170,7 +170,7 @@ fn bench_simc(c: &mut Criterion) {
 
 // ===========================================================================
 // MIMC 4-way heterogeneous: cooperative_join_n vs rayon scope+Mutex
-// (4 closures, NOT identical: 3 compute partials over different chunks,
+// (4 closures, not identical: 3 compute partials over different chunks,
 // 1 computes a calibration probe over the whole input - one cooperative
 // sync boundary, four distinct instruction streams)
 // ===========================================================================
@@ -616,7 +616,7 @@ fn bench_simt(c: &mut Criterion) {
     g.bench_function("flynnel_cuda_per_call_h2d", |b| {
         b.iter_custom(|n| {
             // Warm path: keep clones outside the inner timing loop
-            // body via iter_custom so the H2D/D2H IS the measured
+            // body via iter_custom so the H2D/D2H is the measured
             // unit, not the cloning of the host template.
             let mut total = Duration::ZERO;
             for _ in 0..n {
@@ -645,7 +645,7 @@ fn bench_simt(c: &mut Criterion) {
         });
     });
 
-    // Persistent device buffer: allocate ONCE outside the timing
+    // Persistent device buffer: allocate once outside the timing
     // loop. Each measured iter does only kernel launch + sync. No
     // H2D, no D2H. This is the steady-state cost when the same
     // buffer is reused across many kernel launches (the realistic

@@ -4,14 +4,14 @@ Each arm prints one row:
 
     smt_recovery <smt_before> <smt_after> <returned_at> <pre_n> <post_n>
 
-`smt_before` is the decision on a quiet host, `smt_after` the decision
+`smt_before` is the setting on a quiet host, `smt_after` the setting
 once a load has been applied and lifted, and `returned_at` the window
-the answer came back in, or a dash when it never did.
+the setting came back in, or a dash when it never did.
 
-WHAT THE ROWS CAN AND CANNOT SAY. On uniform work the correct answer is
+What the rows can and cannot say. On uniform work the correct setting is
 false: siblings contest the same execution unit when every leaf is the
-same shape. So the LEVEL is the finding and the recovery column
-discriminates nothing when neither arm's decision moves. Both are
+same shape. So the level is the finding and the recovery column
+discriminates nothing when neither arm's setting moves. Both are
 reported, and a column where every arm agrees is called out as such
 rather than being read as a clean negative.
 
@@ -20,7 +20,7 @@ still off. A difference between off and null is what two identical arms
 do in this rotation, and the on/off difference has to clear it.
 
 An arm whose windows ran no dispatches is not evidence either way: the
-decision cannot move in a window that never dispatched. Those are
+setting cannot move in a window that never dispatched. Those are
 counted and named.
 """
 
@@ -47,7 +47,7 @@ def main(path):
     switches = defaultdict(set)
     failures = []
     # `pending` guards the row, which must follow its own ARM line.
-    # `arm` outlives it, because the engagement line comes AFTER the
+    # `arm` outlives it, because the engagement line comes after the
     # row and would otherwise have nothing to attach to.
     arm = None
     for line in lines:
@@ -91,7 +91,7 @@ def main(path):
             engage[arm].append(fields)
 
     if not rows:
-        print("NO ROWS PARSED")
+        print("No rows parsed")
         return 1
 
     for line in failures:
@@ -131,12 +131,12 @@ def main(path):
         o, n, p = level(off), level(null), level(on)
         if o[0] == n[0] and p[0] != o[0]:
             print(
-                f"THE LEVEL SEPARATES. off and its null both answer true in "
-                f"{o[0]}/{o[1]}, on answers true in {p[0]}/{p[1]}."
+                f"The level separates. off and its null both return true in "
+                f"{o[0]}/{o[1]}, on returns true in {p[0]}/{p[1]}."
             )
         elif o[0] == n[0] == p[0]:
             print(
-                f"No arm's decision differs: all three answer true in {o[0]} of their "
+                f"No arm's setting differs: all three return true in {o[0]} of their "
                 "trials. The switch moved nothing here."
             )
         else:
@@ -185,15 +185,15 @@ def main(path):
             print(f"  {arm:<5} window_ticks={ticks} cv2_window={win}")
             print(f"        cv2_window_min={lo} cv2_window_max={hi}")
             print(f"        cv2_lifetime={life} smt_switch={sw}")
-        # The switch chooses between the window and the lifetime
-        # figure. With no window classified it falls back to the
+        # The switch sets whether the window or the lifetime figure
+        # is read. With no window classified it falls back to the
         # lifetime one, which is what the off arm reads anyway, so both
         # arms consult the same number and agreeing rows say nothing
         # about the mechanism.
         on = engage.get("on", [])
         if on and all(f.get("window_ticks") == "0" for f in on):
             print()
-            print("  NO WINDOW WAS EVER CLASSIFIED on the on arm, so the switch fell")
+            print("  No window was ever classified on the on arm, so the switch fell")
             print("  back to the lifetime figure the off arm already uses. The rows")
             print("  above are not a reading of this mechanism.")
         elif on and all(f.get("smt_switch") == "false" for f in on):
@@ -207,7 +207,7 @@ def main(path):
     if empties:
         print()
         print(
-            f"{empties} arm(s) had a window that dispatched nothing. A decision cannot "
+            f"{empties} arm(s) had a window that dispatched nothing. A setting cannot "
             "move in a window that never dispatched, so those rows are not evidence "
             "either way; raise the window length."
         )

@@ -1,9 +1,9 @@
 //! The hybrid entries: two implementations of one computation, and a
-//! boundary between them that is a performance decision only.
+//! boundary between them that changes only the speed.
 //!
 //! The split entries are where a fault would be silent. If the CPU and
 //! backend sub-ranges overlapped, items would be processed twice; if
-//! they left a gap, items would be skipped and the answer would simply
+//! they left a gap, items would be skipped and the result would simply
 //! be missing part of its input. Neither shows up as an error, so
 //! these check the tiling directly rather than checking that the call
 //! returned.
@@ -39,7 +39,7 @@ fn join_hybrid_propagates_a_panic_from_either_half() {
     let cpu_side = std::panic::catch_unwind(|| {
         join_hybrid(&plan, || panic!("cpu half"), || 1u32);
     });
-    assert!(cpu_side.is_err(), "a panic in the CPU half reaches the caller");
+    assert!(cpu_side.is_err(), "a panic in the CPU half gets to the caller");
 
     let backend_side = std::panic::catch_unwind(|| {
         join_hybrid(&plan, || 1u32, || panic!("backend half"));
@@ -53,22 +53,22 @@ fn join_hybrid_propagates_a_panic_from_either_half() {
 }
 
 #[test]
-fn hybrid_auto_answers_the_same_whichever_side_it_placed() {
-    // Both implementations must compute the same thing, so the answer
+fn hybrid_auto_returns_the_same_whichever_side_it_placed() {
+    // Both implementations must compute the same thing, so the result
     // is fixed and only the placement varies.
     let plan = JobPlan::new(8, 4096);
     for _ in 0..32 {
         let (value, placement) = hybrid_auto(&plan, || 6u64 * 7, || 6u64 * 7);
-        assert_eq!(value, 42, "the answer does not depend on the placement");
+        assert_eq!(value, 42, "the result does not depend on the placement");
         assert!(
             matches!(placement, Placement::Cpu | Placement::Backend | Placement::Race),
-            "the placement is one of the three documented decisions"
+            "the placement is one of the three documented placements"
         );
     }
 }
 
 #[test]
-fn hybrid_auto_stops_racing_once_it_has_learned() {
+fn hybrid_auto_stops_racing_once_it_has_measurements() {
     // Racing is the exploration mode. A site that never leaves it is
     // paying double for every call forever.
     let plan = JobPlan::new(8, 4096);
@@ -237,8 +237,8 @@ fn hybrid_pipeline_runs_each_stage_once_per_item() {
     assert_eq!(post.load(Ordering::Relaxed), n, "and the third");
 }
 
-/// A call site's learned placement outlives its process: a size bucket
-/// warmed by two races in one process is chosen warm, with no race, by the
+/// A call site's measured placement outlives its process: a size bucket
+/// warmed by two races in one process starts warm, with no race, in the
 /// next process on the host, and two processes that race once each do the
 /// same for a third. Each parent test runs this binary again, as children
 /// sharing a calibration directory of that run's own, each running one child
@@ -299,7 +299,8 @@ mod site_persists {
             Err(before) => before.duration(),
         };
         let dir = std::env::temp_dir().join(format!(
-            "flynnel-site-persists-{}-{:x}",
+            "flynnel-site-persists-{}-{}-{:x}",
+            children[0].0,
             std::process::id(),
             since_epoch.as_nanos()
         ));
@@ -345,7 +346,7 @@ mod site_persists {
         assert_eq!(
             site.choose_placement(BATCH),
             Placement::Cpu,
-            "the stored bucket exploits from its first choice"
+            "the stored bucket runs the faster side from its first placement"
         );
         assert_eq!(
             site.placement_ewmas(BATCH),
@@ -387,7 +388,7 @@ mod site_persists {
         assert_eq!(
             site.choose_placement(BATCH),
             Placement::Cpu,
-            "two stored races exploit from the first choice"
+            "two stored races run the faster side from the first placement"
         );
         assert_eq!(
             site.placement_ewmas(BATCH),

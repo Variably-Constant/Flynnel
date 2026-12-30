@@ -28,13 +28,13 @@ Describe 'the types this family exports' {
     It 'shapes every row the way its cmdlet documents' {
         foreach ($type in 'Flynnel.RaceOutcome', 'Flynnel.RaceArm', 'Flynnel.PlanArm') {
             @(Get-FlynnelTypeProperty -TypeName $type).Count |
-                Should -BeGreaterThan 0 -Because "$type must carry something"
+                Should -BeGreaterThan 0 -Because "$type must have something"
         }
     }
 }
 
 Describe 'Measure-FlynnelRaceAny' {
-    It 'answers an outcome naming one of the arms it fired' {
+    It 'writes an outcome naming one of the arms it fired' {
         $r = Measure-FlynnelRaceAny -Count 50000 -Attempts 4 -Operation Sqrt
         $r.Attempts | Should -Be 4
         $r.WinnerIndex | Should -BeGreaterOrEqual 0
@@ -55,7 +55,7 @@ Describe 'Measure-FlynnelRaceAny' {
     It 'waits for every arm, so the slowest is at least the winner' {
         # The crate's join contract, and the row must not pretend
         # otherwise: canceling a loser stops it spending more, it does
-        # not hand the call back early.
+        # not make the call return early.
         $r = Measure-FlynnelRaceAny -Count 50000 -Attempts 4 -Operation Sqrt
         $r.SlowestArmNs | Should -BeGreaterOrEqual $r.WinnerNs
         $r.TotalNs | Should -BeGreaterOrEqual $r.WinnerNs
@@ -90,7 +90,7 @@ Describe 'Measure-FlynnelRaceAny' {
     }
 
     It 'stops a loser short, or says every arm beat the signal' {
-        # Both are real answers and the row tells them apart. A loser
+        # Both are real results and the row tells them apart. A loser
         # that stopped short did fewer items than it was given; one
         # that finished first did all of them. What must not happen is
         # an arm reporting both that it was canceled and that it
@@ -126,7 +126,7 @@ Describe 'Measure-FlynnelRaceAny' {
 Describe 'Measure-FlynnelExploreSelect' {
     It 'runs every arm to completion' {
         # The difference from a race, and the reason this shape exists:
-        # a slow explorer that finds the best answer is the point, so
+        # a slow explorer that finds the best result is the point, so
         # nothing is canceled and every arm did all its items.
         $rows = @(Measure-FlynnelExploreSelect -Count 50000 -Attempts 5 `
             -Operation Sqrt -IncludeArms)
@@ -143,7 +143,7 @@ Describe 'Measure-FlynnelExploreSelect' {
             Should -Be 0
     }
 
-    It 'picks the fastest arm' {
+    It 'returns the fastest arm' {
         $rows = @(Measure-FlynnelExploreSelect -Count 50000 -Attempts 6 `
             -Operation Sqrt -IncludeArms)
         $outcome = $rows | Where-Object { $null -ne $_.Attempts } | Select-Object -First 1
@@ -184,7 +184,7 @@ Describe 'Measure-FlynnelPlanRace and Measure-FlynnelPlanExplore' {
             })
     }
 
-    It 'answers a race naming one of its candidates, with an arm per candidate' {
+    It 'writes an outcome naming one of its candidates, with an arm per candidate' {
         $rows = @(Measure-FlynnelPlanRace -Plan $script:Plans -Count $script:Count -Operation Sqrt -IncludeArms)
         $outcome = $rows | Where-Object { $null -ne $_.WinnerIndex }
         $arms = @($rows | Where-Object { $null -ne $_.BlocksDone })
@@ -216,7 +216,7 @@ Describe 'Measure-FlynnelPlanRace and Measure-FlynnelPlanExplore' {
         }
     }
 
-    It 'runs every candidate to completion in an exploration and picks the fastest' {
+    It 'runs every candidate to completion in an exploration and returns the fastest' {
         $rows = @(Measure-FlynnelPlanExplore -Plan $script:Plans -Count $script:Count -Operation Sqrt -IncludeArms)
         $outcome = $rows | Where-Object { $null -ne $_.WinnerIndex }
         $arms = @($rows | Where-Object { $null -ne $_.BlocksDone })
@@ -229,7 +229,7 @@ Describe 'Measure-FlynnelPlanRace and Measure-FlynnelPlanExplore' {
         $outcome.WinnerNs | Should -Be ($arms | Sort-Object ElapsedNs | Select-Object -First 1).ElapsedNs
         # Every candidate mapped the same input with the same kernel, so
         # the plans differ in how the work was spread and never in the
-        # answer.
+        # result.
         @($arms | Select-Object -ExpandProperty Checksum -Unique).Count | Should -Be 1
     }
 

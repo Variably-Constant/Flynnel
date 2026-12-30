@@ -8,7 +8,7 @@
 
 use pwrs::prelude::*;
 
-/// How the scheduler classifies a dispatch, which picks SMT
+/// How the scheduler classifies a dispatch, which sets SMT
 /// activation and the per-element cost estimate together.
 #[psenum(name = "Flynnel.DispatchProfile")]
 #[derive(Clone, Copy, Default)]
@@ -125,7 +125,7 @@ impl From<Variant> for flynnel::Variant {
 }
 
 /// The kernel target a plan selects. A class is a code path, not a
-/// device: what this host can reach is what Get-FlynnelBackend reports.
+/// device: what this host can use is what Get-FlynnelBackend reports.
 #[psenum(name = "Flynnel.HwClass")]
 #[derive(Clone, Copy, Default)]
 pub enum HwClass {
@@ -373,13 +373,13 @@ impl From<LeafShape> for flynnel::LeafShape {
     }
 }
 
-/// The class a site's observer learns from what it measured, or that a
+/// The class a site's observer derives from what it measured, or that a
 /// caller states outright.
 #[psenum(name = "Flynnel.WorkloadClass")]
 #[derive(Clone, Copy, Default)]
 pub enum WorkloadClass {
-    /// Tiny per-item cost, under about fifty nanoseconds, where the
-    /// dispatch decision dominates the work.
+    /// Tiny per-item cost, under about fifty nanoseconds, where
+    /// dispatching costs more than the work.
     #[default]
     FineGrain,
     /// Fifty to five hundred nanoseconds an item, port saturated.

@@ -41,7 +41,7 @@ pub struct OzakiKernels {
 impl OzakiKernels {
     /// Load the PTX into the peer's context once and resolve every
     /// entry point; compiles the `.cu` with NVRTC when the driver
-    /// rejects the checked-in PTX, and returns a driver error carrying
+    /// rejects the checked-in PTX, and returns a driver error with
     /// the refusal where the host has no NVRTC.
     pub fn load(peer: &GpuPeer) -> Result<Self, GpuPeerError> {
         let module = super::checked_in_module(

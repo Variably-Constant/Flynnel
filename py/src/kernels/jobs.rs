@@ -1,20 +1,21 @@
 //! The job protocol under `flynnel.kernels`: a kernel's job as an object
 //! its caller drives, block by block, on whatever threads it likes.
 //!
-//! A job answers what its kernel's function answers, to the bit, since a
-//! job decides every block from its input alone. `blocks(phase)` says how
-//! many blocks the open phase has, `run(phase, block)` runs one with the
-//! GIL released, so a ThreadPoolExecutor can run a phase's blocks at once,
-//! `end_phase(phase)` folds the phase once every block of it finished,
-//! and `finish()` answers once every phase has ended. `drive_serial(job)`
-//! runs a job's phases in order on the calling thread through the crate's
-//! own driver and answers the same.
+//! A job returns what its kernel's function returns, to the bit, because a
+//! job's blocks depend on its input alone. `blocks(phase)` returns how many
+//! blocks the open phase has. `run(phase, block)` runs one block with the
+//! GIL released, so a ThreadPoolExecutor can run a phase's blocks at once.
+//! `end_phase(phase)` combines the results of the phase's blocks once all
+//! of them have finished, and `finish()` returns the result once every
+//! phase has ended.
+//! `drive_serial(job)` runs a job's phases in order on the calling thread
+//! through the crate's own driver and returns the same result.
 //!
 //! A job owns a copy of its input, taken when it is made, and the crate's
 //! job borrows that copy. A block run outside the protocol raises
-//! `BlockError`; a phase ended before its blocks finished, or an answer
-//! asked for before its phases ended, raises RuntimeError in the crate's
-//! words.
+//! `BlockError`. A phase ended before its blocks finished, or a call to
+//! `finish()` before every phase has ended, raises RuntimeError with the
+//! crate's message.
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -35,7 +36,7 @@ pyo3::create_exception!(
 );
 
 mirror_enum! {
-    /// Where one block of a job's open phase stands.
+    /// The state of one block of a job's open phase.
     BlockState mirrors flynnel::kernels::BlockState in "flynnel.kernels" at "kernels" {
         /// Not yet claimed; running it now runs it.
         NotRun,
@@ -53,45 +54,46 @@ fn block_err(e: kernels::BlockError) -> PyErr {
     BlockError::new_err(e.to_string())
 }
 
-/// A crate job with the converter that answers for it, its type erased so
-/// one Python class holds every kernel's job.
+/// A crate job with the converter that turns its result into a Python
+/// object, its type erased so one Python class works for every kernel's job.
 pub(super) trait ErasedJob: Send + Sync {
     fn blocks(&self, phase: usize) -> Option<usize>;
     fn state(&self, phase: usize, block: usize) -> Option<kernels::BlockState>;
     fn run(&self, phase: usize, block: usize) -> Result<(), kernels::BlockError>;
     fn end_phase(&mut self, phase: usize) -> Result<(), kernels::Refusal>;
-    /// The answer, as the kernel's function answers it.
+    /// The result, as the kernel's function returns it.
     fn finish(self: Box<Self>, py: Python<'_>) -> PyResult<Py<PyAny>>;
 }
 
-/// The converter from the crate's answer and the job's input to the Python
-/// object the kernel's function answers.
+/// The converter from the crate's result and the job's input to the Python
+/// object the kernel's function returns.
 pub(super) type Answer<D, A> = fn(Python<'_>, A, &D) -> PyResult<Py<PyAny>>;
 
-/// A crate job and the input it borrows, held together.
+/// A crate job and the input it borrows, stored together.
 ///
-/// The input lives in an allocation this holder owns and frees in `Drop`,
-/// after dropping the job, so the input outlives every use of the borrow
-/// the job holds. Nothing else reads or writes the input while the job
-/// lives; the converter reads it once `finish` has consumed the job.
+/// The input is in an allocation this `Owned` owns and frees in `Drop`,
+/// after dropping the job, so the input outlives every use of the job's
+/// borrow of it. Nothing else reads or writes the input until the job is
+/// dropped; the converter reads it once `finish` has consumed the job.
 pub(super) struct Owned<D: 'static, J: CrateJob + 'static> {
     job: Option<J>,
     input: *mut D,
     answer: Answer<D, J::Answer>,
 }
 
-// SAFETY: `input` is reached only through the job while the job lives and
-// through `finish` once it is gone. The job is Send, and the input is Send
-// and Sync, so moving the holder to another thread moves only Send data.
+// SAFETY: `input` is accessed only through the job until the job is
+// dropped, and through `finish` after that. The job is Send, and the input
+// is Send and Sync, so moving the `Owned` to another thread moves only Send
+// data.
 unsafe impl<D: Send + Sync + 'static, J: CrateJob + Send + 'static> Send for Owned<D, J> {}
-// SAFETY: as for Send. Shared use reaches the input only through the job,
-// which is Sync, as every crate job is.
-unsafe impl<D: Send + Sync + 'static, J: CrateJob + Send + 'static> Sync for Owned<D, J> {}
+// SAFETY: as for Send. Shared use accesses the input only through the job,
+// which is Sync.
+unsafe impl<D: Send + Sync + 'static, J: CrateJob + Send + Sync + 'static> Sync for Owned<D, J> {}
 
 impl<D: 'static, J: CrateJob + 'static> Owned<D, J> {
     /// `input` moved into an allocation of its own, the job `make` builds
-    /// over it, and `answer` to answer for it. A refusal from `make` frees
-    /// the input.
+    /// over it, and `answer` to convert its result. A refusal from `make`
+    /// frees the input.
     pub(super) fn new(
         input: D,
         make: impl FnOnce(&'static mut D) -> Result<J, kernels::Refusal>,
@@ -103,9 +105,9 @@ impl<D: 'static, J: CrateJob + 'static> Owned<D, J> {
             input: raw,
             answer,
         };
-        // SAFETY: `raw` is a live allocation this holder owns until `Drop`
-        // frees it, and `Drop` drops the job first, so the reference never
-        // outlives the input. The job is its only holder while it lives.
+        // SAFETY: `raw` is an allocation this `Owned` owns until `Drop` frees
+        // it, and `Drop` drops the job first, so the reference never outlives
+        // the input. Until the job is dropped, only the job uses the reference.
         let borrowed: &'static mut D = unsafe { &mut *raw };
         owned.job = Some(make(borrowed)?);
         Ok(owned)
@@ -124,7 +126,7 @@ impl<D: 'static, J: CrateJob + 'static> Drop for Owned<D, J> {
 impl<D, J> ErasedJob for Owned<D, J>
 where
     D: Send + Sync + 'static,
-    J: CrateJob + Send + 'static,
+    J: CrateJob + Send + Sync + 'static,
 {
     fn blocks(&self, phase: usize) -> Option<usize> {
         self.job.as_ref().and_then(|job| job.blocks(phase))
@@ -146,24 +148,24 @@ where
             Some(job) => job.end_phase(phase),
             None => Err(kernels::Refusal {
                 id: kernels::RefusalId::Internal,
-                message: format!("phase {phase} was ended after the job answered"),
+                message: format!("phase {phase} was ended after the job returned its result"),
             }),
         }
     }
 
     fn finish(mut self: Box<Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let Some(job) = self.job.take() else {
-            return Err(PyRuntimeError::new_err("the job's answer was taken already"));
+            return Err(PyRuntimeError::new_err("the job's result was taken already"));
         };
         let answer = py.detach(|| job.finish()).map_err(refusal_err)?;
-        // SAFETY: `finish` consumed the job, so no borrow of the input is
-        // live, and the input stays allocated until this holder drops.
+        // SAFETY: `finish` consumed the job, so nothing borrows the input any
+        // more, and the input stays allocated until this `Owned` is dropped.
         let input = unsafe { &*self.input };
         (self.answer)(py, answer, input)
     }
 }
 
-/// One kernel's job: its blocks, for its caller to run, and its answer.
+/// One kernel's job: its blocks, for its caller to run, and its result.
 #[pyclass(module = "flynnel.kernels")]
 pub struct Job {
     kernel: &'static str,
@@ -171,7 +173,7 @@ pub struct Job {
 }
 
 impl Job {
-    /// A job of `kernel`, answering as that kernel's function answers.
+    /// A job of `kernel` that returns what that kernel's function returns.
     pub(super) fn new<D, J>(kernel: &'static str, owned: Owned<D, J>) -> Self
     where
         D: Send + Sync + 'static,
@@ -185,7 +187,7 @@ impl Job {
 
     fn answered(kernel: &str) -> PyErr {
         PyRuntimeError::new_err(format!(
-            "this {kernel} job has answered, and a job answers once"
+            "this {kernel} job has returned its result, and a job returns its result only once"
         ))
     }
 
@@ -204,7 +206,8 @@ impl Job {
         }
     }
 
-    /// The answer, taking the job.
+    /// Returns the job's result. The job is used up, so a second call raises
+    /// RuntimeError.
     fn take_answer(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match self.inner.take() {
             Some(job) => job.finish(py),
@@ -227,7 +230,7 @@ impl Job {
         Ok(self.live()?.blocks(phase))
     }
 
-    /// Where block `block` of `phase` stands, or None when `phase` is not
+    /// The state of block `block` of `phase`, or None when `phase` is not
     /// open or has no such block.
     fn state(&self, phase: usize, block: usize) -> PyResult<Option<BlockState>> {
         Ok(self.live()?.state(phase, block).map(BlockState::from))
@@ -249,15 +252,17 @@ impl Job {
         py.detach(|| job.end_phase(phase)).map_err(refusal_err)
     }
 
-    /// The answer, once every phase has ended: what the kernel's function
-    /// answers for the same input. A job answers once.
+    /// Returns the result once every phase has ended: what the kernel's
+    /// function returns for the same input. A job returns its result only
+    /// once.
     fn finish(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.take_answer(py)
     }
 }
 
-/// A Python job's phases as a crate job that answers nothing, so the
-/// crate's own driver runs them; the answer is taken after, with the GIL.
+/// A Python job's phases as a crate job that returns nothing, so the
+/// crate's own driver runs them. The result is taken after that, with the
+/// GIL held.
 struct Phases<'a>(&'a mut dyn ErasedJob);
 
 impl CrateJob for Phases<'_> {
@@ -285,7 +290,7 @@ impl CrateJob for Phases<'_> {
 }
 
 /// Runs `job`'s phases in order on the calling thread with the GIL
-/// released, through the crate's own serial driver, and answers what
+/// released, through the crate's own serial driver, and returns what
 /// `job.finish()` would.
 #[pyfunction]
 fn drive_serial(py: Python<'_>, job: &Bound<'_, Job>) -> PyResult<Py<PyAny>> {

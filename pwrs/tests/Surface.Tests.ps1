@@ -3,13 +3,13 @@
 #
 # Every other suite checks what a command does. This one checks that
 # the command exists, is named to the house pattern, declares what it
-# emits, documents itself, and is reached by some suite. A binding is
-# missing a thing and nothing says so: the module imports, every test
+# emits, documents itself, and is called by some suite. A binding is
+# missing a thing and nothing reports it: the module imports, every test
 # passes, and the gap is invisible until someone needs it. That is the
 # defect class this campaign has found nine times, and this file is
 # the instrument against it.
 #
-# The gate reads the module itself rather than a list kept here, so a
+# The gate reads the module itself rather than a list written here, so a
 # command added tomorrow is in scope tomorrow without anyone
 # remembering to add it. The one list this file owns is the bulk-form
 # table at the end, which encodes a rule a reader would otherwise have
@@ -24,7 +24,7 @@ BeforeAll {
     $script:Aliases = @($script:Module.ExportedAliases.Values)
 
     # The aliases that are not a cmdlet's Fly alias, each with the
-    # cmdlet it resolves to. Invoke-FlynnelSort answers to the Sort- names
+    # cmdlet it resolves to. Invoke-FlynnelSort runs under the Sort- names
     # because Sort is not an approved verb and scripts call it by them.
     # Named here rather than filtered out of the alias checks, so a
     # second name nobody documents still fails them.
@@ -34,7 +34,7 @@ BeforeAll {
     }
 
     # Every other suite's text, for the check that each command is
-    # reached by one. Read once rather than per command.
+    # called by one. Read once rather than per command.
     $script:SuiteText = (Get-ChildItem -Path $PSScriptRoot -Filter '*.Tests.ps1' |
         Where-Object Name -ne 'Surface.Tests.ps1' |
         ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }) -join "`n"
@@ -45,7 +45,7 @@ BeforeAll {
     # Every exported type, so the class and enum checks read the
     # assembly rather than a list.
     #
-    # The generated shell carries a build-identity suffix, so the name
+    # The generated shell has a build-identity suffix, so the name
     # is Flynnel.Shell.<hash>. Matching it exactly left Exported empty
     # and every class and enum check in this file passed over nothing,
     # which is the shape those checks exist to catch.
@@ -225,7 +225,7 @@ Describe 'help' {
             $examples = @((Get-Help $cmdlet.Name -ErrorAction SilentlyContinue).Examples.Example)
             if ($examples.Count -eq 0) { $bad += $cmdlet.Name }
         }
-        $bad.Count | Should -Be 0 -Because ("these carry no example: " + ($bad -join ', '))
+        $bad.Count | Should -Be 0 -Because ("these have no example: " + ($bad -join ', '))
     }
 
     It 'describes every parameter' {
@@ -240,14 +240,14 @@ Describe 'help' {
                 }
             }
         }
-        $bad.Count | Should -Be 0 -Because ("these parameters carry no description: " +
+        $bad.Count | Should -Be 0 -Because ("these parameters have no description: " +
             ($bad -join ', '))
     }
 
     It 'names only parameters that exist in every example' {
-        # The three checks above ask whether help is present. This one
-        # asks whether a piece of it is correct, which is the half a
-        # structural check cannot reach: an example naming a parameter
+        # The three checks above test whether help is present. This one
+        # tests whether a piece of it is correct, which is the half a
+        # structural check cannot see: an example naming a parameter
         # the cmdlet does not take is wrong in the way a reader finds
         # by running it.
         #
@@ -302,7 +302,7 @@ Describe 'help' {
         # The dot-then-capital is what separates a type from a file:
         # Flynnel.psd1 does not match, Flynnel.PassRegistry does.
         $known = @($script:Exported | ForEach-Object FullName)
-        # The generated assembly carries a build-identity suffix, so
+        # The generated assembly has a build-identity suffix, so
         # its own name is not in the exported-type list.
         $known += 'Flynnel.Shell'
         $bad = @()
@@ -323,7 +323,7 @@ Describe 'help' {
         # command by a name the module no longer has. A rename moves
         # the command and leaves every reference to it reading
         # correctly, because prose is not compiled. A name the module
-        # exports as an alias is one it answers to, so help may use it.
+        # exports as an alias is one it runs under, so help may use it.
         $known = @($script:Cmdlets | ForEach-Object Name) + @($script:Aliases | ForEach-Object Name)
         $bad = @()
         foreach ($cmdlet in $script:Cmdlets) {
@@ -339,7 +339,7 @@ Describe 'help' {
     }
 }
 
-Describe 'every command is reached by a suite' {
+Describe 'every command is called by a suite' {
     It 'names every cmdlet in some other suite' {
         # A command added to the module and not to a suite passes every
         # test in the folder, because no test mentions it. This is the
@@ -398,7 +398,7 @@ Describe 'the exported types' {
                 Where-Object { $_.DeclaringType -eq $type })
             if ($members.Count -eq 0) { $bare += $type.FullName }
         }
-        $bare.Count | Should -Be 0 -Because ("these types carry nothing: " + ($bare -join ', '))
+        $bare.Count | Should -Be 0 -Because ("these types have nothing: " + ($bare -join ', '))
     }
 
     It 'gives every proxy class a Dispose' {
@@ -510,7 +510,7 @@ Describe 'the wiki reference page' {
         })
     }
 
-    It 'is where the tree keeps it' {
+    It 'is where the tree stores it' {
         Test-Path -LiteralPath $script:PagePath | Should -BeTrue -Because $script:PagePath
     }
 
@@ -550,7 +550,7 @@ Describe 'the wiki reference page' {
         }
     }
 
-    It 'gives each family heading the number of rows its tables hold, summing to the total' {
+    It 'gives each family heading the number of rows its tables contain, summing to the total' {
         $wrong = @()
         $sum = 0
         foreach ($section in ($script:Page -split '(?m)^(?=## )')) {

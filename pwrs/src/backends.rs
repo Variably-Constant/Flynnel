@@ -4,11 +4,11 @@
 //! # An absent device is a row, never a missing row
 //!
 //! Every backend the crate names gets a row, on every host. A row
-//! saying `Registered` false and `Available` false is the answer for a
-//! machine without that device, and it is a different answer from no
+//! saying `Registered` false and `Available` false is the result for a
+//! machine without that device, and it is a different result from no
 //! row at all - which is what a caller would get if the family only
 //! listed what it found, and which reads identically to a capability
-//! the module forgot to bind. This module ships with every one of the
+//! the module left unbound. This module ships with every one of the
 //! crate's features on, so the code for each backend is compiled in
 //! everywhere and its absence is always a runtime fact.
 //!
@@ -18,7 +18,7 @@
 //! process's registry. `Available` is whether the host's probe finds
 //! the runtime - a library that loads, a device node that opens.
 //! `Detected` is whether the crate's own sweep put it in the list it
-//! would pick from. They come apart in both directions: a CUDA
+//! routes among. They come apart in both directions: a CUDA
 //! runtime can load on a machine with no card, and a backend a
 //! consumer registered by hand is registered without any probe having
 //! passed. Reporting one of the three as though it were the others is
@@ -88,9 +88,9 @@ fn refusal(id: &str, e: &BackendError, message: String) -> PsError {
 
 /// Which kind of device a backend drives.
 ///
-/// The crate's own `Backend` carries a device id in most of its
-/// variants, so it is a data-carrying enum: the kind comes across as
-/// this, and the id rides beside it on the row. A fieldless enum is
+/// The crate's own `Backend` has a device id in most of its variants,
+/// so it is an enum whose variants have data: the kind comes across as
+/// this, and the id is beside it on the row. A fieldless enum is
 /// what a shell can compare and complete against.
 #[psenum(name = "Flynnel.BackendKind")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -111,7 +111,7 @@ pub enum BackendKind {
     /// A WebAssembly runtime, which is a backend in the dispatch sense
     /// without being a device.
     Wasm,
-    /// A peer process reached through a memory-mapped deque.
+    /// A peer process accessed through a memory-mapped deque.
     SharedMemoryWorker,
     /// A backend a consumer registered under an id the taxonomy does
     /// not name.
@@ -123,7 +123,7 @@ pub enum BackendKind {
 impl BackendKind {
     /// Every kind that can be enumerated without knowing an id.
     ///
-    /// Custom is absent on purpose: its variant carries a caller's own
+    /// Custom is absent on purpose: its variant has a caller's own
     /// u32 and there is no set of them to walk, so a Custom backend
     /// appears in a listing only when it has been registered.
     pub(crate) const ENUMERABLE: [BackendKind; 9] = [
@@ -158,8 +158,8 @@ impl BackendKind {
 
     /// Whether this host's probe finds the runtime behind the kind.
     ///
-    /// The probes are the crate's own and each answers for the kind
-    /// rather than for a particular device, which is why this takes no
+    /// The probes are the crate's own and each reports on the kind
+    /// rather than on a particular device, which is why this takes no
     /// id. The CPU is not probed: it is the one backend that cannot be
     /// absent.
     fn available(self) -> bool {
@@ -174,7 +174,7 @@ impl BackendKind {
             BackendKind::SharedMemoryWorker => detect::shared_memory_worker_available(),
             BackendKind::Wgpu => detect::wgpu_available(),
             // A consumer's own backend has no probe the crate could
-            // run, so the only honest answer is whether it is there.
+            // run, so the only honest result is whether it is there.
             BackendKind::Custom => false,
         }
     }
@@ -184,7 +184,7 @@ impl BackendKind {
     fn probe(self) -> &'static str {
         match self {
             BackendKind::Cpu => "not probed: the CPU backend cannot be absent",
-            BackendKind::Cuda => "loads the CUDA driver library and asks it for a device count",
+            BackendKind::Cuda => "loads the CUDA driver library and reads a device count from it",
             BackendKind::Rocm => "loads the ROCm runtime library",
             BackendKind::Metal => "compiled for a target where Metal exists",
             BackendKind::Tpu => "looks for a TPU device node or the runtime library",
@@ -214,8 +214,8 @@ impl From<CrateBackend> for BackendKind {
     }
 }
 
-/// The device id carried by a backend, or zero for the variants that
-/// carry none.
+/// The device id a backend has, or zero for the variants that have
+/// none.
 pub(crate) fn device_id_of(b: CrateBackend) -> u32 {
     match b {
         CrateBackend::Cpu | CrateBackend::Ane => 0,
@@ -232,10 +232,9 @@ pub(crate) fn device_id_of(b: CrateBackend) -> u32 {
 
 // Flynnel.Placement is not bound here. It reports where a dispatch
 // ran, and nothing in this slice runs one: these cmdlets read the
-// registry and the routing decision without launching anything, so
-// there is no placement for them to report. It arrives with
-// the cmdlets that produce one, rather than being exported now as a
-// type nothing in the module ever answers with.
+// registry and the route without launching anything, so
+// there is no placement for them to report. A type that no cmdlet in
+// the module returns is not exported.
 
 // ---------------------------------------------------------------------
 // Backends
@@ -247,8 +246,8 @@ pub(crate) fn device_id_of(b: CrateBackend) -> u32 {
 pub struct BackendRow {
     /// Which kind of device.
     pub kind: BackendKind,
-    /// The device or backend id it carries. Zero for the kinds that
-    /// carry none, which is not a device zero.
+    /// The device or backend id it has. Zero for the kinds that
+    /// have none, which is not a device zero.
     pub device_id: u32,
     /// The crate's own short name for it.
     pub name: String,
@@ -263,14 +262,14 @@ pub struct BackendRow {
     /// load on a machine with no card, so this is not the same as a
     /// usable device.
     pub available: bool,
-    /// Whether the crate's own sweep put it in the list a plan would
-    /// pick from.
+    /// Whether the crate's own sweep put it in the list a plan
+    /// routes among.
     pub detected: bool,
     /// What the probe looks at, so a reading can be argued with.
     pub probe: String,
     /// Lanes one instruction drives. One on a backend that is not
     /// SIMT. Zero when nothing is registered, because a capability is
-    /// a property of an implementation and there is none to ask.
+    /// a property of an implementation and there is none to read from.
     pub simt_width: u32,
     /// Threads the backend will keep in flight. Zero when nothing is
     /// registered.
@@ -289,7 +288,7 @@ pub struct BackendRow {
     /// Streaming multiprocessors on this CUDA device, which is what a
     /// launch geometry is sized against. Zero unless SmCountKnown.
     pub sm_count: u32,
-    /// Whether SmCount was read. Only a CUDA device answers it, and
+    /// Whether SmCount was read. Only a CUDA device reports it, and
     /// only when the driver loaded and reported one, so a zero here
     /// with this false is an unread number rather than a device with
     /// no multiprocessors.
@@ -322,8 +321,8 @@ pub(crate) fn row_for(backend: CrateBackend, detected: &[CrateBackend]) -> Backe
         capabilities_into(&mut row, &implementation.capabilities());
     }
     // Only a CUDA device has one, and only when the driver loaded and
-    // answered. Asked of the device this row names rather than of
-    // device zero, so a second card reports its own.
+    // reported one. Read from the device this row names rather than
+    // from device zero, so a second card reports its own.
     if kind == BackendKind::Cuda
         && let Some(count) = detect::cuda_sm_count(row.device_id as usize)
     {
@@ -333,11 +332,11 @@ pub(crate) fn row_for(backend: CrateBackend, detected: &[CrateBackend]) -> Backe
     row
 }
 
-/// Reads every backend this build carries, whether each is registered,
+/// Reads every backend this build has, whether each is registered,
 /// whether this host's probe finds it, and what a registered one can
 /// do.
 ///
-/// A backend the host does not have is a row saying so, never a
+/// A backend the host does not have is a row reporting it, never a
 /// missing row: this module ships with every backend feature on, so
 /// the code is present everywhere and absence is always a runtime
 /// fact. A missing row would read like a capability nobody bound.
@@ -366,7 +365,7 @@ pub struct GetFlynnelBackend {
     /// Only this kind.
     #[param(position = 0)]
     pub kind: Option<BackendKind>,
-    /// The device id to ask about, for the kinds that carry one.
+    /// The device id to read, for the kinds that have one.
     /// Defaults to zero, which is the first device rather than none.
     #[param(position = 1)]
     pub device_id: Option<u32>,
@@ -378,13 +377,13 @@ impl Cmdlet for GetFlynnelBackend {
         // Touching the registry is what registers the CPU backend: it
         // arrives on first access, and a listing that ran before
         // anything had touched it would report the one backend that
-        // cannot be absent as unregistered. The answer is checked
+        // cannot be absent as unregistered. The result is checked
         // rather than discarded, because a false here would mean every
         // row below reads against a registry that did not initialize.
         if !ensure_default_registered() {
             pwrs::warning!(
                 ps,
-                "the CPU backend is not registered, which should not be reachable: every \
+                "the CPU backend is not registered, which should not happen: every \
                  row below reads a registry that failed to initialize, so Registered is \
                  unreliable on all of them"
             )?;
@@ -429,7 +428,7 @@ pub struct BackendProbe {
     pub kind: BackendKind,
     /// The crate's short name for it.
     pub name: String,
-    /// What the probe answered, now rather than at startup.
+    /// What the probe found, now rather than at startup.
     pub available: bool,
     /// Whether an implementation is registered, which is a separate
     /// question and does not follow from the probe.
@@ -441,10 +440,10 @@ pub struct BackendProbe {
 /// Runs the host's detection probe now and writes what it found.
 ///
 /// Get-FlynnelBackend reports the same Available column; this is the
-/// form for asking again, after plugging something in or loading a
+/// form for checking again, after plugging something in or loading a
 /// runtime, without reading everything else.
 ///
-/// The probe answers for the kind rather than for one device, so it
+/// The probe reports on the kind rather than on one device, so it
 /// takes no device id. A runtime that loads is not a device that
 /// works: Available true and a failing dispatch are consistent, and
 /// the Probe column says what was actually looked at.
@@ -540,7 +539,7 @@ pub struct CudaDevice {
     pub memory_bus_bits: u32,
     /// Threads in a warp.
     pub warp_size: u32,
-    /// Most threads one block can hold.
+    /// Most threads in one block.
     pub max_threads_per_block: u32,
     /// Most threads resident on one multiprocessor.
     pub max_threads_per_multiprocessor: u32,
@@ -601,9 +600,9 @@ impl CudaDevice {
 /// semaphore of theirs was made on is found for Import-FlynnelGpuBuffer.
 ///
 /// A host whose CUDA driver does not load writes no rows and warns that
-/// the driver is not there, which is a different answer from a driver
+/// the driver is not there, which is a different result from a driver
 /// that enumerates no device. A fact the driver refuses is an error for
-/// that device alone; the driver's own answer is written to the
+/// that device alone; the driver's own message is written to the
 /// process's standard error beside it.
 ///
 /// # Examples
@@ -683,7 +682,7 @@ impl Cmdlet for GetFlynnelCudaDevice {
 // ---------------------------------------------------------------------
 
 /// One adapter wgpu lists on this host: a GPU, or a software device, as
-/// one graphics API reaches it, so a GPU two APIs reach is two rows.
+/// one graphics API gets to it, so a GPU two APIs find is two rows.
 #[psclass(name = "Flynnel.WgpuAdapter")]
 #[derive(Clone, Default)]
 pub struct WgpuAdapter {
@@ -692,7 +691,7 @@ pub struct WgpuAdapter {
     pub device_id: u32,
     /// The adapter's name.
     pub name: String,
-    /// The graphics API wgpu reaches it through: Vulkan, Metal, Dx12 or Gl.
+    /// The graphics API wgpu gets to it through: Vulkan, Metal, Dx12 or Gl.
     pub api: String,
     /// What kind of device it is: DiscreteGpu, IntegratedGpu, VirtualGpu,
     /// Cpu or Other.
@@ -709,10 +708,10 @@ pub struct WgpuAdapter {
 
 /// Reads the adapters wgpu lists on this host, or one of them.
 ///
-/// The process lists them once, on the first thread that asks, and no device
-/// is opened. A host with no GPU driver wgpu can load writes no rows, which
-/// is a different answer from a list another thread is still making, which
-/// is an error.
+/// The process lists them once, on the first thread that reads them, and no
+/// device is opened. A host with no GPU driver wgpu can load writes no rows,
+/// which is a different result from a list another thread is still making,
+/// which is an error.
 ///
 /// # Examples
 ///
@@ -793,7 +792,7 @@ pub struct AccelOp {
     /// The name it registered under.
     pub name: String,
     /// Bytes each item moves across the bus, which the routing gate
-    /// reads to decide whether a transfer is worth making. Zero means
+    /// reads when it checks whether a transfer is worth making. Zero means
     /// the op did not declare a per-item cost.
     pub bytes_per_item: u32,
     /// Whether any backend has a kernel bound for it. False means
@@ -809,11 +808,12 @@ pub struct AccelOp {
 /// Reads every accelerator operation registered in this process.
 ///
 /// An operation is a CPU implementation plus zero or more device
-/// kernels bound against it; a dispatch picks between them. The list
+/// kernels bound against it; a dispatch uses one of them. The list
 /// is empty in a session where nothing has registered one, and that is
 /// the ordinary state: the crate registers its linear-algebra
-/// operations only when a caller asks it to, so an empty list means
-/// nothing has asked rather than that the build lacks them.
+/// operations only when a caller calls its register function, so an
+/// empty list means nothing has called it rather than that the build
+/// lacks them.
 ///
 /// Register-FlynnelAccelOp registers one with a script block as its CPU
 /// side, and Set-FlynnelAccelKernel binds a kernel to one.
@@ -833,7 +833,7 @@ pub struct AccelOp {
 )]
 #[derive(Default)]
 pub struct GetFlynnelAccelOp {
-    /// Only operations whose name contains this text, or, when it holds a
+    /// Only operations whose name contains this text, or, when it contains a
     /// wildcard character, whose whole name matches it as -like does.
     #[param(
         position = 0,
@@ -904,14 +904,14 @@ pub struct AccelTarget {
 /// Reads which backend an operation would route to under a plan,
 /// without running it.
 ///
-/// This is the routing decision alone. It launches nothing, moves
-/// nothing across the bus, and answers what the plan's hint, the
+/// This is the route alone. It launches nothing, moves
+/// nothing across the bus, and writes what the plan's hint, the
 /// bindings and the registry resolve to right now.
 ///
-/// A false RoutedToBackend is a real answer and the common one: it
+/// A false RoutedToBackend is a real result and the common one: it
 /// means the CPU implementation would run, whether because nothing is
 /// bound, because the plan's hint names a backend with no kernel for
-/// this operation, or because no plan hint picks a device.
+/// this operation, or because no plan hint names a device.
 ///
 /// # Examples
 ///
@@ -930,7 +930,7 @@ pub struct GetFlynnelAccelTarget {
     /// The operation's registered name.
     #[param(mandatory, position = 0)]
     pub name: String,
-    /// The plan whose backend hint decides the routing. A bare plan
+    /// The plan whose backend hint sets the routing. A bare plan
     /// when unset, which routes by the registry alone.
     #[param(position = 1)]
     pub plan: Option<crate::plan::Plan>,

@@ -1,5 +1,5 @@
 //! Probe whether the CUDA backend constructs successfully on the
-//! current host AND can launch a real Newton-sqrt PTX kernel with
+//! current host and can launch a real Newton-sqrt PTX kernel with
 //! H2D + kernel + D2H round-trip.
 //!
 //! Run with:

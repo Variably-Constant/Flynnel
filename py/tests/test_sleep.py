@@ -1,6 +1,6 @@
 """How a thread sleeps: the parker one thread waits on and others wake, the
-wait strategies a parker chooses between, the process's wait controller, and
-the count of waits whose monitor did not hold."""
+wait strategies a parker can use, the process's wait controller, and the
+count of waits in which the host's monitor wait did not work."""
 
 import threading
 
@@ -14,7 +14,7 @@ MONITOR_WAITS = [WaitStrategy.Waitpkg, WaitStrategy.Monitorx]
 
 def wake_from_another_thread(parker, flag):
     """Sets ``flag`` and unparks ``parker`` from a thread of its own, and
-    answers that thread."""
+    returns that thread."""
 
     def wake():
         flag.set()
@@ -25,21 +25,21 @@ def wake_from_another_thread(parker, flag):
     return waker
 
 
-def test_the_baseline_is_the_kernel_park_and_pick_answers_a_strategy():
+def test_the_baseline_is_the_kernel_park_and_pick_returns_a_strategy():
     assert WaitStrategy.baseline() == WaitStrategy.StdPark
     assert isinstance(WaitStrategy.pick(), WaitStrategy)
 
 
-def test_a_parker_follows_the_controller_and_a_pinned_one_holds_its_strategy():
+def test_a_parker_follows_the_controller_and_a_pinned_one_always_uses_its_strategy():
     assert isinstance(Parker(8).wait_strategy(), WaitStrategy)
     pinned = Parker.with_strategy(8, WaitStrategy.StdPark)
     assert pinned.wait_strategy() == WaitStrategy.StdPark
 
 
-def test_many_parkers_live_at_once():
-    # The crate aligns a parker to its own cache line and Python places an
-    # instance at 16 bytes, so the binding holds each parker in a box of its
-    # own; instances at every placement Python picks then all work.
+def test_many_parkers_work_at_once():
+    # The crate aligns a parker to its own cache line and Python aligns an
+    # instance to only 16 bytes, so the binding stores each parker in a Box
+    # of its own. Instances then work at any address Python allocates.
     parkers = [Parker(1) for _ in range(256)]
     assert all(isinstance(parker.wait_strategy(), WaitStrategy) for parker in parkers)
 
@@ -62,7 +62,7 @@ def test_a_ready_predicate_returns_without_parking():
     assert Parker(4).park_until(lambda: True) is True
 
 
-def test_a_wake_sent_before_a_kernel_park_is_kept_for_it():
+def test_a_wake_sent_before_a_kernel_park_is_stored_for_it():
     parker = Parker.with_strategy(2, WaitStrategy.StdPark)
     parker.unpark()
     assert parker.park_until(lambda: False) is True
@@ -123,12 +123,12 @@ def test_the_controller_reports_what_it_has_measured():
     assert repr(report).startswith("WaitControllerReport(baseline_ns=")
 
 
-def test_monitor_doubts_answer_a_count_and_a_span():
+def test_monitor_doubts_returns_a_count_and_a_span():
     doubts, span = sleep.monitor_doubts()
     assert isinstance(doubts, int) and doubts >= 0
     assert isinstance(span, int) and span >= 0
 
 
-def test_monitor_wait_held_warns_that_it_is_deprecated_and_answers_true():
+def test_monitor_wait_held_warns_that_it_is_deprecated_and_returns_true():
     with pytest.warns(DeprecationWarning, match="monitor_doubts"):
         assert sleep.monitor_wait_held() is True

@@ -1,19 +1,21 @@
 //! The shared region: a memory-mapped file registered with the CUDA
-//! driver so the SAME physical pages are addressable by this process,
+//! driver so the same physical pages are addressable by this process,
 //! by other processes mapping the same file, and by GPU kernels.
 //!
 //! Registration uses `cuMemHostRegister_v2(.., DEVICEMAP)` through
 //! cudarc's dynamically loaded driver bindings - no CUDA toolkit is
 //! involved at build time. The device observes the region at a
-//! DIFFERENT virtual address (`cuMemHostGetDevicePointer_v2`), so all
+//! different virtual address (`cuMemHostGetDevicePointer_v2`), so all
 //! cross-device state is exchanged as byte offsets and translated on
 //! each side ([`PeerRegion::dev_base`] + offset for kernel arguments).
 //!
-//! Drop order is load-bearing: unregister BEFORE the mapping unmaps
+//! Drop order is load-bearing: unregister before the mapping unmaps
 //! and the file closes (mirrors the mmap-then-file teardown rule the
 //! storage tier uses on Windows).
 
+use std::cell::Cell;
 use std::fs::OpenOptions;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -22,15 +24,18 @@ use cudarc::driver::CudaContext;
 use cudarc::driver::sys as cu;
 use memmap2::MmapMut;
 
-use super::GpuPeerError;
+use super::{GpuPeerError, note_teardown};
 use super::layout::{self, Geometry};
 
 /// `CU_MEMHOSTREGISTER_DEVICEMAP`: map the registered range into the
 /// device address space (cuda.h flag value).
 const REGISTER_DEVICEMAP: u32 = 0x02;
 
-/// A file-backed, page-locked, GPU-visible shared region.
+/// A file-backed, page-locked, GPU-visible shared region. It is `Send` and
+/// not `Sync`, because [`Self::write_bytes`] is right for one thread at a
+/// time.
 pub struct PeerRegion {
+    _one_thread: PhantomData<Cell<()>>,
     ctx: Arc<CudaContext>,
     map: MmapMut,
     dev_base: u64,
@@ -67,6 +72,7 @@ impl PeerRegion {
         remove_on_drop: bool,
     ) -> Result<Self, GpuPeerError> {
         let mut region = Self {
+            _one_thread: PhantomData,
             ctx: Arc::clone(ctx),
             map,
             dev_base: 0,
@@ -147,22 +153,36 @@ impl PeerRegion {
     /// The shared u32 word at a byte offset, as an atomic.
     #[inline]
     fn word_u32(&self, off: usize) -> &AtomicU32 {
-        debug_assert!(off + 4 <= self.geometry.region_bytes());
-        debug_assert!(off.is_multiple_of(4));
-        // SAFETY: the offset is in bounds and 4-byte aligned in a
-        // page-aligned mapping that lives as long as `self`; every host
+        assert!(off.is_multiple_of(4), "offset {off} is not a u32 word's");
+        // SAFETY: `at` checked the bounds, and the offset is 4-byte aligned
+        // in a page-aligned mapping that lives as long as `self`; every host
         // access to a shared word is atomic, which is what the device's
         // concurrent accesses require.
-        unsafe { AtomicU32::from_ptr(self.base_ptr().add(off).cast::<u32>()) }
+        unsafe { AtomicU32::from_ptr(self.at(off, 4).cast::<u32>()) }
+    }
+
+    /// The address of `len` bytes at `off`.
+    ///
+    /// # Panics
+    ///
+    /// When they are not all inside the region.
+    #[inline]
+    fn at(&self, off: usize, len: usize) -> *mut u8 {
+        let bytes = self.map.len();
+        assert!(
+            len <= bytes && off <= bytes - len,
+            "{len} bytes at offset {off} are not inside the region of {bytes} bytes"
+        );
+        // SAFETY: the check above.
+        unsafe { self.base_ptr().add(off) }
     }
 
     /// The shared u64 word at a byte offset, as an atomic.
     #[inline]
     fn word_u64(&self, off: usize) -> &AtomicU64 {
-        debug_assert!(off + 8 <= self.geometry.region_bytes());
-        debug_assert!(off.is_multiple_of(8));
+        assert!(off.is_multiple_of(8), "offset {off} is not a u64 word's");
         // SAFETY: as in `word_u32`, 8-byte aligned.
-        unsafe { AtomicU64::from_ptr(self.base_ptr().add(off).cast::<u64>()) }
+        unsafe { AtomicU64::from_ptr(self.at(off, 8).cast::<u64>()) }
     }
 
     /// Relaxed u32 load at a byte offset; the protocol's fences order it.
@@ -190,26 +210,23 @@ impl PeerRegion {
     }
 
     /// Copy `src` into the region at `off` (payload writes; the
-    /// release fence + index store come AFTER this returns).
+    /// release fence + index store come after this returns).
     #[inline]
     pub fn write_bytes(&self, off: usize, src: &[u8]) {
-        debug_assert!(off + src.len() <= self.geometry.region_bytes());
-        // SAFETY: bounds asserted; the destination slot is owned by the
-        // producer until the index store publishes it.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), self.base_ptr().add(off), src.len());
-        }
+        let to = self.at(off, src.len());
+        // SAFETY: `at` checked the bounds; one thread at a time uses the
+        // region, and the slot is the producer's until the index store
+        // publishes it.
+        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), to, src.len()) };
     }
 
     /// Copy `len` bytes from the region at `off` into `dst`.
     #[inline]
     pub fn read_bytes(&self, off: usize, dst: &mut [u8]) {
-        debug_assert!(off + dst.len() <= self.geometry.region_bytes());
-        // SAFETY: bounds asserted; the source slot was released to the
-        // producer by the consumer's index store (acquire observed).
-        unsafe {
-            core::ptr::copy_nonoverlapping(self.base_ptr().add(off), dst.as_mut_ptr(), dst.len());
-        }
+        let from = self.at(off, dst.len());
+        // SAFETY: `at` checked the bounds; the source slot was released to
+        // the producer by the consumer's index store (acquire observed).
+        unsafe { core::ptr::copy_nonoverlapping(from, dst.as_mut_ptr(), dst.len()) };
     }
 
     /// Full store fence: payload writes drain before the index store
@@ -256,7 +273,7 @@ fn size_and_map(file: &std::fs::File, bytes: usize) -> std::io::Result<MmapMut> 
     file.set_len(bytes as u64)?;
     reserve(file, bytes)?;
     // SAFETY: the file was just sized to `bytes`; the mapping goes to one
-    // region, which outlives every offset accessor and reaches a shared
+    // region, which outlives every offset accessor and gets to a shared
     // word only as an atomic.
     let mut map = unsafe { MmapMut::map_mut(file)? };
     for off in (0..bytes).step_by(4096) {
@@ -380,10 +397,9 @@ impl Drop for PeerRegion {
         if self.registered {
             let base = self.map.as_mut_ptr() as *mut core::ffi::c_void;
             // SAFETY: registered in `register`; unregister must precede
-            // the MmapMut drop (unmap) below. Failure here is
-            // unactionable during teardown (context may already be
-            // gone); the unmap still proceeds.
-            let _rc: cu::CUresult = unsafe { cu::cuMemHostUnregister(base) };
+            // the MmapMut drop (unmap) below, which happens also when this
+            // fails.
+            note_teardown("cuMemHostUnregister", unsafe { cu::cuMemHostUnregister(base) });
             self.registered = false;
         }
         if self.remove_on_drop {
@@ -453,7 +469,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn dev_shm_reads_as_a_tmpfs_exactly_when_the_mount_table_says_so() {
+    fn dev_shm_reads_as_a_tmpfs_exactly_when_the_mount_table_shows_it() {
         let mounts = std::fs::read_to_string("/proc/mounts").expect("/proc/mounts can be read");
         let listed = mounts.lines().rev().find_map(|line| {
             let fields: Vec<&str> = line.split_whitespace().collect();

@@ -1,10 +1,10 @@
-//! Call sites' learned placement, per host, in a file of its own beside
+//! Call sites' measured placement, per host, in a file of its own beside
 //! the calibration table.
 //!
 //! An entry is one site's CPU and backend averages for one size bucket on
-//! one device, with how many of the bucket's seed races they hold. The file
+//! one device, with how many of the bucket's seed races they cover. The file
 //! is named by the table's host stamp and this format's version, so another
-//! host or another format is another file. A bucket's first placement choice
+//! host or another format is another file. A bucket's first placement
 //! in a process reads it once. A write rewrites it whole under the table's
 //! writer lease, through a temporary file renamed into place, so a reader
 //! sees the old file or the new one.
@@ -26,13 +26,13 @@ use crate::sched::call_site::{PLACEMENT_BUCKETS, SiteKind};
 pub(crate) const SITE_FILE_MAGIC: u64 = 0x464C_5354_0000_0001;
 
 /// Raised whenever an entry's encoding changes. It is part of the file's
-/// name, so each format keeps a file of its own.
+/// name, so each format has a file of its own.
 pub(crate) const SITE_FILE_VERSION: u32 = 2;
 
 /// Magic, version, entry count and stamp hash.
 const HEADER_BYTES: usize = 8 + 4 + 4 + 8;
 
-/// Kind, bucket, key, device, the two averages and the seed races they hold.
+/// Kind, bucket, key, device, the two averages and the seed races they cover.
 const ENTRY_BYTES: usize = 4 + 4 + 8 + 8 + 8 + 8 + 8;
 
 /// The least time between two passes of the writer thread.
@@ -45,7 +45,7 @@ const RENAME_RETRY: Duration = Duration::from_millis(1);
 /// Windows' `ERROR_SHARING_VIOLATION`.
 const ERROR_SHARING_VIOLATION: i32 = 32;
 
-/// One site's learned placement for one size bucket on one device.
+/// One site's measured placement for one size bucket on one device.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SiteEntry {
     /// The table the site's key comes from.
@@ -60,7 +60,7 @@ pub(crate) struct SiteEntry {
     pub(crate) cpu_ns: u64,
     /// The backend side's average in nanoseconds.
     pub(crate) backend_ns: u64,
-    /// The seed races the averages hold: one where the process that wrote
+    /// The seed races the averages cover: one where the process that wrote
     /// the entry raced once, two once the bucket's estimate is finished.
     pub(crate) races: u64,
 }
@@ -74,7 +74,7 @@ impl SiteEntry {
 const _: () = assert!(PLACEMENT_BUCKETS <= 64, "a bucket is one bit of a u64");
 
 /// A call site's part in the site file: its name there, the buckets whose
-/// first choice has read the file, the buckets a reprobe left for the
+/// first placement has read the file, the buckets a reprobe left for the
 /// writer thread, and the device each of those raced on.
 pub(crate) struct SiteSlots {
     name: Option<(SiteKind, u64)>,
@@ -108,7 +108,7 @@ impl SiteSlots {
         self.name
     }
 
-    /// Whether this is bucket `b`'s first ask, marking it asked.
+    /// Whether this is bucket `b`'s first lookup, marking it looked up.
     pub(crate) fn first_ask(&self, b: usize) -> bool {
         let bit = 1u64 << b;
         self.consulted.load(Ordering::Relaxed) & bit == 0
@@ -127,9 +127,9 @@ impl SiteSlots {
         self.waiting.fetch_or(1u64 << b, Ordering::SeqCst);
     }
 
-    /// Mark every bucket asked and leave none for the writer, so a reset
-    /// site never seeds from the file again and learns only from its own
-    /// runs.
+    /// Mark every bucket looked up and leave none for the writer, so a reset
+    /// site never seeds from the file again and records measurements only
+    /// from its own runs.
     pub(crate) fn reset(&self) {
         self.consulted.store(u64::MAX, Ordering::Relaxed);
         self.waiting.store(0, Ordering::SeqCst);
@@ -393,7 +393,7 @@ impl Drop for Writing {
 /// since the first of a process's holders to drop releases it for all.
 pub(crate) fn store_entries(entries: &[SiteEntry]) -> Stored {
     let Some(dir) = calibration_dir() else {
-        notice!("flynnel: no calibration directory is configured, so learned placement is not stored");
+        notice!("flynnel: no calibration directory is configured, so measured placement is not stored");
         return Stored::Failed;
     };
     if WRITING.swap(true, Ordering::Acquire) {
@@ -408,7 +408,7 @@ fn store_in(dir: &Path, entries: &[SiteEntry]) -> Stored {
         Ok(store) => store,
         Err(err) => {
             notice!(
-                "flynnel: the calibration table under {} is unusable ({err:?}), so learned placement \
+                "flynnel: the calibration table under {} is unusable ({err:?}), so measured placement \
                  is not stored",
                 dir.display()
             );
@@ -419,7 +419,7 @@ fn store_in(dir: &Path, entries: &[SiteEntry]) -> Stored {
         Ok(writer) => writer,
         Err(StoreError::WriterActive) => return Stored::Held,
         Err(err) => {
-            notice!("flynnel: the calibration lease failed ({err:?}), so learned placement is not stored");
+            notice!("flynnel: the calibration lease failed ({err:?}), so measured placement is not stored");
             return Stored::Failed;
         }
     };
@@ -433,7 +433,7 @@ fn store_in(dir: &Path, entries: &[SiteEntry]) -> Stored {
         Ok(()) => Stored::Written,
         Err(err) => {
             notice!(
-                "flynnel: the site file {} could not be written ({err}), so learned placement is not \
+                "flynnel: the site file {} could not be written ({err}), so measured placement is not \
                  stored",
                 path.display()
             );
@@ -581,12 +581,12 @@ mod tests {
     }
 
     #[test]
-    fn a_bucket_is_asked_once_and_a_left_bucket_is_taken_with_its_device() {
+    fn a_bucket_is_looked_up_once_and_a_left_bucket_is_taken_with_its_device() {
         let slots = SiteSlots::named(SiteKind::Caller, 9);
         assert_eq!(slots.name(), Some((SiteKind::Caller, 9)));
         assert!(slots.first_ask(12));
         assert!(!slots.first_ask(12), "a bucket reads the file once");
-        assert!(slots.first_ask(13), "another bucket has its own first ask");
+        assert!(slots.first_ask(13), "another bucket has its own first lookup");
         slots.device[3].store(77, Ordering::Relaxed);
         slots.leave_again(3);
         slots.device[39].store(78, Ordering::Relaxed);

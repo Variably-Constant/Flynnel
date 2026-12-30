@@ -13,10 +13,10 @@ something that happened to the box. Reading collapses per arm without
 that check attributed them to the serving policies once, and the arm
 that serves nothing collapsed at the same index.
 
-A collapse counts when EITHER window falls, the control or the loaded
+A collapse counts when either window falls, the control or the loaded
 one. They fail independently: a build storm arriving inside the loaded
 window leaves the control untouched, so judging on the control alone
-scores that arm clean and hands the trial to whichever arms happened to
+scores that arm clean and gives the trial to whichever arms happened to
 be running when the storm also caught their control. That reads as a
 policy difference and is a clock.
 
@@ -26,7 +26,7 @@ that, and this says whether it did: an arm that drew position one more
 often than the others had an advantage the rotation was meant to
 remove.
 
-THE SPREAD BESIDE THE MEDIAN. A median difference smaller than the
+The spread beside the median. A median difference smaller than the
 within-arm range is not a difference, and every figure this campaign
 reported and then withdrew was a small-n extreme read without one.
 """
@@ -117,13 +117,13 @@ def parse(paths):
 def main(paths):
     arms, by_trial = parse(paths)
     if not arms:
-        print("NO ARM LINES PARSED. Without them no row can be attributed to")
+        print("No arm lines parsed. Without them no row can be attributed to")
         print("an arm, and a log from a run that died before its first arm")
         print("reads the same as one that never wrote them.")
         return 1
 
     print()
-    # The loaded window sits beside the control because the criterion is
+    # The loaded window is printed beside the control because the criterion is
     # about throughput under load; the control is what says whether a
     # difference in it belongs to the arm or to the box.
     print(f"{'arm':<20} {'n':>3} {'ctl med':>9} {'thr med':>9} {'ctl min':>9} "
@@ -146,7 +146,7 @@ def main(paths):
 
     # A collapse is judged against the arm's own median for the same
     # series, so an arm that is slower throughout is not counted as
-    # collapsing, and a loaded window that always sits near half its
+    # collapsing, and a loaded window that is always near half its
     # control is not either.
     meds = {
         key: {a: median(d[key]) for a, d in arms.items() if d[key]}
@@ -173,11 +173,11 @@ def main(paths):
 
     print()
     if shared:
-        print(f"COLLAPSED ON EVERY ARM at trials {shared}. The arms run")
+        print(f"Collapsed on every arm at trials {shared}. The arms run")
         print("interleaved inside a trial, so this is the box rather than any")
         print("policy, and it must not be counted against the arms.")
     if lone:
-        print("COLLAPSED ON SOME ARMS ONLY:")
+        print("Collapsed on some arms only:")
         for trial, who in lone:
             named = ", ".join(f"{arm} ({'+'.join(fell)})" for arm, fell in who)
             print(f"  trial {trial}: {named}")
@@ -201,11 +201,11 @@ def main(paths):
     if cores:
         cores.sort()
         print()
-        print(f"BUSY CORES at arm start: median {cores[len(cores) // 2]:.2f}, "
+        print(f"Busy cores at arm start: median {cores[len(cores) // 2]:.2f}, "
               f"min {cores[0]:.2f}, max {cores[-1]:.2f} over {len(cores)} arms.")
         ends = sorted(c for d in arms.values() for c in d["busy_end"])
         if ends:
-            print(f"BUSY CORES at arm end:   median {ends[len(ends) // 2]:.2f}, "
+            print(f"Busy cores at arm end:   median {ends[len(ends) // 2]:.2f}, "
                   f"min {ends[0]:.2f}, max {ends[-1]:.2f} over {len(ends)} arms.")
         else:
             print("Arm ends were not sampled, so a window that began clear and")
@@ -213,9 +213,9 @@ def main(paths):
             print("stayed clear throughout.")
     else:
         print()
-        print("BUSY CORES not recorded. The process count above cannot say")
-        print("whether the box was quiet, so a quiet-host claim from this log")
-        print("rests on nothing.")
+        print("Busy cores not recorded. The process count above cannot say")
+        print("whether the box was quiet, so this log cannot support a")
+        print("quiet-host claim.")
     return 0
 
 

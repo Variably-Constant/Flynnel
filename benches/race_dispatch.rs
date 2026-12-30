@@ -1,8 +1,8 @@
-//! What a race of arms that answer at once costs, for each race that
-//! forks on a pinned plan, under three plans: one the tier pick runs
+//! What a race of arms that return at once costs, for each race that
+//! forks on a pinned plan, under three plans: one the tier step runs
 //! inline, one the indexed walker probes, and one already on the pool
 //! with SMT on. `explore_select` beside them takes its plan as given in
-//! both builds, so it is the cell the change does not reach.
+//! both builds, so it is the cell the change does not affect.
 //!
 //! Each cell runs quiet and beside threads spinning on every logical
 //! processor, and each race and plan pair has a call site of its own, as
@@ -72,7 +72,7 @@ const RACES: [&str; 6] = [
     "explore_select",
 ];
 
-/// The plans each race runs under: routed inline by the tier pick,
+/// The plans each race runs under: routed inline by the tier step,
 /// probed by the indexed walker, and on the pool with SMT on.
 const PLANS: [&str; 3] = ["inline", "probed", "smt"];
 
@@ -80,7 +80,7 @@ const PLANS: [&str; 3] = ["inline", "probed", "smt"];
 static SITES: [CallSiteState; RACES.len() * PLANS.len()] =
     [const { CallSiteState::new() }; RACES.len() * PLANS.len()];
 
-/// Runs race `which` once on `plan`, its arms answering at once.
+/// Runs race `which` once on `plan`, its arms returning at once.
 fn race_once(which: usize, plan: &JobPlan) {
     match which {
         0 => {

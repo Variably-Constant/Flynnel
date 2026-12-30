@@ -14,7 +14,7 @@
 //!
 //! # Every leaf is the object a cmdlet writes
 //!
-//! Not a second rendering of it. `Flynnel:\host\cpu` answers the same
+//! Not a second rendering of it. `Flynnel:\host\cpu` returns the same
 //! `Flynnel.CpuInfo` that `Get-FlynnelCpuInfo` writes, built by the
 //! same function. Two renderings of one reading drift, and a script
 //! comparing a drive against a cmdlet would be comparing this module
@@ -22,29 +22,29 @@
 //! which is the check that keeps them together.
 //!
 //! One consequence a caller meets immediately: a leaf has no `Name`.
-//! A `Flynnel.CpuInfo` carries no such property, and adding one here
+//! A `Flynnel.CpuInfo` has no such property, and adding one here
 //! would make the drive's object differ from the cmdlet's, which is
 //! the single thing this design must not do. `PSChildName` is the
 //! name, supplied by the engine from the item's path, and it is what
 //! `Get-ChildItem | ForEach-Object { $_.PSChildName }` reads.
-//! Containers do carry `Name`, because their object is this
+//! Containers do have `Name`, because their object is this
 //! provider's own and has nothing to stay equal to.
 //!
-//! # A level that cannot be read says so
+//! # A level that cannot be read reports it
 //!
-//! A container that exists and is empty is a different answer from a
+//! A container that exists and is empty is a different result from a
 //! path that is not there, and a script cannot tell them apart if the
 //! second is used for the first. So a reading this host cannot take -
 //! the latency table on a machine whose ping-pong sweep could not pin
 //! threads, or the calibration store where no calibration directory is
-//! configured - is a leaf that exists and holds nothing.
+//! configured - is a leaf that exists and contains nothing.
 
 use pwrs::prelude::*;
 
 /// The drive's tree, which is fixed: the scheduler's shape does not
 /// change, only its readings do.
 ///
-/// Held as a path list rather than built per call so enumerating a
+/// Stored as a path list rather than built per call so enumerating a
 /// container is one pass over this table, and so a path that is not
 /// here is not there.
 const CONTAINERS: [&str; 9] = [
@@ -63,7 +63,7 @@ const CONTAINERS: [&str; 9] = [
 ///
 /// `pool/workers` has children too, but how many is a reading rather
 /// than a shape, so they are not here; [`FlynnelDrive::children_of`]
-/// asks the pool.
+/// reads them from the pool.
 const LEAVES: [&str; 12] = [
     "host/topology",
     "host/cpu",
@@ -85,7 +85,7 @@ fn norm(path: &str) -> String {
     path.replace('\\', "/").trim_matches('/').to_string()
 }
 
-/// The container a path sits in, or the empty root.
+/// The container a path is in, or the empty root.
 fn parent_of(path: &str) -> &str {
     match path.rfind('/') {
         Some(i) => &path[..i],
@@ -95,9 +95,9 @@ fn parent_of(path: &str) -> &str {
 
 /// A browsable view of the running scheduler.
 ///
-/// One instance per drive. It holds nothing: every answer is read from
-/// the scheduler when it is asked for, because a drive that cached a
-/// reading would show a pool that has since been started or a
+/// One instance per drive. It stores nothing: every reading is taken
+/// from the scheduler when a command requests it, because a drive that
+/// cached a reading would show a pool that has since been started or a
 /// calibration that has since been taken.
 #[provider(name = "Flynnel")]
 #[derive(Default)]
@@ -107,7 +107,7 @@ impl FlynnelDrive {
     /// The object at one leaf, or None where the host cannot take that
     /// reading.
     fn leaf_value(path: &str) -> PsResult<Option<PsObject>> {
-        // The levels whose children are readings carry their key in
+        // The levels whose children are readings have their key in
         // the name, so they are matched before the fixed paths.
         if let Some(name) = path.strip_prefix("pool/workers/") {
             return match Self::worker_by_name(name) {
@@ -133,7 +133,7 @@ impl FlynnelDrive {
             }
             return Ok(None);
         }
-        // A wave is named by the id its row carries, matched against the
+        // A wave is named by the id its row has, matched against the
         // rows of this reading rather than parsed, so "05" finds nothing.
         if let Some(id) = path.strip_prefix("peer/waves/") {
             // With no peer running there is no wave of any id.
@@ -186,7 +186,7 @@ impl FlynnelDrive {
             "calibration/thresholds" => Some(crate::calibration::threshold_row().into_ps()?),
             // Empty where no calibration directory is configured, the
             // one case Get-FlynnelCalibrationStore refuses. A host that
-            // has one and has never calibrated answers a row with
+            // has one and has never calibrated gives a row with
             // Exists false, as the cmdlet does.
             "calibration/store" => match crate::calibration::store_row()? {
                 Some(row) => Some(row.into_ps()?),
@@ -226,9 +226,9 @@ impl FlynnelDrive {
     ///
     /// The external slots a foreign thread pushes through are left out
     /// of the drive. They are real rows and they are not workers, and
-    /// a level called `workers` holding some things that are not is
+    /// a level called `workers` that contains some things that are not is
     /// worse than one that omits them; Get-FlynnelWorker takes them
-    /// with a switch, which is where a caller who wants them asks.
+    /// with a switch, which is how a caller who wants them gets them.
     fn worker_by_name(name: &str) -> Option<crate::pool::WorkerStat> {
         crate::pool::worker_rows(false)
             .into_iter()
@@ -236,7 +236,7 @@ impl FlynnelDrive {
     }
 
     /// The properties of a container's object, which names it and says
-    /// what it holds rather than being empty.
+    /// what it contains rather than being empty.
     fn container_properties(path: &str) -> PsResult<Vec<(String, PsObject)>> {
         let name = if path.is_empty() {
             "Flynnel".to_string()
@@ -274,7 +274,7 @@ impl FlynnelDrive {
         ])
     }
 
-    /// A `PSObject` of `type_name` holding `properties` as notes, in order.
+    /// A `PSObject` of `type_name` with `properties` as notes, in order.
     fn object_of(type_name: &str, properties: Vec<(String, PsObject)>) -> PsResult<PsObject> {
         let obj = pwrs::object::new_psobject(type_name);
         for (name, value) in properties {
@@ -302,7 +302,7 @@ impl FlynnelDrive {
                 ErrorCategory::InvalidOperation,
                 "FlynnelDriveRowsHaveNoProperty",
                 format!(
-                    "{} holds one row for each item rather than one object; read the rows with \
+                    "{} has one row for each item rather than one object; read the rows with \
                      Get-Content and their properties from each",
                     path.replace('/', "\\")
                 ),
@@ -328,7 +328,7 @@ impl FlynnelDrive {
     /// `pool\workers` is the one level whose children are a reading,
     /// and it is built from one call into the pool rather than one per
     /// child: a boundary crossing per worker would make enumerating a
-    /// large pool cost more than the answer is worth.
+    /// large pool cost more than the result is worth.
     fn children_of(path: &str) -> Vec<(String, bool)> {
         let mut out = Vec::new();
         for c in CONTAINERS {
@@ -387,7 +387,7 @@ impl FlynnelDrive {
     /// location, named by it, then those another native library keyed,
     /// named by the key.
     ///
-    /// A site appears only once a dispatch has reached it, so an empty
+    /// A site appears only once a dispatch has gotten to it, so an empty
     /// level is a process that has run no work through Flynnel rather
     /// than a level that failed to enumerate.
     fn site_names() -> Vec<String> {
@@ -401,12 +401,12 @@ impl FlynnelDrive {
 
     /// A located site's name: its file and line.
     ///
-    /// Every separator a path segment cannot carry becomes a hyphen: the
+    /// Every separator a path segment cannot contain becomes a hyphen: the
     /// slashes of the file's own path, the colon of a Windows drive
     /// letter, which the crate's absolute source path begins with when
     /// it is built outside the module's directory, and the one a
     /// location puts between file and line. A colon left in the name
-    /// would read as a drive separator. The row still holds File, Line
+    /// would read as a drive separator. The row still has File, Line
     /// and Column, which is what a script reads; the name only has to
     /// be unique and typeable.
     fn located_site_name(e: &flynnel::RegisteredSite) -> String {
@@ -432,8 +432,8 @@ impl FlynnelDrive {
     }
 
     /// An accelerator operation's name as a path segment: the name it
-    /// registered under, with each separator a segment cannot carry
-    /// made a hyphen. The row still holds the registered name.
+    /// registered under, with each separator a segment cannot contain
+    /// made a hyphen. The row still has the registered name.
     fn accel_op_name(registered: &str) -> String {
         registered.replace(['\\', '/', ':'], "-")
     }
@@ -529,7 +529,7 @@ impl Provider for FlynnelDrive {
             return Ok(None);
         }
         // A leaf whose reading this host cannot take is still a leaf.
-        // Answering None here would make it indistinguishable from a
+        // Returning None here would make it indistinguishable from a
         // path that does not exist.
         let value = match Self::leaf_value(&p)? {
             Some(v) => v,
@@ -564,7 +564,7 @@ impl Provider for FlynnelDrive {
         Ok(!Self::children_of(&norm(path)).is_empty())
     }
 
-    /// A leaf's rows. One object for a leaf that answers a single row,
+    /// A leaf's rows. One object for a leaf that has a single row,
     /// one per event for `trace\events`, whose rows are what
     /// Get-FlynnelTraceEvent writes, and one per lane for `peer\lanes`,
     /// as Get-FlynnelGpuLane writes them; a leaf whose reading the host

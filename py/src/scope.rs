@@ -21,7 +21,7 @@ pyo3::create_exception!(
     pyo3::exceptions::PyException,
     "A dispatch stopped before every block ran, because foreground work \
      arrived on the pool or the background scope's StopFlag was set. The \
-     call that raised it answers nothing."
+     call that raised it returns no value."
 );
 
 thread_local! {
@@ -48,7 +48,7 @@ impl StopFlag {
         }
     }
 
-    /// Sets the flag: every scope holding it stops at its next check.
+    /// Sets the flag: every scope that uses it stops at its next check.
     fn set(&self) {
         self.raised.store(true, Ordering::Release);
     }
@@ -65,7 +65,7 @@ impl StopFlag {
 }
 
 /// A background scope over the entering thread's dispatches, the value
-/// `background_scope` answers.
+/// `background_scope` returns.
 #[pyclass(module = "flynnel", frozen)]
 pub struct BackgroundScope {
     until: Option<Arc<AtomicBool>>,
@@ -137,7 +137,7 @@ pub(crate) fn run<R>(work: impl FnOnce() -> R) -> PyResult<R> {
 pub(crate) fn stopped() -> PyErr {
     BackgroundStopped::new_err(
         "the dispatch stopped for foreground work or its StopFlag before every block ran, so \
-         it answers nothing",
+         it returns no value",
     )
 }
 

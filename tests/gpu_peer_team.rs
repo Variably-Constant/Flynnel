@@ -1,4 +1,4 @@
-//! Every rank of a block team runs the op, and its work reaches the
+//! Every rank of a block team runs the op, and its work gets to the
 //! caller.
 //!
 //! `blocks_per_lane > 1` gives each lane a team of blocks: rank 0 owns
@@ -24,7 +24,7 @@ use flynnel::gpu_peer::{
 
 mod common;
 
-/// op 200 marks the payload byte at its own rank, so a result carries
+/// op 200 marks the payload byte at its own rank, so a result has
 /// one distinguishable mark per rank that ran; one thread per block
 /// writes and the ranks write to disjoint bytes. op 201 holds every rank
 /// above 0 past any sane deadline, so rank 0's barrier must expire.
@@ -53,11 +53,11 @@ extern "C" __device__ unsigned flynnel_user_op(
 }
 "#;
 
-/// Bytes of resident-parameter block the kernel skips before handing a
+/// Bytes of resident-parameter block the kernel skips before passing a
 /// user op its payload pointer, so host-side offsets are shifted by it.
 const RESIDENT_PREFIX: usize = 8;
 
-/// Mark bytes the payload carries, one per rank. Wider than the widest
+/// Mark bytes the payload has, one per rank. Wider than the widest
 /// team tested, so the bytes above the team are a guard against a rank
 /// that does not exist writing one.
 const MARKS: usize = 128;
@@ -72,7 +72,7 @@ fn team_peer(blocks_per_lane: u32) -> GpuPeer {
 }
 
 /// A peer whose barrier deadline is short enough to provoke on purpose,
-/// so a timeout is reachable inside a test rather than after the
+/// so a timeout can happen inside a test rather than after the
 /// default wait.
 fn impatient_team_peer(blocks_per_lane: u32, barrier_deadline_ns: u64) -> GpuPeer {
     GpuPeer::init(GpuPeerConfig {
@@ -125,7 +125,7 @@ fn every_rank_of_a_team_contributes_to_the_result() {
         peer.read_result(t, &mut payload).expect("the result fits the slot");
         peer.reap(t).expect("reap");
 
-        // The kernel hands a user op the payload advanced past the
+        // The kernel passes a user op the payload advanced past the
         // 8-byte resident-parameter block, so a rank writing its own
         // index 0 lands at byte 8 of what the host reads back.
         let marks = &payload[RESIDENT_PREFIX..RESIDENT_PREFIX + MARKS];
@@ -185,13 +185,13 @@ fn a_team_that_does_not_assemble_reports_an_incomplete_team_not_an_error() {
 /// A lane keeps serving correctly after one of its teams misses the
 /// deadline.
 ///
-/// This is the case a consumer actually lives in: their peer timed out
-/// once and then answered 607 more queries on the same lanes. Rank 0
+/// This is the case a consumer is actually in: their peer timed out
+/// once and then served 607 more queries on the same lanes. Rank 0
 /// resets the arrival counter before retiring a slot it gave up on,
 /// while the late ranks are still running and will increment it when
-/// they finish. If that stray arrival carried into the next slot's
+/// they finish. If that stray arrival spilled into the next slot's
 /// barrier, the lane would be wrong after any timeout rather than only
-/// during one - and nothing would say so, because the following slot
+/// during one - and nothing would report it, because the following slot
 /// would report DONE.
 ///
 /// The wait between the two submissions is the stalling op's own
@@ -265,9 +265,9 @@ fn a_lane_serves_correctly_after_one_of_its_teams_times_out() {
 /// is the silent corruption a stray arrival would produce: the barrier
 /// satisfied by someone else's count.
 ///
-/// # Which split this reaches, and which it does not
+/// # Which split this covers, and which it does not
 ///
-/// A rank held inside a slow op is LATE: it has claimed the slot and
+/// A rank held inside a slow op is late: it has claimed the slot and
 /// will arrive at the barrier eventually. That is what the stalling op
 /// produces and what these cases cover.
 ///
@@ -277,10 +277,10 @@ fn a_lane_serves_correctly_after_one_of_its_teams_times_out() {
 /// breaking out without ever joining that slot - gone rather than late,
 /// with no arrival to come. Rank 0 then spends its deadline on a rank
 /// that already left, and the lane cannot be relaunched until rank 0
-/// leaves too, since the host waits for the exit count to reach the
+/// leaves too, since the host waits for the exit count to get to the
 /// team size.
 ///
-/// Reaching that from a test needs control over when ranks evaluate the
+/// Getting to that from a test needs control over when ranks evaluate the
 /// boundary relative to a submission, which nothing here has. So the
 /// deadline is exercised, and the production route to it is not.
 #[test]
@@ -366,14 +366,14 @@ fn a_barrier_expiry_records_its_count_and_the_ring_depth() {
 /// What a healthy team costs at the barrier, against the deadline it is
 /// given.
 ///
-/// The default deadline rests on this margin: a team that assembles
+/// The default deadline depends on this margin: a team that assembles
 /// normally must stay orders below it, or shortening it would abandon
 /// teams that would have arrived. Sizes 2 through 8 cost single-digit
 /// microseconds on the host measured here. 64 is included because a
 /// consumer configures it, the cost grows with the team, and the
 /// default deadline was 250 ms when that consumer chose the number: a
 /// 5 ms deadline is a change under an already-shipped setting,
-/// and the margin at the size actually used is the thing that decides
+/// and the margin at the size actually used is what shows
 /// whether the change is safe.
 ///
 /// The number is the output and is printed. What is asserted is a ten
@@ -391,7 +391,7 @@ fn a_barrier_expiry_records_its_count_and_the_ring_depth() {
 /// 18.7 times under the 5 ms deadline and 1.87 times under the bound
 /// asserted here. Under load the same binary at the same commit read
 /// 412,416, 926,432, 2,112,704 and 2,369,440 ns: a spread of about nine
-/// times decided by the neighbor.
+/// times set by the neighbor.
 ///
 /// The device lock in [`common`] excludes Flynnel's own test binaries
 /// and nothing else, so a process from another project still holds the
@@ -481,8 +481,8 @@ fn worst_healthy_wait(team: u32, deadline_ns: u64) -> Option<u64> {
 ///
 /// Rank 0 retires on a deadline of one whole quantum, and the followers
 /// wait for that retirement on the same deadline, so a team that never
-/// assembles can cost two quanta before anything reaches the host. The
-/// good case must sit far below that.
+/// assembles can cost two quanta before anything gets to the host. The
+/// good case must be far below that.
 ///
 /// Measured device-side rather than by wall clock. An earlier version
 /// timed the host round trip and asserted under 100 ms, which failed
@@ -515,7 +515,7 @@ fn a_team_submission_does_not_approach_its_barrier_deadline() {
     assert_eq!(stalls, 0, "the team assembled, so nothing should have expired");
     assert!(
         (waited as u64) < 5_000_000 / 10,
-        "a team that assembles must sit far below the default barrier \
+        "a team that assembles must be far below the default barrier \
          deadline; rank 0 waited {waited} ns"
     );
 }

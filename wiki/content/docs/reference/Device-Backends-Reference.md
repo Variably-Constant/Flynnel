@@ -47,7 +47,7 @@ these backends builds faster without them:
 
 ```toml
 [dependencies]
-flynnel = { version = "0.8", default-features = false, features = ["persisted-calibration"] }
+flynnel = { version = "0.9", default-features = false, features = ["persisted-calibration"] }
 ```
 
 Add `cuda-reference`, `tpu-jax-reference` or `wasm-reference` to the list

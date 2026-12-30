@@ -9,7 +9,7 @@
 //
 // This is genuine warp-cooperative SIMT: threads exchange register
 // values across lanes without going through shared memory, and the
-// convergence decision is a warp-wide ballot rather than per-thread.
+// convergence check is a warp-wide ballot rather than per-thread.
 // Compare against newton_sqrt.ptx (per-thread, no warp primitives)
 // in the SIMT bench group.
 //
@@ -24,7 +24,7 @@
 //
 //   cmd /c "call \"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat\" && nvcc -ptx -arch=sm_75 -o newton_sqrt_warp.ptx newton_sqrt_warp.cu"
 //
-// The PTX header `.version` line MUST be edited down to `.version 7.0`
+// The PTX header `.version` line must be edited down to `.version 7.0`
 // after nvcc 13.1 emits it (nvcc 13.1 defaults to `.version 9.1`, which
 // requires a driver from the R581+ series to JIT). The kernel body uses
 // only PTX-6.0-era instructions (`shfl.sync.bfly.b32`, `ld.global.f32`,

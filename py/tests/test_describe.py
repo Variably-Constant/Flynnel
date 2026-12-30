@@ -1,4 +1,4 @@
-"""The kernels' descriptions, the revision of their answers, and one
+"""The kernels' descriptions, the revision of their results, and one
 element operation."""
 
 import array
@@ -10,7 +10,7 @@ from flynnel import kernels
 from flynnel.kernels import AnswerKind, InputKind, MapOp
 
 
-def test_every_kernel_this_build_carries_is_described_once():
+def test_every_kernel_in_this_build_is_described_once():
     assert isinstance(kernels.DESCRIPTORS, tuple)
     names = [d.kernel for d in kernels.DESCRIPTORS]
     assert len(names) == len(set(names)) == 17
@@ -22,7 +22,7 @@ def test_a_descriptor_is_found_by_its_kernel_or_its_cmdlet():
     assert kernels.descriptor_for("NoSuchKernel") is None
 
 
-def test_the_map_descriptor_says_what_its_cmdlet_takes_and_answers():
+def test_the_map_descriptor_says_what_its_cmdlet_takes_and_returns():
     found = kernels.descriptor_for("Map")
     assert (found.kernel, found.cmdlet) == ("Map", "Invoke-FlynnelMap")
     assert found.input == InputKind.Doubles

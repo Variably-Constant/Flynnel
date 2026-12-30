@@ -7,9 +7,9 @@ twice, forward and with the arms reversed, so each arm is measured at
 two positions. A ratio that survives both orders is the code; one
 present in one order and absent or reversed in the other is the host.
 
-WHAT IT COMPARES AGAINST, and why it is not a threshold. An arm's raw
-forward-to-reversed difference is an UNPAIRED quantity: the two
-readings sit at opposite ends of a group and carry whatever the machine
+What it compares against, and why it is not a threshold. An arm's raw
+forward-to-reversed difference is an unpaired quantity: the two
+readings are at opposite ends of a group and include whatever the machine
 did in between. Criterion's interval is a within-arm precision
 estimate, so testing one against the other rejects arms that merely
 drifted with everything around them.
@@ -23,7 +23,7 @@ compared against the arm's own interval width, so nothing here is a
 number somebody picked, and both are printed on every row so a verdict
 can be overruled from the same line.
 
-WHAT IT REFUSES TO DO. A timing line it cannot attribute to an arm
+What it refuses to do. A timing line it cannot attribute to an arm
 ends the run rather than being dropped: a parser that silently skips a
 format it does not recognize reports a complete-looking table over half
 the data. An arm present in only one order is named as UNPAIRED rather
@@ -46,8 +46,8 @@ TIME = re.compile(r"^\s*time:\s*" + BRACKET)
 ID_AND_TIME = re.compile(
     r"^([A-Za-z0-9_]+)/([A-Za-z0-9_]+)\s+time:\s*" + BRACKET
 )
-# Anything announcing a measurement, counted so the two patterns above
-# can be held to account for all of it.
+# Anything announcing a measurement, counted so the report can check
+# that the two patterns above matched all of it.
 ANY_TIME = re.compile(r"\btime:\s*\[")
 # What `seed_depth_stability` prints per arm. The fields are read as
 # key=value pairs rather than by position, so one being added or

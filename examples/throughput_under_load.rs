@@ -1,20 +1,20 @@
 //! Dispatch throughput with foreign load running, and with none.
 //!
 //! The acceptance criterion for every adaptive mechanism in the
-//! scheduler: it must NEVER be slower than the same code without it,
-//! and it must be FASTER when the host is contended. Decision quality -
-//! a steadier class, a spread a neighbor cannot move, an SMT answer
+//! scheduler: it must never be slower than the same code without it,
+//! and it must be faster when the host is contended. Setting quality -
+//! a steadier class, a spread a neighbor cannot move, an SMT result
 //! that tracks the work - is the means. This is the end, and nothing
 //! ships on the means alone.
 //!
 //! # What is different from the other harnesses here
 //!
 //! `class_loop_cost` and `smt_recovery` time a quiet window, apply load
-//! between windows, and time another quiet window. That shape answers
-//! what a load did to a DECISION after it passed. It cannot answer what
+//! between windows, and time another quiet window. That shape shows
+//! what a load did to a setting after it passed. It cannot show what
 //! throughput was while the load was on, because no window overlaps it.
 //!
-//! Here the burners run DURING the measured window. The figure is
+//! Here the burners run during the measured window. The figure is
 //! dispatches completed per second while that much of the machine
 //! belongs to someone else.
 //!
@@ -22,15 +22,15 @@
 //!
 //! One file, copied into both trees, so the two arms differ in the
 //! library and in nothing else. A harness that reads accessors only one
-//! side carries cannot span the comparison it exists to make.
+//! side has cannot span the comparison it exists to make.
 //!
 //! # The engagement line
 //!
 //! A mechanism that never ran produces the same clean uniform rows as
 //! one that ran and did not help. The last line of a run reports what
-//! each switch had to work with: how many leaves reached the sampled
+//! each switch had to work with: how many leaves got to the sampled
 //! on-core path, whether the on-core spread differs from the wall
-//! spread, whether a window has been classified, what the SMT answer
+//! spread, whether a window has been classified, what the SMT result
 //! came out as, how the resolved width compares to the width the
 //! process is allowed, where the spin window ended up, and how often
 //! this process's latch waits armed and took the monitor rung. A switch
@@ -41,9 +41,9 @@
 //!
 //! `classify_observed` returns on the mean alone below `port_heavy_ns`
 //! and never reads the variance. So a workload cheaper than that per
-//! item cannot show ANY spread-driven mechanism doing anything,
+//! item cannot show any spread-driven mechanism doing anything,
 //! however irregular it is: the branch that would read the spread is
-//! not taken. The run says so after its warm window rather than
+//! not taken. The run reports it after its warm window rather than
 //! producing rows that read as a mechanism with no effect.
 //!
 //! # Why the load can alternate
@@ -68,11 +68,11 @@
 //! and the machine's state at that moment are common to both arms
 //! instead of dividing one process by another.
 //!
-//! The eighth argument picks the dispatch entry: `plain` (the default),
+//! The eighth argument sets the dispatch entry: `plain` (the default),
 //! `indexed`, `triple`, `heartbeat` or `bucket`. They do not share a
 //! leaf recorder, so a figure taken through one says nothing about the
-//! others. `plain` reaches `record_leaf_sampled`; `indexed` and `triple`
-//! reach `record_leaf_bracket_sampled`, which is the only path where the
+//! others. `plain` calls `record_leaf_sampled`; `indexed` and `triple`
+//! call `record_leaf_bracket_sampled`, which is the only path where the
 //! on-core bracket's cost can be weighed. `heartbeat` and `bucket`
 //! collect through `collect_indexed_heartbeat` and
 //! `collect_indexed_token_bucket`, whose fillers record serial spans
@@ -102,10 +102,10 @@ const MIN_LEAF: usize = 256;
 
 /// Items a dispatch covers through the two collect entries.
 ///
-/// Both collects hand the work to their filler only at an item count the
+/// Both collects pass the work to their filler only at an item count the
 /// library keeps private, 100,000 in every tree this harness has been
 /// run against, and send a smaller batch to the plain indexed collect.
-/// This sits above it. The engagement line's arm figures report whether
+/// This is above it. The engagement line's arm figures report whether
 /// the heartbeat filler then ran, since its routing also reads the
 /// site's spread.
 const COLLECT_ITEMS: usize = 1 << 17;
@@ -129,7 +129,7 @@ where
 
 /// The plan every dispatch here runs under.
 ///
-/// `smt_prior` asks for the SMT prior that `effective_use_smt` needs
+/// `smt_prior` requests the SMT prior that `effective_use_smt` needs
 /// before it consults anything: with the prior false the method returns
 /// on its first line and the variance switch is never read. The shape
 /// `(0, 1 << 16)` classifies as `Streaming`, whose profile parks
@@ -143,9 +143,9 @@ fn plan(smt_prior: bool) -> JobPlan {
 ///
 /// The cost travels alongside the item rather than being derived from
 /// its index, so the leaf body needs no index and any of the three
-/// entries can carry the same work. Which one a run picks decides how
+/// entries can take the same work. Which one a run uses sets how
 /// its leaves are recorded, and so which counters the engagement line
-/// can report: see [`Entry`] for what each reaches.
+/// can report: see [`Entry`] for what each calls.
 ///
 /// Deriving it from the accumulator instead would drift: every
 /// dispatch rewrites the buffer, so two arms that completed different
@@ -166,11 +166,11 @@ struct Item {
 ///
 /// The classifier reads leaf times over a tick's window, and both scales
 /// average. A leaf averages its items, so mode 1's per-item cv^2 near
-/// 333 per mille reaches the window as about nothing: measured
+/// 333 per mille gets to the window as about nothing: measured
 /// cv2_window 0 at reps 8192. A block larger than the window averages
 /// the other way, since a window holding one block sees uniform work:
 /// measured cv2_window 3 at a 2048-item block, against a wall cv^2 of
-/// 351. The block has to sit between the two.
+/// 351. The block has to be between the two.
 #[inline]
 fn reps_at(index: usize, reps: u32, irregular: u8, block_items: usize) -> u32 {
     if irregular == 0 || reps < 2 {
@@ -197,18 +197,18 @@ fn reps_at(index: usize, reps: u32, irregular: u8, block_items: usize) -> u32 {
 /// machine on a Ryzen 7 5700G 512 gives
 /// 17, and the edge is 50 on both.
 ///
-/// So this default is one host's answer and a run on another host
+/// So this default is one host's figure and a run on another host
 /// sweeps the argument rather than trusting it.
 const BLOCK_ITEMS: usize = 512;
 
 /// Which dispatch entry a run measures.
 ///
 /// The entries do not share a leaf recorder, so a figure taken through
-/// one says nothing about the others. `Plain` reaches
-/// `record_leaf_sampled`; `Indexed` and `Triple` reach
+/// one says nothing about the others. `Plain` calls
+/// `record_leaf_sampled`; `Indexed` and `Triple` call
 /// `record_leaf_bracket_sampled`, which times every leaf and brackets
-/// one in the stride. A run that means to weigh the bracket has to ask
-/// for an entry that can reach it.
+/// one in the stride. A run that means to weigh the bracket has to request
+/// for an entry that can get to it.
 ///
 /// `Heartbeat` and `Bucket` collect into a new vector and copy it back,
 /// so a dispatch does the in-place entries' per-item work over
@@ -244,7 +244,7 @@ impl Entry {
         }
     }
 
-    /// Whether any leaf this entry records can carry an on-core reading.
+    /// Whether any leaf this entry records can have an on-core reading.
     fn brackets(self) -> bool {
         match self {
             Self::Plain | Self::Indexed | Self::Triple => true,
@@ -391,7 +391,7 @@ impl Load {
         self.stop.store(true, Ordering::Relaxed);
         for (t, handle) in self.threads.into_iter().enumerate() {
             if let Err(panic) = handle.join() {
-                eprintln!("load thread {t} panicked, so the window carried less load than stated: {panic:?}");
+                eprintln!("load thread {t} panicked, so the window had less load than stated: {panic:?}");
             }
         }
     }
@@ -494,13 +494,13 @@ fn main() {
 
     // The SMT switch is read inside `effective_use_smt`, past a return
     // that fires when the plan's prior is false. Asking for the prior
-    // and not getting it leaves a run that cannot reach the switch,
+    // and not getting it leaves a run that cannot get to the switch,
     // and whose rows would look exactly like a switch that did not
     // help.
     if smt_prior && !plan(true).use_smt {
         eprintln!(
-            "the SMT prior was asked for and the plan does not carry it, so \
-             effective_use_smt short-circuits and no arm here can reach the \
+            "the SMT prior was requested and the plan does not have it, so \
+             effective_use_smt short-circuits and no arm here can get to the \
              window switch; nothing is measured"
         );
         std::process::exit(2);
@@ -508,7 +508,7 @@ fn main() {
 
     let measured = Duration::from_secs(window_s);
     // The per-item cost is fixed here, once, so every dispatch of every
-    // arm runs the same work whatever order the buffer reaches.
+    // arm runs the same work whatever order the buffer is in.
     let mut buf: Vec<Item> = (0..entry.items())
         .map(|i| Item { reps: reps_at(i, reps, irregular, block_items), acc: i as u64 })
         .collect();
@@ -530,7 +530,7 @@ fn main() {
 
     // classify_observed returns on the mean alone below port_heavy_ns
     // and never reads the variance. Every switch here that acts on a
-    // spread is therefore unreachable at a per-item cost under that
+    // spread therefore never runs at a per-item cost under that
     // threshold, whatever the spread is, and a run below it produces
     // rows that look exactly like a mechanism that did not help.
     let heavy = flynnel::sched::adaptive_profile::class_thresholds()
@@ -545,13 +545,13 @@ fn main() {
         Some(_) => {}
         None => eprintln!(
             "the site reported no per-item cost after the warm window, so whether \
-             the variance branch is reachable is unknown"
+             the variance branch can run is unknown"
         ),
     }
 
     // Each trial measures both arms in this process: a control window
     // with the burners off and a loaded window with them on. Two
-    // processes would carry their own pool startup, their own
+    // processes would include their own pool startup, their own
     // calibration draw and their own place in the machine's day, and a
     // ratio between them would divide by all of it.
     //
@@ -570,8 +570,8 @@ fn main() {
                 control = window(&mut buf, &mut aux, measured, smt_prior, entry);
             } else {
                 let load = (load_threads > 0).then(|| Load::start(load_threads, duty_ms));
-                // Let the burners reach the cores before timing, or the
-                // early part of the window carries less load than the
+                // Let the burners get to the cores before timing, or the
+                // early part of the window has less load than the
                 // row claims.
                 if load.is_some() {
                     std::thread::sleep(Duration::from_millis(250));
@@ -603,14 +603,14 @@ fn main() {
     // the plain steal-driven bisect calls that. A dispatch entry that
     // records every leaf through record_leaf takes no bracket, so the
     // switch is on and nothing happens - and the rows look exactly like
-    // a mechanism that did not help. An arm that asked for it and took
-    // no reading says so rather than being read as a result. The collect
+    // a mechanism that did not help. An arm that requested it and took
+    // no reading reports it rather than being read as a result. The collect
     // entries record spans and unbracketed leaves by design, so for them
     // the absence is the expected reading.
     if entry.brackets() && flynnel::sched::levers::oncore_spread() && SITE.oncore_items() == 0 {
         eprintln!(
-            "the on-core switch is on and no leaf carried an on-core reading, so the \
-             {entry_name} entry never reached a recorder that brackets and the switch \
+            "the on-core switch is on and no leaf had an on-core reading, so the \
+             {entry_name} entry never got to a recorder that brackets and the switch \
              did nothing here"
         );
         std::process::exit(4);

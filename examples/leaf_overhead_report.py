@@ -8,7 +8,7 @@ LeafStart is 3 and LeafEnd is 4. Within one thread the gap from a
 LeafEnd to the next LeafStart is what the dispatch machinery spent
 between two pieces of work, which is where per-leaf overhead lives.
 
-THE MINIMUM IS THE FIGURE. Background load, preemption and cache misses
+The minimum is the figure. Background load, preemption and cache misses
 can only make a gap longer; nothing makes it shorter than the work
 actually done. So over hundreds of leaves the smallest gap is the
 overhead with the interference removed, and it is stable on a busy box
@@ -59,7 +59,7 @@ def parse(paths):
 def gaps_and_bodies(threads):
     """Inter-leaf gaps and leaf body durations, in TSC ticks.
 
-    A gap needs a LeafEnd followed by a LeafStart on the SAME thread with
+    A gap needs a LeafEnd followed by a LeafStart on the same thread with
     nothing between them. Any other pairing is a different interval and
     is not counted, so a thread whose events interleave with something
     else contributes fewer gaps rather than wrong ones.
@@ -99,7 +99,7 @@ def compare(base_log, tip_log):
 
     The minimum of a sample falls as the sample grows, so comparing one
     side's min with the other's is a comparison of sample sizes wherever
-    they differ. The k-th smallest at a k both sides reach is comparable;
+    they differ. The k-th smallest at a k both sides have is comparable;
     the plain minimum is not.
 
     The leaf body is the control. This change does not touch the body, so
@@ -165,7 +165,7 @@ def main(paths):
         return compare(paths[0], paths[1])
     threads = parse(paths)
     if not threads:
-        print("NO TRACE ROWS PARSED. dump_to_stderr writes nothing when")
+        print("No trace rows parsed. dump_to_stderr writes nothing when")
         print("FLYNNEL_TRACE is unset, and an empty trace reads exactly like")
         print("a dispatch that cost nothing.")
         return 1
@@ -187,7 +187,7 @@ def main(paths):
         print("flushed.")
         return 3
 
-    print(f"THE FIGURE IS min={min(gaps)} ticks over {len(gaps)} gaps.")
+    print(f"The figure is min={min(gaps)} ticks over {len(gaps)} gaps.")
     print("Load can only lengthen a gap, so the smallest is the overhead with")
     print("the interference removed. The median and max say how much")
     print("interference there was; they are not competing estimates.")

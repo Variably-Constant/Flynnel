@@ -4,7 +4,7 @@
 //! On a host whose controller can race a monitor wait, MONITORX or WAITPKG,
 //! the test first brings the controller to it with park and unpark round
 //! trips on parkers that follow it, so the pool is built while a monitor wait
-//! is the verdict. A worker that took the controller's choice for its idle
+//! is the verdict. A worker that used the controller's strategy for its idle
 //! park would then stay on its processor, and the process would spend about
 //! one processor per worker for the whole window.
 //!
@@ -26,7 +26,7 @@ const ROUND_TRIPS: u64 = 50_000;
 /// Wall time the idle pool is read over.
 const WINDOW: Duration = Duration::from_millis(200);
 
-/// Time for every worker to reach its park after the pool is built.
+/// Time for every worker to get to its park after the pool is built.
 const SETTLE: Duration = Duration::from_millis(100);
 
 /// Park and unpark one thread until the controller's verdict is a monitor
@@ -40,7 +40,7 @@ fn drive_controller_to_a_monitor_wait() -> bool {
         let acked = Arc::clone(&acked);
         std::thread::spawn(move || {
             let parker = Arc::new(Parker::new(0));
-            tx.send(Arc::clone(&parker)).expect("hand the parker over");
+            tx.send(Arc::clone(&parker)).expect("send the parker over");
             loop {
                 let want = acked.load(Ordering::Relaxed) + 1;
                 if !parker.park_until(|| target.load(Ordering::Acquire) >= want) {

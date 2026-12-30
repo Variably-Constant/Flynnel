@@ -1,7 +1,7 @@
-//! Criterion bench for the three scheduler-decision regimes.
+//! Criterion bench for the three scheduler routing regimes.
 //!
 //! The bench exists to demonstrate Flynnel's three distinct dispatch
-//! decisions, each measured at N=10k and N=100k:
+//! routes, each measured at N=10k and N=100k:
 //!
 //! - **Fine-Grain** (~20 ns/elem, 3 sqrt iters): aggregate ~200 us at
 //!   N=10k, well under the parallel dispatch floor. The tier picker
@@ -12,12 +12,12 @@
 //!   inline-collapse demonstration.
 //! - **Latency-Bound** (~600 ns/elem, 100 sqrt iters chained): long
 //!   FP dependency chain; SMT siblings hide pipeline stalls. Aggregate
-//!   ~6 ms / ~60 ms; parallel dispatch IS justified at both sizes,
+//!   ~6 ms / ~60 ms; parallel dispatch is justified at both sizes,
 //!   and `DispatchProfile::LatencyBound` (SMT-on, oversubscribe 4x) is
 //!   the canonical winning shape.
 //! - **Port-Bound** (~12-15 ns/elem, chained u128 mul): saturates the
 //!   single IMUL execution port; SMT siblings compete for the same
-//!   port and hurt throughput. Aggregate ~150 us / ~1.5 ms; sits near
+//!   port and hurt throughput. Aggregate ~150 us / ~1.5 ms; is near
 //!   the dispatch crossover, and `DispatchProfile::PortBound` (SMT-off,
 //!   oversubscribe 2x) is the canonical winning shape.
 //!
@@ -40,7 +40,7 @@ use flynnel::sched::par_iter::for_each_chunk;
 use flynnel::{DispatchProfile, BisectVariant, JobPlan};
 
 // ===========================================================================
-// Op definitions: one canonical op per scheduler-decision regime.
+// Op definitions: one canonical op per scheduler routing regime.
 // ===========================================================================
 
 /// Latency-bound op: 100-deep sqrt dependency chain. ~600 ns per
@@ -73,7 +73,7 @@ fn port_bound_op(x: u64) -> u64 {
 }
 
 /// Fine-grain op: 3-deep sqrt chain. ~20 ns per element. Tests the
-/// inline-collapse decision: at N=10k aggregate ~200 us is below the
+/// inline-collapse check: at N=10k aggregate ~200 us is below the
 /// parallel-dispatch crossover, and the tier picker should drop to
 /// Inline serial rather than pay the fork overhead. At N=100k
 /// aggregate ~2 ms is large enough that parallel-with-lazy-steal
@@ -140,7 +140,7 @@ fn bench_fine_grain(c: &mut Criterion) {
 }
 
 // ===========================================================================
-// Latency-Bound workload: parallel-dispatch IS justified; `LatencyBound`
+// Latency-Bound workload: parallel-dispatch is justified; `LatencyBound`
 // profile (SMT-on, 4x oversubscribe) wins.
 // ===========================================================================
 fn bench_latency_bound(c: &mut Criterion) {

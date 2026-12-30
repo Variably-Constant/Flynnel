@@ -68,7 +68,7 @@ impl PeerCalibration {
     }
 }
 
-/// How an init came by its calibration, with the figures that decided.
+/// How an init came by its calibration, with the figures it was based on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CalibrationOrigin {
     /// The host's stored record served, because the probe agreed with it.
@@ -82,7 +82,7 @@ pub struct CalibrationOrigin {
     /// figure set against the stored launch median.
     pub probe_launch_ns: Option<u64>,
     /// The probe's round-trip median, ns, when its launches agreed with
-    /// the record and the doorbell answered.
+    /// the record and the doorbell replied.
     pub probe_rtt_median_ns: Option<u64>,
 }
 
@@ -98,11 +98,15 @@ fn one_one() -> LaunchConfig {
 
 /// Force submission of buffered work without blocking (the WDDM
 /// queue holds launches back until a flush; a resident spinning
-/// kernel must actually reach the GPU before the CPU pings it).
+/// kernel must actually get to the GPU before the CPU pings it).
 fn flush_stream(stream: &Arc<CudaStream>) {
-    // SAFETY: valid stream handle; NOT_READY is the expected benign
-    // result for a stream with a resident kernel.
-    let _rc: cu::CUresult = unsafe { cu::cuStreamQuery(stream.cu_stream()) };
+    // SAFETY: valid stream handle.
+    let state = unsafe { cu::cuStreamQuery(stream.cu_stream()) };
+    // NOT_READY is what a stream with a resident kernel returns. Any other
+    // failure ends the measurement at its next synchronize.
+    if !matches!(state, cu::CUresult::CUDA_SUCCESS | cu::CUresult::CUDA_ERROR_NOT_READY) {
+        notice!("flynnel: cuStreamQuery during a GPU calibration: {state:?}");
+    }
 }
 
 fn now_ns(t0: Instant) -> u64 {
@@ -156,11 +160,11 @@ fn sample_launches(
 
 /// One doorbell ping-pong against a resident pong kernel.
 struct PingPong {
-    /// Each answered round trip, ns.
+    /// Each completed round trip, ns.
     rtt: Vec<u64>,
-    /// Each answered round's (round trip, device timer, host midpoint).
+    /// Each completed round's (round trip, device timer, host midpoint).
     pairs: Vec<(u64, u64, u64)>,
-    /// Whether every round was answered within two seconds.
+    /// Whether every round got a reply within two seconds.
     answered: bool,
 }
 
@@ -215,7 +219,7 @@ fn ping_pong(
     Ok(PingPong { rtt, pairs, answered })
 }
 
-/// The calibration of a device whose doorbell did not answer: the launch
+/// The calibration of a device whose doorbell did not reply: the launch
 /// baseline and nothing else, marked failed, stored into the header.
 pub fn doorbell_failed(region: &PeerRegion, launch_ns: u64) -> PeerCalibration {
     let cal = PeerCalibration {
@@ -248,7 +252,7 @@ pub fn probe_launches(
 }
 
 /// The median of a probe's [`PROBE_ROUNDS`] doorbell round trips, ns, or
-/// `None` when the doorbell did not answer.
+/// `None` when the doorbell did not reply.
 pub fn probe_round_trips(
     region: &PeerRegion,
     stream: &Arc<CudaStream>,
@@ -297,7 +301,7 @@ pub fn calibrate_from(
     let rtt_p99_ns = rtt[(rtt.len() * 99) / 100];
 
     // Clock error: difference the (gts - mid) offsets against the
-    // first sample in the integer domain (both clocks carry
+    // first sample in the integer domain (both clocks have
     // epoch-sized magnitudes a double cannot hold to ns precision),
     // then take the spread over the best-RTT quartile.
     pairs.sort_unstable_by_key(|p| p.0);

@@ -8,7 +8,7 @@ rem to the kernels. Crate CONSUMERS never
 rem run this, because src/gpu_peer embeds each .ptx with include_str!
 rem and the driver JITs that embedded text to SASS at load.
 rem
-rem So a .ptx edit reaches a consumer only through a REBUILD of the
+rem So a .ptx edit gets to a consumer only through a REBUILD of the
 rem crate they resolved. Replacing the file on a host changes nothing
 rem for a binary already built, and a consumer pinned to a published
 rem version does not see an unreleased regeneration at all.

@@ -44,8 +44,7 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering, fence};
 
-use memmap2::{MmapMut, MmapOptions};
-
+use super::map::{MmapMut, map_file};
 use super::stager::StagingTable;
 
 /// Magic byte sequence marking a valid LOH deque file. Reads as
@@ -63,7 +62,7 @@ pub const LOH_SLOT_SIZE: usize = 64;
 /// (40 B) = 64 B.
 pub const LOH_ARGS_INLINE_BYTES: usize = 40;
 
-/// Header sits at file offset 0; cache-line aligned. `tail` and
+/// Header is at file offset 0; cache-line aligned. `tail` and
 /// `head` each get their own cache line so the producer-side
 /// `tail.fetch_add` doesn't invalidate the consumer-side `head` line.
 #[repr(C, align(64))]
@@ -115,7 +114,7 @@ pub struct LcrqJobSlot {
 }
 
 /// Owner-side LIFO entry. Equivalent to [`LcrqJobSlot`] without the
-/// atomic sequence (the sequence lives in the ring; the LIFO is
+/// atomic sequence (the sequence is in the ring; the LIFO is
 /// process-private).
 #[derive(Debug, Clone, Copy)]
 pub struct LohLifoEntry {
@@ -185,7 +184,7 @@ pub enum Steal {
 }
 
 /// Slot payload returned by a successful steal. Equivalent to
-/// [`LohLifoEntry`] but without trait noise; carries the same
+/// [`LohLifoEntry`] but without trait noise; has the same
 /// fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StealResult {
@@ -221,9 +220,9 @@ pub struct LohDeque {
     flush_threshold: usize,
     lifo_cap: usize,
     /// Owner-side LIFOs, one per pushing thread. Only the originator
-    /// pushes, by protocol, so a buffer per thread carries that
-    /// protocol in the type rather than leaving a lock to stand in for
-    /// it while the `Arc<LohDeque>` shape that `DispatchBackend`
+    /// pushes, by protocol, so a buffer per thread puts that
+    /// protocol in the type rather than relying on a lock in its place
+    /// while the `Arc<LohDeque>` shape that `DispatchBackend`
     /// consumers want supplies `Sync`. See [`super::stager`] for what
     /// the lock it replaces cost.
     local_lifo: StagingTable<LohLifoEntry>,
@@ -266,7 +265,7 @@ impl LohDeque {
         // only through the LCRQ per-slot sequence-number protocol;
         // the file size is fixed by `file.set_len` immediately
         // above and never shrunk for the lifetime of any mapping.
-        let mut mmap = unsafe { MmapOptions::new().len(size).map_mut(&file)? };
+        let mut mmap = unsafe { map_file(&file, size)? };
 
         let header_ptr = mmap.as_mut_ptr() as *mut LohHeader;
         // SAFETY: mmap is page-aligned (>= 64-byte alignment that
@@ -338,7 +337,7 @@ impl LohDeque {
         }
 
         // SAFETY: Same justification as `create` - protocol-only access.
-        let mmap = unsafe { MmapOptions::new().len(size).map_mut(&file)? };
+        let mmap = unsafe { map_file(&file, size)? };
 
         let header_ptr = mmap.as_ptr() as *const LohHeader;
         // SAFETY: map size verified to cover header; mmap alignment
@@ -419,26 +418,32 @@ impl LohDeque {
         let h = self.header();
         let head = h.head.load(Ordering::Acquire);
         let tail = h.tail.load(Ordering::Acquire);
-        // Totals every staging thread's LIFO, so it answers what the
+        // Totals every staging thread's LIFO, so it reports what the
         // deque is holding rather than what the caller has staged.
         (head, tail, tail - head, self.local_lifo.staged_total())
     }
 
     /// Owner-side push. Stages the item in the local LIFO; when the
-    /// LIFO reaches `flush_threshold` an automatic [`Self::flush`]
+    /// LIFO gets to `flush_threshold` an automatic [`Self::flush`]
     /// fires that drains the LIFO into the ring tail.
     ///
     /// Each staging thread pushes into its own LIFO, so a threshold
-    /// here is a local decision and never moves because another thread
+    /// here is local and never moves because another thread
     /// pushed.
+    ///
+    /// An entry whose `args_len` is more than [`LOH_ARGS_INLINE_BYTES`]
+    /// is refused with [`PushError::PayloadTooLarge`].
     pub fn push(&self, entry: LohLifoEntry) -> Result<(), PushError> {
+        if entry.args_len as usize > LOH_ARGS_INLINE_BYTES {
+            return Err(PushError::PayloadTooLarge);
+        }
         self.local_lifo.with_mine(|lifo| {
             if lifo.len() >= self.lifo_cap {
                 return Err(PushError::LifoFull);
             }
             lifo.push(entry);
             if lifo.len() >= self.flush_threshold {
-                // Flushed before the buffer is handed back, so the
+                // Flushed before the buffer is released, so the
                 // LIFO stays consistent with the migration count. If
                 // the flush fails (ring at capacity), undo the push so
                 // the caller can retry with a clean LIFO state
@@ -462,22 +467,50 @@ impl LohDeque {
         self.local_lifo.with_mine(|lifo| self.flush_staged(lifo))
     }
 
+    /// Stages `entries` and flushes the calling thread's LIFO. When the ring
+    /// has no room for it, `entries` are taken back, so an error means that
+    /// none of them was sent or will be.
+    pub(super) fn send(&self, entries: &[LohLifoEntry]) -> Result<(), PushError> {
+        self.local_lifo.with_mine(|lifo| {
+            let before = lifo.len();
+            lifo.extend_from_slice(entries);
+            match self.flush_staged(lifo) {
+                Ok(_flushed) => Ok(()),
+                Err(no_room) => {
+                    lifo.truncate(before);
+                    Err(no_room)
+                }
+            }
+        })
+    }
+
     fn flush_staged(&self, lifo: &mut Vec<LohLifoEntry>) -> Result<usize, PushError> {
         let n = lifo.len();
         if n == 0 {
             return Ok(0);
         }
         // Reserve a contiguous tail block. If the ring would overflow,
-        // back off without consuming the tail.
+        // back off without consuming the tail. The check and the claim
+        // are one compare-exchange, so two threads that flush at once
+        // never reserve past capacity together.
         let h = self.header();
-        let head_snapshot = h.head.load(Ordering::Acquire);
-        let tail_snapshot = h.tail.load(Ordering::Relaxed);
-        if (tail_snapshot - head_snapshot + n as i64) > self.capacity as i64 {
-            // Ring would overflow; report Full so caller can back off.
-            // Items remain in the LIFO for next flush attempt.
-            return Err(PushError::Full);
-        }
-        let base = h.tail.fetch_add(n as i64, Ordering::AcqRel);
+        let mut tail = h.tail.load(Ordering::Relaxed);
+        let base = loop {
+            let head = h.head.load(Ordering::Acquire);
+            if tail - head + n as i64 > self.capacity as i64 {
+                // Items remain in the LIFO for next flush attempt.
+                return Err(PushError::Full);
+            }
+            match h.tail.compare_exchange_weak(
+                tail,
+                tail + n as i64,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(claimed) => break claimed,
+                Err(now) => tail = now,
+            }
+        };
 
         // Drain LIFO in FIFO order (oldest first) so the ring sees
         // items in their original push order. drain() avoids the
@@ -509,7 +542,7 @@ impl LohDeque {
                     // diff > 0: the slot's sequence is for a future
                     // round. With a single producer and the
                     // capacity-check guard in flush_staged, this is
-                    // unreachable; if it does happen it indicates a
+                    // impossible; if it does happen it indicates a
                     // protocol invariant violation. Loud panic so the
                     // cause can be diagnosed instead of silently
                     // overwriting an unconsumed slot.
@@ -524,16 +557,7 @@ impl LohDeque {
                 (*slot).args_len = entry.args_len;
                 (*slot).latch_offset = entry.latch_offset;
                 (*slot).reserved_tag = entry.reserved_tag;
-                std::ptr::write_bytes(
-                    (*slot).args_inline.as_mut_ptr(),
-                    0,
-                    LOH_ARGS_INLINE_BYTES,
-                );
-                std::ptr::copy_nonoverlapping(
-                    entry.args_inline.as_ptr(),
-                    (*slot).args_inline.as_mut_ptr(),
-                    entry.args_len as usize,
-                );
+                (*slot).args_inline = entry.args_inline;
                 (*slot).sequence.store(idx + 1, Ordering::Release);
             }
         }
@@ -545,7 +569,7 @@ impl LohDeque {
     /// round-tripping through the ring. Used by the dual-deque worker
     /// that owns the originator side of the deque.
     ///
-    /// A thread pops only what it pushed. Reaching another thread's
+    /// A thread pops only what it pushed. Taking another thread's
     /// unflushed items goes through the ring, which is what the ring
     /// is for.
     pub fn pop_local(&self) -> Option<LohLifoEntry> {
@@ -566,7 +590,7 @@ impl LohDeque {
         let slot = self.slot_ptr(head);
         // Check the sequence ahead of the CAS. The producer Release-
         // stores `head + 1` after writing the slot bytes; a value
-        // less than that means the publisher hasn't reached the
+        // less than that means the publisher hasn't got to the
         // Release yet, and a value greater than that means the ring
         // has wrapped and the producer has re-published this slot
         // for a future round (the head we loaded is stale). In both
@@ -781,8 +805,8 @@ mod tests {
         // Stress: owner pushes + auto-flushes; two thief threads
         // race to drain. Every slot must be consumed exactly once.
         let path = temp_path("stress");
-        let d = Arc::new(LohDeque::create(&path, 128, 8).expect("create"));
-        let n = 5_000usize;
+        let (ring, n) = if cfg!(miri) { (16, 80) } else { (128, 5_000usize) };
+        let d = Arc::new(LohDeque::create(&path, ring, 8).expect("create"));
 
         let consumed = Arc::new(AtomicUsize::new(0));
         let sum = Arc::new(AtomicUsize::new(0));

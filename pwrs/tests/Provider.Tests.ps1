@@ -1,6 +1,6 @@
 # The Flynnel: drive.
 #
-# The claim that matters is that a leaf answers the SAME object its
+# The claim that matters is that a leaf returns the same object its
 # cmdlet writes, not a second rendering of it. Two renderings of one
 # reading drift, and nothing else in this suite would catch it, so the
 # comparison is field by field rather than by type name.
@@ -17,7 +17,7 @@ BeforeAll {
     Write-Host ("PROVIDER_SUITE host={0}/{1} platform={2}" -f
         $script:TestHost.Edition, $script:TestHost.Version, $script:TestHost.Platform)
 
-    # Compares two objects by every property the first carries, so a
+    # Compares two objects by every property the first has, so a
     # column added to one and not the other is a failure rather than
     # something the check steps over.
     function Test-SameRow {
@@ -27,7 +27,7 @@ BeforeAll {
             $a = $p.Value
             $b = $Right.$($p.Name)
             # Collections compare elementwise; a plain -ne on two
-            # arrays answers an array and the if would take the wrong
+            # arrays returns an array and the if would take the wrong
             # branch.
             if ($a -is [System.Collections.IEnumerable] -and $a -isnot [string]) {
                 if (@($a).Count -ne @($b).Count) {
@@ -67,7 +67,7 @@ Describe 'the tree' {
         # writes, and a Flynnel.CpuInfo has no Name property of its
         # own; adding one would make it a different object from what
         # the cmdlet writes, which is the one thing this drive must
-        # not do. The provider-supplied name is where a name lives.
+        # not do. The provider-supplied name is where a name goes.
         $names = @(Get-ChildItem Flynnel:\host | ForEach-Object { $_.PSChildName })
         $names | Should -Contain 'topology'
         $names | Should -Contain 'cpu'
@@ -115,21 +115,21 @@ Describe 'the tree' {
 Describe 'a leaf is the object its cmdlet writes' {
     # The check that keeps the drive and the cmdlets from drifting.
     # Field by field, because a type-name match would pass for two
-    # objects of one type carrying different numbers.
+    # objects of one type with different numbers.
 
-    It 'answers the same CPU row as Get-FlynnelCpuInfo' {
+    It 'returns the same CPU row as Get-FlynnelCpuInfo' {
         $fromDrive = Get-Item Flynnel:\host\cpu
         $fromCmdlet = Get-FlynnelCpuInfo
         $d = Test-SameRow -Left $fromCmdlet -Right $fromDrive
         $d.Count | Should -Be 0 -Because ("these differ: " + ($d -join '; '))
     }
 
-    It 'answers the same topology as Get-FlynnelTopology' {
+    It 'returns the same topology as Get-FlynnelTopology' {
         $d = Test-SameRow -Left (Get-FlynnelTopology) -Right (Get-Item Flynnel:\host\topology)
         $d.Count | Should -Be 0 -Because ("these differ: " + ($d -join '; '))
     }
 
-    It 'answers the same cache row as Get-FlynnelCacheAllocation' {
+    It 'returns the same cache row as Get-FlynnelCacheAllocation' {
         $d = Test-SameRow -Left (Get-FlynnelCacheAllocation) `
             -Right (Get-Item Flynnel:\host\cache)
         $d.Count | Should -Be 0 -Because ("these differ: " + ($d -join '; '))
@@ -162,12 +162,12 @@ Describe 'the pool level' {
         $names | Should -Contain 'workers'
     }
 
-    It 'answers the same summary as Get-FlynnelPool' {
+    It 'returns the same summary as Get-FlynnelPool' {
         $d = Test-SameRow -Left (Get-FlynnelPool) -Right (Get-Item Flynnel:\pool\summary)
         $d.Count | Should -Be 0 -Because ("these differ: " + ($d -join '; '))
     }
 
-    It 'answers the same spin state as Get-FlynnelSpinWindow' {
+    It 'returns the same spin state as Get-FlynnelSpinWindow' {
         $d = Test-SameRow -Left (Get-FlynnelSpinWindow) -Right (Get-Item Flynnel:\pool\spin)
         $d.Count | Should -Be 0 -Because ("these differ: " + ($d -join '; '))
     }
@@ -181,7 +181,7 @@ Describe 'the pool level' {
 
     It 'leaves the external slots out of the workers level' {
         # They are real rows and they are not workers. A level called
-        # workers holding some things that are not is worse than one
+        # workers that contains some things that are not is worse than one
         # that omits them, and Get-FlynnelWorker takes them with a
         # switch for a caller who wants them.
         $withExternal = @(Get-FlynnelWorker -IncludeExternalSlot).Count
@@ -192,7 +192,7 @@ Describe 'the pool level' {
         }
     }
 
-    It 'answers a worker by its index' {
+    It 'returns a worker by its index' {
         $first = @(Get-FlynnelWorker)[0]
         $d = Test-SameRow -Left $first -Right (Get-Item "Flynnel:\pool\workers\$($first.Index)")
         $d.Count | Should -Be 0 -Because ("these differ: " + ($d -join '; '))
@@ -223,7 +223,7 @@ Describe 'the backends level' {
         }
     }
 
-    It 'answers the same row as Get-FlynnelBackend for one kind' {
+    It 'returns the same row as Get-FlynnelBackend for one kind' {
         $d = Test-SameRow -Left (Get-FlynnelBackend -Kind Cpu) `
             -Right (Get-Item Flynnel:\backends\Cpu)
         $d.Count | Should -Be 0 -Because ("these differ: " + ($d -join '; '))
@@ -235,7 +235,7 @@ Describe 'the backends level' {
         $cuda.Kind | Should -Be 'Cuda'
     }
 
-    It 'holds the accelerator operations in a container of their own' {
+    It 'puts the accelerator operations in a container of their own' {
         # A container whether or not anything is registered, and nothing
         # is until a caller registers one, so an empty level is the
         # ordinary state rather than a failed enumeration.
@@ -262,7 +262,7 @@ Describe 'the backends level' {
 
 Describe 'the sites level' {
     It 'lists a child per call site the scheduler has materialized' {
-        # A site appears only once a dispatch has reached that source
+        # A site appears only once a dispatch has gotten to that source
         # location, so an empty level means this process has run no
         # work through Flynnel, not that the level failed.
         $onDrive = @(Get-ChildItem Flynnel:\sites)
@@ -270,10 +270,10 @@ Describe 'the sites level' {
         $onDrive.Count | Should -Be $fromCmdlet.Count
     }
 
-    It 'answers the same row as Get-FlynnelCallSite for one site' {
+    It 'returns the same row as Get-FlynnelCallSite for one site' {
         $fromCmdlet = @(Get-FlynnelCallSite -WarningAction SilentlyContinue)
         if ($fromCmdlet.Count -eq 0) {
-            Set-ItResult -Skipped -Because 'no dispatch has reached a call site in this process'
+            Set-ItResult -Skipped -Because 'no dispatch has gotten to a call site in this process'
             return
         }
         $first = @(Get-ChildItem Flynnel:\sites)[0]
@@ -284,9 +284,9 @@ Describe 'the sites level' {
         $match.Column | Should -Be $first.Column
     }
 
-    It 'names a site with no separator a path cannot carry' {
+    It 'names a site with no separator a path cannot contain' {
         # A location's colon is not a path segment on either platform,
-        # so the name replaces it. The row still holds File, Line and
+        # so the name replaces it. The row still has File, Line and
         # Column, which is what a script reads.
         foreach ($n in @(Get-ChildItem Flynnel:\sites | ForEach-Object { $_.PSChildName })) {
             $n | Should -Not -Match ':'
@@ -295,25 +295,25 @@ Describe 'the sites level' {
 }
 
 Describe 'the calibration and trace levels' {
-    It 'answers the same calibration as Get-FlynnelCalibration' {
+    It 'returns the same calibration as Get-FlynnelCalibration' {
         $d = Test-SameRow -Left (Get-FlynnelCalibration) `
             -Right (Get-Item Flynnel:\calibration\summary)
         $d.Count | Should -Be 0 -Because ("these differ: " + ($d -join '; '))
     }
 
-    It 'answers the same thresholds as Get-FlynnelClassThreshold' {
+    It 'returns the same thresholds as Get-FlynnelClassThreshold' {
         $d = Test-SameRow -Left (Get-FlynnelClassThreshold) `
             -Right (Get-Item Flynnel:\calibration\thresholds)
         $d.Count | Should -Be 0 -Because ("these differ: " + ($d -join '; '))
     }
 
-    It 'answers the same store as Get-FlynnelCalibrationStore' {
+    It 'returns the same store as Get-FlynnelCalibrationStore' {
         $fromCmdlet = $null
         try {
             $fromCmdlet = Get-FlynnelCalibrationStore -ErrorAction Stop
         } catch {
             # The one case the cmdlet refuses. The leaf is still there and
-            # holds nothing, which is how the drive says a host took no
+            # contains nothing, which is how the drive says a host took no
             # such reading.
             if ("$_" -notmatch 'no calibration directory') { throw }
             Test-Path 'Flynnel:\calibration\store' | Should -BeTrue
@@ -325,7 +325,7 @@ Describe 'the calibration and trace levels' {
         $d.Count | Should -Be 0 -Because ("these differ: " + ($d -join '; '))
     }
 
-    It 'answers the same trace state as Get-FlynnelTraceState' {
+    It 'returns the same trace state as Get-FlynnelTraceState' {
         $d = Test-SameRow -Left (Get-FlynnelTraceState) `
             -Right (Get-Item Flynnel:\trace\enabled)
         $d.Count | Should -Be 0 -Because ("these differ: " + ($d -join '; '))
@@ -350,7 +350,7 @@ Describe 'the calibration and trace levels' {
                 $d = Test-SameRow -Left $fromCmdlet[$i] -Right $fromDrive[$i]
                 $d.Count | Should -Be 0 -Because ("row $i differs: " + ($d -join '; '))
             }
-            # The item holds every row as one object.
+            # The item has every row as one object.
             @(Get-Item Flynnel:\trace\events).Count | Should -Be 1
             (Get-Item Flynnel:\trace\events).Count | Should -Be $fromCmdlet.Count
         } finally {
@@ -388,7 +388,7 @@ Describe 'the peer level' {
         Test-Path 'Flynnel:\peer\watchdog' | Should -BeFalse
     }
 
-    It 'answers the same summary and watchdog as the cmdlets once one runs' {
+    It 'returns the same summary and watchdog as the cmdlets once one runs' {
         $cuda = Get-FlynnelBackend | Where-Object { $_.Kind -eq 'Cuda' -and $_.Available }
         if (-not $cuda) {
             Set-ItResult -Skipped -Because 'no loadable CUDA driver on this host'
@@ -417,7 +417,7 @@ Describe 'the peer level' {
 }
 
 Describe 'a reading this host cannot take' {
-    It 'is a leaf that exists and holds nothing, not a missing path' {
+    It 'is a leaf that exists and contains nothing, not a missing path' {
         # The distinction a script cannot make for itself: "this host
         # took no measurement" and "no such thing exists" read alike if
         # the second is used for the first.
@@ -437,7 +437,7 @@ Describe 'a reading this host cannot take' {
 }
 
 Describe 'Get-ItemProperty reads an item''s object' {
-    It 'answers every property a leaf''s cmdlet row has, with its value' {
+    It 'returns every property a leaf''s cmdlet row has, with its value' {
         $row = Get-FlynnelCpuInfo
         $read = Get-ItemProperty Flynnel:\host\cpu
         foreach ($p in $row.PSObject.Properties) {
@@ -446,7 +446,7 @@ Describe 'Get-ItemProperty reads an item''s object' {
         $read.LogicalThreads | Should -Be $row.LogicalThreads
     }
 
-    It 'answers only the property -Name names, without regard to case' {
+    It 'returns only the property -Name names, without regard to case' {
         $read = Get-ItemProperty Flynnel:\host\cpu -Name logicalthreads
         $read.LogicalThreads | Should -Be (Get-FlynnelCpuInfo).LogicalThreads
         $own = @($read.PSObject.Properties.Name | Where-Object { $_ -notlike 'PS*' })
@@ -469,7 +469,7 @@ Describe 'Get-ItemProperty reads an item''s object' {
             Should -Throw -ExpectedMessage '*LogicalThreads*'
     }
 
-    It 'answers a container''s properties' {
+    It 'returns a container''s properties' {
         $read = Get-ItemProperty Flynnel:\host
         $read.Name | Should -Be 'host'
         $read.IsContainer | Should -BeTrue

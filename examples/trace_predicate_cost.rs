@@ -3,8 +3,8 @@
 //! `trace::is_enabled` is consulted twice per leaf, twice per dispatch
 //! and six times per join, so the shape of that predicate is on the
 //! shipped path whether or not anyone is tracing. Turning its latch
-//! into a settable flag changes the shape, and the standing criterion
-//! says a change to the default path is measured rather than reasoned
+//! into a settable flag changes the shape, and the project's rule is
+//! that a change to the default path is measured rather than reasoned
 //! about.
 //!
 //! # Why this exists rather than a bench arm
@@ -29,10 +29,10 @@
 //!   payload  the park path's trace payload with nothing called: a
 //!            three-arm match on the wait strategy, or-ed with the
 //!            bit marking a park as half of a probe pair.
-//!   emit     that same payload handed to the crate's `trace::emit`
+//!   emit     that same payload passed to the crate's `trace::emit`
 //!            with tracing off. Minus the payload cell it is the
 //!            guard alone; minus the control it is the whole of what
-//!            a park paid to carry a `ParkEnter` row while the
+//!            a park paid to record a `ParkEnter` row while the
 //!            payload was passed as an argument.
 //!   guarded  the same call with the switch read first and the
 //!            payload built only behind it, which is what the park
@@ -41,16 +41,16 @@
 //!            control it is what a park pays today.
 //!
 //! Each cell is read as its median over `REPEATS`, and the control is
-//! subtracted so the answer is the predicate's own cost rather than
+//! subtracted so the result is the predicate's own cost rather than
 //! the harness's. The control is interleaved with the other four and
 //! its median is what gets subtracted: sampled only at the ends it
-//! would sit on the two extremes of the warm-up curve while every
+//! would be at the two extremes of the warm-up curve while every
 //! other cell averaged over the whole of it, which puts the one cell
 //! everything is measured against exactly where the drift is worst.
 //!
 //! The control is read at the ends as well, and that difference is
-//! reported as a diagnostic rather than as the verdict. What decides
-//! whether a difference holds is the span of the control across its
+//! reported as a diagnostic rather than as the verdict. What settles
+//! whether a difference is real is the span of the control across its
 //! own repeats: a figure smaller than that span was not resolved by
 //! the run, and one wider than five percent leaves nothing readable.
 //!
@@ -117,7 +117,7 @@ fn settable_enabled() -> bool {
 }
 
 /// Seeds the unset flag from the environment; another seed that lands
-/// first stands.
+/// first is kept.
 #[cold]
 fn seed_settable() -> bool {
     let on = matches!(
@@ -141,7 +141,7 @@ fn control_enabled() -> bool {
     black_box(false)
 }
 
-/// The wait strategies in the encoding a trace row carries.
+/// The wait strategies in the encoding a trace row uses.
 ///
 /// Written out rather than taken from `flynnel::sched::sleep`, whose
 /// `trace_code` is private to the crate. What is being timed is the
@@ -184,7 +184,7 @@ fn strategy_from(i: u32) -> Strategy {
 ///
 /// Both inputs go through `black_box` because on the park path both
 /// are runtime values: the strategy comes from the controller and the
-/// bit from whether this park was chosen for a probe. Leaving them
+/// bit from whether this park was used for a probe. Leaving them
 /// constant would fold the match and time an expression the parker
 /// does not have. Returns a `bool` so the harness cell that times the
 /// predicates times this one unchanged.
@@ -196,7 +196,7 @@ fn payload_only() -> bool {
     false
 }
 
-/// The emit with its payload handed straight to it, tracing off.
+/// The emit with its payload passed straight to it, tracing off.
 ///
 /// What the park path did before the switch was moved in front of the
 /// payload. Rust evaluates arguments before the call, so the payload is
@@ -212,7 +212,7 @@ fn park_emit() -> bool {
     false
 }
 
-/// The park path as it stands now: switch first, payload behind it.
+/// The park path as it is now: switch first, payload behind it.
 ///
 /// Read against `park_emit` this is what moving the switch in front
 /// saved; read against `control` it is what a park still pays. The two
@@ -254,7 +254,7 @@ fn median(mut xs: Vec<f64>) -> f64 {
 
 /// The span of a cell's repeats as a percentage of its median.
 ///
-/// What decides whether a subtraction holds. The endpoint controls say
+/// What settles whether a subtraction is valid. The endpoint controls say
 /// whether the box moved over the whole run, which an interleaved
 /// design already absorbs; this says whether the cells disagree among
 /// themselves at the moments they were actually sampled, and a
@@ -269,7 +269,7 @@ fn spread_pct(xs: &[f64]) -> f64 {
 
 fn main() {
     // The emit cell is only meaningful with tracing off, which is the
-    // path it exists to measure. With tracing on it would push CALLS
+    // path it exists to measure. With tracing on it would push calls
     // records into a thread-local vector per cell and take the box
     // down long before it reported anything.
     if trace::is_enabled() {
@@ -302,11 +302,11 @@ fn main() {
     // Interleaved rather than run in blocks: a frequency change or a
     // neighbor arriving partway through would otherwise land on one
     // shape and not the other, and the difference between them is the
-    // whole answer.
+    // whole finding.
     //
     // The control is interleaved with the rest, and is what every
     // figure below is measured against. Sampled only at the ends it
-    // sits on the two extremes of the warm-up curve while every other
+    // is at the two extremes of the warm-up curve while every other
     // cell averages over the whole of it, which makes the control the
     // one cell placed where the drift is worst and biases every
     // difference taken from it.
@@ -357,12 +357,12 @@ fn main() {
     );
 
     // The settable cell and the guard inside emit are the same relaxed
-    // load, reached two ways: one through a static this crate can see
+    // load, done two ways: one through a static this crate can see
     // through, the other behind an inlined call from the library.
-    // Reading them apart is the check that a cheap answer is
+    // Reading them apart is the check that a cheap result is
     // the guard being cheap rather than the compiler having lifted it
     // out of the loop. Where they diverge, the emit figure is the one
-    // standing on the shipped path.
+    // on the shipped path.
     let settable_over = settable_ns - control_ns;
     let guard_over = emit_ns - payload_ns;
     println!("coherence: settable over control {settable_over:.4}, guard inside emit {guard_over:.4}");
@@ -385,7 +385,7 @@ fn main() {
     // a typical one.
     const WAKE_NS: f64 = 204.0;
     println!(
-        "a park carries {:.4} ns of this, {:.4}% of a 204 ns wake",
+        "a park pays {:.4} ns of this, {:.4}% of a 204 ns wake",
         emit_ns - control_ns,
         (emit_ns - control_ns) / WAKE_NS * 100.0
     );
@@ -395,7 +395,7 @@ fn main() {
         (settable_ns - latch_ns) * 1560.0
     );
 
-    // The bound is the useful answer even when the difference is not
+    // The bound is the useful figure even when the difference is not
     // resolvable. A dispatch over 200,000 elements costs about 380
     // microseconds, so a per-dispatch figure is read against that.
     const DISPATCH_NS: f64 = 380_000.0;
@@ -407,7 +407,7 @@ fn main() {
 
     // What this run could resolve. The control's span across its own
     // repeats, in nanoseconds, is the floor: a difference smaller than
-    // the floor was not measured by this run whatever sign it carries.
+    // the floor was not measured by this run whatever sign it has.
     let floor_ns = control_ns * control_spread / 100.0;
     println!("resolution floor {floor_ns:.4} ns, the control's own span across repeats");
     for (name, over) in [
@@ -419,7 +419,7 @@ fn main() {
         ("switch-first saving", emit_ns - guarded_ns),
     ] {
         if over.abs() < floor_ns {
-            println!("UNRESOLVED {name}: {over:.4} ns sits inside the floor");
+            println!("UNRESOLVED {name}: {over:.4} ns is inside the floor");
         }
     }
 

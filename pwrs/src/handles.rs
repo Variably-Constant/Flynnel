@@ -2,19 +2,19 @@
 //! while that value is in the table, with no lock.
 //!
 //! A handle is a slot and the generation the slot had when the value
-//! went in, so a handle to a removed value is refused, and never answered
-//! for the value that took its slot next. Slots live in segments, each
-//! twice the one before and allocated the first time an insert reaches
-//! it, so the table grows with the values it holds at once and has no
-//! ceiling short of a `u32` of slots. A read copies the value out under
-//! a hazard, so a removal never frees a value a read is copying.
+//! went in, so a handle to a removed value is refused, and a read with it
+//! never returns the value that took its slot next. Slots are in
+//! segments, each twice the one before and allocated the first time an
+//! insert gets to it, so the table grows with the values it stores at
+//! once and has no ceiling short of a `u32` of slots. A read copies the
+//! value out under a hazard, so a removal never frees a value a read is
+//! copying.
 
-use core::marker::PhantomData;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
-use flynnel::sched::hazard::HazardDomain;
+use flynnel::sched::hazard::{HazardDomain, HazardGuard};
 
-/// Slots in the first segment; segment `k` holds `FIRST << k`.
+/// Slots in the first segment; segment `k` has `FIRST << k`.
 const FIRST: usize = 16;
 /// Segments enough for every index a `u32` addresses: the last index's
 /// segment is `ilog2(u32::MAX / FIRST + 1)`, which is 28.
@@ -44,16 +44,15 @@ impl<T> Slot<T> {
 /// Values of type `T` under handles, a `T` copied out on every read.
 pub(crate) struct HandleTable<T> {
     segments: [AtomicPtr<Slot<T>>; SEGMENTS],
-    /// Slots handed out at least once.
+    /// Slots used at least once.
     high_water: AtomicU32,
     /// The free list's head: a tag in the high half that every change
     /// moves, and a slot's index plus one in the low half, zero when
     /// empty.
     free: AtomicU64,
+    /// The table is `Send` and `Sync` only when this is, so only for a `T`
+    /// that is both.
     domain: HazardDomain<(u32, T), READERS, RETIRED>,
-    /// Reads share a `&T` across threads and a removal drops it on any
-    /// of them, so the table is `Send` and `Sync` only as `T` is.
-    values: PhantomData<T>,
 }
 
 /// The segment and offset of slot `index`.
@@ -71,7 +70,6 @@ impl<T: Copy> HandleTable<T> {
             high_water: AtomicU32::new(0),
             free: AtomicU64::new(0),
             domain: HazardDomain::new(),
-            values: PhantomData,
         }
     }
 
@@ -82,13 +80,13 @@ impl<T: Copy> HandleTable<T> {
         if base.is_null() {
             return None;
         }
-        // SAFETY: a published segment holds FIRST << segment slots and is
+        // SAFETY: a published segment has FIRST << segment slots and is
         // never freed while the table lives, and `locate` puts `offset`
         // inside it.
         Some(unsafe { &*base.add(offset) })
     }
 
-    /// Slot `index`, allocating its segment if no insert has reached it.
+    /// Slot `index`, allocating its segment if no insert has gotten to it.
     fn slot_or_grow(&self, index: u32) -> &Slot<T> {
         let (segment, offset) = locate(index);
         let source = &self.segments[segment];
@@ -144,7 +142,7 @@ impl<T: Copy> HandleTable<T> {
         }
     }
 
-    /// Put `value` in the table and answer the handle that names it,
+    /// Put `value` in the table and return the handle that names it,
     /// which is never zero.
     pub(crate) fn insert(&self, value: T) -> u64 {
         let index = self
@@ -153,7 +151,7 @@ impl<T: Copy> HandleTable<T> {
         let slot = self.slot_or_grow(index);
         let generation = slot.generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         // The slot came off the free list or past the high-water mark, so
-        // it holds nothing.
+        // it is empty.
         slot.value
             .store(Box::into_raw(Box::new((generation, value))), Ordering::Release);
         (u64::from(generation) << 32) | (u64::from(index) + 1)
@@ -164,12 +162,27 @@ impl<T: Copy> HandleTable<T> {
     pub(crate) fn get(&self, handle: u64) -> Option<T> {
         let (index, generation) = decode(handle)?;
         let slot = self.slot(index)?;
-        let guard = self.domain.protect_any(&slot.value);
-        let &(held, value) = guard.get()?;
-        (held == generation).then_some(value)
+        let guard = self.protect(slot);
+        let found = match guard.get() {
+            Some(&(held, value)) if held == generation => Some(value),
+            _ => None,
+        };
+        guard.release_from(&slot.value);
+        found
     }
 
-    /// Take the value `handle` names out of the table. Answers whether
+    /// What `slot` holds, protected until the guard drops.
+    fn protect<'table>(
+        &'table self,
+        slot: &'table Slot<T>,
+    ) -> HazardGuard<'table, (u32, T), READERS, RETIRED> {
+        // SAFETY: a slot holds null or a box, and `remove` retires in this
+        // domain what it takes out of one. The guard borrows the table, so
+        // none is left when the table drops and frees the other boxes.
+        unsafe { self.domain.protect_any(&slot.value) }
+    }
+
+    /// Take the value `handle` names out of the table. Returns whether
     /// it was there.
     pub(crate) fn remove(&self, handle: u64) -> bool {
         let Some((index, generation)) = decode(handle) else {
@@ -178,13 +191,11 @@ impl<T: Copy> HandleTable<T> {
         let Some(slot) = self.slot(index) else {
             return false;
         };
-        let guard = self.domain.protect_any(&slot.value);
-        let Some(held) = guard.get() else {
+        let guard = self.protect(slot);
+        let Some(held) = guard.get().filter(|held| held.0 == generation) else {
+            guard.release_from(&slot.value);
             return false;
         };
-        if held.0 != generation {
-            return false;
-        }
         let expected = held as *const (u32, T) as *mut (u32, T);
         // The guard stays held across the exchange so `expected` cannot
         // be freed and its address taken by a later insert in this slot.
@@ -193,11 +204,11 @@ impl<T: Copy> HandleTable<T> {
         let exchanged =
             slot.value
                 .compare_exchange(expected, core::ptr::null_mut(), Ordering::SeqCst, Ordering::Acquire);
-        drop(guard);
+        guard.release_from(&slot.value);
         match exchanged {
             Ok(removed) => {
                 // SAFETY: the exchange removed it from the only source a
-                // read reaches, and it is retired once.
+                // read looks at, and it is retired once.
                 unsafe { self.domain.retire(removed) };
                 self.push_free(index, slot);
                 true

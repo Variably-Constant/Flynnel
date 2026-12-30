@@ -11,7 +11,7 @@
 //! ## Protocol
 //!
 //! Classical Vyukov bounded MPMC ring (Dmitry Vyukov 2010). Each
-//! slot carries a sequence number that gates publication; producers
+//! slot has a sequence number that gates publication; producers
 //! and consumers race independently via fetch-and-CAS on `head` /
 //! `tail` counters.
 //!
@@ -169,8 +169,8 @@ impl<T: Send> FlynnelRing<T> {
     }
 
     /// Push an item. Returns `Ok` on success, `Full(item)` when
-    /// the ring is at capacity (caller decides whether to retry,
-    /// back off, or drop).
+    /// the ring is at capacity (it is up to the caller whether to
+    /// retry, back off, or drop).
     ///
     /// Uses Vyukov CAS-loop on tail with cold_path hints on the
     /// Full/Retry branches. Bounded-ring backpressure semantics:
@@ -226,10 +226,10 @@ impl<T: Send> FlynnelRing<T> {
 
     /// Push using fetch_add instead of CAS-loop on tail. Faster
     /// than [`Self::push`] under heavy MPMC contention (LOCK XADD
-    /// is one instruction; CAS-loop retries on contention) BUT
+    /// is one instruction; CAS-loop retries on contention) but
     /// has different backpressure semantics: when the ring is
-    /// full, this method BLOCKS (spins) waiting for a consumer
-    /// to drain. Caller MUST ensure consumers exist; otherwise
+    /// full, this method blocks (spins) waiting for a consumer
+    /// to drain. Caller must ensure consumers exist; otherwise
     /// this call deadlocks.
     ///
     /// Use this for the flynnel call sites that have guaranteed
@@ -260,8 +260,8 @@ impl<T: Send> FlynnelRing<T> {
     }
 
     /// Pop using fetch_add instead of CAS-loop on head. Mirrors
-    /// [`Self::push_blocking`] - BLOCKS waiting for producer to
-    /// publish; caller MUST ensure producers exist. Use only
+    /// [`Self::push_blocking`] - blocks waiting for producer to
+    /// publish; caller must ensure producers exist. Use only
     /// when the consumer can wait.
     #[inline]
     pub fn pop_blocking(&self) -> T {

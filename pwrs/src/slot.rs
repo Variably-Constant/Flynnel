@@ -4,17 +4,17 @@
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-/// Holds at most one value. The first put keeps its value and a later
+/// Stores at most one value. The first put keeps its value and a later
 /// one is dropped; a take empties the slot, and dropping the slot drops
-/// what it still holds.
+/// the value it still contains.
 pub(crate) struct OnceSlot<T> {
     value: AtomicPtr<T>,
     owns: PhantomData<T>,
 }
 
 // SAFETY: a value moves in through `put` on one thread and out through
-// `take` or the slot's drop on another, and no reference to it is ever
-// handed out, so sharing the slot needs only that the value can move
+// `take` or the slot's drop on another, and no method ever returns a
+// reference to it, so sharing the slot needs only that the value can move
 // between threads.
 unsafe impl<T: Send> Sync for OnceSlot<T> {}
 
@@ -27,8 +27,8 @@ impl<T> OnceSlot<T> {
         }
     }
 
-    /// Keep `value` unless the slot already holds one, in which case
-    /// `value` is dropped. Answers whether it was kept.
+    /// Keep `value` unless the slot already has one, in which case
+    /// `value` is dropped. Returns whether it was kept.
     pub(crate) fn put(&self, value: T) -> bool {
         let fresh = Box::into_raw(Box::new(value));
         match self.value.compare_exchange(
@@ -104,6 +104,6 @@ mod tests {
         assert_eq!(kept.load(Ordering::SeqCst), 1);
         assert_eq!(drops.load(Ordering::SeqCst), 7, "every losing value is dropped");
         drop(slot);
-        assert_eq!(drops.load(Ordering::SeqCst), 8, "the slot drops the value it held");
+        assert_eq!(drops.load(Ordering::SeqCst), 8, "the slot drops the value it contained");
     }
 }

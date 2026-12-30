@@ -7,7 +7,7 @@
 //!
 //! ## Why the adapter exists
 //!
-//! KHL's native pop / steal returns a `KhlBody` carrying up to
+//! KHL's native pop / steal returns a `KhlBody` containing up to
 //! [`crate::sched::khl_local::KHL_LINE_ITEMS`] (=3) jobs in one
 //! cache-line transfer. The existing scheduler's `find_work`
 //! returns `Option<JobRef>` (one job per call). Directly returning
@@ -26,7 +26,7 @@
 //! Two stashes per worker:
 //! - **Owner pop stash** inside [`KhlWorker`] (tier-local; one per
 //!   `[KhlWorker; N_TIERS]` entry).
-//! - **Thief steal stash** lives in WorkerCtx (shared across all
+//! - **Thief steal stash** is in WorkerCtx (shared across all
 //!   peer-tier steal results; see arena_local::WorkerCtx).
 //!
 //! Both stashes use the same [`KhlStash`] type so the
@@ -91,7 +91,7 @@ impl KhlStash {
     ///
     /// Empty body returns None and does not modify the stash. If
     /// the stash is already non-empty when called, the prior
-    /// contents are OVERWRITTEN - the caller's responsibility is
+    /// contents are overwritten - the caller's responsibility is
     /// to drain the stash before fetching a new batch.
     #[inline]
     pub fn stash_extras(&mut self, body: KhlBody) -> Option<JobRef> {
@@ -138,7 +138,7 @@ unsafe impl Send for KhlWorker {}
 
 impl KhlWorker {
     /// Construct a new KHL-backed owner adapter + paired stealer.
-    /// Capacity is counted in slots; each slot carries up to 3 jobs.
+    /// Capacity is counted in slots; each slot holds up to 3 jobs.
     pub fn new(slot_capacity: usize) -> (Self, KhlStealer) {
         Self::over(new_khl(slot_capacity))
     }
@@ -218,7 +218,7 @@ impl KhlWorker {
         self.inner.flush();
     }
 
-    /// Number of jobs currently sitting in the accumulator (0..=3),
+    /// Number of jobs currently in the accumulator (0..=3),
     /// waiting to be flushed into the inner ring. Used by the
     /// WorkerCtx flush_all bookkeeper to compute the JEC wake
     /// broadcast count.
@@ -241,7 +241,7 @@ impl KhlWorker {
     }
 
     /// Clone a fresh thief handle. Stash construction is the
-    /// caller's responsibility (the thief-side stash lives in
+    /// caller's responsibility (the thief-side stash is in
     /// WorkerCtx, shared across all peer-tier steal results).
     #[inline]
     pub fn stealer(&self) -> KhlStealer {
@@ -278,7 +278,7 @@ impl<T> KhlSteal2<T> {
 /// stashed for the caller's next pop), Empty if the inner deque
 /// is empty, or Retry on CAS-loss.
 ///
-/// The `stash` MUST be empty before calling; the caller's
+/// The `stash` must be empty before calling; the caller's
 /// `find_work` is expected to drain the stash before invoking
 /// peer-steal.
 #[inline]
@@ -306,7 +306,7 @@ mod tests {
 
     #[test]
     fn pop_serves_three_from_one_inner_burst() {
-        // push_burst keeps the K_inner=3 amortization: 3 burst
+        // push_burst preserves the K_inner=3 amortization: 3 burst
         // pushes accumulate into 1 inner slot. The first pop
         // touches the inner deque; the next two come from stash.
         let (w, _s) = KhlWorker::new(4);
@@ -340,7 +340,7 @@ mod tests {
         let j = StackJob::new(|_| 7u32, CoreLatch::new());
         let r = unsafe { j.as_job_ref(8, 0, Variant::Faithful) };
         w.push(r);
-        // Push (NOT push_burst) auto-flushes, so the thief sees
+        // Push (not push_burst) auto-flushes, so the thief sees
         // the 1-item slot immediately.
         match s.steal() {
             KhlSteal::Success(body) => {
@@ -360,7 +360,7 @@ mod tests {
         let j = StackJob::new(|_| 7u32, CoreLatch::new());
         let r = unsafe { j.as_job_ref(8, 0, Variant::Faithful) };
         w.push_burst(r);
-        // Without flush, the item sits in the accumulator.
+        // Without flush, the item stays in the accumulator.
         assert!(matches!(s.steal(), KhlSteal::Empty));
         w.flush();
         match s.steal() {

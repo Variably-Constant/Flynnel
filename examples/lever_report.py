@@ -12,11 +12,11 @@ it is the floor the on/off ratio has to clear. Without it a 1.48 and a
 then withdrawn.
 
 The engagement section is read before the throughput table. A switch
-that never reached its mechanism produces the same clean null as one
-that reached it and did not help, and the difference is not visible in
+that never got to its mechanism produces the same clean null as one
+that got to it and did not help, and the difference is not visible in
 a dispatch count.
 
-The arm-state block above it answers a different question: whether each
+The arm-state block above it covers a different question: whether each
 arm ran the switch its label claims. `armstate_defect_sample.log` beside
 this file is a hand-written log where the off and null arms report the
 lever on, which is what a rotation produces when an arm expresses "off"
@@ -55,20 +55,20 @@ LEVER_STATE = {
 FAILED = re.compile(r"^ARM_FAILED\s+(\S+)\s+load(\d+)\s+t(\d+)\s+exit=(\d+)")
 
 # Behavior the lever changes, never the switch itself. A switch that
-# moved none of these across its own arms moved no decision, whatever
+# moved none of these across its own arms moved no setting, whatever
 # the dispatch counts did.
 #
-# spin_adaptive is excluded because it IS the switch: it differs between
+# spin_adaptive is excluded because it is the switch: it differs between
 # the arms by construction, so including it makes this test pass for
 # every rotation of that lever whatever the controller went on to do.
 # The arm-state block reads it instead.
 #
-# class is the weakest member. It is decided from the per-window cv^2,
+# class is the weakest member. It is set from the per-window cv^2,
 # which is one classifier tick and spans its whole range within a run,
 # so class differing between two arms is as likely to be that flapping
 # as anything the lever did. Treat class alone as no evidence.
 DECISIONS = ("class", "smt", "workers", "allowed", "spin_window")
-# The fields those decisions are taken from. Counters and spreads,
+# The fields those settings are read from. Counters and spreads,
 # reported as medians because each arm is one process.
 MEASURES = (
     "leaves",
@@ -85,12 +85,12 @@ MEASURES = (
     "cv2_window_min",
     "cv2_window_max",
     "window_ticks",
-    # How the window-driven smt switch decided, per dispatch. Both zero
+    # The window-driven smt switch's results, per dispatch. Both zero
     # is a lever that never ran; a single smt=true or smt=false is one
-    # dispatch's answer and the window it reads moves between them.
+    # dispatch's result and the window it reads moves between them.
     "smt_declined",
     "smt_allowed",
-    # Decisions the adaptive spin controller reached. Zero with
+    # Decisions the adaptive spin controller made. Zero with
     # spin_adaptive true means it never gathered the evidence, which
     # spin_window alone cannot say because a rescue-dominated window
     # grows and clamps to the default it started from.
@@ -241,7 +241,7 @@ def report_engagement(engage, levers, loads):
                 continue
             moved = []
             for field in DECISIONS:
-                # A dash where the log carries no such field, so a
+                # A dash where the log has no such field, so a
                 # reader can tell a run that predates it from one whose
                 # value happened to be missing.
                 off_values = {f.get(field, "-") for f in arms["off"]}
@@ -265,7 +265,7 @@ def report_engagement(engage, levers, loads):
                     f"{field}={sorted({f.get(field, '-') for f in arms['off']})}"
                     for field in DECISIONS
                 )
-                print(f"    no decision moved between its own arms: {held}")
+                print(f"    no setting moved between its own arms: {held}")
                 print("    the throughput row below is not a reading of this mechanism")
             for field in MEASURES:
                 off_med, off_blank = numeric_median([f.get(field, "-") for f in arms["off"]])
@@ -293,7 +293,7 @@ def repeatability(per_visit, levers, loads):
 
     This is the test the shape of the curve cannot do. A lever that
     genuinely helps only when cores are free and an artifact of an
-    unloaded box BOTH give a ratio that moves with load, so a moving
+    unloaded box both give a ratio that moves with load, so a moving
     ratio is not evidence either way. Reproducing under a changed
     visiting order is.
     """
@@ -316,15 +316,15 @@ def repeatability(per_visit, levers, loads):
                 print(f"{lever:<22} {load:>5}   one visit only")
                 continue
             # The gap between the two visits, against how far the
-            # smaller of them sits from 1. A cell whose two readings
+            # smaller of them is from 1. A cell whose two readings
             # disagree by more than the effect either one claims has
             # not measured an effect.
             gap = abs(b - a)
             claim = min(abs(a - 1.0), abs(b - 1.0))
-            verdict = "repeats" if gap <= claim else "DOES NOT REPEAT"
+            verdict = "repeats" if gap <= claim else "does not repeat"
             print(f"{lever:<22} {load:>5} {a:>9.3f} {b:>9.3f} {verdict:>8}")
     print()
-    print("A cell marked DOES NOT REPEAT differs between its two visits")
+    print("A cell marked \"does not repeat\" differs between its two visits")
     print("by more than the effect either visit claims, so the reading is")
     print("about when it ran rather than about the switch.")
 
@@ -333,7 +333,7 @@ def main(path):
     cells, per_visit, engage, switches, failures, skipped, by_position = parse(path)
 
     if not cells:
-        print("NO ROWS PARSED")
+        print("No rows parsed")
         return 1
     total = sum(len(v) for v in cells.values())
     print(f"parsed {total} rows from {path}", flush=True)
@@ -383,7 +383,7 @@ def main(path):
 
     # Position, read before the levers are believed. If throughput
     # drifts with position within a rotation then position is a variable
-    # the arms carry, and a design that did not rotate them measured it.
+    # the arms differ in, and a design that did not rotate them measured it.
     print()
     print("THROUGHPUT BY POSITION IN THE ROTATION, arm ignored:")
     print(f"{'load':>5} {'pos':>4} {'n':>4} {'median/s':>12} {'vs pos 1':>9}")
@@ -405,7 +405,7 @@ def main(path):
         print("the table is measuring their sum.")
     else:
         print(f"Position moves throughput by at most {drift * 100:.1f} percent here,")
-        print("so the rotation is not carrying the result.")
+        print("so the result does not depend on the rotation.")
 
     print()
     print("on/off and null/off are medians of the same binary in one")

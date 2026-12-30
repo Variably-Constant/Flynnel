@@ -1,6 +1,6 @@
 """The allowed-width lever, read either side of the narrowing.
 
-Each window carries the width it was allowed, and the split is made on
+Each window records the width it was allowed, and the split is made on
 that rather than on the window index: the driver narrows on a schedule
 and a process that starts slowly puts the narrowing inside a window
 rather than between two. NARROW_AFTER_WINDOW is kept as a cross-check
@@ -53,12 +53,12 @@ def parse(path):
         if FAILED.match(line) or MISMATCH.match(line) or line.startswith("TASKSET_FAILED"):
             problems.append(line)
             continue
-        # A narrowing that reached one thread is not a narrowing: the
-        # pool's workers each carry their own mask, and the main thread
+        # A narrowing that got to one thread is not a narrowing: the
+        # pool's workers each have their own mask, and the main thread
         # is not one of them.
         n = NARROWED.match(line)
         if n and (int(n.group(1)) < 2 or n.group(2) != "0"):
-            problems.append(f"{line}  - the narrowing did not reach the pool")
+            problems.append(f"{line}  - the narrowing did not get to the pool")
             continue
         a = ARM.match(line)
         if a:
@@ -86,7 +86,7 @@ def half(rows, full_width, after):
 
     The driver narrows on a schedule, and the schedule and the windows
     drift against each other: a process that starts slowly puts the
-    narrowing inside a window rather than between two. Each row carries
+    narrowing inside a window rather than between two. Each row records
     the width it was allowed when it ended, so the rows say where the
     boundary fell and the schedule is only a cross-check.
     """
@@ -100,7 +100,7 @@ def describe(rows, field):
 def main(path):
     split, rows, seen, problems = parse(path)
     if not rows:
-        print("NO WINDOW ROWS PARSED")
+        print("No window rows parsed")
         return 1
 
     # The widest reading anywhere is the machine before anything was
@@ -162,7 +162,7 @@ def main(path):
         if abs(effect) <= floor:
             verdict = "inside the null floor"
         elif after:
-            verdict = "SLOWER narrowed" if effect < 0 else "faster narrowed"
+            verdict = "slower narrowed" if effect < 0 else "faster narrowed"
         else:
             verdict = "REGRESSION" if effect < 0 else "faster (full width)"
         print(f"{label:<22} {r_on:>8.3f} {r_null:>9.3f} {verdict:<28}")

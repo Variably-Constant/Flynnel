@@ -1,7 +1,7 @@
-//! Trace the closing-loop observer's decision flow across multiple
+//! Trace how the closing-loop observer classifies across multiple
 //! workload shapes. Prints `(mean_ns, cv2_per_mille, classified,
 //! active)` for each iteration so we can see why the auto-classifier
-//! picks one DispatchProfile over another -- and where it gets the
+//! sets one DispatchProfile over another, and where it gets the
 //! classification wrong for genuinely-streaming workloads.
 
 #![allow(clippy::needless_range_loop)]
@@ -82,7 +82,7 @@ fn main() {
     println!();
     println!("Active class at the end: {:?}", active_workload_class());
     println!();
-    println!("If the active class settles on something OTHER than Streaming");
+    println!("If the active class settles on something other than Streaming");
     println!("for this purely-sequential per-pixel workload, the classifier");
     println!("thresholds (cv2 < 50 for Streaming) need to widen to absorb");
     println!("measurement noise.");

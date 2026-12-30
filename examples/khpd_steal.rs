@@ -83,7 +83,7 @@ fn run_originator() -> std::io::Result<()> {
         let a = i as u32;
         let b = (i as u32) * 7 + 1;
         expected.push(a.wrapping_add(b));
-        let latch_off = latches.alloc();
+        let latch_off = latches.alloc().expect("a free reply cell");
         latch_offsets.push(latch_off);
         let args = raw_pair(a, b);
         let item = LineItem::new(add_id, latch_off, &args).expect("build item");
@@ -152,7 +152,7 @@ fn run_originator() -> std::io::Result<()> {
     }
 
     // Tell the worker to exit: one item + publish.
-    let exit_latch = latches.alloc();
+    let exit_latch = latches.alloc().expect("a free reply cell");
     let exit_item = LineItem::new(exit_id, exit_latch, &[]).expect("build exit");
     deque.stage(exit_item).expect("stage exit");
     deque.publish().expect("publish exit");

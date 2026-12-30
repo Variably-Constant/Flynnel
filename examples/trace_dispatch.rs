@@ -12,7 +12,7 @@
 //! ```
 //!
 //! Arguments: item count, the per-item estimate in nanoseconds
-//! passed to the plan (which decides collapse against dispatch), and
+//! passed to the plan (which sets collapse against dispatch), and
 //! the kind: `light` (a few flops per f64 through `for_each_chunk`)
 //! or `add` (`out = a + b` over three slices through
 //! `for_each_chunk_triple_min_leaf` with a 64-item floor). Each row
@@ -144,7 +144,7 @@ fn main() {
     call();
     let wall = t0.elapsed();
     println!("traced call: {kind} n={n} est={est} ns/item, wall {wall:?}");
-    // The trace carries one row per wait that reached the monitor rung
+    // The trace has one row per wait that got to the monitor rung
     // and none per arming inside it, because a rung can arm thousands
     // of times and a row each would cost more than the rung. The two
     // counters are what says which of those happened: arms over waits
@@ -160,7 +160,7 @@ fn main() {
     trace::dump_to_stderr("caller");
     trace::request_worker_flush();
     // Workers dump at the top of their next loop pass, and a parked
-    // worker reaches it only when woken: wide heavy dispatches wake
+    // worker gets to it only when woken: wide heavy dispatches wake
     // every worker, repeated with pauses so each gets a pass.
     // A dump writes thousands of rows through the stderr lock and
     // takes milliseconds; the process must not exit while one is in

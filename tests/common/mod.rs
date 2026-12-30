@@ -8,12 +8,12 @@
 //!
 //! That is visible in the numbers. The 64-block barrier wait in
 //! gpu_peer_team printed 51264, 53440 and 412416 ns across three runs
-//! on one host, an eight times swing decided by which other binary was
+//! on one host, an eight times swing set by which other binary was
 //! resident. A test asserting a bound on that measures the neighbor.
 //!
 //! The lock here is a file, because the binaries are separate processes
-//! and a `Mutex` cannot reach across them. It is advisory: a process
-//! that does not ask still gets the device.
+//! and a `Mutex` cannot work across them. It is advisory: a process
+//! that does not take the lock still gets the device.
 
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 ///
 /// The lock above excludes Flynnel's own test binaries and nothing
 /// else. A process from another project holds the device regardless,
-/// and a wall-clock assertion then measures it. Two signals say so.
+/// and a wall-clock assertion then measures it. Two signals report it.
 ///
 /// Another CUDA process that used the device across the region: on
 /// Windows a process with `nvcuda64.dll` loaded whose per-process
@@ -56,7 +56,7 @@ pub struct DeviceMemoryWatch {
     /// The per-process engine reading begun at the end of setup.
     engines: Option<neighbors::Reading>,
     /// What that reading found, taken once: `None` where the counters
-    /// gave no answer.
+    /// gave no reading.
     found: std::cell::OnceCell<Option<Vec<neighbors::Neighbor>>>,
     /// Processes the test started to share the device, which the reading
     /// does not name.
@@ -94,7 +94,7 @@ impl DeviceMemoryWatch {
     }
 
     /// Other CUDA processes that used the device since the end of
-    /// setup, or `None` where the counters gave no answer. Read on the
+    /// setup, or `None` where the counters gave no reading. Read on the
     /// first call, which is after the region.
     fn neighbors(&self) -> Option<&[neighbors::Neighbor]> {
         self.found
@@ -134,7 +134,7 @@ impl DeviceMemoryWatch {
     /// this crate rather than about a neighbor: no other CUDA process
     /// used the device, and no memory arrived beyond the run's own.
     ///
-    /// A signal that gave no answer is treated as measurable: refusing
+    /// A signal that gave no reading is treated as measurable: refusing
     /// to assert whenever a query fails would turn a driver quirk into a
     /// suite that never checks anything.
     pub fn measurable(&self) -> bool {
@@ -312,7 +312,7 @@ mod neighbors {
                     .chain(Some(0))
                     .collect();
                 let mut query = core::ptr::null_mut();
-                // SAFETY: a null source asks for live data; `query` is a
+                // SAFETY: a null source requests live data; `query` is a
                 // live local the call writes.
                 if unsafe { PdhOpenQueryW(core::ptr::null(), 0, &raw mut query) } != 0 {
                     return None;
@@ -341,7 +341,7 @@ mod neighbors {
             /// Takes the second sample, no sooner than [`SHORTEST_SPAN`]
             /// after the first, and returns the CUDA processes other than
             /// this one whose engines were busy between the two, or `None`
-            /// where PDH gave no answer.
+            /// where PDH gave no reading.
             pub fn finish(&self) -> Option<Vec<Neighbor>> {
                 if let Some(rest) = SHORTEST_SPAN.checked_sub(self.opened.elapsed()) {
                     std::thread::sleep(rest);
@@ -352,7 +352,7 @@ mod neighbors {
                 }
                 let mut bytes = 0u32;
                 let mut count = 0u32;
-                // SAFETY: a null buffer asks for the size the array needs.
+                // SAFETY: a null buffer requests the size the array needs.
                 let sized = unsafe {
                     PdhGetFormattedCounterArrayW(
                         self.counter,
@@ -492,13 +492,13 @@ mod neighbors {
 
         impl Reading {
             /// Lists the compute processes, or `None` where `nvidia-smi`
-            /// gives no answer.
+            /// gives no output.
             pub fn begin() -> Option<Self> {
                 Some(Self { at_start: compute_processes()? })
             }
 
             /// The processes other than this one listed at the start or
-            /// now, or `None` where `nvidia-smi` gives no answer.
+            /// now, or `None` where `nvidia-smi` gives no output.
             pub fn finish(&self) -> Option<Vec<Neighbor>> {
                 let own = std::process::id();
                 let mut all: BTreeMap<u32, String> = BTreeMap::new();
@@ -577,7 +577,7 @@ impl Drop for DeviceLock {
     }
 }
 
-/// How long a lock file may sit before a waiter treats it as abandoned
+/// How long a lock file may exist before a waiter treats it as abandoned
 /// and takes the device anyway.
 ///
 /// A process killed between creating the file and dropping its guard
@@ -592,7 +592,7 @@ const STALE_AFTER: Duration = Duration::from_secs(120);
 /// rather than slow. Above every GPU binary's runtime put together.
 const GIVE_UP_AFTER: Duration = Duration::from_secs(600);
 
-/// Whether the lock file has sat long enough to be treated as left
+/// Whether the lock file has existed long enough to be treated as left
 /// behind by a process that died holding it.
 fn abandoned(path: &Path) -> bool {
     let created = match std::fs::metadata(path).and_then(|m| m.modified()) {
@@ -643,7 +643,7 @@ pub fn device() -> DeviceLock {
             Err(e) => panic!("gpu test lock: cannot create {}: {e}", path.display()),
         }
         // A failed removal means another waiter cleared it first, which
-        // reaches the same state; retry either way.
+        // gets to the same state; retry either way.
         if abandoned(&path) && std::fs::remove_file(&path).is_ok() {
             continue;
         }

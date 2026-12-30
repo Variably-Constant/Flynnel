@@ -36,7 +36,7 @@ Describe 'the types and enums this family exports' {
         foreach ($type in 'Flynnel.VerifyChain', 'Flynnel.VerifyComparison',
                           'Flynnel.MatrixBackend', 'Flynnel.ModeRegionCheck') {
             @(Get-FlynnelTypeProperty -TypeName $type).Count |
-                Should -BeGreaterThan 0 -Because "$type must carry something"
+                Should -BeGreaterThan 0 -Because "$type must have something"
         }
     }
 
@@ -49,7 +49,7 @@ Describe 'the types and enums this family exports' {
 Describe 'the VerifyChain constructor' {
     # New-FlynnelVerifyChain builds its chain through this constructor,
     # so the two routes are one piece of code. What makes two chains the
-    # same is the root they answer, so that is what is compared.
+    # same is the root they return, so that is what is compared.
     It 'makes a BLAKE3 chain that roots as the cmdlet''s does' {
         $trace = New-Trace
         $made = [Flynnel.VerifyChain]::new()
@@ -89,8 +89,8 @@ Describe 'the VerifyChain constructor' {
 
 Describe 'the same bytes give the same root' {
     It 'roots two chains over identical traces the same' {
-        # The claim the family rests on. Everything else here is a way
-        # of checking that this one keeps holding.
+        # The claim the family depends on. Everything else here is a way
+        # of checking that this one is still true.
         $trace = New-Trace
         $a = New-FlynnelVerifyChain
         $b = New-FlynnelVerifyChain
@@ -117,10 +117,10 @@ Describe 'the same bytes give the same root' {
         $c.Root() | Should -Match '^[0-9a-f]{64}$'
     }
 
-    It 'answers the same root when asked twice' {
+    It 'returns the same root when asked twice' {
         # The crate's finalize consumes the hasher and a second call
-        # would answer thirty-two zero bytes, which reads as a root
-        # and is not one. The binding holds the first answer.
+        # would return thirty-two zero bytes, which reads as a root
+        # and is not one. The binding stores the first result.
         $c = New-FlynnelVerifyChain
         $c.Add((New-Chunk -Seed 2)) | Out-Null
         $first = $c.Root()
@@ -215,7 +215,7 @@ Describe 'Compare-FlynnelVerifyChain' {
     }
 
     It 'names the first diverging index, and it is the right one' {
-        # Built independently: the index is chosen here and the
+        # Built independently: the index is set here and the
         # comparison has to find that one rather than any index.
         foreach ($at in 0, 1, 5, 7) {
             $trace = @(New-Trace)
@@ -234,7 +234,7 @@ Describe 'Compare-FlynnelVerifyChain' {
         }
     }
 
-    It 'names the FIRST diverging index when several differ' {
+    It 'names the first diverging index when several differ' {
         $trace = @(New-Trace)
         $altered = @($trace | ForEach-Object { , $_.Clone() })
         foreach ($at in 2, 4, 6) {
@@ -251,7 +251,7 @@ Describe 'Compare-FlynnelVerifyChain' {
 
     It 'tells a prefix apart from a differing chunk' {
         # Two chains of different lengths that agree on everything
-        # they both hold is a different finding from a chunk that
+        # they both contain is a different finding from a chunk that
         # differs, and a row that collapsed them would send a reader
         # looking for a corrupted chunk that does not exist.
         $trace = @(New-Trace -Count 6)
@@ -302,7 +302,7 @@ Describe 'the hashers' {
         $blake.Root() | Should -Not -Be $fx.Root()
     }
 
-    It 'says so when a comparison is between different hashers' {
+    It 'reports it when a comparison is between different hashers' {
         # Two hashers over identical bytes root differently, so a
         # disagreement says nothing about the traces. Reporting that
         # as a mismatch would send a reader hunting a corrupted chunk

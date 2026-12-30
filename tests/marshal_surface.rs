@@ -3,11 +3,11 @@
 //!
 //! A job crosses a process boundary as `(closure_id, args)`, never as
 //! code. The id is derived from a name, so the originator and the peer
-//! reach the same number independently. Everything here is about that
-//! derivation holding: two types must not collide, the documented
-//! override must actually override, and re-registering must hand back
+//! get to the same number independently. Everything here is about that
+//! derivation working: two types must not collide, the documented
+//! override must actually override, and re-registering must return
 //! what it displaced so a hot reload can tell it replaced something
-//! rather than adding a second entry nobody reaches.
+//! rather than adding a second entry nobody calls.
 
 #![cfg(feature = "shared-memory-worker-reference")]
 
@@ -61,7 +61,7 @@ impl Marshal for LegacyAliasOp {
 #[test]
 fn two_marshal_types_do_not_share_an_id() {
     // A collision would send one type's args to the other's handler,
-    // which decodes them as its own and produces a plausible answer.
+    // which decodes them as its own and produces a plausible result.
     assert_ne!(
         AddOp::closure_id(),
         MulOp::closure_id(),
@@ -81,12 +81,12 @@ fn the_id_is_the_hash_of_the_declared_name() {
 fn the_documented_override_actually_overrides() {
     // The escape hatch for sharing an id with a legacy handler whose
     // name is not the type's own. If the default won instead, the
-    // legacy peer would never be reached and the dispatch would find
+    // legacy peer would never be called and the dispatch would find
     // no handler at all.
     assert_eq!(
         LegacyAliasOp::closure_id(),
         hash_name("flynnel.tests.marshal.alias.legacy_name"),
-        "the override picks the legacy name"
+        "the override uses the legacy name"
     );
     assert_ne!(
         LegacyAliasOp::closure_id(),
@@ -96,7 +96,7 @@ fn the_documented_override_actually_overrides() {
 }
 
 #[test]
-fn registering_a_handler_makes_its_id_reachable() {
+fn registering_a_handler_makes_its_id_visible() {
     let id = AddOp::closure_id();
     let displaced = register_marshal_handler::<AddOp>(|args| {
         let a = u32::from_le_bytes(args[0..4].try_into().expect("four bytes"));
@@ -104,7 +104,7 @@ fn registering_a_handler_makes_its_id_reachable() {
         Ok((a + b).to_le_bytes().to_vec())
     });
     assert!(displaced.is_none(), "the first registration displaces nothing");
-    assert!(is_registered(id), "and the id is now reachable by a peer");
+    assert!(is_registered(id), "and the id is now visible to a peer");
 
     // The handler is the one registered, over the bytes the type
     // produced: the whole round trip a peer performs.
@@ -114,7 +114,7 @@ fn registering_a_handler_makes_its_id_reachable() {
     assert_eq!(
         u32::from_le_bytes(out[0..4].try_into().expect("four bytes")),
         42,
-        "the peer's answer came from the originator's arguments"
+        "the peer's result came from the originator's arguments"
     );
     assert!(!is_registered(id), "and the id is released again");
 }
@@ -123,13 +123,13 @@ fn registering_a_handler_makes_its_id_reachable() {
 fn re_registering_returns_what_it_displaced() {
     // Hot reload of a handler implementation. A registration that
     // silently added a second entry would leave the old body live and
-    // the new one unreachable.
+    // the new one never called.
     let id = MulOp::closure_id();
     let first = register_marshal_handler::<MulOp>(|_args| Ok(vec![1u8]));
     assert!(first.is_none(), "nothing was registered under this id yet");
 
     let second = register_marshal_handler::<MulOp>(|_args| Ok(vec![2u8]));
-    assert!(second.is_some(), "the replacement hands back the body it replaced");
+    assert!(second.is_some(), "the replacement returns the body it replaced");
 
     let live = unregister(id).expect("registered");
     assert_eq!(

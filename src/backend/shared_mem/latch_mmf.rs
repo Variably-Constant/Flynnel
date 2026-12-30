@@ -8,7 +8,7 @@
 //!
 //! ## Role
 //!
-//! Carries the result-publication leg of the cross-process dispatch
+//! Provides the result-publication leg of the cross-process dispatch
 //! shape paired with the MMF Chase-Lev deque
 //! ([`super::chase_lev_mmf`]). The originator allocates a cell,
 //! stamps its offset into a deque slot, then polls the cell's
@@ -31,9 +31,9 @@
 //!
 //! ## Protocol
 //!
-//! 1. **Originator** calls [`MmfLatchArena::alloc`] - bumps
-//!    `next_free` with a `fetch_add` and returns the offset of a
-//!    fresh `UNSET` cell.
+//! 1. **Originator** calls [`MmfLatchArena::alloc`] - looks for a free
+//!    cell from `next_free` on, takes it with a compare-exchange on its
+//!    `owner`, and returns its offset. The cell is `UNSET`.
 //! 2. **Originator** writes the cell offset into the Chase-Lev
 //!    deque slot's `latch_offset` field, then pushes the slot.
 //! 3. **Thief** drains the slot, executes the handler, then calls
@@ -41,12 +41,13 @@
 //!    cell and Release-stores `state = SET`.
 //! 4. **Originator** spins on [`MmfLatchArena::is_set`] (Acquire);
 //!    once set, reads the result bytes with [`MmfLatchArena::read_result`].
-//! 5. **Originator** optionally calls [`MmfLatchArena::reset`] to
-//!    return the cell to `UNSET` for reuse (no free-list; cells age
-//!    out as `next_free` wraps).
+//! 5. **Originator** calls [`MmfLatchArena::reset`], which gives the
+//!    cell back. A cell that is not given back stays taken, so an
+//!    arena needs a cell for every reply that is awaited or unread at
+//!    the same time.
 //!
 //! Cells are 64 bytes wide so different requesters never share a
-//! cache line; the per-cell `state` byte lives in its own line and
+//! cache line; the per-cell `state` byte is in its own line and
 //! the originator's polling load never invalidates a sibling cell.
 
 #![allow(clippy::missing_errors_doc)]
@@ -54,11 +55,11 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use memmap2::{MmapMut, MmapOptions};
-
+use super::map::{MmapMut, map_file};
 use super::pass_registry::PassResult;
+use super::words::{Words, load_words, store_words};
 
 /// Magic byte sequence marking a valid latch arena file. Reads as
 /// ASCII "FLLA" then a version byte. Distinct from the Chase-Lev
@@ -82,7 +83,7 @@ pub const SET: u8 = 1;
 /// holds a UTF-8 diagnostic if `result_len > 0`.
 pub const ERR: u8 = 2;
 
-/// Header sits at file offset 0; cache-line aligned so `next_free`
+/// Header is at file offset 0; cache-line aligned so `next_free`
 /// has its own coherence-traffic line away from the cells.
 #[repr(C, align(64))]
 pub struct LatchArenaHeader {
@@ -91,7 +92,7 @@ pub struct LatchArenaHeader {
     /// Number of cells in the arena.
     pub capacity: u64,
     /// Bump-allocator counter; cells [0..next_free.load()) have been
-    /// handed out at some point. Modulo `capacity` for wrap-around
+    /// given out at some point. Modulo `capacity` for wrap-around
     /// reuse.
     pub next_free: AtomicU64,
     /// Reserved for future per-arena policy bits.
@@ -109,8 +110,12 @@ pub struct LatchCell {
     /// Length of the published result in `result_bytes`. Valid only
     /// when `state != UNSET`.
     pub result_len: u8,
-    /// Padding so `result_bytes` starts on an 8-byte boundary.
-    pub _pad: [u8; 6],
+    /// Padding so `owner` is aligned.
+    pub _pad: [u8; 2],
+    /// Odd while a call has the cell for its reply, and even while the cell
+    /// is free. It grows by one when the cell is taken and when it is given
+    /// back, so it also tells one call from a later one.
+    pub owner: AtomicU32,
     /// Inline result payload. Read-after-Acquire is sound because
     /// the publisher Release-stored `state` after writing here.
     pub result_bytes: [u8; RESULT_BYTES],
@@ -125,15 +130,33 @@ pub const fn arena_file_size(capacity: usize) -> usize {
 /// Errors from arena operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LatchError {
-    /// `alloc()` requested but arena's bump counter has wrapped past
-    /// the cell with the given offset and the cell has not been
-    /// reset. Caller should pick a different cell or wait.
-    NotResetable(u32),
+    /// Every cell is taken: as many calls as the arena has cells wait for
+    /// a reply, or have one that nobody has read. A cell is free again when
+    /// its reply is read, or after [`MmfLatchArena::reset`].
+    NoFreeCell,
     /// `read_result` / `publish` called with an offset that is not
     /// 64-byte aligned within the arena.
     BadOffset(u32),
     /// `publish` payload larger than `RESULT_BYTES`.
     PayloadTooLarge,
+    /// The reply of this handle was read before.
+    ReplyTaken,
+    /// The cell's state is none of [`UNSET`], [`SET`] and [`ERR`].
+    BadState(u8),
+    /// A call sent without a reply cell failed with this message.
+    FailedWithoutReply(String),
+}
+
+/// The `latch_offset` of a call sent without a reply cell.
+pub(super) const NO_REPLY: u32 = u32::MAX;
+
+/// A cell that one call has taken for its reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReplyCell {
+    /// The cell's byte offset in the file, for the `latch_offset` of a slot.
+    pub(crate) offset: u32,
+    /// The cell's `owner` as long as this call has it.
+    owner: u32,
 }
 
 /// Cross-thread / cross-process bump-allocated latch arena.
@@ -143,12 +166,36 @@ pub struct MmfLatchArena {
     capacity: usize,
 }
 
+/// The word that has `bytes`, at most seven, first in memory and zeros after
+/// them. It reads the bytes in one or two pieces that can overlap.
+#[inline]
+fn padded_word(bytes: &[u8]) -> u64 {
+    let n = bytes.len();
+    let word = match (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+        (Some(first), Some(last)) => {
+            u64::from(u32::from_le_bytes(*first)) | u64::from(u32::from_le_bytes(*last)) << (8 * (n - 4))
+        }
+        _ => bytes.iter().rev().fold(0, |word, byte| word << 8 | u64::from(*byte)),
+    };
+    word.to_le()
+}
+
+/// The parts of one [`LatchCell`] in the mapping.
+struct CellParts<'a> {
+    state: &'a AtomicU8,
+    len: &'a AtomicU8,
+    owner: &'a AtomicU32,
+    bytes: *mut [u8; RESULT_BYTES],
+}
+
+// SAFETY: 56 bytes, no padding, any bit pattern.
+unsafe impl Words for [u8; RESULT_BYTES] {}
+
 // SAFETY: The underlying mmap handle is Send + Sync per memmap2, and
-// every cell access is gated by the per-cell Acquire/Release pair on
-// `state`. The `UnsafeCell`-equivalent raw-pointer writes through the
-// mmap are sound because exactly one publisher writes to a given cell
-// between an `alloc()` that returns its offset and the subsequent
-// `reset()` or wrap-around reuse.
+// every access to a cell is atomic: its state, its length, and its bytes
+// in words. One publisher writes a cell between the `alloc()` that
+// returns its offset and its `reset()`; a second one can mix the bytes of
+// two replies.
 unsafe impl Send for MmfLatchArena {}
 // SAFETY: Same justification as the `Send` impl directly above.
 unsafe impl Sync for MmfLatchArena {}
@@ -176,7 +223,7 @@ impl MmfLatchArena {
         // protocol on `state` (which every accessor follows); the
         // file size is fixed by `file.set_len` immediately above and
         // never shrunk for the lifetime of any mapping.
-        let mut mmap = unsafe { MmapOptions::new().len(size).map_mut(&file)? };
+        let mut mmap = unsafe { map_file(&file, size)? };
 
         let header_ptr = mmap.as_mut_ptr() as *mut LatchArenaHeader;
         // SAFETY: `mmap.as_mut_ptr()` is page-aligned (well above the
@@ -203,7 +250,8 @@ impl MmfLatchArena {
             unsafe {
                 (*cell_ptr).state = AtomicU8::new(UNSET);
                 (*cell_ptr).result_len = 0;
-                std::ptr::write_bytes((*cell_ptr)._pad.as_mut_ptr(), 0, 6);
+                std::ptr::write_bytes((*cell_ptr)._pad.as_mut_ptr(), 0, 2);
+                (*cell_ptr).owner = AtomicU32::new(0);
                 std::ptr::write_bytes(
                     (*cell_ptr).result_bytes.as_mut_ptr(),
                     0,
@@ -237,7 +285,7 @@ impl MmfLatchArena {
         // protocol-only access. Other processes may concurrently
         // mutate the cells through the per-cell Acquire/Release
         // protocol on `state`; we honor the same protocol here.
-        let mmap = unsafe { MmapOptions::new().len(size).map_mut(&file)? };
+        let mmap = unsafe { map_file(&file, size)? };
 
         let header_ptr = mmap.as_ptr() as *const LatchArenaHeader;
         // SAFETY: map size verified to cover header; mmap alignment
@@ -282,49 +330,151 @@ impl MmfLatchArena {
         unsafe { &*(self.mmap.as_ptr() as *const LatchArenaHeader) }
     }
 
-    fn cell(&self, idx: usize) -> &LatchCell {
+    fn cell(&self, idx: usize) -> CellParts<'_> {
+        debug_assert!(idx < self.capacity, "cell {idx} is past the arena");
         let off = std::mem::size_of::<LatchArenaHeader>() + idx * LATCH_CELL_SIZE;
-        // SAFETY: idx < capacity by caller contract; `off` is within
-        // the mapped region and 64-byte aligned.
-        unsafe { &*(self.mmap.as_ptr().add(off) as *const LatchCell) }
+        // SAFETY: the cell is inside the mapping, which lives as long as
+        // `self`, and it is aligned. Every access to its first eight bytes
+        // is atomic.
+        unsafe {
+            let cell = self.mmap.as_ptr().cast_mut().add(off).cast::<LatchCell>();
+            CellParts {
+                state: &(*cell).state,
+                len: AtomicU8::from_ptr(&raw mut (*cell).result_len),
+                owner: &(*cell).owner,
+                bytes: &raw mut (*cell).result_bytes,
+            }
+        }
     }
 
-    /// Allocate a fresh cell. Bumps `next_free` and returns the
-    /// cell's byte offset within the file (suitable for stashing in
-    /// a Chase-Lev slot's `latch_offset` field). The returned cell
-    /// has `state = UNSET` (Release-stored) and `result_len = 0`.
-    ///
-    /// Note: `result_bytes` is not zeroed by `alloc`; it may still
-    /// hold data from the previous publisher when a wrap-around
-    /// reuses the cell. Safety of subsequent reads relies on
-    /// `result_len` bounding the copy in [`Self::read_result`] and
-    /// on [`Self::publish`] zeroing before writing new bytes.
-    ///
-    /// Cells wrap modulo capacity; reuse of an in-flight cell is
-    /// caller-detectable via [`Self::is_set`] returning `true` for a
-    /// cell that the caller did not just publish (impossible if the
-    /// caller publishes promptly and `capacity` exceeds steady-state
-    /// in-flight latch count).
-    pub fn alloc(&self) -> u32 {
-        let n = self.header().next_free.fetch_add(1, Ordering::Relaxed);
-        let idx = (n & (self.capacity as u64 - 1)) as usize;
-        let cell = self.cell(idx);
-        // Reset the cell so the new owner observes a clean UNSET
-        // even if the wrap-around case is hit.
-        cell.state.store(UNSET, Ordering::Release);
-        // SAFETY: Mutating `result_len` requires &mut access on the
-        // cell, but we only hold &. The protocol guarantees no other
-        // thread reads `result_len` until `state != UNSET`, and the
-        // Release-store of UNSET above happens-before this write
-        // (single thread, single function). Using the raw pointer
-        // path is sound for the same reason `_pad` is initialized
-        // through `write_bytes`: the cell layout is process-local
-        // POD until the state Release is observed.
-        unsafe {
-            let cell_ptr = cell as *const _ as *mut LatchCell;
-            (*cell_ptr).result_len = 0;
+    /// Writes `payload`, zeros after it and its length to a cell, then
+    /// Release-stores `state`. `payload` is at most [`RESULT_BYTES`] long.
+    #[inline]
+    fn fill(&self, idx: usize, payload: &[u8], state: u8) {
+        let (whole, rest) = payload.as_chunks::<8>();
+        let mut words = [0u64; RESULT_BYTES / 8];
+        for (word, bytes) in words.iter_mut().zip(whole) {
+            *word = u64::from_ne_bytes(*bytes);
         }
-        (std::mem::size_of::<LatchArenaHeader>() + idx * LATCH_CELL_SIZE) as u32
+        if let Some(word) = words.get_mut(whole.len()) {
+            *word = padded_word(rest);
+        }
+        let cell = self.cell(idx);
+        // SAFETY: the bytes are in the mapping, and they start 8 bytes into
+        // a cell that is aligned to 64.
+        unsafe { store_words(cell.bytes.cast(), &words) };
+        cell.len.store(payload.len() as u8, Ordering::Relaxed);
+        cell.state.store(state, Ordering::Release);
+    }
+
+    /// Takes a free cell and returns its byte offset within the file,
+    /// for the `latch_offset` field of a slot. The cell has
+    /// `state = UNSET` (Release-stored) and `result_len = 0`, and its
+    /// `result_bytes` can still be those of an earlier reply.
+    ///
+    /// The cell stays taken until [`Self::reset`]. When every cell is
+    /// taken, this returns [`LatchError::NoFreeCell`].
+    pub fn alloc(&self) -> Result<u32, LatchError> {
+        self.take_cell().map(|cell| cell.offset)
+    }
+
+    /// Takes a free cell for the reply of one call.
+    pub(crate) fn take_cell(&self) -> Result<ReplyCell, LatchError> {
+        // The counter says only where to look first, so it is loaded and
+        // stored without a read-modify-write. Two callers that look at one
+        // cell are told apart by the exchange below.
+        let next_free = &self.header().next_free;
+        let first = next_free.load(Ordering::Relaxed);
+        for step in 0..self.capacity as u64 {
+            let n = first.wrapping_add(step);
+            let idx = (n & (self.capacity as u64 - 1)) as usize;
+            let cell = self.cell(idx);
+            let free = cell.owner.load(Ordering::Relaxed);
+            let owner = free.wrapping_add(1);
+            if free.is_multiple_of(2)
+                && cell
+                    .owner
+                    .compare_exchange(free, owner, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
+                next_free.store(n.wrapping_add(1), Ordering::Relaxed);
+                cell.len.store(0, Ordering::Relaxed);
+                cell.state.store(UNSET, Ordering::Release);
+                let offset = std::mem::size_of::<LatchArenaHeader>() + idx * LATCH_CELL_SIZE;
+                return Ok(ReplyCell { offset: offset as u32, owner });
+            }
+        }
+        Err(LatchError::NoFreeCell)
+    }
+
+    /// Takes `n` free cells, or none.
+    pub(super) fn take_cells(&self, n: usize) -> Result<Vec<ReplyCell>, LatchError> {
+        let mut cells = Vec::with_capacity(n);
+        for _ in 0..n {
+            match self.take_cell() {
+                Ok(cell) => cells.push(cell),
+                Err(error) => {
+                    self.give_back(&cells);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(cells)
+    }
+
+    /// Frees the cells of calls that were not sent.
+    pub(crate) fn give_back(&self, cells: &[ReplyCell]) {
+        for cell in cells {
+            let freed = self.free(cell).is_ok();
+            debug_assert!(freed, "a call that was not sent has its cell");
+        }
+    }
+
+    /// Frees the cell when `cell` still has it.
+    fn free(&self, cell: &ReplyCell) -> Result<(), LatchError> {
+        let owner = self.cell(self.offset_to_idx(cell.offset)?).owner;
+        match owner.compare_exchange(
+            cell.owner,
+            cell.owner.wrapping_add(1),
+            Ordering::Release,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => Ok(()),
+            Err(_later) => Err(LatchError::ReplyTaken),
+        }
+    }
+
+    /// The reply in `cell`, or `None` while there is none: the bytes that a
+    /// handler returned, or the text of its error. The cell is free
+    /// afterwards, so a reply is returned once, and later calls with the
+    /// same `cell` are an error.
+    pub(super) fn take_reply(
+        &self,
+        reply: ReplyCell,
+    ) -> Result<Option<Result<Vec<u8>, String>>, LatchError> {
+        let cell = self.cell(self.offset_to_idx(reply.offset)?);
+        // The Acquire load synchronizes-with the publisher's Release
+        // store, so the length and the bytes are the publisher's.
+        let state = cell.state.load(Ordering::Acquire);
+        if state == UNSET {
+            // Another call can have the cell by now, whose reply has not
+            // come.
+            return match cell.owner.load(Ordering::Relaxed) == reply.owner {
+                true => Ok(None),
+                false => Err(LatchError::ReplyTaken),
+            };
+        }
+        // Another process can write any length.
+        let len = (cell.len.load(Ordering::Relaxed) as usize).min(RESULT_BYTES);
+        // SAFETY: as in `fill`.
+        let bytes: [u8; RESULT_BYTES] = unsafe { load_words(cell.bytes) };
+        // The bytes are this call's when it still has the cell now.
+        self.free(&reply)?;
+        match state {
+            SET => Ok(Some(Ok(bytes[..len].to_vec()))),
+            ERR => Ok(Some(Err(String::from_utf8_lossy(&bytes[..len]).into_owned()))),
+            other => Err(LatchError::BadState(other)),
+        }
     }
 
     /// Translate a byte offset back to a cell index. Returns
@@ -373,30 +523,7 @@ impl MmfLatchArena {
         if payload.len() > RESULT_BYTES {
             return Err(LatchError::PayloadTooLarge);
         }
-        let idx = self.offset_to_idx(offset)?;
-        let cell = self.cell(idx);
-        // SAFETY: writes go through the protocol: we copy bytes then
-        // Release-store state. Until that Release, no other thread
-        // reads `result_bytes` (originator polls `state` with
-        // Acquire). Casting to mut is sound because (a) we are the
-        // only writer to this cell by protocol convention - exactly
-        // one publisher per cell allocation - and (b) the cell
-        // layout is POD outside the atomic.
-        unsafe {
-            let cell_ptr = cell as *const _ as *mut LatchCell;
-            std::ptr::write_bytes(
-                (*cell_ptr).result_bytes.as_mut_ptr(),
-                0,
-                RESULT_BYTES,
-            );
-            std::ptr::copy_nonoverlapping(
-                payload.as_ptr(),
-                (*cell_ptr).result_bytes.as_mut_ptr(),
-                payload.len(),
-            );
-            (*cell_ptr).result_len = payload.len() as u8;
-        }
-        cell.state.store(SET, Ordering::Release);
+        self.fill(self.offset_to_idx(offset)?, payload, SET);
         Ok(())
     }
 
@@ -411,33 +538,22 @@ impl MmfLatchArena {
         {
             diagnostic = &diagnostic[..error.valid_up_to()];
         }
-        let idx = self.offset_to_idx(offset)?;
-        let cell = self.cell(idx);
-        // SAFETY: same justification as `publish` - we hold the
-        // single-publisher slot, Release-store gates the bytes.
-        unsafe {
-            let cell_ptr = cell as *const _ as *mut LatchCell;
-            std::ptr::write_bytes(
-                (*cell_ptr).result_bytes.as_mut_ptr(),
-                0,
-                RESULT_BYTES,
-            );
-            std::ptr::copy_nonoverlapping(
-                diagnostic.as_ptr(),
-                (*cell_ptr).result_bytes.as_mut_ptr(),
-                diagnostic.len(),
-            );
-            (*cell_ptr).result_len = diagnostic.len() as u8;
-        }
-        cell.state.store(ERR, Ordering::Release);
+        self.fill(self.offset_to_idx(offset)?, diagnostic, ERR);
         Ok(())
     }
 
     /// Publishes what a registered handler returned: its reply, or its
     /// error as text. A reply of more than [`RESULT_BYTES`] bytes becomes an
     /// error that gives its length, so the process that waits for the cell
-    /// always gets one of the two.
+    /// always gets one of the two. When the call was sent without a reply
+    /// cell, an error is returned here, because nobody else sees it.
     pub(super) fn publish_reply(&self, offset: u32, reply: &PassResult) -> Result<(), LatchError> {
+        if offset == NO_REPLY {
+            return match reply {
+                Ok(_bytes) => Ok(()),
+                Err(error) => Err(LatchError::FailedWithoutReply(error.to_string())),
+            };
+        }
         let text = match reply {
             Ok(bytes) if bytes.len() <= RESULT_BYTES => return self.publish(offset, bytes),
             Ok(bytes) => format!("the reply has {} bytes, and {RESULT_BYTES} fit", bytes.len()),
@@ -452,32 +568,31 @@ impl MmfLatchArena {
     pub fn read_result(&self, offset: u32, dst: &mut Vec<u8>) -> Result<u8, LatchError> {
         let idx = self.offset_to_idx(offset)?;
         let cell = self.cell(idx);
+        // The Acquire load synchronizes-with the publisher's Release
+        // store, so the length and the bytes are the publisher's.
         let state = cell.state.load(Ordering::Acquire);
-        let len = cell.result_len as usize;
+        // Another process can write any length.
+        let len = (cell.len.load(Ordering::Relaxed) as usize).min(RESULT_BYTES);
+        // SAFETY: as in `fill`.
+        let bytes: [u8; RESULT_BYTES] = unsafe { load_words(cell.bytes) };
         dst.clear();
-        dst.resize(len, 0);
-        // SAFETY: `result_bytes` is a fixed-size inline array of
-        // length RESULT_BYTES; `len <= RESULT_BYTES` because
-        // result_len is a u8 and we bounds-checked in publish. The
-        // Acquire above synchronizes-with the publisher's Release
-        // so the bytes we read are the bytes the publisher wrote.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                cell.result_bytes.as_ptr(),
-                dst.as_mut_ptr(),
-                len,
-            );
-        }
+        dst.extend_from_slice(&bytes[..len]);
         Ok(state)
     }
 
-    /// Reset a cell to `UNSET`. Used by the originator after
-    /// consuming the result, freeing the cell for reuse before the
-    /// bump counter wraps. No fence is needed beyond the Release
-    /// because subsequent reuse will Release-store again on publish.
+    /// Sets a cell to `UNSET` and gives it back, so [`Self::alloc`] can
+    /// return it again. The originator calls this once it has read the
+    /// result. A cell that is free stays free. Only the thread whose call has
+    /// the cell calls this, and once per call.
     pub fn reset(&self, offset: u32) -> Result<(), LatchError> {
-        let idx = self.offset_to_idx(offset)?;
-        self.cell(idx).state.store(UNSET, Ordering::Release);
+        let cell = self.cell(self.offset_to_idx(offset)?);
+        let owner = cell.owner.load(Ordering::Relaxed);
+        cell.state.store(UNSET, Ordering::Release);
+        // A plain store, because only the caller that has the cell gives it
+        // back.
+        if !owner.is_multiple_of(2) {
+            cell.owner.store(owner.wrapping_add(1), Ordering::Release);
+        }
         Ok(())
     }
 
@@ -489,7 +604,7 @@ impl MmfLatchArena {
 }
 
 /// The spin phase of a wait on one latch cell: `polls` calls of `poll`
-/// with a `PAUSE` after each, answering the first that completes, or
+/// with a `PAUSE` after each, returning the first that completes, or
 /// `None` when the phase ends with the cell still unset, so the caller
 /// goes on to whatever follows its spin.
 ///
@@ -506,7 +621,7 @@ impl MmfLatchArena {
 /// for a store that comes from another process rather than another
 /// thread.
 ///
-/// `monitor` is decided once, by the caller: the backends pass
+/// `monitor` is set once, by the caller: the backends pass
 /// [`crate::sched::levers::backend_spin_monitor`], and a test passes
 /// either arm. `line_error` turns the one error only the monitor rung
 /// can meet, a cell with no line, into the caller's own error type.
@@ -552,7 +667,7 @@ pub(crate) fn spin_phase<T, E>(
     let per_poll = crate::sched::sleep::cycles_now().saturating_sub(floor_start) / floor as u64;
     // A floor the scheduler interrupted measured the interruption, and a
     // rung sized from it would hold this thread far past the polls it
-    // stands in for, so that phase takes the rest of its polls instead.
+    // replaces, so that phase takes the rest of its polls instead.
     if per_poll == 0 || per_poll > crate::sched::latch::MAX_MEASURED_POLL_CYCLES {
         for _ in floor..polls {
             if let Some(done) = poll()? {
@@ -599,11 +714,52 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
-    /// Removes a test's arena file, saying so when it cannot.
+    /// Removes a test's arena file, reporting it when it cannot.
     fn remove(path: &std::path::Path) {
         if let Err(e) = std::fs::remove_file(path) {
             eprintln!("could not remove {}: {e}", path.display());
         }
+    }
+
+    #[test]
+    fn a_reply_of_every_length_comes_back_as_it_was() {
+        let path = std::env::temp_dir()
+            .join(format!("flynnel_latch_every_{}.bin", std::process::id()));
+        let arena = MmfLatchArena::create(&path, 2).expect("create");
+        let sent: Vec<u8> = (1..=RESULT_BYTES as u8).collect();
+        let mut reply = Vec::new();
+        for len in 0..=RESULT_BYTES {
+            let offset = arena.alloc().expect("a free cell");
+            arena.publish(offset, &sent[..len]).expect("the reply fits");
+            assert_eq!(arena.read_result(offset, &mut reply), Ok(SET));
+            assert_eq!(reply, sent[..len], "{len} bytes");
+            let idx = arena.offset_to_idx(offset).expect("the offset is a cell's");
+            // SAFETY: a cell of this arena, which nothing else uses.
+            let bytes: [u8; RESULT_BYTES] = unsafe { load_words(arena.cell(idx).bytes) };
+            assert!(bytes[len..].iter().all(|byte| *byte == 0), "zeros after {len} bytes");
+            arena.reset(offset).expect("the cell is given back");
+        }
+        drop(arena);
+        remove(&path);
+    }
+
+    #[test]
+    fn a_length_that_another_process_wrote_is_cut_to_the_cell() {
+        let path = std::env::temp_dir()
+            .join(format!("flynnel_latch_len_{}.bin", std::process::id()));
+        let arena = MmfLatchArena::create(&path, 2).expect("create");
+        let first = arena.alloc().expect("a free cell");
+        let last = arena.alloc().expect("a free cell");
+        for offset in [first, last] {
+            arena.publish(offset, &[7; RESULT_BYTES]).expect("the reply fits");
+            let idx = arena.offset_to_idx(offset).expect("the offset is a cell's");
+            arena.cell(idx).len.store(u8::MAX, Ordering::Relaxed);
+            let mut reply = Vec::new();
+            assert_eq!(arena.read_result(offset, &mut reply), Ok(SET));
+            assert_eq!(reply, [7; RESULT_BYTES]);
+        }
+        drop(arena);
+        remove(&path);
     }
 
     /// The result of the cell at `off` once it is set, read the way a
@@ -620,11 +776,11 @@ mod tests {
     }
 
     #[test]
-    fn the_spin_phase_answers_a_publish_on_both_arms() {
+    fn the_spin_phase_catches_a_publish_on_both_arms() {
         for monitor in [false, true] {
             let path = temp_path(if monitor { "spin_monitor" } else { "spin_plain" });
             let arena = Arc::new(MmfLatchArena::create(&path, 4).expect("create"));
-            let off = arena.alloc();
+            let off = arena.alloc().expect("a free cell");
             let publisher = {
                 let arena = Arc::clone(&arena);
                 thread::spawn(move || {
@@ -645,7 +801,7 @@ mod tests {
         for monitor in [false, true] {
             let path = temp_path(if monitor { "spin_monitor_none" } else { "spin_plain_none" });
             let arena = MmfLatchArena::create(&path, 4).expect("create");
-            let off = arena.alloc();
+            let off = arena.alloc().expect("a free cell");
             let got = spin_phase(&arena, off, 4096, monitor, |e| e, || poll_cell(&arena, off))
                 .expect("the cell reads");
             assert!(got.is_none(), "monitor = {monitor}: an unpublished cell ends the phase unset");
@@ -697,7 +853,7 @@ mod tests {
     fn alloc_publish_read_round_trip() {
         let path = temp_path("alloc_publish_read");
         let arena = MmfLatchArena::create(&path, 4).expect("create");
-        let off = arena.alloc();
+        let off = arena.alloc().expect("a free cell");
         assert!(!arena.is_set(off).expect("is_set"));
         let payload = b"hello-latch";
         arena.publish(off, payload).expect("publish");
@@ -713,7 +869,7 @@ mod tests {
     fn publish_err_round_trips() {
         let path = temp_path("publish_err");
         let arena = MmfLatchArena::create(&path, 4).expect("create");
-        let off = arena.alloc();
+        let off = arena.alloc().expect("a free cell");
         arena.publish_err(off, b"oops").expect("publish_err");
         let mut out = Vec::new();
         let s = arena.read_result(off, &mut out).expect("read");
@@ -726,7 +882,7 @@ mod tests {
     fn reset_returns_cell_to_unset() {
         let path = temp_path("reset");
         let arena = MmfLatchArena::create(&path, 4).expect("create");
-        let off = arena.alloc();
+        let off = arena.alloc().expect("a free cell");
         arena.publish(off, b"x").expect("publish");
         arena.reset(off).expect("reset");
         assert!(!arena.is_set(off).expect("is_set after reset"));
@@ -750,28 +906,100 @@ mod tests {
     fn payload_too_large_rejected() {
         let path = temp_path("oversize");
         let arena = MmfLatchArena::create(&path, 2).expect("create");
-        let off = arena.alloc();
+        let off = arena.alloc().expect("a free cell");
         let big = vec![0u8; RESULT_BYTES + 1];
         let err = arena.publish(off, &big).expect_err("expected oversize");
         assert_eq!(err, LatchError::PayloadTooLarge);
         std::fs::remove_file(&path).ok();
     }
 
+    /// Four cells go to four callers, and a fifth caller gets one only after
+    /// a cell was given back.
     #[test]
-    fn alloc_wraps_modulo_capacity() {
-        let path = temp_path("wrap");
+    fn a_cell_has_one_call_until_it_is_given_back() {
+        let path = temp_path("one_call");
         let arena = MmfLatchArena::create(&path, 4).expect("create");
-        let header_size = std::mem::size_of::<LatchArenaHeader>() as u32;
-        let mut seen = Vec::new();
-        for _ in 0..8 {
-            seen.push(arena.alloc());
-        }
-        // First 4 allocs map to cells 0..3 ; next 4 wrap.
-        assert_eq!(seen[0], header_size);
-        assert_eq!(seen[4], header_size);
-        assert_eq!(seen[1], header_size + LATCH_CELL_SIZE as u32);
-        assert_eq!(seen[5], header_size + LATCH_CELL_SIZE as u32);
-        std::fs::remove_file(&path).ok();
+        let mut taken: Vec<u32> = (0..4).map(|_| arena.alloc().expect("a free cell")).collect();
+        assert_eq!(arena.alloc(), Err(LatchError::NoFreeCell));
+        arena.publish(taken[2], b"reply").expect("publish");
+        assert_eq!(arena.alloc(), Err(LatchError::NoFreeCell), "the reply is unread");
+        arena.reset(taken[2]).expect("reset");
+        assert_eq!(arena.alloc(), Ok(taken[2]), "the one cell that is free");
+        assert_eq!(arena.alloc(), Err(LatchError::NoFreeCell));
+        taken.sort_unstable();
+        taken.dedup();
+        assert_eq!(taken.len(), 4, "each caller has a cell of its own");
+        std::fs::remove_file(&path).expect("the arena's file is removed");
+    }
+
+    /// The holder of a cell reads its reply once, and never the reply of a
+    /// later holder of the same cell.
+    #[test]
+    fn a_reply_is_read_once_and_by_its_own_call() {
+        let path = temp_path("read_once");
+        let arena = MmfLatchArena::create(&path, 2).expect("create");
+        let first = arena.take_cell().expect("a free cell");
+        assert_eq!(arena.take_reply(first), Ok(None), "no reply yet");
+        arena.publish(first.offset, b"first").expect("publish");
+        assert_eq!(arena.take_reply(first), Ok(Some(Ok(b"first".to_vec()))));
+        assert_eq!(arena.take_reply(first), Err(LatchError::ReplyTaken));
+
+        let _other = arena.take_cell().expect("a free cell");
+        let second = arena.take_cell().expect("the cell is free again");
+        assert_eq!(second.offset, first.offset);
+        assert_eq!(arena.take_reply(first), Err(LatchError::ReplyTaken), "it waits for ever otherwise");
+        arena.publish_err(second.offset, b"second").expect("publish");
+        assert_eq!(arena.take_reply(first), Err(LatchError::ReplyTaken));
+        assert_eq!(arena.take_reply(second), Ok(Some(Err("second".to_string()))));
+        std::fs::remove_file(&path).expect("the arena's file is removed");
+    }
+
+    /// Four threads take cells, publish into them and read them, with fewer
+    /// cells than they would like. Nobody reads the bytes of another thread.
+    #[test]
+    fn threads_that_share_few_cells_read_their_own_replies() {
+        const ROUNDS: u32 = if cfg!(miri) { 40 } else { 50_000 };
+        let path = temp_path("few_cells");
+        let arena = MmfLatchArena::create(&path, 4).expect("create");
+        std::thread::scope(|scope| {
+            for thread in 0..4u32 {
+                let arena = &arena;
+                scope.spawn(move || {
+                    let mut waiting = Vec::new();
+                    for round in 0..ROUNDS {
+                        let own = [thread, round].map(u32::to_le_bytes).concat();
+                        match arena.take_cell() {
+                            Ok(cell) => {
+                                arena.publish(cell.offset, &own).expect("publish");
+                                waiting.push((cell, own));
+                            }
+                            Err(error) => assert_eq!(error, LatchError::NoFreeCell),
+                        }
+                        if waiting.len() == 2 || round % 3 == 0 {
+                            for (cell, own) in waiting.drain(..) {
+                                assert_eq!(arena.take_reply(cell), Ok(Some(Ok(own))));
+                            }
+                        }
+                    }
+                    for (cell, own) in waiting {
+                        assert_eq!(arena.take_reply(cell), Ok(Some(Ok(own))));
+                    }
+                });
+            }
+        });
+        assert!(arena.take_cells(4).is_ok(), "every cell is free at the end");
+        std::fs::remove_file(&path).expect("the arena's file is removed");
+    }
+
+    /// The error of a call sent without a reply cell is not lost.
+    #[test]
+    fn an_error_without_a_cell_is_returned_to_the_publisher() {
+        let path = temp_path("no_reply");
+        let arena = MmfLatchArena::create(&path, 2).expect("create");
+        assert_eq!(arena.publish_reply(NO_REPLY, &Ok(vec![1])), Ok(()));
+        let failed = arena.publish_reply(NO_REPLY, &Err(super::super::pass_registry::PassError::UnknownClosureId(7)));
+        assert_eq!(failed, Err(LatchError::FailedWithoutReply("no handler for closure id 7".to_string())));
+        std::fs::remove_file(&path).expect("the arena's file is removed");
     }
 
     #[test]
@@ -781,14 +1009,14 @@ mod tests {
         // wrap and reuse cells before the publisher finishes -
         // wrap-around reuse would clobber in-flight values. Use
         // `n.next_power_of_two() * 2` for headroom.
-        let n = 200usize;
+        let n = if cfg!(miri) { 20 } else { 200usize };
         let capacity = (n * 2).next_power_of_two();
         let arena = Arc::new(MmfLatchArena::create(&path, capacity).expect("create"));
 
-        // Originator side allocs cells, hands offsets to the publisher.
+        // Originator side allocs cells, passes offsets to the publisher.
         let mut offsets = Vec::with_capacity(n);
         for _ in 0..n {
-            offsets.push(arena.alloc());
+            offsets.push(arena.alloc().expect("a free cell"));
         }
 
         let pub_arena = Arc::clone(&arena);

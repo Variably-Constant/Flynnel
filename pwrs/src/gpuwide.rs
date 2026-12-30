@@ -1,5 +1,6 @@
-//! Kernels a script hands the GPU peer for its wide path: one launch across a
-//! whole grid over resident buffers, where a user op runs on one block team.
+//! Kernels a script passes to the GPU peer for its wide path: one launch
+//! across a whole grid over resident buffers, where a user op runs on one
+//! block team.
 //!
 //! The source goes to the driver as written. A kernel receives each buffer's
 //! device address and the u32 scalars, and nothing checks what it does with
@@ -45,7 +46,8 @@ pub struct GpuWideLaunch {
 }
 
 /// Compiles a CUDA C kernel with NVRTC, or loads PTX text, for the GPU peer's
-/// wide path, and holds it until Remove-FlynnelGpuWideKernel or the peer goes.
+/// wide path, and keeps it loaded until Remove-FlynnelGpuWideKernel removes it
+/// or the peer stops.
 ///
 /// The kernel is an `extern "C" __global__` function whose parameters are a
 /// device pointer for each buffer Invoke-FlynnelGpuWideKernel passes, then a

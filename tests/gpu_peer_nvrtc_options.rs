@@ -6,7 +6,7 @@
 //! `0.1 * 10.0 - 1.0` is 0 when the product is rounded before the
 //! subtraction, as the host computes it, and 2^-54 when a fused multiply-add
 //! keeps the product exact. With `--fmad=false` the device must give the
-//! host's answer.
+//! host's result.
 //!
 //! Requires a CUDA device and NVRTC. Every test holds the device lock, so
 //! the process-wide compile count moves only for the test reading it.

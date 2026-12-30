@@ -1,10 +1,10 @@
 //! Proves a binding covers the scheduler, by reading the scheduler.
 //!
-//! A binding is missing a function and nothing says so: the module
+//! A binding is missing a function and nothing reports it: the module
 //! imports, every suite passes, and the gap is invisible until someone
 //! needs the thing. A test written against the module can never find
 //! that, because the module is what is incomplete. So this reads the
-//! crate's own source and asks, of every public item, whether the
+//! crate's own source and checks, for every public item, whether the
 //! binding exposes it or the census says why not.
 //!
 //! One tool covers every binding surface, picked with `--surface`:
@@ -15,15 +15,15 @@
 //! # What it reads
 //!
 //! `../src/**/*.rs`, parsed with syn. Every `pub` item, with the module
-//! path that reaches it and the cfg gating it.
+//! path that gets to it and the cfg gating it.
 //!
 //! An item declared `pub` inside a module nobody re-exports is not
-//! reachable, so the module tree is walked first and an item counts
-//! only when every module above it is `pub mod`. Counting unreachable
+//! visible, so the module tree is walked first and an item counts
+//! only when every module above it is `pub mod`. Counting invisible
 //! items would make the census a list of work nobody can do.
 //!
-//! An item that a reachable module re-exports with `pub use` out of a
-//! private module is reachable by the re-export's path:
+//! An item that a visible module re-exports with `pub use` out of a
+//! private module is visible by the re-export's path:
 //! `crate::kernels::map` for the `map` that `kernels` takes from its
 //! private `arrays`, with the methods of a re-exported type beneath it.
 //! Every surface checks these items like any other.
@@ -49,7 +49,7 @@
 //!
 //! A public item in neither. A census entry for an item that no longer
 //! exists. A reason that is not one of the six. A
-//! `takes-a-rust-closure` entry that names nothing reaching the
+//! `takes-a-rust-closure` entry that names nothing getting to the
 //! primitive. A `pending-on-main` entry whose commit is already an
 //! ancestor of `HEAD`, so the reminder cannot be forgotten. On the python
 //! and c surfaces, a bound path that is not a public item.
@@ -64,7 +64,7 @@
 //! catch, wearing its own uniform. A `pub use` leaf naming something this
 //! tool does not collect, an item of another crate or a macro, is listed.
 //!
-//! Exit 0 is the only quiet answer, and it prints the counts anyway,
+//! Exit 0 is the only quiet outcome, and it prints the counts anyway,
 //! because a gate that prints nothing when it passes cannot be told
 //! from one that did not run.
 
@@ -72,7 +72,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// The reasons a public item may be absent from the binding. Fixed:
-/// an entry carrying anything else fails, because a free-text reason
+/// an entry with anything else fails, because a free-text reason
 /// is a place for "not yet" to hide.
 const REASONS: [&str; 6] = [
     "generic-over-caller-type",
@@ -147,7 +147,7 @@ impl Bound {
 
 /// Stop, naming what could not be done. Exit 2 is distinct from the
 /// exit 1 a census gap gives, so a broken tool and a real finding are
-/// never the same answer to a caller.
+/// never the same result to a caller.
 fn fail(what: impl std::fmt::Display) -> ! {
     eprintln!("census: FAIL {what}");
     std::process::exit(2)
@@ -165,22 +165,22 @@ struct Item {
     /// The feature or target this item is gated behind, joined where
     /// there is more than one. Empty for an ungated item.
     cfg: String,
-    /// Whether every module above the definition, and the one it sits
+    /// Whether every module above the definition, and the one it is
     /// in, is `pub mod`.
     reachable: bool,
 }
 
 /// One leaf of a `pub use`: what it names, and by which name it is
-/// reachable in the module the `use` sits in.
+/// visible in the module the `use` is in.
 #[derive(Debug, Clone)]
 struct Reexport {
-    /// The module the `use` sits in.
+    /// The module the `use` is in.
     module: String,
     /// The module the leaf names something in, resolved from its path.
     from: String,
     /// The name taken from `from`, or None for a glob.
     name: Option<String>,
-    /// The name it is reachable by in `module`. Empty for a glob.
+    /// The name it is visible by in `module`. Empty for a glob.
     alias: String,
     /// The cfg gating the `use`.
     cfg: String,
@@ -188,7 +188,7 @@ struct Reexport {
 
 /// One leaf of a `use` tree.
 enum Leaf {
-    /// A name, and the name it is reachable by, which `as` changes.
+    /// A name, and the name it is visible by, which `as` changes.
     Name { name: String, alias: String },
     /// `*`.
     Glob,
@@ -197,11 +197,11 @@ enum Leaf {
 /// Everything read from the crate's modules.
 #[derive(Default)]
 struct Collected {
-    /// Every public item, in reachable modules and private ones.
+    /// Every public item, in visible modules and private ones.
     items: Vec<Item>,
     /// Every `pub use` leaf naming a module of this crate.
     uses: Vec<Reexport>,
-    /// Every module walked, file and inline, with whether it is reachable.
+    /// Every module walked, file and inline, with whether it is visible.
     modules: BTreeMap<String, bool>,
     /// The `pub use` leaves naming no module of this crate, as written.
     foreign: Vec<String>,
@@ -212,7 +212,7 @@ enum Resolved<'a> {
     /// Items defined in a private module under the name, with the cfg of
     /// every re-export the chain passed through.
     Items(Vec<&'a Item>, String),
-    /// An item a reachable module defines or re-exports, which is
+    /// An item a visible module defines or re-exports, which is
     /// collected at that module's path.
     Reachable,
     /// Nothing this tool collects.
@@ -230,7 +230,7 @@ struct Entry {
 }
 
 /// The entry covering `path`: the one naming it exactly, or the
-/// longest one naming something it sits inside.
+/// longest one naming something it is inside.
 ///
 /// Longest, so a specific entry beats the family entry above it. That
 /// is what lets a reader carve one item out of a subtree and give it
@@ -329,12 +329,12 @@ fn main() {
         crate_src.display()
     );
     println!(
-        "census: {} module(s) reachable from the crate root",
+        "census: {} module(s) visible from the crate root",
         tree.values().filter(|reachable| **reachable).count()
     );
     println!("census: {own} public item(s) in them");
     println!(
-        "census: {} item(s) reachable only through a `pub use` out of a private module",
+        "census: {} item(s) visible only through a `pub use` out of a private module",
         reexported.len()
     );
     if !unresolved.is_empty() {
@@ -374,12 +374,12 @@ fn main() {
         }
     };
 
-    // Whether an entry names something real is asked by the
+    // Whether an entry names something real is checked by the
     // covers-nothing pass further down, and only there. A module is not
     // among the items this tool collects, so an entry naming a module
-    // covers its contents while naming no item itself, and asking whether
+    // covers its contents while naming no item itself, and checking whether
     // each entry is an item would fail every module-level entry. The
-    // covers-nothing pass asks the question that matters: a misspelt leaf
+    // covers-nothing pass checks what matters: a misspelt leaf
     // path covers nothing, a path whose item was deleted covers nothing,
     // and a module prefix covers what is in the module.
     for entry in &entries {
@@ -394,8 +394,8 @@ fn main() {
         }
         if entry.reason == "takes-a-rust-closure" && entry.reaches.is_empty() {
             failures.push(format!(
-                "{table}:{} says {} takes a Rust closure but names nothing that reaches it. \
-                 A closure-taking primitive is reachable by running a declared kernel, and \
+                "{table}:{} says {} takes a Rust closure but names nothing that calls it. \
+                 A closure-taking primitive is callable by running a declared kernel, and \
                  the entry has to say which.",
                 entry.line, entry.item
             ));
@@ -409,7 +409,7 @@ fn main() {
                 ));
             } else if is_ancestor(&entry.commit) {
                 failures.push(format!(
-                    "{table}:{} holds {} as pending-on-main behind {}, which is already an \
+                    "{table}:{} lists {} as pending-on-main behind {}, which is already an \
                      ancestor of HEAD. Bind it and delete the entry.",
                     entry.line, entry.item, entry.commit
                 ));
@@ -512,13 +512,13 @@ fn main() {
 
     if failures.is_empty() {
         // Printing `census: PASS` here with no built list would be this
-        // tool reporting success for the one question it exists to answer
-        // and did not ask. Everything above still ran, so the counts are
+        // tool reporting success for the one check it exists to make
+        // and did not make. Everything above still ran, so the counts are
         // real and worth printing; what is missing is the comparison
         // against what the binding actually binds, and a caller reading
-        // an exit code cannot see the line that says so. Exit 2 for the
+        // an exit code cannot see the line that reports it. Exit 2 for the
         // same reason `fail` uses it: the tool was not given what it
-        // needs, which is not the same answer as a census gap.
+        // needs, which is not the same result as a census gap.
         if bound.is_none() {
             eprintln!(
                 "census: NOT CHECKED, no built list was given, so nothing above says whether \
@@ -538,7 +538,7 @@ fn main() {
 
 /// Whether a bound name covers an item path.
 ///
-/// The descriptor carries PowerShell names and the crate carries Rust
+/// The descriptor has PowerShell names and the crate has Rust
 /// paths, so the match is on the last segment. Loose on purpose: a
 /// false match here hides a gap, so the census entry is the strict
 /// record and this is only the shortcut that keeps the obvious cases
@@ -551,7 +551,7 @@ fn binds(bound: &str, path: &str) -> bool {
 }
 
 /// A path's last segment. A path with no separator is its own last
-/// segment, which is the answer rather than a fallback for one.
+/// segment, which is the correct result rather than a fallback for one.
 fn last_segment(path: &str) -> &str {
     match path.rfind("::") {
         Some(at) => &path[at + 2..],
@@ -590,13 +590,13 @@ fn parse(path: &Path) -> syn::File {
     }
 }
 
-/// Every module of the crate's tree that lives in a file of its own,
-/// reached from the root through `mod` declarations, each with whether
-/// it is reachable: it and every module above it declared `pub mod`.
+/// Every module of the crate's tree that is in a file of its own,
+/// found from the root through `mod` declarations, each with whether
+/// it is visible: it and every module above it declared `pub mod`.
 ///
 /// A `pub fn` inside a private module is not public surface, and
 /// listing it would make the census a list of work nobody can do; the
-/// private modules are still walked, because a reachable module's
+/// private modules are still walked, because a visible module's
 /// `pub use` can make their items public. Each module's file is read
 /// once.
 fn module_tree(src: &Path) -> BTreeMap<String, bool> {
@@ -620,7 +620,7 @@ fn module_tree(src: &Path) -> BTreeMap<String, bool> {
     out
 }
 
-/// The `mod` names a module's own file declares that live in files of
+/// The `mod` names a module's own file declares that are in files of
 /// their own, each with whether it is declared `pub`.
 ///
 /// An inline `mod name { ... }` has no file and is not returned: its
@@ -641,7 +641,7 @@ fn file_mods_of(src: &Path, module: &str) -> Vec<(String, bool)> {
         .collect()
 }
 
-/// Where a module's source lives, as either `a/b.rs` or `a/b/mod.rs`.
+/// Where a module's source is, as either `a/b.rs` or `a/b/mod.rs`.
 ///
 /// A declared module with neither file is a broken tree rather than an
 /// empty module, so it stops here instead of contributing nothing.
@@ -759,7 +759,7 @@ fn is_public(vis: &syn::Visibility) -> bool {
 }
 
 /// Join an inherited cfg with an item's own, writing a condition the
-/// inherited one already carries once.
+/// inherited one already has once.
 fn join_cfg(outer: &str, own: String) -> String {
     if outer.is_empty() {
         return own;
@@ -846,7 +846,7 @@ fn collect(
                 found.items.push(found_item);
             }
             // Inherent methods, which are most of the surface a script
-            // reaches. Trait impls are skipped: a trait method is
+            // calls. Trait impls are skipped: a trait method is
             // bound through its trait, not once per implementation.
             syn::Item::Impl(i) if i.trait_.is_none() => {
                 let owner = type_name(&i.self_ty, &where_);
@@ -950,7 +950,7 @@ fn segments(module: &str) -> Vec<String> {
 }
 
 /// The module a `use` path's segments name, read from the module the `use`
-/// sits in: `crate`, `self` and `super` as Rust reads them, and a first
+/// is in: `crate`, `self` and `super` as Rust reads them, and a first
 /// segment naming a module the same list declares. None for any other
 /// first segment, which names another crate.
 fn resolve_module(current: &str, prefix: &[String], children: &BTreeSet<String>) -> Option<String> {
@@ -982,12 +982,12 @@ fn resolve_module(current: &str, prefix: &[String], children: &BTreeSet<String>)
     Some(base.join("::"))
 }
 
-/// The items reachable only through a `pub use` in a reachable module out
+/// The items visible only through a `pub use` in a visible module out
 /// of a private one, each at the re-export's path with a re-exported
 /// type's methods beneath it, and the leaves that name nothing collected.
 ///
 /// A chain is followed through private modules only. One that leads into
-/// a reachable module names an item collected at that module's own path,
+/// a visible module names an item collected at that module's own path,
 /// or a re-export that module makes itself, so it adds nothing here.
 fn reexported_items(found: &Collected) -> (Vec<Item>, Vec<String>) {
     let mut out = Vec::new();
@@ -1164,8 +1164,8 @@ fn type_name(ty: &syn::Type, where_: &str) -> String {
 ///
 /// Hand-parsed rather than through a toml crate, on the same reasoning
 /// the crate's own target test uses: the shape is a repeated block of
-/// `key = "value"` lines, and a dependency to read it would be carried
-/// by everything that builds this tool.
+/// `key = "value"` lines, and a dependency to read it would be added
+/// to everything that builds this tool.
 fn read_census(path: &Path) -> (Vec<Entry>, Vec<String>) {
     let mut problems = Vec::new();
     let text = match std::fs::read_to_string(path) {
@@ -1242,16 +1242,16 @@ fn read_census(path: &Path) -> (Vec<Entry>, Vec<String>) {
 /// The names the built module exports.
 ///
 /// The build writes a PowerShell module manifest, `Flynnel.psd1`,
-/// whose CmdletsToExport and AliasesToExport carry every bound name.
+/// whose CmdletsToExport and AliasesToExport contain every bound name.
 /// Pass that file, or the format file beside it for the type names.
 ///
-/// Every quoted string, in either quote style, because the question
-/// asked of the file is only whether a name appears in it. A manifest
+/// Every quoted string, in either quote style, because the only check
+/// on the file is whether a name appears in it. A manifest
 /// quotes its names with apostrophes and an XML format file with
 /// double quotes, and reading only one style would find nothing in the
 /// other and report a module that binds nothing.
 ///
-/// A file carrying no names at all stops the run rather than reading
+/// A file with no names at all stops the run rather than reading
 /// as an empty binding, which would make every public item look
 /// uncensused at once and bury whatever the real gaps are.
 fn read_descriptor(path: &Path) -> BTreeSet<String> {
@@ -1275,7 +1275,7 @@ fn read_descriptor(path: &Path) -> BTreeSet<String> {
         rest = &rest[close + 1..];
     }
     if out.is_empty() {
-        fail(format!("{} carried no names", path.display()));
+        fail(format!("{} contained no names", path.display()));
     }
     out
 }
@@ -1316,7 +1316,7 @@ fn read_binds(path: &Path) -> BTreeMap<String, Vec<String>> {
         }
     }
     if out.is_empty() {
-        fail(format!("{} carried no bound paths", path.display()));
+        fail(format!("{} contained no bound paths", path.display()));
     }
     out
 }
@@ -1326,7 +1326,7 @@ fn read_binds(path: &Path) -> BTreeMap<String, Vec<String>> {
 /// A pending-on-main entry whose commit has landed is a reminder that
 /// has expired, and the whole point of the mechanism is that it cannot
 /// be forgotten. A git that cannot be run at all stops the tool rather
-/// than answering no, because answering no would retire every pending
+/// than returning no, because returning no would retire every pending
 /// entry's check silently.
 fn is_ancestor(commit: &str) -> bool {
     match std::process::Command::new("git")
@@ -1335,7 +1335,7 @@ fn is_ancestor(commit: &str) -> bool {
     {
         Ok(status) => status.success(),
         Err(e) => fail(format!(
-            "could not run git to ask whether {commit} is an ancestor of HEAD: {e}. Without \
+            "could not run git to check whether {commit} is an ancestor of HEAD: {e}. Without \
              it a pending-on-main entry cannot be checked, and passing it unchecked is what \
              this entry exists to prevent."
         )),

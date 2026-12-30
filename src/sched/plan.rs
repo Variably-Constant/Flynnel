@@ -64,7 +64,7 @@ pub enum BisectVariant {
     RayonStyleReplenish,
 }
 
-// `SchedTier` and `HwClass` live in [`crate::foundation`] so the same
+// `SchedTier` and `HwClass` are in [`crate::foundation`] so the same
 // types travel across an entire dispatch stack: scheduler tier
 // classification on the parent side, kernel-variant selection on the
 // child side, no namespace churn between them.
@@ -121,8 +121,8 @@ pub struct JobPlan {
     pub use_smt: bool,
     /// Optional caller-supplied estimate of the per-item cost in
     /// nanoseconds. Lets dispatchers (e.g. `collect_indexed_heartbeat`)
-    /// make a static serial-vs-parallel decision at entry without
-    /// rdtsc-polling the hot loop. `None` means "no estimate;
+    /// set serial or parallel execution at entry, without rdtsc-polling
+    /// the hot loop. `None` means "no estimate;
     /// dispatcher falls through to its default heuristic."
     ///
     /// When set, dispatchers compute
@@ -163,7 +163,7 @@ pub struct JobPlan {
     ///
     /// A caller whose own per-chunk work is larger than that adds it
     /// here. `optimal_chunk_count` minimizes `W/C + O*C`, so what it
-    /// asks of `O` is that the cost be paid once per chunk, not that
+    /// requires of `O` is that the cost be paid once per chunk, not that
     /// the scheduler be the one paying it: a merge across a chunk
     /// boundary or a per-chunk setup pass belongs in this number.
     ///
@@ -173,15 +173,15 @@ pub struct JobPlan {
     /// slightly - it inflates `O`, and `C = sqrt(W * P / O)` then comes
     /// back too small by the square root of however far off it was. A
     /// whole-input prescan against a per-chunk cost in the hundreds of
-    /// nanoseconds drives the answer to one chunk at every size. Such a
-    /// cost belongs in the caller's own serial-versus-parallel
-    /// decision, alongside `inline_collapse_threshold_ns`.
+    /// nanoseconds drives the result to one chunk at every size. Such a
+    /// cost belongs in the caller's own check for running serially or
+    /// in parallel, alongside `inline_collapse_threshold_ns`.
     ///
-    /// `None` and `Some(0)` are different answers, and the second is
+    /// `None` and `Some(0)` are different values, and the second is
     /// not the one a caller usually means. `None` says the cost is
     /// unknown and lets helpers fall back to the SLAW budget
     /// heuristic. `Some(0)` says splitting is free, and
-    /// `optimal_chunk_count` answers it literally: with no cost to
+    /// `optimal_chunk_count` takes it literally: with no cost to
     /// balance against, the minimum runs away to the largest split
     /// available and it returns the item count, one chunk per item. A
     /// caller whose per-chunk cost is real but negligible wants `None`
@@ -195,7 +195,7 @@ pub struct JobPlan {
     ///
     /// [`Self::optimal_chunk_count`] adds it to
     /// [`Self::task_overhead_ns`] to form the fixed cost a chunk pays
-    /// whatever work it carries, so a larger span yields fewer, coarser
+    /// whatever work it does, so a larger span yields fewer, coarser
     /// chunks: splitting again buys less than the split costs. It is
     /// read there and nowhere else.
     pub task_span_ns: Option<u32>,
@@ -206,13 +206,13 @@ pub struct JobPlan {
     /// consults this instead of `batch_size` when present.
     pub effective_task_count: Option<u32>,
     /// BLIS K_inner axis: how many output cells the batched matmul's
-    /// inner loop carries per k-iteration, as a log2. `Some(log2)`
-    /// asks for `2^log2` cells, `None` for one.
+    /// inner loop computes per k-iteration, as a log2. `Some(log2)`
+    /// requests `2^log2` cells, `None` one.
     ///
     /// Read through [`Self::k_inner_lanes`] by the batched-matmul
-    /// tandem split, which hands it to the CPU half's lane-blocked
+    /// tandem split, which passes it to the CPU half's lane-blocked
     /// inner loop.
-    // Those two names live under `gpu_peer`, which is a feature. A link
+    // Those two names are under `gpu_peer`, which is a feature. A link
     // to them resolves in a build that has it and dangles in one that
     // does not, so the sentence naming them is written both ways and
     // the prose around it stays single-sourced.
@@ -225,7 +225,7 @@ pub struct JobPlan {
         not(feature = "gpu-peer"),
         doc = "Those are `gpu_peer::linalg::gemm_tandem_batched` and",
         doc = "`gpu_peer::linalg::cpu::gemm_batched_lanes`, which this build",
-        doc = "does not carry: they are behind the `gpu-peer` feature."
+        doc = "does not include: they are behind the `gpu-peer` feature."
     )]
     ///
     /// It steers that loop and nothing else: the device half is
@@ -235,7 +235,7 @@ pub struct JobPlan {
     /// against the same operands whatever the width, so the result is
     /// bit-identical to the one-cell loop. What the width changes is
     /// how many accumulators are live at once, which is what allows a
-    /// group of them to sit in registers rather than one at a time.
+    /// group of them to stay in registers rather than one at a time.
     ///
     /// No width is recommended here, because the width that pays is a
     /// property of the host's register file and the matrix shape rather
@@ -254,7 +254,7 @@ pub struct JobPlan {
     /// Pairs with the extended-Flynn-taxonomy SIMT and MIMT axes:
     /// `Some(Backend::Cuda { .. })` etc. routes the job to a SIMT
     /// device; [`crate::sched::hybrid::join_hybrid`] reads this
-    /// hint to decide which half runs where in the MIMT case.
+    /// hint to set which half runs where in the MIMT case.
     pub backend_hint: Option<Backend>,
     /// Direct override of the per-dispatch leaf-count oversubscription
     /// factor as `log2(leaves_per_worker)`. `None` falls back to the
@@ -272,18 +272,18 @@ pub struct JobPlan {
     pub oversubscription_log2: Option<u8>,
     /// `true` when [`oversubscription_log2`](Self::oversubscription_log2)
     /// came from the caller via [`Self::with_oversubscription_log2`]
-    /// rather than from a profile or a learned class. The dispatch
+    /// rather than from a profile or a measured class. The dispatch
     /// entries read the process-global split observer for their leaf
     /// budget; this flag is what makes a caller's own factor win over
     /// it, so the override skips that observer entirely.
     pub oversubscription_log2_explicit: bool,
     /// How long a thread waiting on a half of this dispatch polls the
     /// latch before it yields its core, in nanoseconds. `None` lets
-    /// the scheduler decide from this host's measured collapse
+    /// the scheduler set it from this host's measured collapse
     /// threshold and the plan's per-item cost; see
     /// [`Self::effective_spin_before_yield_ns`].
     ///
-    /// Set it to take that decision away from the scheduler: `0`
+    /// Set it to override the scheduler's value: `0`
     /// yields immediately, a larger value spins longer. Read by the
     /// in-pool join waiter and by an external caller waiting on its
     /// slot job.
@@ -344,7 +344,7 @@ pub struct JobPlan {
     ///   captured state in the L1d the pair shares.
     /// - Mixed / unknown: `false`.
     ///
-    /// The mailbox path is FURTHER gated at the call site on the
+    /// The mailbox path is further gated at the call site on the
     /// sibling's mailbox and SmtLocal deque both being empty - so
     /// even with `true`, a backlogged sibling never gets routed to.
     pub use_mailbox_routing: bool,
@@ -359,8 +359,8 @@ pub struct JobPlan {
     /// Per-call deque-tier override for the right-half push in
     /// `sched::arena::join`. `None` (default) routes the right-half
     /// to the default tier
-    /// ([`crate::sched::deque_tier::DequeTier::Public`] - any peer
-    /// reachable; broad steal). `Some(tier)` pins the push to the
+    /// ([`crate::sched::deque_tier::DequeTier::Public`]: any peer
+    /// can steal; broad steal). `Some(tier)` pins the push to the
     /// caller-specified tier.
     ///
     /// Workload guide (paired with the steal discipline in
@@ -369,14 +369,14 @@ pub struct JobPlan {
     /// - `Some(DequeTier::SmtLocal)`: pin to SMT-sibling local
     ///   deque. Only the SMT sibling can steal. Use when the
     ///   right-half captured state is L1d-warm and the sibling is
-    ///   expected to be the consumer (recursive splits handing off
+    ///   expected to be the consumer (recursive splits passing work
     ///   to the same physical core).
     /// - `Some(DequeTier::IntraCcx)`: pin to intra-CCX. Cluster
     ///   peers (same Zen CCX / Intel module) can steal. Use for
     ///   moderate-locality work that should stay within one cache
     ///   cluster but tolerate non-sibling-CCX-peer pickup.
     /// - `Some(DequeTier::CrossCcx)`: pin to cross-CCX. Most peers
-    ///   reachable; reserves the Public deque for cross-NUMA work.
+    ///   can steal; reserves the Public deque for cross-NUMA work.
     /// - `Some(DequeTier::Public)`: explicit default. Broad steal.
     /// - `None`: broad steal (same as Public). Recommended for
     ///   unhinted ops.
@@ -408,7 +408,7 @@ pub struct JobPlan {
     pub cooperative_routing: crate::sched::adaptive_cooperative::CooperativeRouting,
     /// Per-call-site adaptive state
     /// ([`crate::sched::call_site::CallSiteState`]) this dispatch
-    /// records into and reads learned decisions from. Generic
+    /// records into and reads its measured state from. Generic
     /// dispatch entries attach the state resolved from the caller's
     /// source location (`track_caller` chain +
     /// [`crate::sched::call_site::caller_site`]) via
@@ -417,7 +417,7 @@ pub struct JobPlan {
     /// only feeds the process-global observer.
     pub site: Option<crate::sched::call_site::SiteRef>,
     /// `true` when the profile-derived knobs came from an explicit
-    /// caller decision ([`Self::set_profile`] / [`Self::for_op_generic`])
+    /// caller setting ([`Self::set_profile`] / [`Self::for_op_generic`])
     /// rather than the adaptive default path ([`Self::new`] /
     /// [`Self::bare`]). The per-site class override in
     /// [`Self::apply_site_class`] respects explicit callers and
@@ -475,7 +475,7 @@ impl JobPlan {
     /// (cooperative_join_n_flat) always run in burst mode;
     /// single-push sites (`sched::join`) always run in auto-flush
     /// mode. The shape hint helps the user pick which user-facing
-    /// primitive to call, not which internal flag the plan carries.
+    /// primitive to call, not which internal flag the plan has.
     ///
     /// Power users that have already set specific knobs via other
     /// `with_*` builders should call this ahead of those builders -
@@ -503,7 +503,7 @@ impl JobPlan {
 
     /// Construct an **adaptive default** plan. The static initial
     /// classifier ([`crate::sched::adaptive_profile::infer_class_static`])
-    /// picks a [`crate::sched::adaptive_profile::WorkloadClass`]
+    /// sets a [`crate::sched::adaptive_profile::WorkloadClass`]
     /// from `(k_outer, batch_size)` and pre-populates `use_smt`,
     /// `estimated_per_item_ns`, `oversubscription_log2`,
     /// `use_mailbox_routing`, and `deque_tier_hint` from that
@@ -514,7 +514,7 @@ impl JobPlan {
     /// Refinement after call 1 is per call site: the generic
     /// dispatch entries attach a [`crate::sched::call_site::CallSiteState`]
     /// and [`Self::apply_site_class`] re-derives an unpinned
-    /// plan's knobs from that site's learned class. The process-
+    /// plan's knobs from that site's measured class. The process-
     /// global active class
     /// ([`crate::sched::adaptive_profile::migrate_workload_class`]
     /// / the observer's `tick_auto_classify`) drives the
@@ -526,7 +526,7 @@ impl JobPlan {
     /// estimate, no oversubscription), use [`Self::bare`] or
     /// `JobPlan::set_profile(K, batch, DispatchProfile::Unspecified)`.
     pub fn new(k_outer: u8, batch_size: u32) -> Self {
-        // Static initial classifier: pick a WorkloadClass from
+        // Static initial classifier: set a WorkloadClass from
         // (k_outer, batch_size) at construction time so the first
         // dispatch already uses the right routing. The observer
         // refines via atomic migration if the classifier guessed
@@ -534,9 +534,9 @@ impl JobPlan {
         // handles call-N correction.
         //
         // The static guess takes precedence over the active global
-        // profile because the caller's JobPlan parameters carry
+        // profile because the caller's JobPlan parameters contain
         // workload-specific information that the global atomic
-        // (which reflects the LAST workload's observation) does
+        // (which reflects the last workload's observation) does
         // not. Cross-workload contamination of the global was the
         // main failure mode of the observer-only architecture for
         // workloads that ran one-after-another with different
@@ -562,13 +562,13 @@ impl JobPlan {
     /// - `PortCompute` for FMA-bound, IMUL-bound, integer-pipeline work
     /// - `LatencyCompute` for sqrt chains, Newton iterations, branchy FP
     ///
-    /// The static classifier picks the right [`DispatchProfile`]
+    /// The static classifier sets the right [`DispatchProfile`]
     /// from the shape on call 1; the observer remains active as
     /// a safety net if the workload changes shape mid-run.
     ///
-    /// The shape reaches the entries that fan out: the chunk, indexed,
+    /// The shape gets to the entries that fan out: the chunk, indexed,
     /// collect, reduce and token-bucket paths, which read the knobs it
-    /// derives. It does not reach
+    /// derives. It does not apply to
     /// [`crate::sched::hybrid::join_hybrid`], which takes only the
     /// backend hint and runs its CPU half on the calling thread, so a
     /// shape set on a plan built for that call is unread.
@@ -703,7 +703,7 @@ impl JobPlan {
                     profile, batch_size,
                 ),
             // Auto-routing from profile classification: the scheduler
-            // picks the locality knobs for the caller. Power users can
+            // sets the locality knobs for the caller. Power users can
             // still override via the with_* builders.
             use_mailbox_routing: profile.use_mailbox_routing(),
             leaf_shape: crate::sched::adaptive_profile::LeafShape::Unknown,
@@ -766,8 +766,8 @@ impl JobPlan {
     /// Builder: attach a per-call-site adaptive state, replacing any
     /// prior attachment. Power-user surface: declare a
     /// `static SITE: CallSiteState = CallSiteState::new();` and
-    /// attach it to every plan that should share one learned
-    /// identity. Most callers rely on the generic dispatch entries
+    /// attach it to every plan that should share one set of
+    /// measurements. Most callers rely on the generic dispatch entries
     /// attaching the caller-location-resolved state
     /// ([`crate::sched::call_site::caller_site`]) via
     /// [`Self::with_site_if_none`] instead.
@@ -801,15 +801,15 @@ impl JobPlan {
     }
 
     /// Re-derive the profile-driven knobs from this plan's site's
-    /// learned class, when (a) the caller pinned nothing and (b) the
+    /// measured class, when (a) the caller pinned nothing and (b) the
     /// site has classified itself. Returns the plan unchanged
     /// otherwise, so repeat dispatches from the same call site can run
-    /// with that site's own learned routing instead of the
+    /// with that site's own measured routing instead of the
     /// process-global prior.
     ///
-    /// The generic dispatch entries reach this through
+    /// The generic dispatch entries get to this through
     /// [`Self::apply_site_class_measured`] rather than calling it
-    /// directly: it is that choice's Default arm, taken when the site's
+    /// directly: it is that A/B's Default arm, taken when the site's
     /// measurements say the class-derived routing is the faster of the
     /// two. A caller applying it on its own gets the class every time,
     /// measured against nothing.
@@ -827,7 +827,7 @@ impl JobPlan {
         self.use_mailbox_routing = profile.use_mailbox_routing();
         self.deque_tier_hint = profile.deque_tier_hint();
         // Keep any existing classifier-default estimate unless the
-        // learned profile carries one; the caller gave no explicit
+        // measured profile has one; the caller gave no explicit
         // hint (caller_pinned checked above).
         if let Some(ns) = profile.default_ns_per_elem() {
             self.estimated_per_item_ns = Some(ns);
@@ -841,7 +841,7 @@ impl JobPlan {
     /// The class is a description of the workload; this is the check on
     /// what acting on it is worth. On
     /// [`crate::sched::call_site::PolicyArm::Default`] the class
-    /// re-derives the plan as before; on `Alternative` the plan stands
+    /// re-derives the plan as before; on `Alternative` the plan is used
     /// as the caller built it. The site explores both, keeps the faster
     /// by EWMA, and re-tests on a cadence, so a class that has stopped
     /// describing the work costs at most the trial rate rather than
@@ -849,7 +849,7 @@ impl JobPlan {
     ///
     /// Returns `None` for the arm when there is no site to measure
     /// against or the caller pinned the plan, which are the cases where
-    /// nothing was chosen and so nothing should be recorded.
+    /// no arm was taken and so nothing should be recorded.
     pub fn apply_site_class_measured(
         self,
     ) -> (Self, Option<crate::sched::call_site::PolicyArm>) {
@@ -897,15 +897,15 @@ impl JobPlan {
     }
 
     /// Builder: tag the plan with a caller-supplied estimate of the
-    /// per-item cost in nanoseconds. Dispatchers consult this via
-    /// [`Self::estimated_total_ns`] to make static serial-vs-parallel
-    /// decisions at entry, bypassing rdtsc-polling in the hot loop.
+    /// per-item cost in nanoseconds. Dispatchers read this via
+    /// [`Self::estimated_total_ns`] to set serial or parallel execution
+    /// at entry, without rdtsc-polling in the hot loop.
     ///
-    /// This alone does not size a leaf. It steers the tier pick, the
-    /// inline-collapse decision, the adaptive leaf floor and the seed
-    /// depth, all from the cost by itself. The Tiny-Tasks leaf width in
+    /// This alone does not size a leaf. From the cost alone the plan
+    /// sets its tier, its inline-collapse check, the adaptive leaf floor
+    /// and the seed depth. The Tiny-Tasks leaf width in
     /// [`Self::optimal_chunk_count_for`] needs a per-task overhead as
-    /// well, so add [`Self::with_task_overhead_ns`] to reach it. A plan
+    /// well, so add [`Self::with_task_overhead_ns`] to get to it. A plan
     /// stating only the cost is not inert; it simply splits by the SLAW
     /// budget rather than by the model.
     ///
@@ -920,7 +920,7 @@ impl JobPlan {
     /// A profile the caller named is not that guess, so a plan built
     /// through [`Self::set_profile`] or [`Self::for_op_generic`] keeps
     /// its profile and takes only the estimate. Both are the caller
-    /// speaking, and re-classifying would answer one by discarding the
+    /// speaking, and re-classifying would honor one by discarding the
     /// other.
     pub fn with_estimated_per_item_ns(mut self, ns_per_item: u32) -> Self {
         self.estimated_per_item_ns = Some(ns_per_item);
@@ -992,7 +992,7 @@ impl JobPlan {
         self
     }
 
-    /// Output cells a matmul inner loop carries per k-iteration:
+    /// Output cells a matmul inner loop computes per k-iteration:
     /// `2^k_inner_log2`, and 1 when the hint is unset.
     ///
     /// The shift is capped at the pointer width, so no `log2` a caller
@@ -1029,8 +1029,7 @@ impl JobPlan {
     /// Builder: how long a thread waiting on a half of this dispatch
     /// polls the latch before yielding its core, in nanoseconds. See
     /// [`Self::spin_before_yield_ns`]; `0` yields immediately. Setting
-    /// it takes the decision away from the classifier and from this
-    /// host's measured profile.
+    /// it overrides the classifier and this host's measured profile.
     pub fn with_spin_before_yield_ns(mut self, ns: u64) -> Self {
         self.spin_before_yield_ns = Some(ns);
         self
@@ -1045,7 +1044,7 @@ impl JobPlan {
     /// it. A waiter spins because the half it waits on is about to
     /// finish; when a single item runs longer than the whole spin,
     /// that premise is false and the spin only denies a core to the
-    /// thief being waited on. The per-item estimate decides this, not
+    /// thief being waited on. The per-item estimate sets this, not
     /// [`Self::use_smt`]: that flag says siblings help hide stalls on
     /// this workload, which is a claim about execution ports and is
     /// unrelated to how long a waiter should poll.
@@ -1098,13 +1097,13 @@ impl JobPlan {
     /// [`crate::sched::foreground_waiting`] before each leaf and each
     /// split, and between the pieces each leaf runs in, pieces of the
     /// dispatch's least leaf, the last taking the remainder. The first read
-    /// that answers true stops it: no further piece starts, the pieces
+    /// that returns true stops it: no further piece starts, the pieces
     /// already running finish, and the call returns once they have, with
-    /// [`crate::sched::par_iter::last_background_stopped`] answering true
+    /// [`crate::sched::par_iter::last_background_stopped`] returning true
     /// on the calling thread. Its skipped leaves, a leaf the stop cut
     /// between pieces, and the stopped call's wall time are not recorded
-    /// at its call site, so the site learns only from whole leaves that
-    /// ran.
+    /// at its call site, so the site records measurements only from whole
+    /// leaves that ran.
     ///
     /// The plan is otherwise the plan it was, so a background dispatch
     /// takes the routing, widths and placement a foreground one at the
@@ -1148,7 +1147,7 @@ impl JobPlan {
     /// the caller set with [`Self::with_oversubscription_log2`] wins
     /// and the process-global split observer is not consulted at all;
     /// otherwise the observer's measured multiplier applies, which is
-    /// what a profile-derived or learned factor defers to.
+    /// what a profile-derived or measured factor defers to.
     #[inline]
     pub fn effective_leaves_per_worker(&self) -> usize {
         if self.oversubscription_log2_explicit {
@@ -1159,8 +1158,8 @@ impl JobPlan {
 
     /// The worker count this dispatch may spread over: the pool's
     /// width, capped by [`Self::worker_cap`] when the caller set one.
-    /// A cap of 1 leaves a single worker, which is how a caller asks
-    /// for serial execution.
+    /// A cap of 1 leaves a single worker, which is how a caller requests
+    /// serial execution.
     #[inline]
     pub fn effective_workers(&self, arena_workers: usize) -> usize {
         self.worker_cap
@@ -1192,7 +1191,7 @@ impl JobPlan {
     /// A copy of this plan for a race's arms, so no arm runs before the
     /// others start. `use_smt` keeps the indexed walker from timing its
     /// first item alone and lifts every K band out of the inline tier;
-    /// pinning the profile keeps a class the call site has learned from
+    /// pinning the profile keeps a class the call site has measured from
     /// turning `use_smt` off again. A worker cap is kept.
     #[inline]
     pub(crate) fn for_race_arms(&self) -> Self {
@@ -1203,8 +1202,8 @@ impl JobPlan {
         }
     }
 
-    /// Variance-corrected SMT activation decision. Combines the
-    /// plan's `use_smt` prior with the observer's measured per-
+    /// Whether this dispatch uses SMT siblings, corrected by measured
+    /// variance. Combines the plan's `use_smt` prior with the observer's measured per-
     /// leaf execution-time variance:
     ///
     /// - If the plan explicitly sets `use_smt = false`, returns
@@ -1217,7 +1216,7 @@ impl JobPlan {
     ///   on uniform-cost work and produce no gain.
     /// - Otherwise returns `true`, trusting the plan's prior. That
     ///   includes leaves too short for their spread to be read, a mean
-    ///   under the 256 ns unit it is kept in: no reading is not a low
+    ///   under the 256 ns unit it is stored in: no reading is not a low
     ///   one.
     ///
     /// The variance signal prefers this plan's per-call-site
@@ -1231,13 +1230,13 @@ impl JobPlan {
     ///
     /// The site's figure is the window its classifier last read, the
     /// same quantity `cv2_low_per_mille` bounds when a class is
-    /// decided, and it ages: a stretch of spread leaves the window as
-    /// later windows replace it. The site's lifetime cv^2 answers only
+    /// set, and it ages: a stretch of spread leaves the window as
+    /// later windows replace it. The site's lifetime cv^2 is used only
     /// until a window has been classified. That figure is an
     /// equal-weight average over every leaf the site has ever run, so a
     /// period of contention can only be diluted by running enough later
-    /// leaves to outweigh it, and a decision resting on it does not come
-    /// back when the host goes quiet.
+    /// leaves to outweigh it, and an SMT setting read from it does not
+    /// change back when the host goes quiet.
     #[inline]
     pub fn effective_use_smt(&self) -> bool {
         if !self.use_smt {
@@ -1249,8 +1248,8 @@ impl JobPlan {
         if let Some(site) = self.site {
             let state = site.get();
             // The window ages out and the lifetime figure does not, so
-            // the switch chooses between a decision that can come back
-            // and one that cannot.
+            // the switch sets whether the result can change back when
+            // the host goes quiet.
             let from_window = crate::sched::levers::smt_from_window();
             let cv2 = if from_window {
                 state.window_cv2_per_mille().or_else(|| state.cv2_per_mille())
@@ -1262,7 +1261,7 @@ impl JobPlan {
                 // Only while the lever is on, so the shipped path pays a
                 // predictable branch and no atomic. The window figure is
                 // one classifier tick and moves between dispatches, so
-                // this decision is not constant over a run and a single
+                // this result is not constant over a run and a single
                 // reading of it describes one dispatch.
                 if from_window {
                     SMT_WINDOW_DECISIONS[decision_slot(decided)]
@@ -1316,7 +1315,7 @@ impl JobPlan {
     ///
     /// Derivation sketch: total-time = serial_work / C + (O + S) * C.
     /// A chunk pays the scheduler's overhead and its own serial span
-    /// once each, whatever work it carries, so the two enter the
+    /// once each, whatever work it does, so the two enter the
     /// optimization as one per-chunk fixed cost. d/dC = -W/C^2 +
     /// (O + S) = 0 ⇒ C = sqrt(W / (O + S)). Including parallelism
     /// (P workers running in parallel) bumps the optimal C up by a
@@ -1331,13 +1330,13 @@ impl JobPlan {
     }
 
     /// [`Self::optimal_chunk_count`] over `n` items instead of over
-    /// the count this plan carries. Same model and same `None`; the
+    /// the count this plan has. Same model and same `None`; the
     /// result is at least one chunk and at most `n`, saturating at
     /// `u32::MAX` rather than wrapping.
     ///
     /// Reads `estimated_per_item_ns` as a field. A profile fills it
     /// with a default, so a plan that states only `task_overhead_ns`
-    /// gets an answer here computed from a cost its caller never wrote.
+    /// gets a result here computed from a cost its caller never wrote.
     /// The chunked walks require the cost to have been stated or
     /// measured, and consult `estimated_per_item_ns_explicit` first.
     #[inline]
@@ -1383,7 +1382,7 @@ impl JobPlan {
     /// [`crate::sched::host_width::allowed_parallelism`]. The pool is
     /// spawned once and its threads outlive a change to the process
     /// affinity mask or the cgroup quota, so on a host that has narrowed
-    /// since startup the arena counts workers that can no longer reach a
+    /// since startup the arena counts workers that can no longer get to a
     /// core. Chunking against that count divides the work among threads
     /// that will not run it.
     ///
@@ -1409,18 +1408,18 @@ impl JobPlan {
     }
 }
 
-/// Dispatches the window-driven SMT switch decided each way, indexed by
-/// the decision: `[0]` counts false, `[1]` counts true.
+/// Dispatches the window-driven SMT switch sent each way, indexed by
+/// the result: `[0]` counts false, `[1]` counts true.
 ///
 /// Counted only while the lever is on. The switch reads one classifier
-/// tick and that figure moves between dispatches, so its decision is not
+/// tick and that figure moves between dispatches, so its result is not
 /// constant over a run and a reading taken once reports one dispatch.
 static SMT_WINDOW_DECISIONS: [core::sync::atomic::AtomicU64; 2] = [
     core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0),
 ];
 
-/// The slot a decision is counted in: `1` when SMT was allowed, `0`
+/// The slot a result is counted in: `1` when SMT was allowed, `0`
 /// when it was declined, matching the `(declined, allowed)` order
 /// [`smt_window_decisions`] publishes.
 #[inline]
@@ -1430,7 +1429,7 @@ fn decision_slot(decided: bool) -> usize {
 
 /// How many dispatches the window-driven SMT switch sent each way, as
 /// `(declined, allowed)`. Both zero while the lever is off, which is
-/// distinct from a lever that ran and always answered the same way.
+/// distinct from a lever that ran and always gave the same result.
 pub fn smt_window_decisions() -> (u64, u64) {
     (
         SMT_WINDOW_DECISIONS[0].load(core::sync::atomic::Ordering::Relaxed),
@@ -1488,8 +1487,8 @@ fn integer_sqrt(n: u64) -> u64 {
 /// four and sixteen tiles is the crossing. A caller that declares what
 /// an item costs does not need it located: `estimated_per_item_ns`
 /// times the batch, against this host's own collapse threshold, is the
-/// same question asked in work rather than in tiles, and it yields a
-/// different tile count on every host. So the count only decides for a
+/// same test expressed in work rather than in tiles, and it yields a
+/// different tile count on every host. So the count is used only for a
 /// caller who declared no cost.
 ///
 /// `explicit_estimate` is the caller's own figure rather than a
@@ -1592,7 +1591,7 @@ fn tier_by_work(plan: &JobPlan, topo: &NumaTopology) -> SchedTier {
                 }
             }
             SchedTier::Federated => SchedTier::Federated,
-            // Unreachable: the match above promoted Inline to Local.
+            // Cannot happen: the match above promoted Inline to Local.
             SchedTier::Inline => SchedTier::Local,
         };
     }
@@ -1608,11 +1607,11 @@ fn tier_by_work(plan: &JobPlan, topo: &NumaTopology) -> SchedTier {
     // min_leaf would never get a chance to fire.
     //
     // The threshold is the collapse threshold dispatches route on
-    // (`par_iter::routing_dispatch_profile`), so the tier pick
+    // (`par_iter::routing_dispatch_profile`), so the tier step
     // and the data-parallel entries agree on the least work that
     // counts as "worth the pool" on the running host. Read only
     // behind the explicit-estimate check: the calibration's own joins
-    // carry no explicit estimate and must not re-enter it.
+    // have no explicit estimate and must not re-enter it.
     //
     // Only trust the per-item-cost estimate when it is marked
     // authoritative: by the caller through with_estimated_per_item_ns, or
@@ -1640,7 +1639,7 @@ fn tier_by_work(plan: &JobPlan, topo: &NumaTopology) -> SchedTier {
     // Above one tile the count alone is too eager: the same sweep has a
     // 2x2 grid at 0.94x and a 4x4 at 2.71x. Where the caller has
     // declared what an item costs, `heavy_override` above already
-    // decides that on measured work against this host's own collapse
+    // tests that on measured work against this host's own collapse
     // threshold, so the count steps aside and the crossover is a
     // relation rather than a constant to locate.
     let tile_override = promotes_on_tile_count(
@@ -1655,7 +1654,7 @@ fn tier_by_work(plan: &JobPlan, topo: &NumaTopology) -> SchedTier {
             // K <= 4 (n_limbs <= 16) per-op cost is ~50ns-2us.
             // Promote to Local when the batch is large enough that
             // aggregate parallel-iteration work amortizes dispatch,
-            // OR when the caller's heavy-per-item override fires.
+            // or when the caller's heavy-per-item override fires.
             //
             // The 256 threshold assumes the in-worker fast path's
             // ~50ns per-join dispatch (WorkerThread fast path +
@@ -1698,9 +1697,8 @@ fn tier_by_work(plan: &JobPlan, topo: &NumaTopology) -> SchedTier {
             // workloads from JobPlan::new (no ns hint) route to
             // Inline -> serial 500ms instead of parallel ~125ms,
             // measured as 2x rayon-slowdown on cold_workloads bench
-            // `flynnel_def` column. Adding the use_smt check makes
-            // the static classifier's class choice authoritative
-            // for the inline-vs-parallel decision.
+            // `flynnel_def` column. With the use_smt check, the static
+            // classifier's class sets inline or parallel execution.
             if plan.batch_size < 32 && !heavy_override && !tile_override && !plan.use_smt {
                 SchedTier::Inline
             } else {
@@ -1789,7 +1787,7 @@ mod tests {
         // When the plan explicitly says SMT off, no variance
         // measurement can re-enable it. Use `bare` because
         // `JobPlan::new` now runs the static initial classifier
-        // which may pick a SMT-on profile (LatencyBound for K>=7).
+        // which may set an SMT-on profile (LatencyBound for K>=7).
         let plan = JobPlan::bare(8, 1024);
         assert!(!plan.use_smt);
         assert!(!plan.effective_use_smt());
@@ -1868,10 +1866,10 @@ mod tests {
         // Counted into a local pair rather than SMT_WINDOW_DECISIONS. A
         // delta across two reads of those is this test's only while
         // nothing else moves them in between, and any other test in this
-        // binary that reaches the `from_window` branch does.
+        // binary that gets to the `from_window` branch does.
         let mut slots = [0u64; 2];
         slots[decision_slot(true)] += 1;
-        assert_eq!(slots, [0, 1], "an allowed decision lands in slot one");
+        assert_eq!(slots, [0, 1], "an allowed result lands in slot one");
         slots[decision_slot(false)] += 1;
         assert_eq!(slots, [1, 1], "and a declined one in slot zero");
     }
@@ -1884,7 +1882,7 @@ mod tests {
         assert_eq!(
             capped_by_allowed_width(16, false, || 4),
             16,
-            "with the switch off the shipped width stands whatever the host allows"
+            "with the switch off the shipped width is used whatever the host allows"
         );
     }
 
@@ -1909,7 +1907,7 @@ mod tests {
             4
         });
         assert_eq!(width, 16);
-        assert!(!probed, "the lever is off, so the host was never asked");
+        assert!(!probed, "the lever is off, so the host was never queried");
     }
 
     #[test]
@@ -1924,7 +1922,7 @@ mod tests {
         );
         assert!(
             !promotes_on_tile_count(true, 4, true),
-            "four tiles with a declared cost: the work decides, not the count"
+            "four tiles with a declared cost: the work sets it, not the count"
         );
         assert!(
             !promotes_on_tile_count(true, 1, false),
@@ -2130,7 +2128,7 @@ mod tests {
     fn a_serial_span_coarsens_the_split_and_no_span_leaves_it_alone() {
         let base = || JobPlan::new(6, 4096).with_estimated_per_item_ns(50).with_task_overhead_ns(500);
         let none = base().optimal_chunk_count(8).expect("estimates are set");
-        // Unset and zero are the same answer: the span enters as an
+        // Unset and zero give the same result: the span enters as an
         // added fixed cost, and zero adds nothing.
         assert_eq!(
             base().with_task_span_ns(0).optimal_chunk_count(8),
@@ -2229,7 +2227,7 @@ mod tests {
 
         // effective_task_count is the count the no-argument form uses
         // when set, so the item-count form reproduces it by being
-        // handed that number and not batch_size.
+        // passed that number and not batch_size.
         let counted = p.with_effective_task_count(256);
         assert_eq!(
             counted.optimal_chunk_count(8),
@@ -2255,7 +2253,7 @@ mod tests {
         );
         // Unspecified is the profile that supplies no default cost.
         // JobPlan::new takes one from its profile, so a plan built that
-        // way and given an overhead does reach the model.
+        // way and given an overhead does get to the model.
         let no_cost =
             JobPlan::set_profile(6, 4096, crate::dispatch_profile::DispatchProfile::Unspecified);
         assert!(no_cost.estimated_per_item_ns.is_none());
@@ -2271,7 +2269,7 @@ mod tests {
             "a profile-default cost is still a cost to this method"
         );
 
-        // Cheap items against a tiny overhead ask for far more chunks
+        // Cheap items against a tiny overhead call for far more chunks
         // than there are items; the clamp is what stops it.
         let c = JobPlan::new(6, 4096)
             .with_estimated_per_item_ns(u32::MAX)
@@ -2285,7 +2283,7 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     fn an_item_count_past_the_return_type_saturates_rather_than_wrapping() {
         // Zero fixed cost returns the item count itself, which is the
-        // path a count wider than the return type reaches.
+        // path a count wider than the return type takes.
         let huge = u32::MAX as usize + 1024;
         let p = JobPlan::new(6, 4096)
             .with_estimated_per_item_ns(50)
@@ -2294,13 +2292,13 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_cap_reaches_the_resolved_count() {
+    fn a_worker_cap_sets_the_resolved_count() {
         let uncapped = JobPlan::new(6, 4096).resolved_workers();
         assert!(uncapped >= 1, "a pool is at least one worker wide");
         assert_eq!(
             JobPlan::new(6, 4096).with_workers(1).resolved_workers(),
             1,
-            "a cap of one is how a caller asks for serial execution"
+            "a cap of one is how a caller requests serial execution"
         );
         let capped = JobPlan::new(6, 4096).with_workers(2).resolved_workers();
         assert_eq!(capped, uncapped.min(2));
@@ -2315,7 +2313,7 @@ mod tests {
         // Under the default sizing the two are equal, because the
         // per-node count is the node's logical threads and no SMT
         // extension is spawned when the primaries already cover them.
-        // The assertions below hold either way; only the last has
+        // The assertions below pass either way; only the last has
         // anything to compare when they differ.
         assert_eq!(
             arena.smt_extension_workers(),

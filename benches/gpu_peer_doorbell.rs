@@ -3,7 +3,7 @@
 //! and reaped before the next; 32 NOPs submitted before the first is waited
 //! on; a write to a resident block; and a pin and unpin of one. `add1_f32_cpu`
 //! beside them runs on the host alone, so it is the cell a change to the peer
-//! does not reach. The NOP and the user op then run again through a peer whose
+//! does not affect. The NOP and the user op then run again through a peer whose
 //! user op came as relocatable PTX, linked with the poller by the driver.
 //!
 //! Each cell runs quiet and beside threads spinning on every logical

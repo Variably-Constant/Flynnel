@@ -4,9 +4,9 @@
 //! The allowed-width lever caps the worker count by the CPUs the
 //! process may use, read from the process affinity mask and the cgroup
 //! CPU quota. Neither of those moves when
-//! a neighbor gets busy, so a harness that applies LOAD can never
-//! reach this mechanism however contended it makes the host: the pool
-//! is sized against a width that is still correct. What reaches it is
+//! a neighbor gets busy, so a harness that applies load can never
+//! get to this mechanism however contended it makes the host: the pool
+//! is sized against a width that is still correct. What gets to it is
 //! an actual narrowing.
 //!
 //! The process prints its pid before it starts timing. A driver
@@ -18,7 +18,7 @@
 //! within the recheck interval.
 //!
 //! The last line says how many distinct widths were seen. One width is
-//! a run where the narrowing never reached the process, which produces
+//! a run where the narrowing never got to the process, which produces
 //! windows indistinguishable from a lever that did not help.
 //!
 //! ```sh
@@ -130,8 +130,8 @@ fn main() {
     println!("widths_seen {}", widths.len());
     if widths.len() < 2 {
         eprintln!(
-            "the allowed width held at {} for every window, so the narrowing never \
-             reached this process and these rows measure nothing",
+            "the allowed width stayed at {} for every window, so the narrowing never \
+             got to this process and these rows measure nothing",
             widths.first().copied().unwrap_or(0)
         );
         std::process::exit(3);

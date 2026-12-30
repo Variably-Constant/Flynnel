@@ -18,7 +18,7 @@
 //!
 //! All three are built here and timed in one process against a child
 //! each, which is what makes the comparison a comparison. The owner
-//! thread and lock arms live only in this file, so measuring them does
+//! thread and lock arms are only in this file, so measuring them does
 //! not mean putting either back into the code.
 //!
 //! ## Bench-audit
@@ -51,7 +51,7 @@
 //!   hundred microseconds against a span of several milliseconds, and
 //!   being equal in both arms it can dilute the difference between
 //!   them but cannot reverse it. A crew outliving the iterations
-//!   would carry less, at the cost of a second copy of one.
+//!   would add less, at the cost of a second copy of one.
 //!
 //! Needs an interpreter on PATH for the echo child, tried as `python3`
 //! then `python`, and the one it takes is the first that echoes a probe
@@ -59,7 +59,7 @@
 //! that it measured nothing rather than reporting an empty pass.
 //!
 //! `JAX_TRANSPORT_TRACE=1` adds a `TRACE` line per cell: the gaps the
-//! pipe sat idle between one round trip's end and the next one's start,
+//! pipe was idle between one round trip's end and the next one's start,
 //! split by whether the owning thread or a caller made the next one,
 //! with the first round trip of each round of callers left out. A traced
 //! run reads the clock twice per round trip in every arm, so its timings
@@ -83,7 +83,7 @@ use flynnel::sched::notify_ring::{NotifyHub, NotifySendResult, NotifySender};
 const ECHO: &str =
     "import sys\nfor line in sys.stdin:\n    sys.stdout.write(line)\n    sys.stdout.flush()\n";
 
-/// Round trips whose answer did not come back, counted rather than
+/// Round trips whose reply did not come back, counted rather than
 /// asserted so a failure is reported beside the timing it was taken
 /// with instead of aborting the run that found it.
 static FAILED: AtomicU64 = AtomicU64::new(0);
@@ -221,7 +221,7 @@ impl Pipe {
     /// shipped `exchange` does.
     ///
     /// A read that returns nothing is the child having gone, which
-    /// reaches a caller as a successful read of an empty line and
+    /// gets to a caller as a successful read of an empty line and
     /// would let a whole run time an empty loop. It is an error here.
     fn round_trip(&mut self, body: &str, taker: Taker) -> std::io::Result<String> {
         let traced = traced();
@@ -258,7 +258,7 @@ impl Echo {
     /// and the pipe behind it returns end of file on every read. A
     /// bench that took it would time an empty read loop and report
     /// the two transports as identically fast, which is the one wrong
-    /// answer that looks like a result.
+    /// reading that looks like a result.
     fn start() -> Option<(Self, Pipe)> {
         for interpreter in ["python3", "python"] {
             let mut child = match Command::new(interpreter)
@@ -288,7 +288,7 @@ impl Echo {
                 Ok(back) if back.trim() == PROBE => return Some((Self { child }, pipe)),
                 Ok(other) => {
                     eprintln!(
-                        "jax_bridge_transport: {interpreter} answered {:?} rather than echoing",
+                        "jax_bridge_transport: {interpreter} replied {:?} rather than echoing",
                         other.trim()
                     );
                 }
@@ -303,14 +303,14 @@ impl Echo {
     }
 }
 
-/// The line `start` sends to decide whether a child is an echo.
+/// The line `start` sends to check whether a child is an echo.
 const PROBE: &str = "{\"op\":\"probe\"}";
 
 impl Drop for Echo {
     fn drop(&mut self) {
         // Both arms drop their end of the pipe before this runs, and a
         // closed stdin is what ends the echo loop, so the child has
-        // usually gone by itself. Asking first means a kill is only
+        // usually gone by itself. Checking first means a kill is only
         // issued to a child that is genuinely still there, and a kill
         // that then fails is worth saying rather than expected.
         match self.child.try_wait() {
@@ -338,7 +338,7 @@ impl Drop for Echo {
     }
 }
 
-/// One request and the slot its answer goes into.
+/// One request and the slot its reply goes into.
 struct Request {
     body: String,
     reply: std::sync::mpsc::Sender<std::io::Result<String>>,
@@ -462,7 +462,7 @@ const CALLER: u8 = 1;
 /// The owning thread holds the pipe and is serving the queue.
 const OWNER: u8 = 2;
 
-/// Where the owning thread leaves one queued request's answer, and the
+/// Where the owning thread leaves one queued request's response, and the
 /// thread waiting for it.
 struct Slot {
     filled: AtomicBool,
@@ -475,7 +475,7 @@ struct Slot {
 // Acquire.
 unsafe impl Sync for Slot {}
 
-/// One queued request and the slot its answer goes into.
+/// One queued request and the slot its reply goes into.
 struct Queued {
     body: String,
     reply: Arc<Slot>,
@@ -490,7 +490,7 @@ struct Gated {
     closing: AtomicBool,
 }
 
-// SAFETY: `state` is reached only by the thread `pipe` names, which takes
+// SAFETY: `state` is used only by the thread `pipe` names, which takes
 // it with an acquiring compare-exchange and gives it back with a
 // releasing store.
 unsafe impl Sync for Gated {}
@@ -576,13 +576,13 @@ impl FastPath {
         match unsafe { (*reply.answer.get()).take() } {
             Some(answer) => answer,
             None => Err(std::io::Error::other(
-                "the answer was marked left and was not there",
+                "the response was marked left and was not there",
             )),
         }
     }
 }
 
-/// Let the pipe go, and hand it to the owning thread when a request is
+/// Let the pipe go, and give it to the owning thread when a request is
 /// queued.
 fn release(gated: &Gated, owner: &Thread) {
     gated.pipe.store(FREE, Ordering::Release);
@@ -683,7 +683,7 @@ impl Drop for Load {
         for t in self.threads.drain(..) {
             if t.join().is_err() {
                 eprintln!(
-                    "jax_bridge_transport: a load thread panicked, so this run's loaded rows carried less load than they report"
+                    "jax_bridge_transport: a load thread panicked, so this run's loaded rows applied less load than they report"
                 );
             }
         }
@@ -766,7 +766,7 @@ fn bench_shapes(c: &mut Criterion, loaded: bool) -> bool {
     group.measurement_time(Duration::from_secs(10));
 
     // Deduplicated, because criterion refuses two benchmarks with one
-    // id and a host of two cores would otherwise ask for c2 twice.
+    // id and a host of two cores would otherwise request c2 twice.
     let mut widths = vec![1usize, 2, cores.max(2)];
     widths.dedup();
     for callers in widths {

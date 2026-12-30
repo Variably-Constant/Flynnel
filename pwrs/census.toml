@@ -12,9 +12,9 @@
 #   generic-over-caller-type        the signature is generic over a
 #                                   type the caller supplies, which a
 #                                   script has no way to name
-#   takes-a-rust-closure            reachable only by running a body
+#   takes-a-rust-closure            callable only by running a body
 #                                   the module owns; the entry has to
-#                                   name the cmdlet that reaches it,
+#                                   name the cmdlet that gets to it,
 #                                   and the tool fails one that does
 #                                   not
 #   unsafe-or-structural            not public surface a script can
@@ -37,26 +37,26 @@
 #
 # A subtree entry is a claim about every item under it, and the tool
 # prints how many each one covered so that claim can be checked. Do not
-# reach for one to make a number go down: the count is there to catch
+# use one to make a number go down: the count is there to catch
 # exactly that.
 #
 # Note what is not excusable here. pwrs/Cargo.toml takes the scheduler
 # with default features, which is all of them, because a PowerShell
-# module ships as one artifact with no way to ask for an extra. So the
+# module ships as one artifact with no way to request an extra. So the
 # gpu_peer and backend::shared_mem families are compiled into this
-# module and reachable from nothing - about 450 public items between
+# module and re-exported by nothing: about 450 public items between
 # them. That is the opposite of not-in-the-shipped-feature-set: they
 # are shipped and they are unbound, which makes them work to do rather
 # than entries to write.
 #
-# This file is a seed. It carries only entries established by reading
+# This file is a seed. It contains only entries established by reading
 # the crate directly. The rest come from running the tool and triaging
 # what it reports; an entry written before the tool has named the item
 # is a guess, and a guess here is indistinguishable from coverage.
 
 # ---------------------------------------------------------------------
 # The declared kernels, and the closure-taking primitives a declared
-# body reaches
+# body calls
 # ---------------------------------------------------------------------
 # A script has no closure to give and this module never runs a script
 # block on a worker, so these are exercised by naming a body the module
@@ -64,13 +64,13 @@
 # input into fixed blocks, and every kernel cmdlet in pwrs/src/kernels.rs
 # dispatches its job's blocks through for_each_chunk_indexed_min_leaf,
 # the entry flynnel_run_chunks_v1 runs a native caller's chunks on. The
-# pool's other primitives are reached by Measure-FlynnelPrimitive, which
-# runs a declared element operation through the one it is asked for.
+# pool's other primitives are called by Measure-FlynnelPrimitive, which
+# runs a declared element operation through the one requested.
 
 [[entry]]
 item = "crate::kernels"
 reason = "internal-to-another-surface"
-note = "the declared kernels as jobs, bound through the kernel cmdlets family: each of Invoke-FlynnelMap, Update-FlynnelArray, Invoke-FlynnelZip, Measure-FlynnelReduce, Get-FlynnelPrefixSum, Get-FlynnelHistogram, Get-FlynnelDotProduct, Invoke-FlynnelSort, Measure-FlynnelFileHash, Test-FlynnelFileHash, Search-FlynnelFile, Measure-FlynnelFileLine, Measure-FlynnelFileByte, Search-FlynnelText, Measure-FlynnelTextCount, Split-FlynnelText and Update-FlynnelText builds its kernel's job and drives it on the pool. The job protocol and the answer types are what that driving reads, DESCRIPTORS is held to those cmdlets' metadata by the module's own test, and REVISION is Get-FlynnelNativeEntry's KernelsRevision"
+note = "the declared kernels as jobs, bound through the kernel cmdlets family: each of Invoke-FlynnelMap, Update-FlynnelArray, Invoke-FlynnelZip, Measure-FlynnelReduce, Get-FlynnelPrefixSum, Get-FlynnelHistogram, Get-FlynnelDotProduct, Invoke-FlynnelSort, Measure-FlynnelFileHash, Test-FlynnelFileHash, Search-FlynnelFile, Measure-FlynnelFileLine, Measure-FlynnelFileByte, Search-FlynnelText, Measure-FlynnelTextCount, Split-FlynnelText and Update-FlynnelText builds its kernel's job and drives it on the pool. The job protocol and the result types are what that driving reads, the module's own test checks DESCRIPTORS against those cmdlets' metadata, and REVISION is Get-FlynnelNativeEntry's KernelsRevision"
 
 [[entry]]
 item = "crate::sched::run_job"
@@ -98,7 +98,7 @@ note = "a declared element operation applied in place, chunk by chunk, under -Pr
 item = "crate::sched::par_iter::for_each_chunk_indexed"
 reason = "takes-a-rust-closure"
 reaches = "Measure-FlynnelPrimitive"
-note = "the same, each chunk handed its start index, under -Primitive ForEachChunkIndexed"
+note = "the same, with each chunk given its start index, under -Primitive ForEachChunkIndexed"
 
 [[entry]]
 item = "crate::sched::par_iter::par_map_in_place"
@@ -132,7 +132,7 @@ note = "run by Measure-FlynnelHostDispatch"
 [[entry]]
 item = "crate::sched::par_iter::measured_collapse_threshold_ns"
 reason = "internal-to-another-surface"
-note = "the MeasuredCollapseThresholdNs column, and the crate's only answer to whether a figure was measured rather than defaulted"
+note = "the MeasuredCollapseThresholdNs column, and the only way the crate reports whether a figure was measured rather than defaulted"
 
 [[entry]]
 item = "crate::sched::par_iter::inline_collapse_threshold_ns"
@@ -157,7 +157,7 @@ note = "read by the racing cmdlets' arms plan, which declares each arm's cost fr
 [[entry]]
 item = "crate::sched::par_iter::set_seed_hysteresis"
 reason = "internal-to-another-surface"
-note = "Set-FlynnelSeedHysteresis, which answers the value the switch held before"
+note = "Set-FlynnelSeedHysteresis, which writes the value the switch had before"
 
 [[entry]]
 item = "crate::sched::par_iter::sample_spread_per_mille"
@@ -172,7 +172,7 @@ note = "the IqrPerMille column beside it. Both are reported because they disagre
 [[entry]]
 item = "crate::sched::par_iter::ReduceChunksPath"
 reason = "internal-to-another-surface"
-note = "the shape Get-FlynnelReducePath answers"
+note = "the shape Get-FlynnelReducePath reports"
 
 [[entry]]
 item = "crate::sched::par_iter::last_reduce_chunks_path"
@@ -212,11 +212,11 @@ note = "the low end of the stack a caller runs its own job on, read from inside 
 # ---------------------------------------------------------------------
 # The chunking primitives no declared kernel uses
 # ---------------------------------------------------------------------
-# A script has no closure to give, so the only way any of these reaches
+# A script has no closure to give, so the only way any of these gets to
 # PowerShell is a kernel this module declares that calls one. The
 # chunked forms above are what the kernels use. Each below is a sibling
-# shape chosen by a different per-element weight or a different
-# progress discipline, and no declared kernel has that shape yet.
+# shape for a different per-element weight or a different progress
+# discipline, and no declared kernel has that shape yet.
 #
 # These are honest entries rather than hidden work: binding one means
 # declaring a kernel whose per-element cost actually wants it, which is
@@ -265,7 +265,7 @@ note = "collect_indexed paced by a caller's token bucket, for a body that must n
 [[entry]]
 item = "crate::sched::par_iter::collect_indexed_tiny_tasks"
 reason = "internal-to-another-surface"
-note = "collect_indexed for items too cheap to carry a leaf each"
+note = "collect_indexed for items too cheap to justify a leaf each"
 
 [[entry]]
 item = "crate::sched::par_iter::reduce_chunks"
@@ -277,7 +277,7 @@ note = "a declared element operation's results summed under -Primitive ReduceChu
 item = "crate::sched::par_iter::collect_indexed"
 reason = "takes-a-rust-closure"
 reaches = "Measure-FlynnelPrimitive"
-note = "one sum per chunk of a declared element operation, four chunks a worker, under -Primitive CollectIndexed; the racing family reaches it too, through sched::race"
+note = "one sum per chunk of a declared element operation, four chunks a worker, under -Primitive CollectIndexed; the racing family calls it too, through sched::race"
 
 # ---------------------------------------------------------------------
 # The adaptive profile, read through the calibration family
@@ -311,7 +311,7 @@ note = "run by Measure-FlynnelClassThreshold"
 [[entry]]
 item = "crate::sched::adaptive_profile::ThresholdCalibration"
 reason = "internal-to-another-surface"
-note = "what that measurement answered, reported as Flynnel.ThresholdCalibration"
+note = "what that measurement returned, reported as Flynnel.ThresholdCalibration"
 
 [[entry]]
 item = "crate::sched::adaptive_profile::classify_observed"
@@ -321,7 +321,7 @@ note = "Get-FlynnelWorkloadClass, which classifies a caller's own leaf figures a
 [[entry]]
 item = "crate::sched::adaptive_profile::spawn_class_threshold_calibration"
 reason = "internal-to-another-surface"
-note = "Measure-FlynnelClassThreshold -Background. It answers no handle and no result, so the cmdlet writes nothing and says so; it also asks whether an IO pool exists first, because the crate's form is a silent no-op without one"
+note = "Measure-FlynnelClassThreshold -Background. It returns no handle and no result, so the cmdlet writes nothing and reports it; it also checks whether an IO pool exists first, because the crate's form is a silent no-op without one"
 
 [[entry]]
 item = "crate::sched::adaptive_profile::AUTO_MIGRATION_HYSTERESIS"
@@ -334,13 +334,13 @@ note = "a row of Get-FlynnelConstant: consecutive agreeing ticks required before
 # Its read side is the four store cmdlets. Its write side is carved
 # out below, and the distinction is the point rather than an omission:
 # the table is shared by every process on the host, so a script
-# publishing into it would be handing every future process a
+# publishing into it would be giving every future process a
 # measurement nothing took. Reading is a report; writing is a claim.
 
 [[entry]]
 item = "crate::sched::calibration_store"
 reason = "internal-to-another-surface"
-note = "read through Get-FlynnelHostStamp, Get-FlynnelCalibrationStore, Get-FlynnelCpuCalibration and Get-FlynnelAccelCalibration, which answer the stamp, the table's presence, the CPU record and one row per accelerator"
+note = "read through Get-FlynnelHostStamp, Get-FlynnelCalibrationStore, Get-FlynnelCpuCalibration and Get-FlynnelAccelCalibration, which report the stamp, the table's presence, the CPU record and one row per accelerator"
 
 [[entry]]
 item = "crate::sched::calibration_store::WriterGuard"
@@ -355,7 +355,7 @@ note = "takes that lease. It is a method on the store rather than a free functio
 [[entry]]
 item = "crate::sched::calibration_store::PublishOutcome"
 reason = "unsafe-or-structural"
-note = "what a publish decided, which only a caller that published has"
+note = "the outcome of a publish, which only a caller that published has"
 
 [[entry]]
 item = "crate::sched::calibration_store::CpuCalibration::new"
@@ -390,7 +390,7 @@ note = "a row of Get-FlynnelConstant: bumped when a stored field changes meaning
 [[entry]]
 item = "crate::sched::calibration_store::MAX_ACCEL"
 reason = "internal-to-another-surface"
-note = "a row of Get-FlynnelConstant: how many device records the fixed-size table holds; part of the on-disk format"
+note = "a row of Get-FlynnelConstant: how many device records the fixed-size table has room for; part of the on-disk format"
 
 [[entry]]
 item = "crate::sched::calibration_store::LEASE_STALE_NS"
@@ -410,7 +410,7 @@ note = "a row of Get-FlynnelConstant: the stored encoding for a draw that record
 [[entry]]
 item = "crate::sched::calibration_store::PROVISIONAL_SPREAD_PER_MILLE"
 reason = "internal-to-another-surface"
-note = "a row of Get-FlynnelConstant: the agreement window the publish path judges two draws by when it decides whether one confirms the other. It is not what IsTrustworthy tests - that is Samples and Confirmations both above zero - so surfacing it beside the verdict would name a bound the verdict never consulted"
+note = "a row of Get-FlynnelConstant: the agreement window the publish path judges two draws by when it checks whether one confirms the other. It is not what IsTrustworthy tests - that is Samples and Confirmations both above zero - so surfacing it beside the verdict would name a bound the verdict never consulted"
 
 [[entry]]
 item = "crate::sched::calibration_store::ACCEL_DOORBELL_OK"
@@ -426,17 +426,17 @@ note = "a row of Get-FlynnelConstant: a capability bit in the stored flags word,
 [[entry]]
 item = "crate::sched::call_site::CallSiteState"
 reason = "internal-to-another-surface"
-note = "read through Get-FlynnelCallSite, which flattens every reader on it into one Flynnel.CallSite row a script can hold. The type itself cannot cross: every field is a private atomic and it is neither Copy nor Clone, so only a static reference exists, and a proxy over a leaked static would hand a script a handle whose lifetime it cannot reason about"
+note = "read through Get-FlynnelCallSite, which flattens every reader on it into one Flynnel.CallSite row a script can hold. The type itself cannot cross: every field is a private atomic and it is neither Copy nor Clone, so only a static reference exists, and a proxy over a leaked static would give a script a handle whose lifetime it cannot reason about"
 
 [[entry]]
 item = "crate::sched::call_site::SiteRef"
 reason = "internal-to-another-surface"
-note = "the handle Get-FlynnelCallSite reads each row through. Pointer identity is its whole content, which is meaningful to code holding two of them and not to a script; the row carries the file, line and column instead, which is the identity a reader can act on"
+note = "the handle Get-FlynnelCallSite reads each row through. Pointer identity is its whole content, which is meaningful to code holding two of them and not to a script; the row contains the file, line and column instead, which is the identity a reader can act on"
 
 [[entry]]
 item = "crate::sched::call_site::RegisteredSite"
 reason = "internal-to-another-surface"
-note = "the location-plus-state pair registered_sites answers; Get-FlynnelCallSite flattens it into the row rather than surfacing the pair, because a script has no use for a SiteRef beside the location"
+note = "the location-plus-state pair registered_sites returns; Get-FlynnelCallSite flattens it into the row rather than surfacing the pair, because a script has no use for a SiteRef beside the location"
 
 [[entry]]
 item = "crate::sched::call_site::registered_sites"
@@ -456,14 +456,14 @@ note = "read by Get-FlynnelSeedHysteresis. It exists so that reading the switch 
 [[entry]]
 item = "crate::sched::call_site::caller_site"
 reason = "unsafe-or-structural"
-note = "track_caller, so from a binding it answers the binding's own location rather than any call site of interest"
+note = "track_caller, so from a binding it returns the binding's own location rather than any call site of interest"
 
 # ---------------------------------------------------------------------
-# Plan methods a script cannot reach, carved out one at a time
+# Plan methods a script cannot call, carved out one at a time
 # ---------------------------------------------------------------------
-# Most of JobPlan IS reachable: every with_ method has an option on
+# Most of JobPlan is callable: every with_ method has an option on
 # Flynnel.JobPlan, and every reader is a column of Flynnel.ResolvedPlan.
-# A subtree entry saying so would be right about those and wrong about
+# A subtree entry reporting it would be right about those and wrong about
 # with_backend, which has no option because the backend family is not
 # bound yet. That one has to keep failing the census until it is, so
 # the five below are named individually rather than swept up.
@@ -476,22 +476,22 @@ note = "generic over the op type the caller supplies, which a script has no way 
 [[entry]]
 item = "crate::sched::plan::JobPlan::with_site"
 reason = "unsafe-or-structural"
-note = "takes a SiteRef, a pointer-identity handle to a leaked static. Get-FlynnelCallSite reads sites and answers rows rather than handles, on purpose: a script holding one could attach a plan to a site it did not create and has no way to reason about the lifetime of"
+note = "takes a SiteRef, a pointer-identity handle to a leaked static. Get-FlynnelCallSite reads sites and writes rows rather than handles, on purpose: a script holding one could attach a plan to a site it did not create and has no way to reason about the lifetime of"
 
 [[entry]]
 item = "crate::sched::plan::JobPlan::with_site_if_none"
 reason = "unsafe-or-structural"
-note = "the same handle, applied only when the plan carries no site"
+note = "the same handle, applied only when the plan has no site"
 
 [[entry]]
 item = "crate::sched::plan::JobPlan::apply_site_class"
 reason = "unsafe-or-structural"
-note = "re-derives the plan from what a site learned, which needs the SiteRef the two entries above explain a script cannot hold"
+note = "re-derives the plan from what a site measured, which needs the SiteRef the two entries above explain a script cannot hold"
 
 [[entry]]
 item = "crate::sched::plan::JobPlan::apply_site_class_measured"
 reason = "unsafe-or-structural"
-note = "the same, against the site's measured window rather than its learned class"
+note = "the same, against the site's measured window rather than its recorded class"
 
 [[entry]]
 item = "crate::sched::plan::JobPlan::with_caller_runs"
@@ -534,7 +534,7 @@ note = "one step of the observer's own loop: it closes the current window and re
 [[entry]]
 item = "crate::sched::hazard"
 reason = "unsafe-or-structural"
-note = "hazard-pointer reclamation for lock-free slots: a reader publishes the raw pointer it will follow and a writer frees only what no published slot holds. A script holds no raw pointer and follows none, and the protocol rests on the caller unlinking before it retires, an ordering no cmdlet could keep on its behalf"
+note = "hazard-pointer reclamation for lock-free slots: a reader publishes the raw pointer it will follow and a writer frees only what no published slot holds. A script has no raw pointer and follows none, and the protocol depends on the caller unlinking before it retires, an ordering no cmdlet could maintain on its behalf"
 
 [[entry]]
 item = "crate::sched::split_observer::AUTO_CLASSIFY_QUANTUM"
@@ -544,14 +544,14 @@ note = "a row of Get-FlynnelConstant: a tuning constant the classifier counts le
 # ---------------------------------------------------------------------
 # The dispatch trace, read through the observation family
 # ---------------------------------------------------------------------
-# Nine of it are reached, and reading pwrs/src/observe.rs is how that
+# Nine of it are bound, and reading pwrs/src/observe.rs is how that
 # was established rather than assumed: is_enabled and
 # worker_flushes_done are Flynnel.TraceState columns, set_enabled is
 # Set-FlynnelTraceState, request_worker_flush and worker_flushes_done
 # are Request-FlynnelTraceFlush, reset_current_thread with
 # clear_worker_flush_request are the two halves of Clear-FlynnelTrace,
 # and snapshot_current_thread is Get-FlynnelTraceEvent, whose rows
-# carry each TraceRecord and name its TraceEvent.
+# contain each TraceRecord and name its TraceEvent.
 #
 # The rest write to a ring or to stderr and are carved out below.
 
@@ -583,7 +583,7 @@ note = "the pool registers its own workers at spawn; a second registration from 
 [[entry]]
 item = "crate::sched::trace::dump_to_stderr"
 reason = "unsafe-or-structural"
-note = "writes to stderr, which a cmdlet cannot compose; the calling thread's records reach a script through Get-FlynnelTraceEvent instead"
+note = "writes to stderr, which a cmdlet cannot compose; the calling thread's records go to a script through Get-FlynnelTraceEvent instead"
 
 [[entry]]
 item = "crate::sched::occupancy::OccupancyWindow"
@@ -596,9 +596,9 @@ note = "bound as Measure-FlynnelOccupancy, which starts a window, keeps the thre
 # Every ring in the crate is generic over `T: Send` and a script has no
 # Rust type to offer, so pwrs/src/rings.rs binds each at a byte payload
 # and these entries record the generic form against the concrete class
-# that carries it. The subtree covers the shape's own methods, which
+# that implements it. The subtree covers the shape's own methods, which
 # are bound one for one on that class; the carve-outs below name the
-# calls that are NOT bound, and why.
+# calls that are not bound, and why.
 
 [[entry]]
 item = "crate::sched::flynnel_ring"
@@ -608,7 +608,7 @@ note = "FlynnelRing<T> is bound as Flynnel.Ring over a byte payload; PushResult 
 [[entry]]
 item = "crate::sched::flynnel_ring::FlynnelRing::push_blocking"
 reason = "unsafe-or-structural"
-note = "spins until a consumer frees a slot, and on a ring nobody is draining it never returns. The caller would have to guarantee a draining thread, which a single pipeline thread cannot, and the spin reads no stopping flag so Ctrl-C does not reach it. Flynnel.Ring binds the try-form and a script that wants to wait writes the loop"
+note = "spins until a consumer frees a slot, and on a ring nobody is draining it never returns. The caller would have to guarantee a draining thread, which a single pipeline thread cannot, and the spin reads no stopping flag so Ctrl-C does not stop it. Flynnel.Ring binds the try-form and a script that wants to wait writes the loop"
 
 [[entry]]
 item = "crate::sched::flynnel_ring::FlynnelRing::pop_blocking"
@@ -643,7 +643,7 @@ note = "the spinning form, which never returns on a queue nobody drains. Flynnel
 [[entry]]
 item = "crate::sched::notify_ring"
 reason = "generic-over-caller-type"
-note = "NotifyHub<T> reaches a script as its two handles rather than as itself: New-FlynnelNotifyRing writes Flynnel.NotifySender and one Flynnel.NotifyReceiver per consumer slot, and each carries the hub for its depth. NotifySendResult and NotifyTrySendResult are Flynnel.PushOutcome"
+note = "NotifyHub<T> is exposed to a script as its two handles rather than as itself: New-FlynnelNotifyRing writes Flynnel.NotifySender and one Flynnel.NotifyReceiver per consumer slot, and each has the hub for its depth. NotifySendResult and NotifyTrySendResult are Flynnel.PushOutcome"
 
 [[entry]]
 item = "crate::sched::notify_ring::NotifySender::send"
@@ -661,16 +661,16 @@ reason = "unsafe-or-structural"
 note = "a guard whose whole behavior is its Drop, which fires at a scope end a script does not have. The equivalent from PowerShell is Shutdown in a finally block, which the sender's help shows"
 
 # ---------------------------------------------------------------------
-# The backend family: bound as columns, or unreachable from a shell
+# The backend family: bound as columns, or not callable from a shell
 # ---------------------------------------------------------------------
 # pwrs/src/backends.rs binds the inspection surface. What is left falls
-# into two groups, kept apart on purpose: things a script cannot reach
+# into two groups, kept apart on purpose: things a script cannot call
 # because they take a Rust type it has no way to make, and things that
 # surface as a column or an enum rather than under a name of their own.
 #
 # Nothing here is excused for not being built yet. dispatch_accel and
 # AccelReport are bound through Invoke-FlynnelAccelOp and Flynnel.AccelRun,
-# over the crate's own linear-algebra ops; their entries say so.
+# over the crate's own linear-algebra ops; their entries report it.
 #
 # cuda_sm_count was nearly hidden exactly that way. The detect subtree
 # entry below covers it, and the first draft of that entry claimed it
@@ -684,7 +684,7 @@ note = "a guard whose whole behavior is its Drop, which fires at a scope end a s
 [[entry]]
 item = "crate::backend::DispatchBackend"
 reason = "unsafe-or-structural"
-note = "a Rust trait. Implementing it is how a consumer crate adds a backend, and a script writes no Rust. Flynnel.WgpuDevice is the one implementation a script holds, and Invoke-FlynnelWgpuKernel -Count reaches its dispatch_kernel and dispatch_kernel_sync"
+note = "a Rust trait. Implementing it is how a consumer crate adds a backend, and a script writes no Rust. Flynnel.WgpuDevice is the one implementation a script holds, and Invoke-FlynnelWgpuKernel -Count calls its dispatch_kernel and dispatch_kernel_sync"
 
 [[entry]]
 item = "crate::backend::BackendRef"
@@ -694,12 +694,12 @@ note = "an Arc of that trait object; the same reasoning one indirection along"
 [[entry]]
 item = "crate::backend::registry::register_backend"
 reason = "internal-to-another-surface"
-note = "Register-FlynnelWgpuDevice registers a wgpu device through it, a device context from New-FlynnelAccelDevice or Invoke-FlynnelAccelOp registers its own CUDA backend through it, and Get-FlynnelBackend answers what the registry holds"
+note = "Register-FlynnelWgpuDevice registers a wgpu device through it, a device context from New-FlynnelAccelDevice or Invoke-FlynnelAccelOp registers its own CUDA backend through it, and Get-FlynnelBackend reports what the registry contains"
 
 [[entry]]
 item = "crate::backend::Backend"
 reason = "internal-to-another-surface"
-note = "a data-carrying enum, so it crosses as Flynnel.BackendKind for the kind and a DeviceId column for the payload. Its name and is_simt methods are the Name and IsSimt columns of Flynnel.Backend"
+note = "an enum with data in its variants, so it crosses as Flynnel.BackendKind for the kind and a DeviceId column for the payload. Its name and is_simt methods are the Name and IsSimt columns of Flynnel.Backend"
 
 [[entry]]
 item = "crate::backend::BackendCapabilities"
@@ -719,12 +719,12 @@ note = "Invoke-FlynnelWgpuKernel -Arguments makes one from each [int], [uint32],
 [[entry]]
 item = "crate::backend::DeviceArg"
 reason = "unsafe-or-structural"
-note = "the trait a backend implements for its own device memory so a KernelArg can carry it. A script writes no Rust; the memory it holds, a Flynnel.WgpuBuffer, already implements it"
+note = "the trait a backend implements for its own device memory so a KernelArg can pass it. A script writes no Rust; the memory it has, a Flynnel.WgpuBuffer, already implements it"
 
 [[entry]]
 item = "crate::backend::KernelHandle"
 reason = "internal-to-another-surface"
-note = "an opaque u64 the backend issued; it reaches a script as the KernelHandle column of Flynnel.AccelTarget, and a Flynnel.WgpuKernel holds its own"
+note = "an opaque u64 the backend issued; it is exposed to a script as the KernelHandle column of Flynnel.AccelTarget, and a Flynnel.WgpuKernel has its own"
 
 [[entry]]
 item = "crate::backend::Number"
@@ -744,7 +744,7 @@ note = "called on the array that a read writes, whose element type -As names"
 [[entry]]
 item = "crate::backend::detect"
 reason = "internal-to-another-surface"
-note = "every probe here is the Available column of Flynnel.Backend and of Flynnel.BackendProbe, and detect_all is the Detected column; Test-FlynnelBackend runs them again on demand. cuda_sm_count is the SmCount and SmCountKnown columns of the Cuda row, asked of the device that row names rather than of device zero"
+note = "every probe here is the Available column of Flynnel.Backend and of Flynnel.BackendProbe, and detect_all is the Detected column; Test-FlynnelBackend runs them again on demand. cuda_sm_count is the SmCount and SmCountKnown columns of the Cuda row, read from the device that row names rather than from device zero"
 
 [[entry]]
 item = "crate::backend::registry"
@@ -759,7 +759,7 @@ note = "the always-registered implementation behind the Cpu row. A script reads 
 [[entry]]
 item = "crate::backend::cuda::CudaBackend"
 reason = "unsafe-or-structural"
-note = "its accessors hand out CUDA contexts, streams and per-slot streams: raw driver handles whose validity depends on the current device and on nothing this module can check. The Cuda row reports that it is registered and what it can do, which is the part a script can act on"
+note = "its accessors return CUDA contexts, streams and per-slot streams: raw driver handles whose validity depends on the current device and on nothing this module can check. The Cuda row reports that it is registered and what it can do, which is the part a script can act on"
 
 [[entry]]
 item = "crate::backend::cuda::DeviceBuffer"
@@ -779,17 +779,17 @@ note = "bound field for field as Flynnel.CudaDevice, with the ordinal beside it 
 [[entry]]
 item = "crate::backend::cuda::DeviceElement"
 reason = "generic-over-caller-type"
-note = "a sealed trait naming the element types a DeviceBuffer holds; it bounds the Rust caller's choice of T and has no value of its own"
+note = "a sealed trait naming the element types a DeviceBuffer contains; it bounds the Rust caller's choice of T and has no value of its own"
 
 [[entry]]
 item = "crate::backend::accel_op::AccelOpId"
 reason = "internal-to-another-surface"
-note = "an index into a private registry with a private field, so it cannot be built from a number. It reaches a script as the Name of Flynnel.AccelOp, which is the stable handle a caller can hold, and a Flynnel.UserAccelOp holds its own"
+note = "an index into a private registry with a private field, so it cannot be built from a number. It is exposed to a script as the Name of Flynnel.AccelOp, which is the stable handle a caller can hold, and a Flynnel.UserAccelOp has its own"
 
 [[entry]]
 item = "crate::backend::accel_op::RegisteredAccelOp"
 reason = "internal-to-another-surface"
-note = "the row registered_accel_ops answers, bound one for one as Flynnel.AccelOp"
+note = "the row registered_accel_ops returns, bound one for one as Flynnel.AccelOp"
 
 [[entry]]
 item = "crate::backend::accel_op::registered_accel_ops"
@@ -799,7 +799,7 @@ note = "bound as Get-FlynnelAccelOp. It exists because the registry is private a
 [[entry]]
 item = "crate::backend::accel_op::accel_op_name"
 reason = "internal-to-another-surface"
-note = "takes an id a script cannot hold. registered_accel_ops answers the name beside the id, so the pair is one call rather than two"
+note = "takes an id a script cannot hold. registered_accel_ops returns the name beside the id, so the pair is one call rather than two"
 
 [[entry]]
 item = "crate::backend::accel_op::register_accel_op"
@@ -814,12 +814,12 @@ note = "bound as Set-FlynnelAccelKernel -Text or -Bytes, compiled on the backend
 [[entry]]
 item = "crate::backend::accel_op::bind_accel_kernel_handle"
 reason = "internal-to-another-surface"
-note = "bound as Set-FlynnelAccelKernel -WgpuKernel, which binds the handle a Flynnel.WgpuKernel holds once its device is the backend registered under its id"
+note = "bound as Set-FlynnelAccelKernel -WgpuKernel, which binds the handle a Flynnel.WgpuKernel has once its device is the backend registered under its id"
 
 [[entry]]
 item = "crate::backend::accel_op::LAUNCH_AMORTIZATION_FACTOR"
 reason = "internal-to-another-surface"
-note = "a row of Get-FlynnelConstant: a constant of the routing gate, read while deciding whether a transfer is worth making. The decision it feeds is what Get-FlynnelAccelTarget reports"
+note = "a row of Get-FlynnelConstant: a constant of the routing gate, read while checking whether a transfer is worth making. The result of that check is what Get-FlynnelAccelTarget reports"
 
 [[entry]]
 item = "crate::backend::accel_op::dispatch_accel"
@@ -829,7 +829,7 @@ note = "bound as Invoke-FlynnelAccelOp for the crate's three linear-algebra ops,
 [[entry]]
 item = "crate::backend::accel_op::AccelReport"
 reason = "internal-to-another-surface"
-note = "what dispatch_accel answers, bound field for field into Flynnel.AccelRun beside the linear-algebra answer, and into Flynnel.AccelDispatch for a script's op"
+note = "what dispatch_accel returns, bound field for field into Flynnel.AccelRun beside the linear-algebra result, and into Flynnel.AccelDispatch for a script's op"
 
 [[entry]]
 item = "crate::backend::accel_op::unregister_accel_op"
@@ -843,15 +843,15 @@ note = "bound as Unregister-FlynnelAccelOp, and run when a Flynnel.UserAccelOp g
 [[entry]]
 item = "crate::sched::hybrid::hybrid_auto_split"
 reason = "generic-over-caller-type"
-note = "splits a caller's own &mut [T] between the two sides, so the backend half borrows a slice it must also outlive. hybrid_auto_split_ranges is the same model over an index range and is bound as Measure-FlynnelHybridSplit; a script's data reaches the pool through the kernels family instead"
+note = "splits a caller's own &mut [T] between the two sides, so the backend half borrows a slice it must also outlive. hybrid_auto_split_ranges is the same model over an index range and is bound as Measure-FlynnelHybridSplit; a script's data gets to the pool through the kernels family instead"
 
 # ---------------------------------------------------------------------
 # The levers: each accessor is a row rather than a cmdlet
 # ---------------------------------------------------------------------
-# Every switch reaches a script as a Flynnel.Lever row from
-# Get-FlynnelLever, which answers the value in force, the variable that
+# Every switch gets to a script as a Flynnel.Lever row from
+# Get-FlynnelLever, which reports the value in force, the variable that
 # sets it, its default and its measured price in one crossing. A cmdlet
-# per accessor would be nine crossings for what one already carries,
+# per accessor would be nine crossings for what one already returns,
 # and a caller reading one switch without the others cannot tell which
 # arm produced a figure.
 #
@@ -863,17 +863,17 @@ note = "splits a caller's own &mut [T] between the two sides, so the backend hal
 [[entry]]
 item = "crate::sched::levers::oncore_spread"
 reason = "internal-to-another-surface"
-note = "the oncore_spread row of Get-FlynnelLever, which carries its measured price: paired at 4096 reps on three hosts, 0.9978 at a 0.22 percent bound on bare metal, 0.9922 at 4.79 on Ubuntu in a virtual machine on a Ryzen 7 5700G, 0.9917 at 11.15 on FreeBSD in another on the same chip"
+note = "the oncore_spread row of Get-FlynnelLever, which includes its measured price: paired at 4096 reps on three hosts, 0.9978 at a 0.22 percent bound on bare metal, 0.9922 at 4.79 on Ubuntu in a virtual machine on a Ryzen 7 5700G, 0.9917 at 11.15 on FreeBSD in another on the same chip"
 
 [[entry]]
 item = "crate::sched::levers::batch_weight"
 reason = "internal-to-another-surface"
-note = "the batch_weight row of Get-FlynnelLever. Defaults off and carries no price, because nothing has measured it and an empty column says so"
+note = "the batch_weight row of Get-FlynnelLever. Defaults off and has no price, because nothing has measured it and an empty column reports it"
 
 [[entry]]
 item = "crate::sched::levers::smt_from_window"
 reason = "internal-to-another-surface"
-note = "the smt_window row of Get-FlynnelLever. Defaults off and carries no price for the same reason"
+note = "the smt_window row of Get-FlynnelLever. Defaults off and has no price for the same reason"
 
 [[entry]]
 item = "crate::sched::levers::calibration_refusal"
@@ -883,42 +883,42 @@ note = "the calibration_refusal row of Get-FlynnelLever, with its measurement: 1
 [[entry]]
 item = "crate::sched::levers::occupancy_floor_per_mille"
 reason = "internal-to-another-surface"
-note = "the occupancy_floor row, which Get-FlynnelOccupancyFloor also answers on its own"
+note = "the occupancy_floor row, which Get-FlynnelOccupancyFloor also reports on its own"
 
 [[entry]]
 item = "crate::sched::levers::describe"
 reason = "internal-to-another-surface"
-note = "builds one formatted line of every switch, for the crate's own logging. Get-FlynnelLever answers the same facts as rows a script can filter and compare, which a formatted string cannot be without parsing it"
+note = "builds one formatted line of every switch, for the crate's own logging. Get-FlynnelLever reports the same facts as rows a script can filter and compare, which a formatted string cannot be without parsing it"
 
 [[entry]]
 item = "crate::sched::levers::latch_monitor"
 reason = "internal-to-another-surface"
-note = "the latch_monitor row of Get-FlynnelLever. Defaults off and carries no price, because nothing has measured it yet"
+note = "the latch_monitor row of Get-FlynnelLever. Defaults off and has no price, because nothing has measured it yet"
 
 [[entry]]
 item = "crate::sched::levers::backend_spin_monitor"
 reason = "internal-to-another-surface"
-note = "the backend_spin_monitor row of Get-FlynnelLever. Defaults off and carries no price, because nothing has measured it yet"
+note = "the backend_spin_monitor row of Get-FlynnelLever. Defaults off and has no price, because nothing has measured it yet"
 
 [[entry]]
 item = "crate::sched::levers::kernel_phase_sites"
 reason = "internal-to-another-surface"
-note = "the kernel_phase_sites row of Get-FlynnelLever. Defaults off and carries no price, because nothing has measured it yet"
+note = "the kernel_phase_sites row of Get-FlynnelLever. Defaults off and has no price, because nothing has measured it yet"
 
 [[entry]]
 item = "crate::sched::levers::spin_monitor"
 reason = "internal-to-another-surface"
-note = "the spin_monitor row of Get-FlynnelLever. Defaults off and carries no price for the same reason"
+note = "the spin_monitor row of Get-FlynnelLever. Defaults off and has no price for the same reason"
 
 [[entry]]
 item = "crate::sched::levers::join_park"
 reason = "internal-to-another-surface"
-note = "the join_park row of Get-FlynnelLever, whose price carries the measurement that keeps it off: the loaded stall gone on bare metal, the quiet median raised on a guest"
+note = "the join_park row of Get-FlynnelLever, whose price includes the measurement that leaves it off: the loaded stall gone on bare metal, the quiet median raised on a guest"
 
 [[entry]]
 item = "crate::sched::levers::join_park_oversubscribed"
 reason = "internal-to-another-surface"
-note = "the join_park_oversubscribed row of Get-FlynnelLever. Off and carrying no price while its quiet and loaded cost is measured"
+note = "the join_park_oversubscribed row of Get-FlynnelLever. Off and with no price while its quiet and loaded cost is measured"
 
 [[entry]]
 item = "crate::sched::levers::slot_park_now"
@@ -928,7 +928,7 @@ note = "the slot_park_now row of Get-FlynnelLever, whose price says it was measu
 [[entry]]
 item = "crate::sched::levers::wasm_local_store"
 reason = "internal-to-another-surface"
-note = "the wasm_local_store row of Get-FlynnelLever, whose price carries the measurement that keeps it off"
+note = "the wasm_local_store row of Get-FlynnelLever, whose price includes the measurement that leaves it off"
 
 [[entry]]
 item = "crate::sched::oversubscription"
@@ -958,7 +958,7 @@ note = "Set-FlynnelSpinWindow, which writes back the window now in force"
 [[entry]]
 item = "crate::sched::set_spin_adaptive"
 reason = "internal-to-another-surface"
-note = "Set-FlynnelSpinAdaptive, whose -On hands the window to the controller and whose -Off pins it"
+note = "Set-FlynnelSpinAdaptive, whose -On passes the window to the controller and whose -Off pins it"
 
 [[entry]]
 item = "crate::sched::reset_spin_stats"
@@ -1003,7 +1003,7 @@ note = "the ForegroundWaiting column of Get-FlynnelPool and Start-FlynnelPool, r
 [[entry]]
 item = "crate::sched::host_width::allowed_parallelism"
 reason = "internal-to-another-surface"
-note = "the Width column of Get-FlynnelAllowedWidth, reported whether or not the allowed_width lever is on, because the lever decides whether a plan is capped by the number rather than whether the number is read"
+note = "the Width column of Get-FlynnelAllowedWidth, reported whether or not the allowed_width lever is on, because the lever sets whether a plan is capped by the number rather than whether the number is read"
 
 # ---------------------------------------------------------------------
 # The verify chain and the mode region
@@ -1012,12 +1012,12 @@ note = "the Width column of Get-FlynnelAllowedWidth, reported whether or not the
 [[entry]]
 item = "crate::sched::verify_chain::VerifyChain"
 reason = "internal-to-another-surface"
-note = "bound as Flynnel.VerifyChain, with submit_chunk as Add and AddMany, pending_count as Pending and finalize as Root. Root holds its answer because finalize consumes the hasher and a second call answers thirty-two zero bytes, which reads as a root and is not one"
+note = "bound as Flynnel.VerifyChain, with submit_chunk as Add and AddMany, pending_count as Pending and finalize as Root. Root stores its result because finalize consumes the hasher and a second call returns thirty-two zero bytes, which reads as a root and is not one"
 
 [[entry]]
 item = "crate::sched::verify_chain::VerifyHasher"
 reason = "unsafe-or-structural"
-note = "a Rust trait, and a script cannot write one. Its two implementations reach a script as the Flynnel.VerifyHasher enum, which is the choice a caller actually has"
+note = "a Rust trait, and a script cannot write one. Its two implementations are exposed to a script as the Flynnel.VerifyHasher enum, which is the choice a caller actually has"
 
 [[entry]]
 item = "crate::sched::verify_chain::FxFallbackHasher"
@@ -1038,7 +1038,7 @@ note = "a Rust trait whose enter and exit change instruction-level processor sta
 item = "crate::sched::mode_region::run_in_region"
 reason = "takes-a-rust-closure"
 reaches = "Test-FlynnelModeRegion"
-note = "runs a caller's body inside an entered mode. Test-FlynnelModeRegion reaches it three times with bodies this module owns: one that returns, one that panics on purpose, and one through the scalar fallback. The panicking arm is the point, because the guard that pairs exit to enter is only tested by a panic"
+note = "runs a caller's body inside an entered mode. Test-FlynnelModeRegion calls it three times with bodies this module owns: one that returns, one that panics on purpose, and one through the scalar fallback. The panicking arm is the point, because the guard that pairs exit to enter is only tested by a panic"
 
 [[entry]]
 item = "crate::sched::mode_region::ScalarFallback"
@@ -1048,7 +1048,7 @@ note = "the one row Get-FlynnelMatrixBackend writes, marked as the fallback. Its
 [[entry]]
 item = "crate::sched::mode_region::ScalarContext"
 reason = "internal-to-another-surface"
-note = "the fallback's empty context, handed to a body that runs inside the region and never to a script"
+note = "the fallback's empty context, passed to a body that runs inside the region and never to a script"
 
 [[entry]]
 item = "crate::sched::mode_region::ScalarConfig"
@@ -1059,13 +1059,13 @@ note = "the fallback's empty config; there are no tile shapes to set, so there i
 # The deque family
 # ---------------------------------------------------------------------
 # Six axes of work-stealing deque, their WorkerCtx adapters and the
-# latch they synchronize on. A script reaches all of it through the
+# latch they synchronize on. A script gets to all of it through the
 # pool: Start-FlynnelPool makes one, Get-FlynnelPool and
 # Get-FlynnelWorker read it, and the DequeTier hint on a plan says
 # which family a dispatch should prefer. Nothing here is a thing a
 # caller builds. Each is one entry over the whole module because the
 # module is the unit: a deque's slot type, its push, its steal and its
-# owner half are one design and binding a part of one would hand a
+# owner half are one design and binding a part of one would give a
 # script half a protocol.
 
 [[entry]]
@@ -1076,12 +1076,12 @@ note = "the four-state latch every join waits on, with the self-invalidation dis
 [[entry]]
 item = "crate::sched::chase_lev_local"
 reason = "internal-to-another-surface"
-note = "the generic Chase-Lev deque the other families specialize. Forked from crossbeam to expose slot_ptr for prefetch targeting and a generic slot type, both of which are decisions inside a steal"
+note = "the generic Chase-Lev deque the other families specialize. Forked from crossbeam to expose slot_ptr for prefetch targeting and a generic slot type, both of which are internal to a steal"
 
 [[entry]]
 item = "crate::sched::fcl_local"
 reason = "internal-to-another-surface"
-note = "Fat Chase-Lev: three jobs per cache-line slot behind one shared bottom counter. Which of this and KHL a worker runs is the K_gating calibration's answer, read through Get-FlynnelKGating"
+note = "Fat Chase-Lev: three jobs per cache-line slot behind one shared bottom counter. Which of this and KHL a worker runs is the K_gating calibration's result, read through Get-FlynnelKGating"
 
 [[entry]]
 item = "crate::sched::fcl_worker"
@@ -1101,7 +1101,7 @@ note = "the WorkerCtx adapter over khl_local, the counterpart of fcl_worker"
 [[entry]]
 item = "crate::sched::adaptive_worker"
 reason = "internal-to-another-surface"
-note = "carries both backings and picks one from a tag, so a host whose calibration changes migrates without a rebuild. Measured at 10.98 ns against 10.96 for a direct call, which is why the choice can be made per worker at all"
+note = "contains both backings and uses one according to a tag, so a host whose calibration changes migrates without a rebuild. Measured at 10.98 ns against 10.96 for a direct call, which is why the backing can be set per worker at all"
 
 [[entry]]
 item = "crate::sched::adaptive_backend"
@@ -1111,17 +1111,17 @@ note = "the tag adaptive_worker reads. Get-FlynnelKGating reports which way the 
 [[entry]]
 item = "crate::sched::private_deque"
 reason = "internal-to-another-surface"
-note = "the LIFO deque a worker keeps to itself and donates from, which no thief touches"
+note = "the LIFO deque private to a worker, which it donates from and no thief steals from"
 
 [[entry]]
 item = "crate::sched::dual_deque"
 reason = "internal-to-another-surface"
-note = "one in-heap deque for closures that capture their environment and one mapped-file deque for jobs that can cross a process. The cross-process half is the shared-memory worker surface, which a script reaches as a peer rather than as a deque"
+note = "one in-heap deque for closures that capture their environment and one mapped-file deque for jobs that can cross a process. The cross-process half is the shared-memory worker surface, which a script uses as a peer rather than as a deque"
 
 [[entry]]
 item = "crate::sched::k_gating"
 reason = "internal-to-another-surface"
-note = "the publication-signal axis itself. Its measured answer for this host is what Get-FlynnelKGating and Measure-FlynnelKGating report"
+note = "the publication-signal axis itself. Its measured result for this host is what Get-FlynnelKGating and Measure-FlynnelKGating report"
 
 [[entry]]
 item = "crate::sched::job"
@@ -1136,7 +1136,7 @@ note = "a marker trait asserting a body is safe to run twice, which pairs with t
 [[entry]]
 item = "crate::sched::marshal"
 reason = "internal-to-another-surface"
-note = "a marker trait for jobs whose captured state can cross a process. A script's body cannot cross one at all, so the trait has nothing to say about it; the cross-process surface a script does reach is the peer worker, filed as its own family"
+note = "a marker trait for jobs whose captured state can cross a process. A script's body cannot cross one at all, so the trait has nothing to say about it; the cross-process surface a script does use is the peer worker, filed as its own family"
 
 # ---------------------------------------------------------------------
 # The arena's own internals
@@ -1155,54 +1155,54 @@ note = "one sub-arena per NUMA node, collapsing to a single local arena on a one
 [[entry]]
 item = "crate::sched::sleep"
 reason = "internal-to-another-surface"
-note = "the parker a worker sleeps on and the strategy that decides how long it spins first. The policy is the part a caller acts on and it has cmdlets of its own: Get-FlynnelSpinWindow, Set-FlynnelSpinWindow and Set-FlynnelSpinAdaptive. Parking a worker by hand is not a thing to offer"
+note = "the parker a worker sleeps on and the strategy that sets how long it spins first. The policy is the part a caller acts on and it has cmdlets of its own: Get-FlynnelSpinWindow, Set-FlynnelSpinWindow and Set-FlynnelSpinAdaptive. Parking a worker by hand is not a thing to offer"
 
 [[entry]]
 item = "crate::sched::numa_alloc"
 reason = "unsafe-or-structural"
-note = "a page allocator that places large buffers on a chosen node. It hands back raw pages whose lifetime the caller owns, and the placement it exists for is invisible to a script that cannot pin the thread reading them"
+note = "a page allocator that places large buffers on a chosen node. It returns raw pages whose lifetime the caller owns, and the placement it exists for is invisible to a script that cannot pin the thread reading them"
 
 [[entry]]
 item = "crate::sched::bg_zero"
 reason = "internal-to-another-surface"
-note = "zeroes and first-touches pages ahead of an allocation that will need them. It has no answer to report and no decision to take; what it changes is the cost of an allocation some later dispatch makes"
+note = "zeroes and first-touches pages ahead of an allocation that will need them. It has no result to report and no setting to make; what it changes is the cost of an allocation some later dispatch makes"
 
 # ---------------------------------------------------------------------
 # The entry points that take a body
 # ---------------------------------------------------------------------
 # Each of these runs a caller's Rust closure. A script has none, and
 # this module never runs a script block on a worker, so the way a shell
-# reaches them is to name a body the module already owns. The kernels
+# gets to them is to name a body the module already owns. The kernels
 # family is those bodies.
 
 [[entry]]
 item = "crate::sched::arena"
 reason = "takes-a-rust-closure"
 reaches = "Invoke-FlynnelMap"
-note = "join and its conveniences: the two-way fork every bisect is built from. Every declared kernel reaches it through the bisect that dispatches its blocks, and Measure-FlynnelHybridJoin reaches the hybrid form of the same shape"
+note = "join and its conveniences: the two-way fork every bisect is built from. Every declared kernel calls it through the bisect that dispatches its blocks, and Measure-FlynnelHybridJoin calls the hybrid form of the same shape"
 
 [[entry]]
 item = "crate::sched::cooperative"
 reason = "takes-a-rust-closure"
 reaches = "Invoke-FlynnelMap"
-note = "the N-way cooperative fork, which picks a tree below twelve ways and a flat fan-out above it. A kernel's bisect reaches it through the same dispatch; Get-FlynnelPlan reports the routing it chose"
+note = "the N-way cooperative fork, which uses a tree when N is below the calling node's worker count and a flat fan-out at or above it, unless the plan forces one shape. A kernel's bisect calls it through the same dispatch; Get-FlynnelPlan reports the routing it used"
 
 [[entry]]
 item = "crate::sched::k_join"
 reason = "generic-over-caller-type"
-note = "const-generic in the recursion depth, so each K is a separate monomorphization chosen at compile time. There is no runtime value a script could pass for it"
+note = "const-generic in the recursion depth, so each K is a separate monomorphization fixed at compile time. There is no runtime value a script could pass for it"
 
 [[entry]]
 item = "crate::sched::pipeline"
 reason = "takes-a-rust-closure"
 reaches = "Measure-FlynnelHybridPipeline"
-note = "the N-stage classify-while-stream pipeline, one closure a stage. The hybrid pipeline cmdlet reaches the three-stage form with declared bodies at each stage"
+note = "the N-stage classify-while-stream pipeline, one closure a stage. The hybrid pipeline cmdlet calls the three-stage form with declared bodies at each stage"
 
 [[entry]]
 item = "crate::sched::dispatch"
 reason = "takes-a-rust-closure"
 reaches = "Invoke-FlynnelMap"
-note = "the declarative front door: the caller describes the workload and it picks the Flynn-axis entry point. What it dispatches is still a closure. New-FlynnelPlan and Resolve-FlynnelPlan are the part a script can hold, which is the description rather than the body"
+note = "the declarative front door: the caller describes the workload and it routes the work to the matching Flynn-axis entry point. What it dispatches is still a closure. New-FlynnelPlan and Resolve-FlynnelPlan are the part a script can hold, which is the description rather than the body"
 
 # ---------------------------------------------------------------------
 # The plan, and the readings a plan is built from
@@ -1210,7 +1210,7 @@ note = "the declarative front door: the caller describes the workload and it pic
 # These modules are bound, but not under their own names: a Rust
 # builder becomes a parameter and a Rust reader becomes a column. The
 # census matches cmdlet names, so each module says here which cmdlet
-# carries it.
+# exposes it.
 
 [[entry]]
 item = "crate::sched::plan"
@@ -1225,12 +1225,12 @@ note = "join_hybrid, hybrid_auto, hybrid_auto_split_ranges and hybrid_pipeline a
 [[entry]]
 item = "crate::sched::call_site"
 reason = "internal-to-another-surface"
-note = "the per-site learned state: Get-FlynnelCallSite writes a row per site, located and keyed, and warns with both overflow counts when either table has filled, and Reset-FlynnelCallSite clears them. Placement is exported as Flynnel.Placement now that the hybrid cmdlets produce one. site_for_location takes a source location a script does not have, site_for_key is reached through flynnel_run_chunks_v1's site argument, and the two constants are the model's own shape rather than a setting"
+note = "the per-site measured state: Get-FlynnelCallSite writes a row per site, located and keyed, and warns with both overflow counts when either table has filled, and Reset-FlynnelCallSite clears them. Placement is exported as Flynnel.Placement now that the hybrid cmdlets produce one. site_for_location takes a source location a script does not have, site_for_key is called through flynnel_run_chunks_v1's site argument, and the two constants are the model's own shape rather than a setting"
 
 [[entry]]
 item = "crate::sched::occupancy"
 reason = "internal-to-another-surface"
-note = "Measure-FlynnelOccupancy answers the sample and Get-FlynnelThreadTick the raw ticks. Both distinguish a reading from an absent one by a reason rather than by a zero, which is what the NoReading enum is for and why the column is nullable"
+note = "Measure-FlynnelOccupancy reports the sample and Get-FlynnelThreadTick the raw ticks. Both distinguish a reading from an absent one by a reason rather than by a zero, which is what the NoReading enum is for and why the column is nullable"
 
 [[entry]]
 item = "crate::sched::numa_latency"
@@ -1250,7 +1250,7 @@ note = "New-FlynnelIoPool makes one and Get-FlynnelIoPool reports it. submit tak
 [[entry]]
 item = "crate::sched::cat"
 reason = "internal-to-another-surface"
-note = "Get-FlynnelCacheAllocation reports whether this host has cache allocation technology and what it can carve; New-FlynnelCacheReservation reserves ways and hands back a reservation that releases on dispose. The schemata string is what the kernel interface takes and is a column on the reservation"
+note = "Get-FlynnelCacheAllocation reports whether this host has cache allocation technology and what it can carve; New-FlynnelCacheReservation reserves ways and returns a reservation that releases on dispose. The schemata string is what the kernel interface takes and is a column on the reservation"
 
 [[entry]]
 item = "crate::sched::deque_tier"
@@ -1265,7 +1265,7 @@ note = "the shape a caller declares on a plan, exported as Flynnel.WorkloadShape
 [[entry]]
 item = "crate::sched::adaptive_variant_routing"
 reason = "internal-to-another-surface"
-note = "VariantRouting is exported and set on a plan; cpuid_default_routing is what this host answers when nothing is set, which Get-FlynnelHwClass reports"
+note = "VariantRouting is exported and set on a plan; cpuid_default_routing is what this host returns when nothing is set, which Get-FlynnelHwClass reports"
 
 [[entry]]
 item = "crate::sched::adaptive_cooperative"
@@ -1276,7 +1276,7 @@ note = "CooperativeRouting is exported and set on a plan by Update-FlynnelPlan"
 item = "crate::sched::bg_calibration"
 reason = "takes-a-rust-closure"
 reaches = "Measure-FlynnelHostDispatch"
-note = "spawns the background calibration and times a closure for it. The calibration a script asks for is taken in the foreground by the Measure- cmdlets, which report the figure and the conditions rather than leaving it in a store"
+note = "spawns the background calibration and times a closure for it. The calibration a script requests is taken in the foreground by the Measure- cmdlets, which report the figure and the conditions rather than leaving it in a store"
 
 [[entry]]
 item = "crate::sched::prefetch"
@@ -1291,7 +1291,7 @@ note = "re-measures the threshold below which a dispatch runs inline. Measure-Fl
 [[entry]]
 item = "crate::sched::levers::ServePolicy::admits"
 reason = "internal-to-another-surface"
-note = "whether the policy in force admits a stored calibration. Get-FlynnelServePolicy answers the policy and what it admits in one row"
+note = "whether the policy in force admits a stored calibration. Get-FlynnelServePolicy reports the policy and what it admits in one row"
 
 # ---------------------------------------------------------------------
 # The host readings, and the taxonomy enums
@@ -1300,70 +1300,70 @@ note = "whether the policy in force admits a stored calibration. Get-FlynnelServ
 [[entry]]
 item = "crate::numa_topology"
 reason = "internal-to-another-surface"
-note = "Get-FlynnelTopology writes the whole topology in one crossing, Get-FlynnelNodeCpu the CPUs of a node. NumaSource and ClusterSource are exported as Flynnel.NumaSource and Flynnel.ClusterSource, because where a reading came from decides what it is worth: a detected topology and a fallback single node look the same in the counts and are not the same fact. detect and fallback are the two paths behind that column rather than a choice a caller makes"
+note = "Get-FlynnelTopology writes the whole topology in one crossing, Get-FlynnelNodeCpu the CPUs of a node. NumaSource and ClusterSource are exported as Flynnel.NumaSource and Flynnel.ClusterSource, because where a reading came from determines what it is worth: a detected topology and a fallback single node look the same in the counts and are not the same fact. detect and fallback are the two paths behind that column rather than a choice a caller makes"
 
 [[entry]]
 item = "crate::cpu_info"
 reason = "internal-to-another-surface"
-note = "Get-FlynnelCpuInfo writes the vendor, the features and the counts in one row, with Vendor exported as Flynnel.Vendor. has_waitpkg, waitpkg_runs and has_monitorx are the feature columns behind a worker's ability to wait without a syscall: what CPUID reports for Intel's pair, whether that pair ran in this process without a fault, and AMD's pair, which AMD parts carry from Excavator on in place of WAITPKG. small_host_dispatch_factor is the correction Get-FlynnelHostDispatch reports applying"
+note = "Get-FlynnelCpuInfo writes the vendor, the features and the counts in one row, with Vendor exported as Flynnel.Vendor. has_waitpkg, waitpkg_runs and has_monitorx are the feature columns behind a worker's ability to wait without a syscall: what CPUID reports for Intel's pair, whether that pair ran in this process without a fault, and AMD's pair, which AMD parts have from Excavator on in place of WAITPKG. small_host_dispatch_factor is the correction Get-FlynnelHostDispatch reports applying"
 
 [[entry]]
 item = "crate::foundation"
 reason = "internal-to-another-surface"
-note = "the taxonomy enums, exported as Flynnel.HwClass, Flynnel.SchedTier and Flynnel.Variant and set on a plan. Their methods answer one property each of the variant the caller already holds, so each is a column rather than a crossing"
+note = "the taxonomy enums, exported as Flynnel.HwClass, Flynnel.SchedTier and Flynnel.Variant and set on a plan. Their methods return one property each of the variant the caller already has, so each is a column rather than a crossing"
 
 [[entry]]
 item = "crate::dispatch_profile::DispatchProfile"
 reason = "internal-to-another-surface"
-note = "the profile itself is exported as Flynnel.DispatchProfile and set on a plan. Each of its methods answers one property of the profile the caller already holds - the deque tier it prefers, its default per-element cost and oversubscription, whether it is latency bound and whether it routes through the mailbox - so Get-FlynnelDispatchProfile writes them as columns of one row rather than as five crossings"
+note = "the profile itself is exported as Flynnel.DispatchProfile and set on a plan. Each of its methods returns one property of the profile the caller already has - the deque tier it prefers, its default per-element cost and oversubscription, whether it is latency bound and whether it routes through the mailbox - so Get-FlynnelDispatchProfile writes them as columns of one row rather than as five crossings"
 
 # ---------------------------------------------------------------------
 # Racing
 # ---------------------------------------------------------------------
 # MISD: several instructions over one datum. The line through this
-# family is whether an arm has to be able to DECLINE, REFUTE or
-# DISAGREE with another arm. Every body this module can offer is a
+# family is whether an arm has to be able to decline, refute or
+# disagree with another arm. Every body this module can offer is a
 # declared deterministic kernel, which can do none of the three, so
 # an arm needing one of them is absent rather than bound to a body
 # that cannot fail.
 #
 # race_any and explore_select are the two that fit a declared body,
-# because both take the attempt index and neither asks an arm to
+# because both take the attempt index and neither needs an arm to
 # decline or disagree. Both are bound.
 
 [[entry]]
 item = "crate::sched::race::race_any"
 reason = "internal-to-another-surface"
-note = "bound as Measure-FlynnelRaceAny, which fires several attempts at one declared operation and keeps the first to finish. TailRatio is what the hedge saved on this host: the slowest arm's time over the winner's"
+note = "bound as Measure-FlynnelRaceAny, which fires several attempts at one declared operation and takes the first to finish. TailRatio is what the hedge saved on this host: the slowest arm's time over the winner's"
 
 [[entry]]
 item = "crate::sched::race::explore_select"
 reason = "internal-to-another-surface"
-note = "bound as Measure-FlynnelExploreSelect, the complement that runs every arm to completion and picks the fastest. Its comparator is wall time with the earlier index kept on a tie, so the winner is deterministic given deterministic arms"
+note = "bound as Measure-FlynnelExploreSelect, the complement that runs every arm to completion and returns the fastest. Its comparator is wall time with the earlier index kept on a tie, so the winner is deterministic given deterministic arms"
 
 [[entry]]
 item = "crate::sched::race::race_variants"
 reason = "takes-a-rust-closure"
 reaches = "Measure-FlynnelHybridPlacement"
-note = "needs a Fast and a Faithful body that can decline by answering None when their accuracy contract is not met. foundation's Variant is that ladder: Correct is bit-exact, Faithful within one ulp, Fast bounded but unspecified. The declared kernels are f64 operations with no accuracy tiers - Sqrt is the hardware's sqrt and there is no faster body to decline - so every arm would answer Some and the race would degenerate to the first one while reporting a tier it never tested. The two-way learned form of the same idea is bound as Measure-FlynnelHybridPlacement"
+note = "needs a Fast and a Faithful body that can decline by returning None when their accuracy contract is not met. foundation's Variant is that ladder: Correct is bit-exact, Faithful within one ulp, Fast bounded but unspecified. The declared kernels are f64 operations with no accuracy tiers - Sqrt is the hardware's sqrt and there is no faster body to decline - so every arm would return Some and the race would degenerate to the first one while reporting a tier it never tested. The two-way adaptive form of the same idea is bound as Measure-FlynnelHybridPlacement"
 
 [[entry]]
 item = "crate::sched::race::race_refute"
 reason = "takes-a-rust-closure"
 reaches = "Measure-FlynnelHybridPlacement"
-note = "needs a prover and a refuter that can reach opposite conclusions about one question. A declared kernel computes a number; it has nothing to refute"
+note = "needs a prover and a refuter that can come to opposite conclusions about one question. A declared kernel computes a number; it has nothing to refute"
 
 [[entry]]
 item = "crate::sched::race::race_agree"
 reason = "takes-a-rust-closure"
 reaches = "Measure-FlynnelHybridPlacement"
-note = "needs explorers that can disagree, and a threshold over how many agreed. Every declared kernel here is deterministic, so every arm agrees by construction and the threshold is met at one arm whatever it is set to. A cmdlet over this would always answer unanimous, which would be a property of the binding and not of the work"
+note = "needs explorers that can disagree, and a threshold over how many agreed. Every declared kernel here is deterministic, so every arm agrees by construction and the threshold is met at one arm whatever it is set to. A cmdlet over this would always report unanimous, which would be a property of the binding and not of the work"
 
 [[entry]]
 item = "crate::sched::race::race_quorum"
 reason = "takes-a-rust-closure"
 reaches = "Measure-FlynnelHybridPlacement"
-note = "the same reasoning as race_agree: k of n attempts succeeding is not a question a deterministic body can answer differently from one run to the next"
+note = "the same reasoning as race_agree: k of n attempts succeeding is not something a deterministic body can change from one run to the next"
 
 [[entry]]
 item = "crate::sched::race::race_statistical"
@@ -1375,7 +1375,7 @@ note = "takes a sampler whose draws vary, and stops when the samples settle. The
 item = "crate::sched::race::race_deadline"
 reason = "takes-a-rust-closure"
 reaches = "Measure-FlynnelHybridPlacement"
-note = "runs explorers until a budget expires and answers the best so far. It needs a body whose answer improves with time, which a fixed-size declared kernel's does not: it finishes or it does not"
+note = "runs explorers until a budget expires and returns the best so far. It needs a body whose result improves with time, which a fixed-size declared kernel's does not: it finishes or it does not"
 
 [[entry]]
 item = "crate::sched::race::race_tournament"
@@ -1386,12 +1386,12 @@ note = "pairs explorers off under a caller's comparator. The comparator is a sec
 [[entry]]
 item = "crate::sched::race::Settled"
 reason = "internal-to-another-surface"
-note = "what race_refute answers: proved, refuted, or neither. It follows the arm it belongs to"
+note = "what race_refute returns: proved, refuted, or neither. It follows the arm it belongs to"
 
 [[entry]]
 item = "crate::sched::race::Agreement"
 reason = "internal-to-another-surface"
-note = "what race_agree answers. It follows the arm it belongs to"
+note = "what race_agree returns. It follows the arm it belongs to"
 
 [[entry]]
 item = "crate::sched::race::StatOpts"
@@ -1401,7 +1401,7 @@ note = "the stopping rule race_statistical reads. It follows the arm it belongs 
 [[entry]]
 item = "crate::sched::race::StatOutcome"
 reason = "internal-to-another-surface"
-note = "what race_statistical answers. It follows the arm it belongs to"
+note = "what race_statistical returns. It follows the arm it belongs to"
 
 [[entry]]
 item = "crate::sched::race::Anytime"
@@ -1411,7 +1411,7 @@ note = "the deadline-bounded submitter race_deadline runs its explorers through.
 [[entry]]
 item = "crate::sched::race::CancelToken"
 reason = "internal-to-another-surface"
-note = "how a losing arm learns a peer has won, polled at checkpoints inside a body. A script holds no body to poll it, and a token nothing reads is a handle with no effect; the early exit it drives is what makes a race cost the winner's time rather than the slowest arm's"
+note = "how a losing arm detects that a peer has won, polled at checkpoints inside a body. A script has no body to poll it, and a token nothing reads is a handle with no effect; the early exit it drives is what makes a race cost the winner's time rather than the slowest arm's"
 
 [[entry]]
 item = "crate::op_class::OpClass"
@@ -1563,7 +1563,7 @@ note = "each number Invoke-FlynnelWasmKernel and Invoke-FlynnelWasmInstance writ
 [[entry]]
 item = "crate::backend::wgpu::WgpuBackend"
 reason = "internal-to-another-surface"
-note = "Flynnel.WgpuDevice holds one, and New-FlynnelWgpuDevice opens it"
+note = "Flynnel.WgpuDevice contains one, and New-FlynnelWgpuDevice opens it"
 
 [[entry]]
 item = "crate::backend::wgpu::WgpuBackend::open"
@@ -1648,7 +1648,7 @@ note = "bound as Read-FlynnelWgpuBuffer"
 [[entry]]
 item = "crate::backend::wgpu::WgpuBuffer"
 reason = "internal-to-another-surface"
-note = "Flynnel.WgpuBuffer holds one, and its bytes method is the Bytes property"
+note = "Flynnel.WgpuBuffer contains one, and its bytes method is the Bytes property"
 
 [[entry]]
 item = "crate::backend::wgpu::BindingInfo"
@@ -1683,30 +1683,30 @@ note = "bound as Flynnel.WgpuSubmitMode"
 [[entry]]
 item = "crate::backend::wgpu::adapters"
 reason = "internal-to-another-surface"
-note = "bound as Get-FlynnelWgpuAdapter, a row per adapter with its position as DeviceId; the wgpu::Adapter it answers is a value a script cannot hold, and its get_info is the row"
+note = "bound as Get-FlynnelWgpuAdapter, a row per adapter with its position as DeviceId; the wgpu::Adapter it returns is a value a script cannot hold, and its get_info is the row"
 
 # ---------------------------------------------------------------------
 # The GPU peer's own plumbing
 # ---------------------------------------------------------------------
 # The substrate under the peer: the region it maps, the byte offsets
 # both sides agree on and the lock that needs no atomics. What a
-# script reaches is the peer and its operations, not the contract they
-# are carried over.
+# script uses is the peer and its operations, not the contract
+# underneath them.
 #
 # gpu_peer::poller has no entry because it is a private module and the
-# census counts only what is reachable from the crate root. The
+# census counts only what is visible from the crate root. The
 # bounded-quantum kernel it runs is what Get-FlynnelPeerWatchdog
 # reports the bound for.
 
 [[entry]]
 item = "crate::gpu_peer::layout"
 reason = "internal-to-another-surface"
-note = "byte offsets into the shared region, held in lockstep with the matching defines in kernels/gpu_peer.cu and pinned one by one by the unit tests at the bottom of the file. Reading the region by offset from a script would be a second implementation of a contract whose whole point is that there is one"
+note = "byte offsets into the shared region, kept in step with the matching defines in kernels/gpu_peer.cu and pinned one by one by the unit tests at the bottom of the file. Reading the region by offset from a script would be a second implementation of a contract whose whole point is that there is one"
 
 [[entry]]
 item = "crate::gpu_peer::region"
 reason = "unsafe-or-structural"
-note = "a memory-mapped file registered with the CUDA driver so the same physical pages are addressable by this process, by another process mapping the file, and by a kernel. Handing a script the mapping means handing it pages a GPU is writing to. Its geometry and occupancy reach a caller as a row on the peer"
+note = "a memory-mapped file registered with the CUDA driver so the same physical pages are addressable by this process, by another process mapping the file, and by a kernel. Giving a script the mapping means giving it pages a GPU is writing to. Its geometry and occupancy are shown to a caller as a row on the peer"
 
 [[entry]]
 item = "crate::gpu_peer::GpuPeerConfig"
@@ -1716,20 +1716,20 @@ note = "bound as Flynnel.GpuPeerConfig, built by New-FlynnelGpuPeerConfig with o
 [[entry]]
 item = "crate::gpu_peer::GpuPeerError"
 reason = "internal-to-another-surface"
-note = "each variant reaches a script as an error record's category and message under the id FlynnelGpuPeer: NoDevice and Unavailable as DeviceError, Io as WriteError, PayloadTooLarge and ReapOutOfOrder as InvalidArgument, Timeout as OperationTimeout"
+note = "each variant is exposed to a script as an error record's category and message under the id FlynnelGpuPeer: NoDevice and Unavailable as DeviceError, Io as WriteError, PayloadTooLarge and ReapOutOfOrder as InvalidArgument, Timeout as OperationTimeout"
 
 # ---------------------------------------------------------------------
 # The cross-process worker
 # ---------------------------------------------------------------------
 # Five mapped-file deque implementations, the latch they signal on and
-# the wire that encodes an argument. A script reaches this family
-# through the routing decision and the pass registry; the deques
-# themselves are the transport that decision picks among.
+# the wire that encodes an argument. A script gets to this family
+# through the router and the pass registry; the deques themselves are
+# the transports the router sends work through.
 
 [[entry]]
 item = "crate::backend::shared_mem::chase_lev_mmf"
 reason = "unsafe-or-structural"
-note = "the mapped-file Chase-Lev deque: a shared file two processes address by offset, with an owner release store and a thief compare-and-swap. Handing a script the mapping means handing it bytes another process is writing. Get-FlynnelCrossProcessVariant reports what it can carry"
+note = "the mapped-file Chase-Lev deque: a shared file two processes address by offset, with an owner release store and a thief compare-and-swap. Giving a script the mapping means giving it bytes another process is writing. Get-FlynnelCrossProcessVariant reports what payload it can take"
 
 [[entry]]
 item = "crate::backend::shared_mem::khl_mmf"
@@ -1744,7 +1744,7 @@ note = "batched publication lines, three items to a line. Same reasoning"
 [[entry]]
 item = "crate::backend::shared_mem::urd"
 reason = "unsafe-or-structural"
-note = "a mailbox per thief. Same reasoning; Get-FlynnelCpuInfo reports HasWaitpkg and HasMonitorx so a script can see which waits this host can execute. Every wait now opens with a spin floor of SPIN_BEFORE_WAIT polls and only then reaches whatever monitor wait the host has, WAITPKG or MONITORX, so a publish already in flight is caught at spin latency and reaches no monitor at all. The earlier reading that the monitor wait was slower in three cells of four was taken with no floor, so it was catching wakes the spin would have caught; what the second stage buys is the physical core's issue width handed to an SMT sibling, which those rows cannot see because they time the thief rather than its neighbors. The co-runner group in benches/urd_thief_wait.rs measures that and has not run on any host"
+note = "a mailbox per thief. Same reasoning; Get-FlynnelCpuInfo reports HasWaitpkg and HasMonitorx so a script can see which waits this host can execute. Every wait now opens with a spin floor of SPIN_BEFORE_WAIT polls and only then enters whatever monitor wait the host has, WAITPKG or MONITORX, so a publish already in flight is caught at spin latency and enters no monitor at all. The earlier reading that the monitor wait was slower in three cells of four was taken with no floor, so it was catching wakes the spin would have caught; what the second stage buys is the physical core's issue width given to an SMT sibling, which those rows cannot see because they time the thief rather than its neighbors. The co-runner group in benches/urd_thief_wait.rs measures that and has not run on any host"
 
 [[entry]]
 item = "crate::backend::shared_mem::lcrq_lifo"
@@ -1754,7 +1754,7 @@ note = "the LCRQ-on-LIFO hybrid. Same reasoning"
 [[entry]]
 item = "crate::backend::shared_mem::stager"
 reason = "internal-to-another-surface"
-note = "the per-thread staging slots the khpd, urd and lcrq_lifo backends batch items in before a flush. A script reaches staging only through those backends' dispatch, and a slot index belongs to one thread for the life of the process, so a cmdlet claiming one would spend an index a staging thread needs"
+note = "the per-thread staging slots the khpd, urd and lcrq_lifo backends batch items in before a flush. A script uses staging only through those backends' dispatch, and a slot index belongs to one thread for the life of the process, so a cmdlet claiming one would spend an index a staging thread needs"
 
 [[entry]]
 item = "crate::backend::shared_mem::latch_mmf"
@@ -1769,12 +1769,12 @@ note = "encodes and decodes one KernelArg for the shared slot. The contract it i
 [[entry]]
 item = "crate::backend::shared_mem::variant_dispatch"
 reason = "internal-to-another-surface"
-note = "the routing decision, bound as Get-FlynnelCrossProcessRoute and Get-FlynnelCrossProcessVariant. DequeVariant is exported as Flynnel.DequeVariant; WorkloadShape becomes the route cmdlet's parameters and DispatcherRoutingTable's layering becomes the FromExplicitCell and HeuristicVariant columns. CrossProcessDispatcher itself submits work to a peer, which waits on a peer existing"
+note = "the router, bound as Get-FlynnelCrossProcessRoute and Get-FlynnelCrossProcessVariant. DequeVariant is exported as Flynnel.DequeVariant; WorkloadShape becomes the route cmdlet's parameters and DispatcherRoutingTable's layering becomes the FromExplicitCell and HeuristicVariant columns. CrossProcessDispatcher itself submits work to a peer, which waits on a peer existing"
 
 [[entry]]
 item = "crate::backend::shared_mem::chase_lev_backend"
 reason = "unsafe-or-structural"
-note = "the DispatchBackend wrapper around the mapped-file Chase-Lev deque: constructing one maps a file and registers it, and its accessors hand out the deque itself. Get-FlynnelCrossProcessVariant reports what the variant can carry and Get-FlynnelCrossProcessRoute reports when it would be chosen, which is the part a script acts on"
+note = "the DispatchBackend wrapper around the mapped-file Chase-Lev deque: constructing one maps a file and registers it, and its accessors return the deque itself. Get-FlynnelCrossProcessVariant reports what payload the variant can take and Get-FlynnelCrossProcessRoute reports when it would be used, which is the part a script acts on"
 
 [[entry]]
 item = "crate::backend::shared_mem::loh_backend"
@@ -1794,12 +1794,12 @@ note = "the same wrapper around the per-thief mailbox deque. Same reasoning"
 [[entry]]
 item = "crate::backend::shared_mem::dispatch_calibration"
 reason = "internal-to-another-surface"
-note = "measures each variant's per-call cost on this host, each on temporary files with drain threads of its own in this process, and pins the cells where a measurement disagrees with the fixed rule. calibrate_cell is Measure-FlynnelCrossProcessRouting, over a routing table made for the call so nothing is pinned, and it reaches measure_variant_ns_per_call; calibrate_routing_table is calibrate_cell over three fixed shapes, and estimate_calibration_budget is a time estimate for that sweep. Get-FlynnelCrossProcessRoute reports which of rule and cell decided a routing, through FromExplicitCell and HeuristicVariant"
+note = "measures each variant's per-call cost on this host, each on temporary files with drain threads of its own in this process, and pins the cells where a measurement disagrees with the fixed rule. calibrate_cell is Measure-FlynnelCrossProcessRouting, over a routing table made for the call so nothing is pinned, and it calls measure_variant_ns_per_call; calibrate_routing_table is calibrate_cell over three fixed shapes, and estimate_calibration_budget is a time estimate for that sweep. Get-FlynnelCrossProcessRoute reports which of rule and cell set a routing, through FromExplicitCell and HeuristicVariant"
 
 [[entry]]
 item = "crate::backend::shared_mem::pass_registry"
 reason = "internal-to-another-surface"
-note = "bound as Get-FlynnelPassRegistry, which answers the count and whether a named or numbered pass is registered here. register takes the handler as a Rust closure, so there is no Register cmdlet and the Get says so; execute runs one on behalf of a peer and is reached by the drain loop rather than by a caller"
+note = "bound as Get-FlynnelPassRegistry, which reports the count and whether a named or numbered pass is registered here. register takes the handler as a Rust closure, so there is no Register cmdlet and the Get shows that; execute runs one on behalf of a peer and is called by the drain loop rather than by a caller"
 
 # ---------------------------------------------------------------------
 # The linear-algebra kernels' own text and bounds
@@ -1807,18 +1807,18 @@ note = "bound as Get-FlynnelPassRegistry, which answers the count and whether a 
 # The kernels themselves have no entry: binding them is the last
 # unbuilt slice of this family, and leaving them uncovered is what
 # keeps that visible. What is covered here is the part a caller
-# reaches without a device - the sizes the kernels take, and the
-# measured crossovers that decide which of them runs.
+# uses without a device: the sizes the kernels take, and the
+# measured crossovers that determine which of them runs.
 
 [[entry]]
 item = "crate::gpu_peer::linalg::LINALG_PTX"
 reason = "internal-to-another-surface"
-note = "a row of Get-FlynnelConstant, its Text: the compiled kernel text, embedded so a host needs only the driver and no toolkit. The linear-algebra cmdlets run it, and what a script asks of it is which kernel a size gets, through Get-FlynnelLinalgMethod"
+note = "a row of Get-FlynnelConstant, its Text: the compiled kernel text, embedded so a host needs only the driver and no toolkit. The linear-algebra cmdlets run it, and what a script needs from it is which kernel a size gets, through Get-FlynnelLinalgMethod"
 
 [[entry]]
 item = "crate::gpu_peer::linalg::LINALG_CU"
 reason = "internal-to-another-surface"
-note = "a row of Get-FlynnelConstant, its Text: the CUDA C the PTX was generated from, kept for a host whose toolchain is newer than its driver. As the PTX"
+note = "a row of Get-FlynnelConstant, its Text: the CUDA C the PTX was generated from, included for a host whose toolchain is newer than its driver. As the PTX"
 
 [[entry]]
 item = "crate::gpu_peer::linalg::LINALG_BISECT_PTX"
@@ -1858,7 +1858,7 @@ note = "matrices per unit of dimension needed before thread-per-matrix has enoug
 [[entry]]
 item = "crate::gpu_peer::linalg::SYEV_BISECT_MIN_N"
 reason = "internal-to-another-surface"
-note = "the measured crossover for symmetric eigenvalues, reported as BisectMinN when Get-FlynnelLinalgMethod is asked about Syev. Bisection was 1.4 to 1.8 times the block Jacobi kernel at 32 and 4.0 times at 64, on an RTX 3070 and an RTX 5070"
+note = "the measured crossover for symmetric eigenvalues, reported as BisectMinN when Get-FlynnelLinalgMethod is called for Syev. Bisection was 1.4 to 1.8 times the block Jacobi kernel at 32 and 4.0 times at 64, on an RTX 3070 and an RTX 5070"
 
 [[entry]]
 item = "crate::gpu_peer::linalg::GESVD_BISECT_MIN_N"
@@ -1873,7 +1873,7 @@ note = "the thread count a block-per-matrix kernel launches with. A launch shape
 [[entry]]
 item = "crate::gpu_peer::linalg::EINSUM_MAX_RANK"
 reason = "internal-to-another-surface"
-note = "the most indices an einsum expression may carry. It bounds a cmdlet that is not built yet, and arrives as a column on that cmdlet's row when it is"
+note = "the most indices an einsum expression may have. It bounds a cmdlet that is not built yet, and arrives as a column on that cmdlet's row when it is"
 
 [[entry]]
 item = "crate::gpu_peer::linalg::jacobi_shape_for"
@@ -1903,17 +1903,17 @@ note = "exported as Flynnel.LinalgMethod"
 [[entry]]
 item = "crate::gpu_peer::wave::span"
 reason = "internal-to-another-surface"
-note = "the wave span's byte layout: ninety-seven offsets and codes held in lockstep with kernels/gpu_peer_wave.cu, which is the device half of the same contract. Reading a span by offset from a script would be a second implementation of a contract whose whole point is that there is one, the same reasoning gpu_peer::layout carries for the shared region. What a caller reaches is the wave's own operations and the figures the device wrote into these fields"
+note = "the wave span's byte layout: ninety-seven offsets and codes kept in step with kernels/gpu_peer_wave.cu, which is the device half of the same contract. Reading a span by offset from a script would be a second implementation of a contract whose whole point is that there is one, the same reasoning as gpu_peer::layout for the shared region. What a caller uses is the wave's own operations and the figures the device wrote into these fields"
 
 [[entry]]
 item = "crate::gpu_peer::wave::plan"
 reason = "internal-to-another-surface"
-note = "the frontier cost model, bound as Get-FlynnelWavePlan. PlanInputs becomes the cmdlet's parameters and Plan becomes Flynnel.WavePlan, with Frontier exported as Flynnel.Frontier. It is a pure function over costs the caller supplies, so it answers on a host with no device"
+note = "the frontier cost model, bound as Get-FlynnelWavePlan. PlanInputs becomes the cmdlet's parameters and Plan becomes Flynnel.WavePlan, with Frontier exported as Flynnel.Frontier. It is a pure function over costs the caller supplies, so it works on a host with no device"
 
 [[entry]]
 item = "crate::gpu_peer::watchdog"
 reason = "internal-to-another-surface"
-note = "bound as Get-FlynnelPeerWatchdog, which writes the state and the driver model as one row. DriverModel is exported as Flynnel.DriverModel with an Unknown member, because an unreadable model is a reading and the device is still treated as covered. decide is the rule the row states and detect_with_model is what reads the host for it"
+note = "bound as Get-FlynnelPeerWatchdog, which writes the state and the driver model as one row. DriverModel is exported as Flynnel.DriverModel with an Unknown member, because an unreadable model is a reading and the device is still treated as covered. watchdog::decide is the rule the row states, and watchdog::detect_with_model reads the host for it"
 
 # ---------------------------------------------------------------------
 # The GPU device family: work on the running peer
@@ -1937,7 +1937,7 @@ note = "reads without checking the length against the buffer, past it into a nei
 [[entry]]
 item = "crate::gpu_peer::GpuPeer::resident_ptr"
 reason = "internal-to-another-surface"
-note = "a raw device address, valid only while the buffer is held and the peer lives. Invoke-FlynnelGpuWideKernel resolves it from each -Buffer's resident handle and passes it to the kernel; no address reaches a script"
+note = "a raw device address, valid only while the buffer is held and the peer exists. Invoke-FlynnelGpuWideKernel resolves it from each -Buffer's resident handle and passes it to the kernel; no address goes to a script"
 
 [[entry]]
 item = "crate::gpu_peer::GpuPeer::compile_wide_kernel"
@@ -1983,23 +1983,23 @@ note = "New-FlynnelGpuRecipe drives declare_recipe, begin_recipe, finish_recipe 
 item = "crate::gpu_peer::recipe::GpuPeer::register_recipe"
 reason = "takes-a-rust-closure"
 reaches = "New-FlynnelGpuRecipe"
-note = "holds the host implementation as a Rust closure, which a script has none to give; the cmdlet takes a script block and runs it on the pipeline thread through declare_recipe, begin_recipe and finish_recipe"
+note = "stores the host implementation as a Rust closure, which a script has none to give; the cmdlet takes a script block and runs it on the pipeline thread through declare_recipe, begin_recipe and finish_recipe"
 
 [[entry]]
 item = "crate::gpu_peer::recipe::GpuPeer::pin_recipe"
 reason = "takes-a-rust-closure"
 reaches = "New-FlynnelGpuRecipe"
-note = "runs the closure register_recipe holds, in one call on the calling thread; the cmdlet drives the same call in two steps around its script block"
+note = "runs the closure register_recipe stores, in one call on the calling thread; the cmdlet drives the same call in two steps around its script block"
 
 [[entry]]
 item = "crate::gpu_peer::ResidentHandle"
 reason = "internal-to-another-surface"
-note = "bound as Flynnel.GpuResident, held in the module's registry with the peer's epoch so it is freed once and never read against another peer's pool"
+note = "bound as Flynnel.GpuResident, stored in the module's registry with the peer's epoch so it is freed once and never read against another peer's pool"
 
 [[entry]]
 item = "crate::gpu_peer::GpuPeer::import_external_buffer"
 reason = "internal-to-another-surface"
-note = "bound as Import-FlynnelGpuBuffer, whose buffer is a Flynnel.GpuResident with Imported set, held in the same registry and released once by Remove-FlynnelGpuResident"
+note = "bound as Import-FlynnelGpuBuffer, whose buffer is a Flynnel.GpuResident with Imported set, stored in the same registry and released once by Remove-FlynnelGpuResident"
 
 [[entry]]
 item = "crate::gpu_peer::GpuPeer::submit_copy"
@@ -2044,7 +2044,7 @@ note = "bound as Import-FlynnelGpuSemaphore's -Kind, a Flynnel.GpuSemaphoreHandl
 [[entry]]
 item = "crate::gpu_peer::external::ExternalSemaphore"
 reason = "internal-to-another-surface"
-note = "bound as Flynnel.GpuSemaphore, held in the module's registry with the peer's epoch, set by Send-FlynnelGpuSignal and released once by Remove-FlynnelGpuSemaphore"
+note = "bound as Flynnel.GpuSemaphore, stored in the module's registry with the peer's epoch, set by Send-FlynnelGpuSignal and released once by Remove-FlynnelGpuSemaphore"
 
 [[entry]]
 item = "crate::gpu_peer::external::device_uuid"
@@ -2069,7 +2069,7 @@ note = "a script finds the device by filtering Get-FlynnelCudaDevice on its Luid
 [[entry]]
 item = "crate::gpu_peer::WideKernel"
 reason = "internal-to-another-surface"
-note = "held in the module's registry beside the peer and named to a script by Flynnel.GpuWideKernel"
+note = "stored in the module's registry beside the peer and named to a script by Flynnel.GpuWideKernel"
 
 [[entry]]
 item = "crate::gpu_peer::device_memory_in_use"
@@ -2109,12 +2109,12 @@ note = "the calibration columns of Get-FlynnelGpuPeer's row"
 [[entry]]
 item = "crate::gpu_peer::group"
 reason = "unsafe-or-structural"
-note = "a group is several peers, and the module holds one peer per process because two on a device contend for its context, region and resident kernel"
+note = "a group is several peers, and the module has one peer per process because two on a device contend for its context, region and resident kernel"
 
 [[entry]]
 item = "crate::gpu_peer::vram"
 reason = "unsafe-or-structural"
-note = "a second resident pool on the peer's context would compete with the peer's own; the peer's pool is reached through the resident commands, pool_stats and pool_compressed"
+note = "a second resident pool on the peer's context would compete with the peer's own; the peer's pool is used through the resident commands, pool_stats and pool_compressed"
 
 [[entry]]
 item = "crate::gpu_peer::hybrid"
@@ -2204,7 +2204,7 @@ note = "as gemm_accel"
 [[entry]]
 item = "crate::gpu_peer::linalg::register_linalg_accel_ops"
 reason = "internal-to-another-surface"
-note = "called by a device context, which New-FlynnelAccelDevice and Invoke-FlynnelAccelOp hold; Get-FlynnelAccelOp lists the three ops while one is held, and the context gives them back when its last holder lets go"
+note = "called by a device context, which New-FlynnelAccelDevice and Invoke-FlynnelAccelOp hold; Get-FlynnelAccelOp lists the three ops while one is held, and the context unregisters them when its last holder releases it"
 
 [[entry]]
 item = "crate::gpu_peer::linalg::bind_linalg_kernels"
@@ -2219,7 +2219,7 @@ note = "called by a device context to bind its three ops on its own CUDA backend
 [[entry]]
 item = "crate::gpu_peer::linalg::LinalgAccelOps"
 reason = "internal-to-another-surface"
-note = "the op ids a device context holds, which a script cannot hold; its unregister is how the context gives them back"
+note = "the op ids a device context has registered, which a script cannot hold; its unregister is how the context gives them back"
 
 [[entry]]
 item = "crate::gpu_peer::linalg::TANDEM_CPU_CHUNK"
@@ -2234,7 +2234,7 @@ note = "generic over the caller's shape key S: Ord + Copy, which a script cannot
 [[entry]]
 item = "crate::gpu_peer::linalg::gather_items"
 reason = "unsafe-or-structural"
-note = "a Rust batching helper that panics on an offset past its source rather than refusing it; a script assembles a batch by array indexing, and every linear-algebra command checks the batch it is handed"
+note = "a Rust batching helper that panics on an offset past its source rather than refusing it; a script assembles a batch by array indexing, and every linear-algebra command checks the batch it is given"
 
 [[entry]]
 item = "crate::gpu_peer::linalg::scatter_items"

@@ -69,7 +69,7 @@ use crate::numa_topology::numa_topology;
 /// The returned `(RA, RB)` tuple preserves **algebraic** order
 /// (left-half first, right-half second) for non-commutative
 /// reductions regardless of which thread executed which half, so
-/// bit-exact reproducibility holds across the serial and
+/// results are bit-exact reproducible across the serial and
 /// work-stealing tiers.
 pub fn join<A, B, RA, RB>(plan: &JobPlan, a: A, b: B) -> (RA, RB)
 where
@@ -157,15 +157,15 @@ fn run_on_a_worker(plan: &JobPlan, call: &mut (dyn FnMut() + Send)) {
 /// (Colab Genoa, dual-socket Xeon / Threadripper) it has one
 /// sub-arena per NUMA node, each pinned to its node's CPUs.
 ///
-/// Worker count per node picked from [`crate::cpu_info`]
+/// Worker count per node set from [`crate::cpu_info`]
 /// + per-node CPU mask with env overrides (see module doc).
 ///
 /// Starting it also starts this process's dispatch calibration on a
-/// thread of its own, so no caller's dispatch carries the draw, and a
-/// placement sample timed across the start or the draw is not learned.
+/// thread of its own, so the draw adds no time to any caller's dispatch,
+/// and a placement sample timed across the start or the draw is not used.
 ///
 /// No caller waits on the start. First callers that meet each build a
-/// pool, the first published stands and the others are dropped having
+/// pool, the first published is the one used and the others are dropped having
 /// started no thread, and the published pool's release spawns one worker
 /// per node, which starts the rest off the caller's thread. A dispatch
 /// that arrives before they are up queues in the pool and runs as they
@@ -213,8 +213,8 @@ fn publish_pool(
 
 /// Whether [`global_local_arena`] has started in this process, read
 /// without starting it. A library that links the crate beside another
-/// module's pool, and must not start a second one, can hold itself to
-/// that with this.
+/// module's pool, and must not start a second one, can use this to
+/// check that it has not started one.
 pub fn global_local_arena_started() -> bool {
     GLOBAL_ARENA.get().is_some()
 }
@@ -233,11 +233,11 @@ pub fn global_local_arena_started() -> bool {
 /// nothing.
 ///
 /// The background dispatch entries read this between leaves and start no
-/// further leaf once it answers true. A leaf body with long work can read
+/// further leaf once it returns true. A leaf body with long work can read
 /// it too and return early, so a foreground dispatch waits on no more of
 /// that leaf than the stretch between two reads; the items it skips are
 /// the body's own to account for. Reading it does not start the pool, and
-/// it answers false until the pool has started.
+/// it returns false until the pool has started.
 pub fn foreground_waiting() -> bool {
     GLOBAL_ARENA.get().is_some_and(|arena| arena.foreground_held())
 }
@@ -261,10 +261,10 @@ pub(crate) fn worker_counts() -> (usize, usize) {
 /// The arena [`global_local_arena`] starts on first use.
 static GLOBAL_ARENA: SetOnce<Arc<NumaArena>> = SetOnce::new();
 
-/// Decide how many workers each NUMA sub-arena should spawn.
+/// Picks how many workers each NUMA sub-arena should spawn.
 ///
 /// 1. `FLYNNEL_SCHED_WORKERS=N` (explicit positive integer) means
-///    N PER NODE (so total = N * num_nodes).
+///    N per node (so total = N * num_nodes).
 /// 2. `FLYNNEL_SCHED_PHYSICAL_ONLY=on|1|true` => `None`
 ///    (NumaArena uses physical cores in each node). Use this for
 ///    IMUL-saturated workloads where the SMT sibling contests the
@@ -309,7 +309,7 @@ fn pick_worker_count_per_node() -> Option<usize> {
 ///
 /// # Dispatch
 ///
-/// Two paths, picked by `current_worker_ctx()`:
+/// Two paths; `current_worker_ctx()` sets which one runs:
 ///
 /// **Fast (in-worker) path.** The calling thread is a Flynnel
 /// scheduler worker. Push `job_b` onto the caller's own local
@@ -327,7 +327,7 @@ fn pick_worker_count_per_node() -> Option<usize> {
 ///
 /// # Lifetime + panic safety
 ///
-/// The right-half `StackJob` lives on this function's stack frame
+/// The right-half `StackJob` is on this function's stack frame
 /// while its `JobRef` is in the arena. To ensure the worker never
 /// dereferences a freed StackJob, we wait on the latch before
 /// returning **on every path**, including panic. `catch_unwind`
@@ -358,7 +358,7 @@ where
 /// caller-supplied `deque_tier_hint` in the plan. `None` falls
 /// through to `WorkerCtx::push` (default tier = Public per
 /// `DequeTier::default`); `Some(tier)` routes via `push_tier`
-/// so the steal discipline pins the work to peers at the chosen
+/// so the steal discipline pins the work to peers at the hinted
 /// distance or wider.
 #[inline]
 /// Pushes `job` to the hinted tier (Public by default). `Err(job)`
@@ -370,11 +370,11 @@ fn push_with_tier_hint(ctx: &WorkerCtx, job: JobRef, plan: &JobPlan) -> Result<(
         None => ctx.try_push(job)?,
     }
     // External slot ctx: broadcast-wake all primaries after the
-    // push. A single-sleeper wake random-picks the slot's deque
-    // at ~1/36 and may re-sleep without finding the right-half;
+    // push. A single-sleeper wake gets to the slot's deque by a random
+    // draw ~1/36 of the time and may re-sleep without finding the right-half;
     // waking N primaries multiplies the first-round hit
-    // probability by N. Without the broadcast, slot-pushed
-    // right-halves sit unstolen (measured as full serialization
+    // probability by N. Without the broadcast, no peer steals the
+    // slot-pushed right-halves (measured as full serialization
     // on an n=5 heavy fan-out: 227s = 5 x 45s).
     if ctx.is_external_slot {
         ctx.sleep.new_internal_jobs(ctx.stealers.len() as u32, false);
@@ -389,7 +389,7 @@ fn push_with_tier_hint(ctx: &WorkerCtx, job: JobRef, plan: &JobPlan) -> Result<(
 ///
 /// # Lifetime + panic safety
 ///
-/// `job_b` lives on this function's stack frame. We wait on its
+/// `job_b` is on this function's stack frame. We wait on its
 /// latch before returning on every path, including panic. A panic
 /// from `a` is captured via `catch_unwind`; we still complete the
 /// latch wait so the worker that may have stolen `job_b` doesn't
@@ -468,12 +468,12 @@ pub fn dispatch_trace_wait_snapshot() -> (u64, u64) {
     )
 }
 
-/// Join waits that reached the kernel park, process-wide.
+/// Join waits that got to the kernel park, process-wide.
 static JOIN_PARKS: AtomicU64 = AtomicU64::new(0);
 
 /// How many join waits have parked in the kernel since the process
 /// started, which is zero unless `FLYNNEL_LEVER_JOIN_PARK` is on. A run
-/// that sets the lever and reads zero here never reached the park.
+/// that sets the lever and reads zero here never got to the park.
 pub fn total_join_parks() -> u64 {
     JOIN_PARKS.load(Relaxed)
 }
@@ -510,7 +510,7 @@ fn park_for_half(latch: &JoinLatch) {
 /// on its own thread's parker; a slot with no such caller yields.
 ///
 /// Out of line and not generic, so each instantiation of
-/// `join_in_worker` carries only its spin, its search and its latch
+/// `join_in_worker` contains only its spin, its search and its latch
 /// poll.
 #[cold]
 #[inline(never)]
@@ -557,7 +557,7 @@ where
     // park this thread, so such a wake still ends a join park, and the
     // waiter then looks for work, which is what the wake was for.
     let job_b = StackJob::new(b, JoinLatch::new(ctx.join_wait_parker().0));
-    // SAFETY: job_b lives on this stack frame; the latch-wait
+    // SAFETY: job_b is on this stack frame; the latch-wait
     // below keeps it alive until the worker finishes touching it.
     let job_b_ref = unsafe {
         job_b.as_job_ref(
@@ -573,11 +573,11 @@ where
     //
     // - When the sibling's mailbox is EMPTY, the sibling is either
     //   idle (parked / spinning) or executing - in either case it
-    //   has no other queued mailbox work, so handing it the
+    //   has no other queued mailbox work, so passing it the
     //   right-half via mailbox jumps the queue ahead of any deque
     //   tier and consumes the caller's L1d-warm state with zero
     //   coherence transfer (the SMT pair shares L1d).
-    // - When the sibling's mailbox is NON-EMPTY, the sibling is
+    // - When the sibling's mailbox is non-empty, the sibling is
     //   backlogged. Forcing more work into the mailbox concentrates
     //   load on one SMT pair and starves the other workers. The
     //   right-half goes to the owner's own deque instead, where the
@@ -745,7 +745,7 @@ where
 /// Slow-path body: dispatch a join from outside the worker pool.
 ///
 /// Builds a single wrapper [`StackJob`] whose closure runs the
-/// entire `join_in_worker(ctx, plan, a, b)` body, hands it to the
+/// entire `join_in_worker(ctx, plan, a, b)` body, passes it to the
 /// pool, and waits on its latch. A worker takes the wrapper and the
 /// rest of the pool steals from it, while the caller spins for the
 /// plan's budget. If no worker has taken it by then and the plan lets
@@ -757,9 +757,9 @@ where
 ///
 /// Every recursive `sched::join` issued from inside `a` or `b`
 /// will then be inside a worker context and use the fast path.
-/// This is rayon's `in_worker_cold` pattern. It is kept out of line, so
-/// the join entry that every join on a worker passes through carries none
-/// of this path's frame or register saves.
+/// This is rayon's `in_worker_cold` pattern. It is never inlined, so
+/// the join entry that every join on a worker passes through includes
+/// none of this path's frame or register saves.
 #[inline(never)]
 fn external_dispatch<A, B, RA, RB>(plan: &JobPlan, a: A, b: B) -> (RA, RB)
 where
@@ -872,7 +872,7 @@ where
             );
             // Push to slot's Public deque. Slot's stealer is in
             // arena.stealers from arena init -- primaries' random
-            // victim pick can land on this slot and steal the job.
+            // victim draw can land on this slot and steal the job.
             slot_ctx.workers
                 [crate::sched::deque_tier::DequeTier::Public.idx()]
                 .push(r);
@@ -899,7 +899,7 @@ where
         let spin_budget_ns = plan.effective_spin_before_yield_ns();
         // A wait on the latch's own line and the cycles one of its steps
         // covers, or none where the lever is off, no dispatch cost is
-        // published or the host has no monitor wait. Decided once, so
+        // published or the host has no monitor wait. Picked once, so
         // the arm a wait takes cannot change partway through this loop.
         // The budget above still bounds the whole spin either way; what
         // this changes is what the thread does between its polls, which
@@ -958,7 +958,7 @@ where
             // The budget is spent and no worker has taken the job, which
             // under load means none is running: the caller runs it itself,
             // on a kept stack of a worker's size, once, unless its plan
-            // keeps every body off the calling thread.
+            // turns off `caller_runs`.
             if !tried_own && plan.caller_runs {
                 tried_own = true;
                 if let Some(own) =
@@ -1081,8 +1081,8 @@ where
     join(&plan, a, b)
 }
 
-/// Silence the unused-import warning when no caller has reached
-/// for `NUMA_HINT_ANY` from this module. The constant is re-
+/// Silence the unused-import warning when no caller has used
+/// `NUMA_HINT_ANY` from this module. The constant is re-
 /// exported at the crate root via `crate::sched::NUMA_HINT_ANY`.
 #[allow(dead_code)]
 const _NUMA_HINT_ANY_REEXPORT: u8 = NUMA_HINT_ANY;
@@ -1178,7 +1178,7 @@ mod tests {
     /// primary worker, and each leaf holds its worker until the case
     /// releases it, so no worker can take a job the caller puts in its
     /// slot. Skipped on a host with more than one NUMA node, where the
-    /// leaves need not reach every node's workers.
+    /// leaves need not get to every node's workers.
     #[test]
     fn a_caller_runs_its_untaken_job_only_where_its_plan_lets_it_child() {
         use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -1248,7 +1248,7 @@ mod tests {
         );
         assert_ne!(
             ran_on, here,
-            "a plan that keeps bodies off the caller waits for a worker"
+            "a plan with caller_runs off waits for a worker"
         );
         releaser.join().expect("the releaser ended");
         holder.join().expect("the holder's dispatch ended");
@@ -1269,8 +1269,8 @@ mod tests {
         // A hint-less plan of 32 items or fewer is classed latency-
         // bound, which activates SMT and routes even one item to the
         // pool, where a peer may steal b and run it first. An explicit
-        // light estimate classes the plan fine-grain and keeps the
-        // join inline, which is the tier this test is about.
+        // light estimate classes the plan fine-grain, so the join runs
+        // inline, which is the tier this test is about.
         let order = Arc::new(AtomicU32::new(0));
         let order_a = Arc::clone(&order);
         let order_b = Arc::clone(&order);

@@ -8,8 +8,8 @@
 //! cannot address, a pool too small for its buffer, a group with no
 //! members, source that will not compile, user ops given both as source
 //! and as PTX, PTX that defines no user op, a lane past the count, a
-//! buffer longer or shorter than its block, and a ticket asked
-//! whether it is done while it is not. A guard that has never been
+//! buffer longer or shorter than its block, and a ticket polled
+//! while it is not done. A guard that has never been
 //! seen to fire is indistinguishable from one that cannot.
 //! Requires a CUDA device.
 #![cfg(feature = "gpu-peer")]
@@ -123,13 +123,13 @@ fn a_wait_that_expires_reports_a_timeout_and_the_slot_still_completes() {
 }
 
 #[test]
-fn a_user_op_reporting_an_error_reaches_the_caller_as_one() {
+fn a_user_op_reporting_an_error_gets_to_the_caller_as_one() {
     let _g = serial();
     let mut peer = user_peer();
     let t = peer.submit_user(101, None, &[]).expect("submit");
     let err = peer
         .wait(t, Duration::from_secs(5))
-        .expect_err("a user op returning non-zero must not answer Ok");
+        .expect_err("a user op returning non-zero must not return Ok");
     assert!(!matches!(err, GpuPeerError::Timeout), "it completed, it did not hang: {err}");
     assert_eq!(
         peer.wait_status(t, Duration::from_secs(5)).expect("status is readable"),
@@ -212,7 +212,7 @@ fn ptx_that_defines_no_user_op_is_refused_with_the_linker_s_log() {
     match GpuPeer::init(cfg) {
         Err(GpuPeerError::Driver(message)) => assert!(
             message.contains("flynnel_user_op"),
-            "the refusal carries the linker's log naming the missing hook: {message}"
+            "the refusal contains the linker's log naming the missing hook: {message}"
         ),
         Err(e) => panic!("PTX without flynnel_user_op must fail its link: {e}"),
         Ok(_) => panic!("PTX without flynnel_user_op must not yield a peer"),
@@ -456,7 +456,7 @@ fn calibration_reports_measured_values_rather_than_zeros() {
     assert!(cal.rtt_min_ns > 0, "a measured doorbell round trip is positive");
     assert!(
         cal.rtt_median_ns >= cal.rtt_min_ns,
-        "the median cannot sit below the minimum: {} < {}",
+        "the median cannot be below the minimum: {} < {}",
         cal.rtt_median_ns,
         cal.rtt_min_ns
     );

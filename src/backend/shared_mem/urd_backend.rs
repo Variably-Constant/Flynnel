@@ -1,6 +1,6 @@
 //! `DispatchBackend` impl over [`super::urd::UrdDeque`] + MMF
 //! latch arena. Push-based cross-process dispatch with one
-//! per-thief mailbox cache line; the owner picks the target by
+//! per-thief mailbox cache line; the owner targets a thief by
 //! round-robin (or by an explicit thief index).
 
 #![allow(clippy::missing_errors_doc)]
@@ -8,24 +8,27 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::chase_lev_backend::DispatchHandle;
+use super::chase_lev_backend::{DispatchHandle, no_cell};
 use super::khpd::{KHPD_ARGS_INLINE_BYTES, LineItem};
-use super::latch_mmf::{ERR, MmfLatchArena, SET, UNSET, spin_phase};
-use super::pass_registry::{self, Pass};
+use super::khpd_backend::{item, run_items};
+use super::latch_mmf::{MmfLatchArena, spin_phase};
+use super::pass_registry;
 use super::stager::StagingTable;
-use super::urd::{Drain, MAILBOX_ITEMS, UrdDeque};
+use super::urd::{Drain, MAILBOX_ITEMS, SharedUrd, UrdDeque};
 
 use crate::backend::{Backend, BackendCapabilities, BackendError, DispatchBackend, KernelHandle};
 
-/// `DispatchBackend` impl over a URD deque + MMF latch arena.
+/// `DispatchBackend` impl over a URD deque + MMF latch arena. Any number
+/// of threads can send and drain through one backend.
 pub struct SharedMemoryUrdBackend {
-    deque: UrdDeque,
+    deque: SharedUrd,
     latches: MmfLatchArena,
     backend_id: u32,
     deque_path: PathBuf,
     latches_path: PathBuf,
     caps: BackendCapabilities,
-    dispatched: AtomicU64,
+    /// Items in published batches. Staged items are counted by `pending`.
+    published: AtomicU64,
     /// Staging buffers, one per staging thread. Items accumulate in
     /// the caller's own buffer until `flush()` (or auto-flush at
     /// MAILBOX_ITEMS) publishes one mailbox-worth via
@@ -49,6 +52,7 @@ impl SharedMemoryUrdBackend {
         let deque_path = deque_path.into();
         let latches_path = latches_path.into();
         let deque = UrdDeque::create(&deque_path, n_mailboxes)
+            .map(SharedUrd::new)
             .map_err(|e| BackendError::Memory(format!("create URD deque: {e}")))?;
         let latches = MmfLatchArena::create(&latches_path, latch_capacity)
             .map_err(|e| BackendError::Memory(format!("create latch arena: {e}")))?;
@@ -60,7 +64,7 @@ impl SharedMemoryUrdBackend {
             deque_path,
             latches_path,
             caps,
-            dispatched: AtomicU64::new(0),
+            published: AtomicU64::new(0),
             pending: StagingTable::new(),
         })
     }
@@ -74,6 +78,7 @@ impl SharedMemoryUrdBackend {
         let deque_path = deque_path.into();
         let latches_path = latches_path.into();
         let deque = UrdDeque::open(&deque_path)
+            .map(SharedUrd::new)
             .map_err(|e| BackendError::Memory(format!("open URD deque: {e}")))?;
         let latches = MmfLatchArena::open(&latches_path)
             .map_err(|e| BackendError::Memory(format!("open latch arena: {e}")))?;
@@ -85,7 +90,7 @@ impl SharedMemoryUrdBackend {
             deque_path,
             latches_path,
             caps,
-            dispatched: AtomicU64::new(0),
+            published: AtomicU64::new(0),
             pending: StagingTable::new(),
         })
     }
@@ -111,7 +116,17 @@ impl SharedMemoryUrdBackend {
 
     /// Total items dispatched.
     pub fn dispatched(&self) -> u64 {
-        self.dispatched.load(Ordering::Relaxed)
+        self.published.load(Ordering::Relaxed) + self.pending.staged_total() as u64
+    }
+
+    /// Publishes one batch to the next mailbox and counts it.
+    fn send(&self, batch: &[LineItem]) -> Result<(), BackendError> {
+        let sent = self
+            .deque
+            .publish_round_robin(batch)
+            .map_err(|e| BackendError::Launch(format!("URD publish: {e:?}")))?;
+        self.published.fetch_add(sent as u64, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Owner-side: stage one item + auto-flush at MAILBOX_ITEMS.
@@ -128,32 +143,39 @@ impl SharedMemoryUrdBackend {
                 KHPD_ARGS_INLINE_BYTES
             )));
         }
-        let latch_offset = self.latches.alloc();
-        let item = LineItem::new(closure_id, latch_offset, args)
-            .map_err(|e| BackendError::Launch(format!("URD build item: {e:?}")))?;
+        let cell = self.latches.take_cell().map_err(no_cell)?;
         // Published straight out of the caller's own buffer. The
         // buffer belongs to this thread, so holding it across the
         // publish blocks nobody, and clearing it afterward keeps its
         // capacity where handing the vector away would make the next
-        // batch allocate.
-        //
-        // Cleared whether or not the publish succeeded, which is what
-        // the drain-then-publish this replaces did: a caller retrying
-        // a failed dispatch must not find the items still staged and
-        // send them a second time.
-        self.pending.with_mine(|buffer| {
-            buffer.push(item);
-            if buffer.len() < MAILBOX_ITEMS {
-                return Ok(());
+        // batch allocate. When the publish fails, this call's item is
+        // taken back, so an error means that the call was not sent and
+        // will not be.
+        let sent = item(closure_id, cell, args).and_then(|item| {
+            self.pending.with_mine(|buffer| {
+                buffer.push(item);
+                if buffer.len() < MAILBOX_ITEMS {
+                    return Ok(());
+                }
+                match self.send(buffer) {
+                    Ok(()) => {
+                        buffer.clear();
+                        Ok(())
+                    }
+                    Err(error) => {
+                        buffer.pop();
+                        Err(error)
+                    }
+                }
+            })
+        });
+        match sent {
+            Ok(()) => Ok(DispatchHandle { cell }),
+            Err(error) => {
+                self.latches.give_back(&[cell]);
+                Err(error)
             }
-            let outcome = self.deque.publish_round_robin(buffer);
-            buffer.clear();
-            outcome
-                .map(|_| ())
-                .map_err(|e| BackendError::Launch(format!("URD publish: {e:?}")))
-        })?;
-        self.dispatched.fetch_add(1, Ordering::Relaxed);
-        Ok(DispatchHandle { latch_offset })
+        }
     }
 
     /// Owner-side: stage N items, then publish in round-robin
@@ -163,33 +185,22 @@ impl SharedMemoryUrdBackend {
         &self,
         items: &[(u32, &[u8])],
     ) -> Result<Vec<DispatchHandle>, BackendError> {
-        let mut handles = Vec::with_capacity(items.len());
-        // Build all the LineItems up-front so we don't lock /
-        // unlock per item.
-        let mut line_items = Vec::with_capacity(items.len());
-        for (closure_id, args) in items {
-            if args.len() > KHPD_ARGS_INLINE_BYTES {
-                return Err(BackendError::Launch(format!(
-                    "URD args length {} exceeds slot capacity {}",
-                    args.len(),
-                    KHPD_ARGS_INLINE_BYTES
-                )));
-            }
-            let latch_offset = self.latches.alloc();
-            let item = LineItem::new(*closure_id, latch_offset, args)
-                .map_err(|e| BackendError::Launch(format!("URD build item: {e:?}")))?;
-            line_items.push(item);
-            handles.push(DispatchHandle { latch_offset });
-        }
+        let cells = self.latches.take_cells(items.len()).map_err(no_cell)?;
+        // Every item is built before the first is sent, so arguments that
+        // do not fit send nothing.
+        let built: Result<Vec<_>, _> =
+            items.iter().zip(&cells).map(|((id, args), cell)| item(*id, *cell, args)).collect();
         // Publish in MAILBOX_ITEMS-sized chunks via round-robin.
-        for chunk in line_items.chunks(MAILBOX_ITEMS) {
-            self.deque
-                .publish_round_robin(chunk)
-                .map_err(|e| BackendError::Launch(format!("URD publish: {e:?}")))?;
+        let sent = built.and_then(|line_items| {
+            line_items.chunks(MAILBOX_ITEMS).try_for_each(|chunk| self.send(chunk))
+        });
+        match sent {
+            Ok(()) => Ok(cells.into_iter().map(|cell| DispatchHandle { cell }).collect()),
+            Err(error) => {
+                self.latches.give_back(&cells);
+                Err(error)
+            }
         }
-        self.dispatched
-            .fetch_add(items.len() as u64, Ordering::Relaxed);
-        Ok(handles)
     }
 
     /// Owner-side: explicit flush of the calling thread's staged
@@ -197,24 +208,13 @@ impl SharedMemoryUrdBackend {
     /// this leaves every other thread's buffer where it is.
     pub fn flush(&self) -> Result<usize, BackendError> {
         self.pending.with_mine(|buffer| {
-            if buffer.is_empty() {
-                return Ok(0);
-            }
+            // The buffer has less than one mailbox of items, because
+            // dispatch_marshal publishes a full one. It is cleared once they
+            // are sent.
             let staged = buffer.len();
-            // Published in place and cleared afterward, for the
-            // reasons given on the auto-flush in dispatch_marshal: the
-            // buffer is this thread's, so nothing waits on it, and
-            // clearing keeps the capacity the next batch would
-            // otherwise have to allocate.
-            let mut outcome = Ok(());
-            for chunk in buffer.chunks(MAILBOX_ITEMS) {
-                if let Err(e) = self.deque.publish_round_robin(chunk) {
-                    outcome = Err(BackendError::Launch(format!("URD publish: {e:?}")));
-                    break;
-                }
-            }
+            self.send(buffer)?;
             buffer.clear();
-            outcome.map(|()| staged)
+            Ok(staged)
         })
     }
 
@@ -225,16 +225,7 @@ impl SharedMemoryUrdBackend {
             Drain::Success(r) => r,
             Drain::Empty => return Ok(None),
         };
-        for i in 0..result.n_items {
-            let item = result.items[i];
-            let pass = Pass {
-                closure_id: item.closure_id,
-                args: item.args_inline.to_vec(),
-            };
-            self.latches
-                .publish_reply(item.latch_offset, &pass_registry::execute(&pass))
-                .map_err(|e| BackendError::Launch(format!("URD latch publish: {e:?}")))?;
-        }
+        run_items(&self.latches, &result.items[..result.n_items])?;
         Ok(Some(result.n_items))
     }
 
@@ -243,29 +234,9 @@ impl SharedMemoryUrdBackend {
         &self,
         handle: DispatchHandle,
     ) -> Result<Option<Result<Vec<u8>, String>>, BackendError> {
-        let is_set = self
-            .latches
-            .is_set(handle.latch_offset)
-            .map_err(|e| BackendError::Launch(format!("latch poll: {e:?}")))?;
-        if !is_set {
-            return Ok(None);
-        }
-        let mut buf = Vec::new();
-        let state = self
-            .latches
-            .read_result(handle.latch_offset, &mut buf)
-            .map_err(|e| BackendError::Launch(format!("latch read: {e:?}")))?;
         self.latches
-            .reset(handle.latch_offset)
-            .map_err(|e| BackendError::Launch(format!("latch reset: {e:?}")))?;
-        match state {
-            SET => Ok(Some(Ok(buf))),
-            ERR => Ok(Some(Err(String::from_utf8_lossy(&buf).into_owned()))),
-            UNSET => Ok(None),
-            other => Err(BackendError::Launch(format!(
-                "latch read returned unexpected state: {other}"
-            ))),
-        }
+            .take_reply(handle.cell)
+            .map_err(|e| BackendError::Launch(format!("latch read: {e:?}")))
     }
 
     /// Originator-side blocking wait: [`spin_phase`] over `iter_budget`
@@ -277,7 +248,7 @@ impl SharedMemoryUrdBackend {
     ) -> Result<Result<Vec<u8>, String>, BackendError> {
         let spun = spin_phase(
             &self.latches,
-            handle.latch_offset,
+            handle.latch_offset(),
             iter_budget,
             crate::sched::levers::backend_spin_monitor(),
             |e| BackendError::Launch(format!("latch line: {e:?}")),
@@ -352,11 +323,55 @@ mod tests {
         (d, l)
     }
 
+    /// Four threads send through one mailbox while two others drain it, and
+    /// each call has its own reply.
+    #[test]
+    fn threads_that_send_through_one_mailbox_lose_no_call() {
+        const SENDERS: u32 = 4;
+        const EACH: u32 = if cfg!(miri) { 12 } else { 300 };
+        const REPLIES: usize = if cfg!(miri) { 64 } else { 4096 };
+        let (d, l) = temp_paths("senders");
+        let be = SharedMemoryUrdBackend::create(0, &d, &l, 1, REPLIES).expect("create");
+        let id = hash_name("urd_backend::echo");
+        register(id, |args: &[u8]| Ok(args.to_vec()));
+        let done = std::sync::atomic::AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for sender in 0..SENDERS {
+                let (be, done) = (&be, &done);
+                scope.spawn(move || {
+                    for i in 0..EACH {
+                        let sent = u64::from(sender * EACH + i).to_le_bytes();
+                        let handle = be.dispatch_marshal(id, &sent).expect("the call is staged");
+                        assert_eq!(be.flush().expect("the batch is sent"), 1);
+                        let reply = be.wait_handle(handle, 64).expect("the cell is valid");
+                        assert_eq!(reply.expect("the handler has a reply"), sent);
+                    }
+                    done.fetch_add(1, Ordering::Release);
+                });
+            }
+            for _ in 0..2 {
+                let (be, done) = (&be, &done);
+                scope.spawn(move || {
+                    while done.load(Ordering::Acquire) < SENDERS {
+                        if be.drain_mailbox(0).expect("the items are valid").is_none() {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(be.dispatched(), u64::from(SENDERS * EACH));
+        assert!(unregister(id).is_some(), "the handler was registered");
+        drop(be);
+        std::fs::remove_file(&d).expect("the deque's file is removed");
+        std::fs::remove_file(&l).expect("the arena's file is removed");
+    }
+
     #[test]
     fn dispatch_marshal_batch_round_trips_across_mailboxes() {
         let (d, l) = temp_paths("batch");
         // n_mailboxes=4 so 6 items (2 batches of MAILBOX_ITEMS=3
-        // each) land in DIFFERENT mailboxes via round-robin. This
+        // each) land in different mailboxes via round-robin. This
         // eliminates the `publish_to` spin-wait that would deadlock
         // under parallel-test load when only a single mailbox is
         // available and no concurrent drain thread is running. The

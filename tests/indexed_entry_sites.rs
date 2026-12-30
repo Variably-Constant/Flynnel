@@ -1,7 +1,7 @@
 //! `for_each_chunk_indexed_min_leaf` runs every caller's dispatch through
 //! one function that is not generic, and each call still records the site
 //! of the line that made it: two calls on two lines are two sites, each at
-//! its own line of this file, and every item reaches the closure at its
+//! its own line of this file, and every item gets to the closure at its
 //! own index.
 
 use flynnel::JobPlan;
@@ -38,7 +38,7 @@ fn two_calls_on_two_lines_record_two_sites_at_those_lines() {
     }
     for items in [&first_items, &second_items] {
         for (index, value) in items.iter().enumerate() {
-            assert_eq!(*value, index as u64, "item {index} reached the closure at another index");
+            assert_eq!(*value, index as u64, "item {index} got to the closure at another index");
         }
     }
 }

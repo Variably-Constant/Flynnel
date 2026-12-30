@@ -1,8 +1,9 @@
-//! How the pool's workers wait, at the package's root as the crate
-//! re-exports it at its own: the spin window, which the adaptive
-//! controller may decide, and the counts of how waiting workers spent and
-//! ended their waits. The controller's own reading sits under
-//! `flynnel.sched`, where the crate keeps it.
+//! How the pool's workers wait. These functions are at the package's root
+//! because the crate re-exports them at its root: the spin window, which the
+//! adaptive controller can set, and the counts of how waiting workers spent
+//! and ended their waits. Whether the controller is on is read with
+//! flynnel.sched.spin_adaptive, the Python form of the crate's
+//! `sched::spin_adaptive`.
 
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
@@ -19,13 +20,13 @@ fn set_spin_window(rounds: u32) {
     flynnel::set_spin_window(rounds)
 }
 
-/// Turns the adaptive controller, which decides the spin window, on or off.
+/// Turns the adaptive controller, which sets the spin window, on or off.
 #[pyfunction]
 fn set_spin_adaptive(on: bool) {
     flynnel::set_spin_adaptive(on)
 }
 
-/// Whether the adaptive controller decides the spin window.
+/// Whether the adaptive controller sets the spin window.
 #[pyfunction]
 fn spin_adaptive() -> bool {
     flynnel::sched::spin_adaptive()
@@ -37,8 +38,8 @@ fn reset_spin_stats() {
     flynnel::reset_spin_stats()
 }
 
-/// Times the controller has reached a decision, counted from process
-/// start and never reset.
+/// Times the controller has recomputed the spin window, counted from
+/// process start and never reset.
 #[pyfunction]
 fn spin_adapt_decisions() -> u64 {
     flynnel::spin_adapt_decisions()
@@ -74,8 +75,8 @@ fn yield_histogram() -> Vec<u64> {
 }
 
 /// Workers that committed to a park, since process start or the last
-/// reset_spin_stats. With the adaptive controller on, each of its decisions
-/// restarts this count as well.
+/// reset_spin_stats. With the adaptive controller on, each recompute of the
+/// spin window restarts this count as well.
 #[pyfunction]
 fn total_park_events() -> u64 {
     flynnel::total_park_events()
@@ -103,7 +104,7 @@ fn total_sleepless_backoffs() -> u64 {
 }
 
 /// Idle rounds spent in a monitor wait, counted from process start. Zero
-/// unless the spin_monitor switch is on and the host's monitor holds.
+/// unless the spin_monitor switch is on and the host's monitor wait works.
 #[pyfunction]
 fn total_monitor_rounds() -> u64 {
     flynnel::total_monitor_rounds()
@@ -111,7 +112,7 @@ fn total_monitor_rounds() -> u64 {
 
 /// Waits that took the host's monitor for part of a latch spin, counted
 /// from process start. Zero unless the latch_monitor switch is on and the
-/// host's monitor holds.
+/// host's monitor wait works.
 #[pyfunction]
 fn total_latch_monitor_waits() -> u64 {
     flynnel::total_latch_monitor_waits()
@@ -125,9 +126,9 @@ fn total_latch_monitor_arms() -> u64 {
     flynnel::total_latch_monitor_arms()
 }
 
-/// Waits on a shared-memory backend's result cell that reached the monitor
+/// Waits on a shared-memory backend's result cell that got to the monitor
 /// part of their spin, counted from process start. Zero unless the
-/// backend_spin_monitor switch is on and the host's monitor holds.
+/// backend_spin_monitor switch is on and the host's monitor wait works.
 #[pyfunction]
 fn total_backend_monitor_waits() -> u64 {
     flynnel::total_backend_monitor_waits()
@@ -163,8 +164,8 @@ pub fn register(root: &Bound<'_, PyModule>) -> PyResult<()> {
     root.add_function(wrap_pyfunction!(total_backend_monitor_arms, root)?)?;
     let sched = crate::module_at(root, "sched")?;
     sched.add_function(wrap_pyfunction!(spin_adaptive, &sched)?)?;
-    // The line past which a timed yield counts as long, the window a long
-    // yield keeps the process counted as oversubscribed, as timedeltas, and
+    // The line past which a timed yield counts as long, the window for which
+    // a long yield counts the process as oversubscribed, as timedeltas, and
     // the histogram's bucket count.
     let oversubscription = crate::module_at(root, "sched.oversubscription")?;
     oversubscription.add("LONG_YIELD", flynnel::sched::oversubscription::LONG_YIELD)?;

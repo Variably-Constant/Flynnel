@@ -7,32 +7,32 @@ a trial removes it. Across trials that difference is what varies.
 
 Reports the per-trial ratio of the arm under test to the reference, on
 the loaded window and on the retained ratio. The sign convention: above
-one means the arm under test was FASTER.
+one means the arm under test was faster.
 
 Prints how large an effect this many trials could have resolved, so a
 null reads as a bound rather than as an absence. A run that cannot see
 a ten percent regression must not be quoted as evidence there is none.
 
-The arm-state block answers a separate question: whether each arm ran
+The arm-state block covers a separate question: whether each arm ran
 the switch its label claims. `paired_armstate_defect_sample.log` beside
-this file carries an off arm that left the switch unset and so ran it
+this file has an off arm that left the switch unset and so ran it
 on, and is what the refusal is checked against:
 
     python paired_arms_report.py paired_armstate_defect_sample.log \
         oncore_spread=1 oncore_spread=0 1.4
 
 An arm that pins a state rather than flipping a switch names a width
-the `levers:` line does not carry. Its value is read from the
+the `levers:` line does not include. Its value is read from the
 engagement line under the same name and compared literally, so an arm
 labeled `spin_window=500` whose pin did not take is caught the same
-way a lever arm is. `paired_pinstate_defect_sample.log` carries one arm
+way a lever arm is. `paired_pinstate_defect_sample.log` has one arm
 that took and one that did not:
 
     python paired_arms_report.py paired_pinstate_defect_sample.log \
         spin_window=500 spin_window=8 1.4
 
 A label naming a field neither line reports is reported as unverified
-rather than failed: the pin shows up in the decisions section instead,
+rather than failed: the pin shows up in the settings section instead,
 and refusing the table on it would discard a sound run.
 """
 
@@ -61,8 +61,8 @@ ROWS = {
 ENGAGE = re.compile(r"^engagement\s+(.*)$")
 LEVERS = re.compile(r"^levers:\s+(.*)$")
 
-# Fields that are decisions rather than measurements. A switch that
-# moved none of these across its own arms moved no decision, and the
+# Fields that are settings rather than measurements. A switch that
+# moved none of these across its own arms moved no setting, and the
 # ratio below is then a comparison of one arm with itself.
 DECISIONS = {
     "class",
@@ -138,7 +138,7 @@ def parse(path):
 def report_arm_states(per, arms):
     """Whether each arm ran the switch its own label names.
 
-    These labels carry the value: `oncore_spread=1` is an arm that has
+    These labels include the value: `oncore_spread=1` is an arm that has
     to run that lever on. An arm expressing off by leaving the switch
     unset takes whatever the crate defaults to, and three levers default
     on, so a rotation can compare an arm with itself and still produce
@@ -160,16 +160,16 @@ def report_arm_states(per, arms):
                        if field in a.get(name, {}).get("levers", {})})
         if not seen:
             # A pinned-state arm may name something the levers line does
-            # not carry; the engagement line reports it under the same
+            # not include; the engagement line reports it under the same
             # name.
             seen = sorted({a[name]["engage"][field]
                            for a in per.values()
                            if field in a.get(name, {}).get("engage", {})})
             where = "engagement"
         # An arm label writes a switch as 1 or 0 and a width as itself,
-        # and either line can carry either kind: spin_window reads 500 on
-        # the levers line beside booleans. What the field holds decides
-        # how to read the label, not which line it came from.
+        # and either line can have either kind: spin_window reads 500 on
+        # the levers line beside booleans. The field's value sets how to
+        # read the label, not which line it came from.
         boolean = bool(seen) and set(seen) <= {"true", "false"}
         want = ("true" if raw == "1" else "false") if boolean else raw
         if not seen:
@@ -187,17 +187,17 @@ def report_arm_states(per, arms):
     if unchecked:
         # An arm that pins a state rather than flipping a switch names a
         # width, not a lever, and the `levers:` line has no such field.
-        # That is unverifiable HERE, which is not the same as wrong:
+        # That is unverifiable here, which is not the same as wrong:
         # refusing the table on it discards a sound run. The section
         # below reads the state the arms actually ran, so the check moves
         # there rather than being skipped.
         print(f"{unchecked} arm label(s) name nothing either line reports. "
               "That is unverified, not failed: confirm the arms differ from "
-              "the decisions section below before reading the table.")
+              "the settings section below before reading the table.")
 
 
 def report_engagement(per, under_test, reference):
-    """Which decisions moved between the two arms, before any ratio.
+    """Which settings moved between the two arms, before any ratio.
 
     A mechanism that never ran produces the same clean rows as one that
     ran and did not help, so a ratio is only a reading of a switch once
@@ -217,12 +217,12 @@ def report_engagement(per, under_test, reference):
              and (seen[under_test].get(k) or seen[reference].get(k))]
     print()
     if moved:
-        print("decisions that differ between the arms:")
+        print("settings that differ between the arms:")
         for k in moved:
             print(f"  {k:<14} {under_test}={sorted(seen[under_test].get(k, []))} "
                   f"{reference}={sorted(seen[reference].get(k, []))}")
     else:
-        print("NO DECISION MOVED between these arms. Every field the switch "
+        print("No setting moved between these arms. Every field the switch "
               "controls reads alike on both, so the table below compares "
               "something with itself.")
 
@@ -262,7 +262,7 @@ def report(per, under_test, reference, max_busy=None, counters=(), unpinned=Fals
           f"{under_test} was faster.")
     if max_busy is not None:
         def quiet(arm):
-            # Both samplers answer -1 when their own reading failed, and
+            # Both samplers return -1 when their own reading failed, and
             # a missing figure is no reading at all. Neither is a quiet
             # box, and a bare `<= max_busy` admits the first as the
             # quietest one possible.
@@ -271,7 +271,7 @@ def report(per, under_test, reference, max_busy=None, counters=(), unpinned=Fals
 
         kept = {t: a for t, a in per.items()
                 if all(quiet(a.get(n, {})) for n in (under_test, reference))}
-        print(f"Trials where either arm reached {max_busy} busy cores at either "
+        print(f"Trials where either arm had {max_busy} busy cores at either "
               f"end, or failed to sample, are dropped: "
               f"{len(per) - len(kept)} of {len(per)} gone.")
         print("A window is judged on the worse of its two ends. A quiet gate is")
@@ -288,7 +288,7 @@ def report(per, under_test, reference, max_busy=None, counters=(), unpinned=Fals
     # A counter from the engagement line is comparable the same way and
     # is sometimes the only thing that reads. A count covers the whole
     # run where throughput is a rate over one window, so where the load
-    # is duty-cycled the window carries the load's phase and the count
+    # is duty-cycled the window includes the load's phase and the count
     # does not.
     metrics = [("thr", "loaded"), ("ret", "retained"), ("ctl", "control")]
     metrics += [("engage:" + f, f) for f in counters]
@@ -341,7 +341,7 @@ if __name__ == "__main__":
         sys.exit(2)
     data, unpinned = parse(sys.argv[1])
     if not data:
-        print("NO ARM LINES PARSED. A log from a run that died before its")
+        print("No arm lines parsed. A log from a run that died before its")
         print("first arm reads the same as one that never wrote them.")
         sys.exit(1)
     bound = float(sys.argv[4]) if len(sys.argv) > 4 else None

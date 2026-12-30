@@ -1,7 +1,8 @@
-//! The scheduler's switches under `flynnel.sched.levers`. Each answers
-//! what its environment variable set in this process: the crate reads the
-//! variable once, on the first ask from anywhere in the process, and every
-//! later answer is that reading. A switch that ships on is turned off by
+//! The scheduler's switches, at `flynnel.sched.levers`. Each function
+//! returns the setting in effect in this process, as read from its
+//! environment variable. The crate reads the variable once, at the first
+//! call from anywhere in the process, and every call after that returns
+//! the same value. A switch that is on by default is turned off by
 //! setting its variable to 0.
 
 use pyo3::prelude::*;
@@ -100,7 +101,7 @@ fn backend_spin_monitor() -> bool {
 }
 
 /// FLYNNEL_LEVER_KERNEL_PHASE_SITES, off unless set: each phase of a
-/// declared kernel learns at a keyed site of its own.
+/// declared kernel records its measurements at a keyed call site of its own.
 #[pyfunction]
 fn kernel_phase_sites() -> bool {
     levers::kernel_phase_sites()

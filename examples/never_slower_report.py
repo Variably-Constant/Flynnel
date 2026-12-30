@@ -98,7 +98,7 @@ def ratio(tip, base):
 def main(paths):
     rows = parse(paths)
     if not rows:
-        print("NO ROWS PARSED - the log carries no SIDE lines, so nothing")
+        print("No rows parsed - the log has no SIDE lines, so nothing")
         print("can be attributed to either tree.")
         return 1
 
@@ -141,7 +141,7 @@ def main(paths):
         # against. One trial has no spread to speak of: min equals max, so
         # the estimate is 1.000 and every difference however small clears
         # it. That is a verdict manufactured from a sample of one.
-        # A spread wider than the difference it is meant to judge decides
+        # A spread wider than the difference it is meant to judge settles
         # nothing. The test "is the shortfall bigger than the noise"
         # passes automatically once the noise is large, so a cell like
         # that is not evidence of no regression; it is evidence that this
@@ -164,7 +164,7 @@ def main(paths):
             undecided.append(
                 f"  reps {reps} load {load}: base varies by {bs:.3f} between its own "
                 f"trials while the tip differs by {deviation:.3f}, so the noise is "
-                f"larger than the effect and this cell decides nothing"
+                f"larger than the effect and this cell settles nothing"
             )
         elif quiet is not None and bs is not None and quiet < 1.0:
             worse_by = 1.0 / quiet
@@ -175,7 +175,7 @@ def main(paths):
                 )
 
     # What else was on the box while this ran. The arms alternate, so
-    # background load reaches both trees and does not bias the
+    # background load gets to both trees and does not bias the
     # comparison; it widens the spread a difference has to clear, which
     # costs sensitivity. A run with foreign processes throughout and no
     # regression found has not shown there is none, only that none was
@@ -189,31 +189,31 @@ def main(paths):
         if busy:
             print("  The comparison survives this because the arms alternate, but")
             print("  the spread is wider than it would be on a quiet box, so a")
-            print("  small regression could sit under it unseen.")
+            print("  small regression could go unseen under it.")
 
     print()
     if undecided:
-        print("CELLS THAT DECIDE NOTHING:")
+        print("Cells that settle nothing:")
         for u in undecided:
             print(u)
         print()
 
     if regressions:
-        print("SLOWER THAN THE BASE BY MORE THAN ITS OWN QUIET SPREAD:")
+        print("Slower than the base by more than its own quiet spread:")
         for r in regressions:
             print(r)
         print()
         print("The criterion is never slower. A quiet figure below one that")
         print("also exceeds the base's trial-to-trial spread is a regression")
-        print("rather than noise, and it stands whatever the loaded arm did.")
+        print("rather than noise, and it counts whatever the loaded arm did.")
     elif not undecided:
         print("No quiet figure fell below the base by more than the base's own")
-        print("trial-to-trial spread, and no cell was too noisy to decide. That")
-        print("is the never-slower half. Whether the tip is FASTER under load is")
+        print("trial-to-trial spread, and no cell was too noisy to settle. That")
+        print("is the never-slower half. Whether the tip is faster under load is")
         print("the retention column, which is a separate claim and needs its own")
         print("reading.")
     else:
-        print("NOTHING IS CONCLUDED ABOUT THE UNDECIDED CELLS ABOVE. A cell whose")
+        print("Nothing is concluded about the unsettled cells above. A cell whose")
         print("noise exceeds the effect passes the never-slower test for the wrong")
         print("reason, and counting that as a pass is how a run that could not")
         print("have seen a regression gets reported as one that found none.")

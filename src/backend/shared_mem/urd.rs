@@ -1,8 +1,8 @@
 //! URD: UMWAIT Rendezvous Deque, MMF-backed.
 //!
 //! Per-thief mailbox cache lines instead of a shared deque. Each
-//! mailbox is one 64-byte line carrying state (8 B) + `MAILBOX_ITEMS
-//! = 3` line items (48 B) + 8 B trailing padding. The owner picks a
+//! mailbox is one 64-byte line with state (8 B) + `MAILBOX_ITEMS
+//! = 3` line items (48 B) + 8 B trailing padding. The owner targets a
 //! mailbox by round-robin (or by an explicit thief target) and
 //! writes the items in; the addressed thief observes the
 //! cache-line transition and reads its items. There is **no
@@ -13,11 +13,11 @@
 //!
 //! Thieves idle on their mailbox's state byte. Every wait begins with
 //! [`SPIN_BEFORE_WAIT`] polls, so a publish already in flight is
-//! caught at spin latency and reaches no monitor at all. What follows
-//! the floor is chosen at runtime from CPUID:
+//! caught at spin latency and gets to no monitor at all. What follows
+//! the floor is set at runtime from CPUID:
 //!
 //! - **WAITPKG available** (Intel Tremont/Tiger Lake+, AMD Zen 5+):
-//!   `UMONITOR` + `UMWAIT` halt until the cache line transitions OR a
+//!   `UMONITOR` + `UMWAIT` halt until the cache line transitions or a
 //!   TSC deadline fires. Power-efficient; the thief doesn't burn
 //!   pipeline slots polling.
 //! - **MONITORX available** (AMD 2015+, everything before Zen 5):
@@ -25,13 +25,13 @@
 //! - **Neither**: [`std::hint::spin_loop`] (PAUSE on x86) in a tight
 //!   Acquire-load loop on the state byte.
 //!
-//! All three end the wait when `state` carries the ready bit for the
+//! All three end the wait when `state` has the ready bit for the
 //! expected epoch.
 //!
 //! What the second stage buys is a core it stops occupying, and that
 //! is measured by the co-runner group in `benches/urd_thief_wait.rs`,
 //! which times the thief's neighbors rather than the thief. Until
-//! that group has run on a host, the choice above rests on the
+//! that group has run on a host, the strategy above is based on the
 //! instruction being present and not on it being cheaper there:
 //! [`crate::sched::sleep::WaitController`] found the same monitor
 //! wait four to fourteen times better on one part and twenty times
@@ -41,8 +41,8 @@
 //! ## Why this shape vs Chase-Lev / LOH / KHPD
 //!
 //! Chase-Lev / LOH / KHPD are *pull-based*: thieves CAS the deque
-//! to discover work. URD is *push-based*: the owner picks the
-//! target thief by writing its mailbox. Two architectural
+//! to discover work. URD is *push-based*: the owner targets a
+//! thief by writing its mailbox. Two architectural
 //! consequences:
 //!
 //! 1. **No CAS contention at the steal site.** N thieves on a
@@ -51,9 +51,9 @@
 //!    mailbox has zero contention because the owner is the only
 //!    writer and the thief is the only reader.
 //! 2. **Owner-controlled distribution.** Round-robin / locality-
-//!    aware / variance-driven targeting is the owner's choice, not
-//!    a thief's victim-pick. The orchestrator gets explicit say in
-//!    which thief does what.
+//!    aware / variance-driven targeting is set by the owner, not by
+//!    a thief's victim draw. The orchestrator controls which thief
+//!    does what.
 //!
 //! Trade-offs: the thief is bound to one mailbox (no work-stealing
 //! between mailboxes), the owner pays one mailbox-spin per publish
@@ -62,14 +62,16 @@
 
 #![allow(clippy::missing_errors_doc)]
 
+use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use memmap2::{MmapMut, MmapOptions};
-
 use super::khpd::LineItem;
+use super::map::{MmapMut, map_file};
+use super::words::{Claim, Wait};
 use crate::cpu_info::{has_monitorx, waitpkg_runs};
 use crate::sched::sleep::{LineStep, LineWait, Monitor};
 
@@ -82,7 +84,7 @@ pub const URD_MAILBOX_SIZE: usize = 64;
 /// Items per mailbox: state (8 B) + 3 * 16 = 56 B; 8 B trailing pad.
 pub const MAILBOX_ITEMS: usize = 3;
 
-/// Wait strategy chosen at runtime per CPUID.
+/// Wait strategy set at runtime per CPUID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitStrategy {
     /// `std::hint::spin_loop` (PAUSE on x86). Universally available
@@ -98,7 +100,7 @@ pub enum WaitStrategy {
     Monitorx,
 }
 
-/// Polls a thief spins before it hands the core back.
+/// Polls a thief spins before it gives the core back.
 ///
 /// The first stage of [`UrdDeque::wait_and_drain`]. A publish already
 /// in flight lands inside this for a few hundred nanoseconds of
@@ -116,10 +118,10 @@ impl WaitStrategy {
     /// The spin runs first and always, and is what makes a short wait
     /// fast. This is the second stage and its job is to stop a long
     /// wait holding a core. They are stages rather than alternatives,
-    /// so a measurement that ranks one against the other is answering
+    /// so a measurement that ranks one against the other addresses
     /// a question neither of them poses.
     ///
-    /// Measured on a 7900X with NO floor, so the monitor wait was
+    /// Measured on a 7900X with no floor, so the monitor wait was
     /// doing the spin's job as well as its own, publish to drained,
     /// best median of three:
     ///
@@ -133,7 +135,7 @@ impl WaitStrategy {
     ///
     /// Slower in three cells of four, which is what a monitor wait
     /// costs when it has to catch wakes the spin would have caught.
-    /// With the floor in front of it those never reach it.
+    /// With the floor in front of it those never get to it.
     ///
     /// # What it gives back is narrower than a core
     ///
@@ -141,7 +143,7 @@ impl WaitStrategy {
     /// waits, so it takes both the physical core's execution
     /// resources and a logical CPU the operating system could have
     /// given to something else. `MWAITX` halts the logical processor,
-    /// which hands the physical core's issue width to its SMT
+    /// which gives the physical core's issue width to its SMT
     /// sibling. It does not deschedule the thread: the kernel still
     /// counts it as occupying that logical CPU, so a runnable thread
     /// elsewhere on the machine does not get one from it.
@@ -174,7 +176,7 @@ impl WaitStrategy {
 const STATE_EMPTY: u64 = 0;
 const CLAIM_READY: u64 = 1;
 
-/// Header sits at file offset 0.
+/// Header is at file offset 0.
 #[repr(C, align(64))]
 pub struct UrdHeader {
     /// Magic constant.
@@ -188,8 +190,8 @@ pub struct UrdHeader {
     pub epoch: AtomicU64,
     /// Padding to push `rr_cursor` to its own cache line.
     pub _pad_meta: [u8; 24],
-    /// Round-robin cursor the owner uses to pick the next target
-    /// mailbox when no explicit target is supplied.
+    /// Round-robin cursor for the owner's next target mailbox when
+    /// no explicit target is supplied.
     pub rr_cursor: AtomicU64,
     /// Padding to round to two cache lines.
     pub _pad_rr: [u8; 56],
@@ -241,20 +243,18 @@ pub struct DrainResult {
     pub items: [LineItem; MAILBOX_ITEMS],
 }
 
-/// MMF-backed URD. Single owner, N pre-configured thieves.
+/// A handle of an MMF-backed URD. The owner publishes through the one that
+/// [`Self::create`] returns, and each thief opens its own with
+/// [`Self::open`] and drains its own mailbox. A handle is `Send` and not
+/// `Sync`, so one thread at a time uses it.
 pub struct UrdDeque {
     _file: File,
     mmap: MmapMut,
     n_mailboxes: usize,
     wait_strategy: WaitStrategy,
+    /// Keeps the handle from being `Sync`.
+    _one_thread: PhantomData<Cell<()>>,
 }
-
-// SAFETY: All fields are Send. The mmap handle is Send+Sync per
-// memmap2. Every mailbox access goes through the per-mailbox
-// state-atomic protocol.
-unsafe impl Send for UrdDeque {}
-// SAFETY: same justification as the Send impl directly above.
-unsafe impl Sync for UrdDeque {}
 
 impl UrdDeque {
     /// Create a fresh URD file with `n_mailboxes` mailboxes (one
@@ -277,7 +277,7 @@ impl UrdDeque {
         // prevent another process from truncating the file. This
         // call site upholds the soundness contract by writing only
         // through the per-mailbox state-atomic protocol.
-        let mut mmap = unsafe { MmapOptions::new().len(size).map_mut(&file)? };
+        let mut mmap = unsafe { map_file(&file, size)? };
 
         let header_ptr = mmap.as_mut_ptr() as *mut UrdHeader;
         // SAFETY: mmap is page-aligned (>= 64-byte alignment); the
@@ -311,6 +311,7 @@ impl UrdDeque {
             mmap,
             n_mailboxes,
             wait_strategy,
+            _one_thread: PhantomData,
         })
     }
 
@@ -328,7 +329,7 @@ impl UrdDeque {
             ));
         }
         // SAFETY: same protocol-only-access justification as `create`.
-        let mmap = unsafe { MmapOptions::new().len(size).map_mut(&file)? };
+        let mmap = unsafe { map_file(&file, size)? };
         let header_ptr = mmap.as_ptr() as *const UrdHeader;
         // SAFETY: map size verified to cover header.
         let (magic, n_mailboxes) =
@@ -357,6 +358,7 @@ impl UrdDeque {
             mmap,
             n_mailboxes,
             wait_strategy,
+            _one_thread: PhantomData,
         })
     }
 
@@ -365,15 +367,15 @@ impl UrdDeque {
         self.n_mailboxes
     }
 
-    /// Wait strategy this URD instance picked (per CPUID).
+    /// Wait strategy this URD instance uses (set per CPUID).
     pub fn wait_strategy(&self) -> WaitStrategy {
         self.wait_strategy
     }
 
     /// Override the wait strategy for benches and tests that need to
-    /// A/B against the auto-picked one.
+    /// A/B against the one set from CPUID.
     ///
-    /// The thief's choice is the one worth measuring rather than
+    /// The thief's wait strategy is the one worth measuring rather than
     /// assuming: a `PAUSE`-spin is already the fastest wake there is,
     /// because it never stopped looking, so replacing it with a
     /// monitor wait trades some of that latency for a core it stops
@@ -384,7 +386,7 @@ impl UrdDeque {
     ///
     /// Panics on a strategy this host cannot execute, since the
     /// alternative is a `#UD` inside the steal path with nothing to
-    /// say which caller asked for it.
+    /// say which caller requested it.
     pub fn set_wait_strategy(&mut self, strategy: WaitStrategy) {
         match strategy {
             WaitStrategy::Waitpkg => assert!(
@@ -423,9 +425,17 @@ impl UrdDeque {
         unsafe { self.mmap.as_ptr().add(off) as *mut Mailbox }
     }
 
-    fn mailbox(&self, idx: usize) -> &Mailbox {
+    /// The state word of mailbox `idx`.
+    fn state(&self, idx: usize) -> &AtomicU64 {
+        // SAFETY: same as mailbox_ptr. The items are not part of the
+        // reference, because another process writes them.
+        unsafe { &(*self.mailbox_ptr(idx)).state }
+    }
+
+    /// The items of mailbox `idx`.
+    fn items(&self, idx: usize) -> *mut [LineItem; MAILBOX_ITEMS] {
         // SAFETY: same as mailbox_ptr.
-        unsafe { &*self.mailbox_ptr(idx) }
+        unsafe { &raw mut (*self.mailbox_ptr(idx)).items }
     }
 
     /// Owner-side: publish `items` to mailbox `target`. Spins until
@@ -446,31 +456,31 @@ impl UrdDeque {
         if items.is_empty() {
             return Ok(0);
         }
-        let mb = self.mailbox(target);
+        let state = self.state(target);
         // Spin-wait for the mailbox to be EMPTY (previous batch
-        // consumed). The owner is on the WRITE side so a brief
+        // consumed). The owner is on the write side so a brief
         // PAUSE-spin is the right primitive here regardless of the
         // thief's WAITPKG availability.
         loop {
-            let s = mb.state.load(Ordering::Acquire);
+            let s = state.load(Ordering::Acquire);
             if s == STATE_EMPTY {
                 break;
             }
             std::hint::spin_loop();
         }
-        // Write items.
-        // SAFETY: mailbox is in-bounds + aligned; we have exclusive
-        // access until the Release-store below transitions state to
-        // READY.
-        unsafe {
-            let mb_ptr = self.mailbox_ptr(target);
-            for (i, item) in items.iter().enumerate() {
-                (*mb_ptr).items[i] = *item;
-            }
+        let to = self.items(target);
+        for (i, item) in items.iter().enumerate() {
+            // The array index tells the compiler that there are at most three
+            // items, so it copies them in place and calls no `memcpy`.
+            //
+            // SAFETY: the array is in the mapping and aligned. The thief
+            // reads it only after the store below, and a mailbox has one
+            // publisher.
+            unsafe { (*to)[i] = *item };
         }
         let epoch = self.header().epoch.load(Ordering::Relaxed);
         let new_state = (epoch << 32) | ((items.len() as u64) << 16) | CLAIM_READY;
-        mb.state.store(new_state, Ordering::Release);
+        state.store(new_state, Ordering::Release);
         Ok(items.len())
     }
 
@@ -480,13 +490,18 @@ impl UrdDeque {
         &self,
         items: &[LineItem],
     ) -> Result<(usize, usize), PublishError> {
+        let target = self.next_target();
+        let n = self.publish_to(target, items)?;
+        Ok((target, n))
+    }
+
+    /// The next round-robin mailbox.
+    fn next_target(&self) -> usize {
         let cursor = self.header().rr_cursor.fetch_add(1, Ordering::Relaxed) as usize;
         // Use modulo (not bit-mask) so non-pow2 mailbox counts work;
         // common case is `n_mailboxes` being a small constant the
         // compiler reduces to a strength-reduced multiply.
-        let target = cursor % self.n_mailboxes;
-        let n = self.publish_to(target, items)?;
-        Ok((target, n))
+        cursor % self.n_mailboxes
     }
 
     /// Thief-side: drain own mailbox if it has READY items.
@@ -497,25 +512,23 @@ impl UrdDeque {
         if mailbox_idx >= self.n_mailboxes {
             return Drain::Empty;
         }
-        let mb = self.mailbox(mailbox_idx);
-        let s = mb.state.load(Ordering::Acquire);
+        let state = self.state(mailbox_idx);
+        let s = state.load(Ordering::Acquire);
         if s & 0xFFFF != CLAIM_READY {
             return Drain::Empty;
         }
         let n_items = ((s >> 16) & 0xFFFF) as usize;
         let n_items = n_items.min(MAILBOX_ITEMS);
-        // SAFETY: state's READY bit is set; the publisher's Release-
-        // store synchronizes-with our Acquire-load above so item
-        // bytes are visible.
-        let result = unsafe {
-            DrainResult {
-                n_items,
-                items: (*self.mailbox_ptr(mailbox_idx)).items,
-            }
-        };
+        // The publisher's Release-store synchronizes-with our
+        // Acquire-load above, so the item bytes are visible.
+        //
+        // SAFETY: the items are in the mapping and aligned. The publisher
+        // writes them again only after the store below, and a mailbox has
+        // one thief.
+        let result = DrainResult { n_items, items: unsafe { self.items(mailbox_idx).read() } };
         // Release the mailbox: state -> EMPTY. The owner's next
         // publish_to(target) spin sees EMPTY and writes.
-        mb.state.store(STATE_EMPTY, Ordering::Release);
+        state.store(STATE_EMPTY, Ordering::Release);
         Drain::Success(result)
     }
 
@@ -524,8 +537,7 @@ impl UrdDeque {
     ///
     /// # A spin floor, then a wait that gives the core back
     ///
-    /// The two are not alternatives and choosing between them was the
-    /// mistake. A `PAUSE`-spin is the fastest wake there is, because
+    /// The two are not alternatives; the wait uses both. A `PAUSE`-spin is the fastest wake there is, because
     /// it never stopped looking, and it is also the most expensive
     /// way to be idle, because it holds a logical CPU and issues into
     /// the pipeline for as long as it waits. Which matters depends
@@ -534,9 +546,9 @@ impl UrdDeque {
     ///
     /// So the thief spins for [`SPIN_BEFORE_WAIT`] polls, which
     /// covers a publish already in flight at the cost of a few
-    /// hundred nanoseconds, and then hands the core back through
+    /// hundred nanoseconds, and then gives the core back through
     /// whatever monitor wait the host has. A wait that ends quickly
-    /// never reaches the second stage; one that does not was going to
+    /// never gets to the second stage; one that does not was going to
     /// be expensive either way and now costs a core less. This is the
     /// shape [`crate::sched::sleep::Parker`] already uses, where the
     /// spin floor precedes the park.
@@ -546,7 +558,7 @@ impl UrdDeque {
     /// four (1.54 against 2.00 us idle at a 50 us inter-arrival).
     /// That measured the first stage's job and said nothing about the
     /// second's, which is the core a long wait returns; the spin
-    /// floor keeps the former and the monitor wait supplies the
+    /// floor covers the former and the monitor wait supplies the
     /// latter.
     ///
     /// `deadline_tsc` bounds the monitor waits, not the call: past it
@@ -558,9 +570,9 @@ impl UrdDeque {
         if mailbox_idx >= self.n_mailboxes {
             return Drain::Empty;
         }
-        let mb = self.mailbox(mailbox_idx);
-        let state_addr = (&raw const mb.state).cast::<u8>();
-        let ready = || mb.state.load(Ordering::Acquire) & 0xFFFF == CLAIM_READY;
+        let state = self.state(mailbox_idx);
+        let state_addr = core::ptr::from_ref(state).cast::<u8>();
+        let ready = || state.load(Ordering::Acquire) & 0xFFFF == CLAIM_READY;
         let mut spins = 0u32;
         let mut wait: Option<LineWait> = None;
         loop {
@@ -568,7 +580,7 @@ impl UrdDeque {
                 break;
             }
             // The floor: a publish already on its way lands here and
-            // the thief never reaches a monitor wait at all.
+            // the thief never gets to a monitor wait at all.
             if spins < SPIN_BEFORE_WAIT {
                 spins += 1;
                 std::hint::spin_loop();
@@ -586,7 +598,7 @@ impl UrdDeque {
             let monitor = wait.get_or_insert_with(|| LineWait::on(pair));
             // SAFETY: `state_addr` points into the mapping, which lives
             // as long as `self`, and the strategy was checked against
-            // this host when it was picked or set.
+            // this host when it was detected or set.
             if unsafe { monitor.step(state_addr, deadline_tsc, ready) } == LineStep::Over {
                 std::hint::spin_loop();
             }
@@ -597,6 +609,51 @@ impl UrdDeque {
     /// Force any dirty pages to disk.
     pub fn flush_to_disk(&self) -> io::Result<()> {
         self.mmap.flush()
+    }
+}
+
+/// A URD for every thread of a process. Each mailbox has a claim for the
+/// thread that fills it and one for the thread that drains it.
+pub(super) struct SharedUrd {
+    deque: UrdDeque,
+    filling: Box<[Claim]>,
+    draining: Box<[Claim]>,
+}
+
+// SAFETY: every access to the mapping is atomic, and the methods here use a
+// mailbox only with its claim.
+unsafe impl Sync for SharedUrd {}
+
+impl SharedUrd {
+    pub(super) fn new(deque: UrdDeque) -> Self {
+        let claims = || (0..deque.n_mailboxes).map(|_| Claim::new()).collect();
+        Self { filling: claims(), draining: claims(), deque }
+    }
+
+    pub(super) fn n_mailboxes(&self) -> usize {
+        self.deque.n_mailboxes
+    }
+
+    /// [`UrdDeque::publish_round_robin`] from any thread.
+    pub(super) fn publish_round_robin(&self, items: &[LineItem]) -> Result<usize, PublishError> {
+        let target = self.deque.next_target();
+        let mut wait = Wait::new();
+        let _claimed = loop {
+            match self.filling[target].take() {
+                Some(claimed) => break claimed,
+                None => wait.step(),
+            }
+        };
+        self.deque.publish_to(target, items)
+    }
+
+    /// [`UrdDeque::drain_mailbox`] from any thread. A mailbox that another
+    /// thread drains at this moment is empty for this one.
+    pub(super) fn drain_mailbox(&self, mailbox_idx: usize) -> Drain {
+        match self.draining.get(mailbox_idx).and_then(Claim::take) {
+            Some(_claimed) => self.deque.drain_mailbox(mailbox_idx),
+            None => Drain::Empty,
+        }
     }
 }
 
@@ -666,7 +723,7 @@ mod tests {
         // with it, so on a host with a monitor wait it is that wait.
         // The floor is why this is not the regression the
         // latency-only comparison suggested: wakes the spin would
-        // have caught never reach here.
+        // have caught never get here.
         let want = if waitpkg_runs() {
             WaitStrategy::Waitpkg
         } else if has_monitorx() {
@@ -684,22 +741,22 @@ mod tests {
         // of four. Pinned so it cannot be tuned to zero without the
         // reason being revisited.
         //
-        // In a const block, so the pin holds at compile time rather
-        // than needing this test to be reached. A value that breaks
+        // In a const block, so the pin is checked at compile time rather
+        // than needing this test to run. A value that breaks
         // it stops the build instead of failing a run somebody has
         // to make.
         const { assert!(SPIN_BEFORE_WAIT >= 64) };
     }
 
     #[test]
-    fn the_thief_never_picks_a_wait_its_host_cannot_execute() {
-        // The strategy names an instruction, so picking one the CPUID
+    fn the_thief_never_uses_a_wait_its_host_cannot_execute() {
+        // The strategy names an instruction, so using one the CPUID
         // probe did not confirm is a `#UD` on the steal path rather
-        // than a wrong answer. Read from the strategy toward the
+        // than a wrong result. Read from the strategy toward the
         // probe, which is the direction that catches a `pick` whose
         // arms have been reordered out from under the detections.
         //
-        // The spin carries no precondition of its own, so its arm
+        // The spin has no precondition of its own, so its arm
         // asserts only that neither monitor wait was available.
         let path = temp_path("strategy_executable");
         let u = UrdDeque::create(&path, 2).expect("create");
@@ -747,7 +804,7 @@ mod tests {
         let (t2, _) = u.publish_round_robin(&items).expect("rr 2");
         u.drain_mailbox(t2);
         let (t3, _) = u.publish_round_robin(&items).expect("rr 3");
-        // The four picks must cover all mailboxes (mod n_mailboxes).
+        // The four targets must cover all mailboxes (mod n_mailboxes).
         let mut targets = [t0, t1, t2, t3];
         targets.sort();
         assert_eq!(targets, [0, 1, 2, 3]);
@@ -809,14 +866,14 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         use std::time::{Duration, Instant};
         let path = temp_path("stress");
-        let u = Arc::new(UrdDeque::create(&path, 4).expect("create"));
-        let n = 400usize;
+        let u = UrdDeque::create(&path, 4).expect("create");
+        let n = if cfg!(miri) { 60 } else { 400usize };
         let consumed = Arc::new(AtomicUsize::new(0));
         let sum = Arc::new(AtomicUsize::new(0));
 
         let mut thieves = Vec::new();
         for tid in 0..4 {
-            let u = Arc::clone(&u);
+            let u = UrdDeque::open(&path).expect("open");
             let consumed = Arc::clone(&consumed);
             let sum = Arc::clone(&sum);
             thieves.push(thread::spawn(move || {

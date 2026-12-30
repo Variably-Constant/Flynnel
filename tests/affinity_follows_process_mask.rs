@@ -4,7 +4,7 @@
 //! that moment, through `sched::host_width::allowed_parallelism`. The
 //! arena is spawned once and its threads outlive a change to the mask,
 //! so a host that narrows after startup would otherwise leave the plan
-//! chunking for threads that cannot reach a core.
+//! chunking for threads that cannot get to a core.
 //!
 //! One test in this binary, deliberately. The affinity mask is
 //! process-wide, so a second test running beside this one would be
@@ -144,7 +144,7 @@ fn set_affinity(_cpus: &[usize]) -> bool {
 
 /// The width once it reads `target`, or whatever it reads at the
 /// deadline. Polls rather than sleeping the re-read cadence, so this
-/// file carries no copy of that interval.
+/// file has no copy of that interval.
 fn width_settling_to(target: usize) -> usize {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

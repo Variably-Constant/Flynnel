@@ -5,9 +5,9 @@
 //! ## The composition insight
 //!
 //! Vyukov per-slot-sequence MPMC (the standard textbook design)
-//! pays CAS-loop overhead on EVERY push (producers contend on
-//! `tail`) and EVERY pop (consumers contend on `head`). Lamport
-//! SPSC pays NO CAS at all - just an Acquire-load + Release-store
+//! pays CAS-loop overhead on every push (producers contend on
+//! `tail`) and every pop (consumers contend on `head`). Lamport
+//! SPSC pays no CAS at all - just an Acquire-load + Release-store
 //! pair per op.
 //!
 //! Composing N producers and M consumers as N*M SPSC rings gives
@@ -28,7 +28,7 @@
 //!
 //! Global FIFO ordering across producers. Items from producer A
 //! and producer B can interleave at the consumer in any drain
-//! order. **Per-producer FIFO IS preserved**: if producer i
+//! order. **Per-producer FIFO is preserved**: if producer i
 //! pushes a then b, the consumer always sees a before b from
 //! that producer's stream.
 //!
@@ -58,7 +58,7 @@ use crate::sched::flynnel_ring_spsc::{
 pub enum ComposedPushResult<T> {
     /// Item enqueued on this producer's dedicated SPSC ring.
     Ok,
-    /// This producer's dedicated ring is full; caller decides
+    /// This producer's dedicated ring is full; it is up to the caller
     /// whether to retry, back off, or drop.
     Full(T),
 }
@@ -164,7 +164,7 @@ impl<T: Send> ComposedMpscConsumer<T> {
     /// Pop one item via round-robin walk across the N rings.
     /// Starts at the current cursor position and probes each
     /// ring once; returns the first item found and advances the
-    /// cursor PAST the ring it took from (so subsequent pops
+    /// cursor past the ring it took from (so subsequent pops
     /// don't starve other producers).
     ///
     /// Empty case: all N rings probed once with no item; returns
@@ -217,7 +217,7 @@ pub static __flynnel_marker_ring_composed_pop: u8 = 0;
 // =====================================================================
 // MPMC grid: N producers x M consumers = N*M SPSC rings.
 // Every (producer i, consumer j) pair shares a dedicated SPSC ring;
-// producer i picks a target column j via round-robin and pushes;
+// producer i targets column j in round-robin order and pushes;
 // consumer j round-robins across its row of N rings.
 // =====================================================================
 
@@ -227,8 +227,8 @@ pub enum GridPushResult<T> {
     /// Item enqueued on some (i, j) ring; the producer's column
     /// cursor advanced.
     Ok,
-    /// Every consumer column the producer probed was full; caller
-    /// decides whether to retry or drop.
+    /// Every consumer column the producer probed was full; it is up
+    /// to the caller whether to retry or drop.
     Full(T),
 }
 
@@ -261,7 +261,7 @@ pub enum GridPopResult<T> {
 
 /// Producer-side handle for the MPMC grid. Holds M dedicated SPSC
 /// producer handles - one per consumer column - and a round-robin
-/// cursor that picks the next consumer to target.
+/// cursor that names the next consumer to target.
 pub struct GridProducer<T: Send> {
     handles: Vec<SpscProducer<T>>,
     cursor: Cell<usize>,
@@ -281,7 +281,7 @@ impl<T: Send> GridProducer<T> {
     }
 
     /// Push an item; tries each consumer column in round-robin
-    /// order. On Ok, the cursor advances PAST the column it
+    /// order. On Ok, the cursor advances past the column it
     /// pushed to (next push starts at the next column). On Full,
     /// the cursor advances by 1 so the next call probes a
     /// different starting column.
@@ -314,7 +314,7 @@ impl<T: Send> GridProducer<T> {
 
 /// Consumer-side handle for the MPMC grid. Owns N dedicated SPSC
 /// consumer handles - one per producer row - and a round-robin
-/// cursor that picks the next producer to drain.
+/// cursor that names the next producer to drain.
 pub struct GridConsumer<T: Send> {
     handles: Vec<SpscConsumer<T>>,
     cursor: Cell<usize>,
@@ -529,7 +529,7 @@ mod tests {
     fn mpmc_grid_consumer_round_robins_across_producers() {
         let grid = new_composed_mpmc::<u32>(3, 1, 4);
         // Each producer pushes one item; producer i targets the
-        // single consumer (no choice).
+        // single consumer (the only one).
         grid.producers[0].push(100).ok();
         grid.producers[1].push(200).ok();
         grid.producers[2].push(300).ok();

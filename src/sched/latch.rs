@@ -17,7 +17,7 @@
 //!
 //! Transitions are all CAS with SeqCst on success, Relaxed on failure.
 //! `Latch::set` is a `swap(SET, AcqRel)` that returns the prior state;
-//! the publisher uses the return value to decide whether to wake a
+//! the publisher uses the return value to check whether to wake a
 //! parked worker (only needed when prior was `SLEEPING`).
 //!
 //! ## The self-invalidation contract
@@ -72,7 +72,7 @@ impl CoreLatch {
     }
 
     /// The address of the state byte, for a monitor wait to watch the
-    /// cache line it sits in. Every store that sets this latch, or
+    /// cache line it is in. Every store that sets this latch, or
     /// moves it through the sleepy handshake, lands on that line.
     #[inline]
     pub(crate) fn line(&self) -> *const u8 {
@@ -136,7 +136,7 @@ impl CoreLatch {
     /// Caller must ensure `this` points to a valid `CoreLatch` for
     /// the duration of the swap. After the swap returns, callers
     /// must not touch any field of `*this` except those captured by
-    /// value BEFORE this call: a parked thread may wake and
+    /// value before this call: a parked thread may wake and
     /// deallocate the latch as soon as it observes `SET`.
     #[inline]
     pub(crate) unsafe fn set(this: *const Self) -> bool {
@@ -157,12 +157,12 @@ impl CoreLatch {
 /// ordering of all effects sequenced before the set).
 ///
 /// `set` takes `*const Self` rather than `&self` to allow the
-/// pointed-to memory to become invalidated DURING the call (a
+/// pointed-to memory to become invalidated during the call (a
 /// parked thread may wake and free the latch). See the module
 /// docs for the discipline this imposes on implementations.
 pub trait Latch {
     /// Set the latch. Implementations must read every field of
-    /// `*this` they need BEFORE the publishing store; after that
+    /// `*this` they need before the publishing store; after that
     /// store, `*this` may be invalidated.
     ///
     /// # Safety
@@ -203,7 +203,7 @@ impl Latch for CoreLatch {
 /// the main thread.
 ///
 /// Lifetime + invalidation: per the `Latch::set` `# Safety` clause,
-/// `set` reads every field BEFORE the publishing CoreLatch store so
+/// `set` reads every field before the publishing CoreLatch store so
 /// the latch may be deallocated by the awakened thread the moment
 /// `is_set` returns true. The `parker.clone()` bumps the parker's
 /// Arc refcount via a heap-allocated control block whose lifetime
@@ -215,7 +215,7 @@ pub struct SpinLatch {
     /// every method.
     pub core: CoreLatch,
     /// Parker for the worker that is sleeping (or is about to
-    /// sleep) on this latch. `Latch::set` clones this Arc BEFORE
+    /// sleep) on this latch. `Latch::set` clones this Arc before
     /// the publishing CoreLatch store so the parker remains valid
     /// even after the awakened worker deallocates the latch's
     /// stack frame.
@@ -262,8 +262,8 @@ impl SpinLatch {
 impl Latch for SpinLatch {
     #[inline]
     unsafe fn set(this: *const Self) {
-        // SAFETY: read the parker Arc BEFORE the publishing
-        // CoreLatch::set store. The parker Arc lives in a heap-
+        // SAFETY: read the parker Arc before the publishing
+        // CoreLatch::set store. The parker Arc is in a heap-
         // allocated control block whose lifetime is independent
         // of the latch's owning stack frame, so the cloned Arc
         // remains valid even after the parked worker observes
@@ -290,8 +290,8 @@ impl Latch for SpinLatch {
 /// leaves the low two bits free for the state. The latch is one pointer
 /// wide, and a set is one swap, as a [`CoreLatch`]'s is.
 ///
-/// The parker is held by address, not by `Arc`. It is the waiting
-/// worker's own and lives in that worker's context for the worker's
+/// The parker is referenced by address, not by `Arc`. It is the waiting
+/// worker's own and is in that worker's context for the worker's
 /// whole life, which outlasts every join the worker is inside.
 pub struct JoinLatch {
     /// The parker's address with the latch state in the low two bits.
@@ -393,9 +393,9 @@ impl Latch for JoinLatch {
 }
 
 /// N-participant wake-capable latch. The inner `CoreLatch` only
-/// transitions to `SET` when a counter reaches zero; each
+/// transitions to `SET` when a counter gets to zero; each
 /// `Latch::set` call decrements the counter. The publisher whose
-/// decrement reaches zero (and only that publisher) is responsible
+/// decrement gets to zero (and only that publisher) is responsible
 /// for unparking the parked waiter.
 ///
 /// Designed for the SIMC `cooperative_join_n` cooperative-vector
@@ -407,7 +407,7 @@ impl Latch for JoinLatch {
 /// existing cooperative.rs path does. This struct centralizes the
 /// pattern so the existing sites can adopt it.
 ///
-/// Lifetime + invalidation: the parker Arc is cloned BEFORE the
+/// Lifetime + invalidation: the parker Arc is cloned before the
 /// CoreLatch publishing store on the final decrement, same
 /// discipline as SpinLatch.
 pub struct CountLatch {
@@ -475,7 +475,7 @@ impl CountLatch {
 impl Latch for CountLatch {
     #[inline]
     unsafe fn set(this: *const Self) {
-        // SAFETY: read both the count cell and the parker BEFORE
+        // SAFETY: read both the count cell and the parker before
         // the final-decrement publishing CoreLatch store. After
         // that store, *this is allowed to be deallocated by the
         // awakened waiter.
@@ -487,7 +487,7 @@ impl Latch for CountLatch {
             // Not the last decrementer; nothing more to publish.
             return;
         }
-        // We are the final decrementer. Clone the parker BEFORE
+        // We are the final decrementer. Clone the parker before
         // the CoreLatch swap so we still have a valid reference
         // even after the awakened waiter deallocates *this.
         let parker = unsafe { (*this).parker.clone() };
@@ -502,34 +502,31 @@ impl Latch for CountLatch {
 }
 
 /// Cross-thread mutex-free wake-capable latch. Used when the
-/// waiter is OUTSIDE the worker pool (the main thread calling
+/// waiter is outside the worker pool (the main thread calling
 /// `arena::join` from outside, or a foreign-language caller that
 /// doesn't own a Parker). The waiter calls `wait()` which uses
 /// `thread::park` to block on the kernel-native futex without
 /// going through Mutex+Condvar; the setter calls `unpark` on the
-/// stored Thread handle after publishing the AtomicBool flag.
+/// stored Thread handle after it sets the state, and only when the
+/// waiter has announced that it is going to park.
 ///
-/// Avoids a Mutex+Condvar pairing: each Mutex lock/unlock on
-/// Linux costs an uncontended atomic CAS (fast) plus, on
-/// contention, a futex syscall, and each Condvar wait/notify is a
-/// futex syscall. The mutex-free design uses just one atomic
-/// store + one unpark syscall on the setter side and one atomic
-/// load + one park syscall on the waiter side - half the syscalls
-/// per side compared to the mutex+condvar pattern. Mirrors
-/// rayon's `LockLatch` lock-free shape.
+/// The latch wakes one waiting thread at once. A second thread that
+/// waits at the same time looks at the state once a millisecond.
 pub struct LockLatch {
-    /// Fast-path state. The waiter checks this before parking;
-    /// the setter publishes Release-true BEFORE the unpark so a
-    /// post-publish waiter observes true on its is_set check and
-    /// skips the park syscall entirely.
-    flag: std::sync::atomic::AtomicBool,
-    /// Handle of the parked waiter thread, published exactly
-    /// once by `wait` BEFORE parking. The setter clones it out
-    /// before the publishing store on `flag` so the parker
-    /// remains valid even if the awakened waiter deallocates
-    /// `*this`.
+    /// `UNSET`, `SLEEPING` or `SET`. The waiter exchanges `UNSET` for
+    /// `SLEEPING` before it parks and the setter exchanges `UNSET` for
+    /// `SET`, so one of the two fails: a failed waiter sees the latch set
+    /// and does not park, and a failed setter sees a waiter to unpark.
+    state: AtomicU8,
+    /// Handle of the waiting thread, stored before `state` reads
+    /// `SLEEPING`. The setter clones it before it stores `SET`, after
+    /// which the woken waiter may free the latch.
     waiter: crate::sched::set_once::SetOnce<std::thread::Thread>,
 }
+
+/// How long a second thread that waits on one [`LockLatch`] sleeps between
+/// two looks at it.
+const SECOND_WAITER_LOOK: std::time::Duration = std::time::Duration::from_millis(1);
 
 impl Default for LockLatch {
     fn default() -> Self {
@@ -542,7 +539,7 @@ impl LockLatch {
     #[inline]
     pub fn new() -> Self {
         Self {
-            flag: std::sync::atomic::AtomicBool::new(false),
+            state: AtomicU8::new(UNSET),
             waiter: crate::sched::set_once::SetOnce::new(),
         }
     }
@@ -556,44 +553,36 @@ impl LockLatch {
         }
         // Fast path: if the latch is already set, return without
         // touching the waiter cell or any park syscalls.
-        if self.flag.load(std::sync::atomic::Ordering::Acquire) {
+        if self.is_set() {
             if locklatch_diagnose_enabled() {
                 notice!("[locklatch] wait exit (fast)  tid={:?}", std::thread::current().id());
             }
             return;
         }
-        // Slow path: publish our Thread handle so the setter
-        // can unpark us. The cell can only be set once per
-        // LockLatch lifetime, which matches the latch's one-
-        // waiter contract. The error path on a duplicate set
-        // means a second wait() call concurrent with the first -
-        // not supported; LockLatch is a single-waiter primitive.
-        // Discard returns Result<(), Thread> on duplicate set;
-        // any wait() call after the first wait() of the same
-        // LockLatch is a contract violation, but we tolerate it
-        // by falling through to the park-retry loop below where
-        // the flag re-check on every wake still produces correct
-        // termination.
-        let our_handle = std::thread::current();
-        drop(self.waiter.set(our_handle));
-        // Race-recovery re-check: the setter might have fired
-        // between our fast-path check and our handle publish.
-        // If so, the setter would observe no waiter handle and
-        // not call unpark; we must observe the flag here so we
-        // do not park forever.
-        if self.flag.load(std::sync::atomic::Ordering::Acquire) {
+        if self.waiter.set(std::thread::current()).is_err() {
+            // The setter unparks the one thread whose handle the latch
+            // holds, so a second waiter looks by itself.
+            while !self.is_set() {
+                std::thread::park_timeout(SECOND_WAITER_LOOK);
+            }
+            return;
+        }
+        // The exchange fails only when the latch is set, and a setter that
+        // found `UNSET` unparks nobody.
+        if self
+            .state
+            .compare_exchange(UNSET, SLEEPING, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             if locklatch_diagnose_enabled() {
                 notice!("[locklatch] wait exit (race)  tid={:?}", std::thread::current().id());
             }
             return;
         }
-        // Park-retry loop: thread::park can return spuriously, so
-        // we re-check the flag on every wake. The setter's unpark
-        // is delivered as a permit to the saved Thread handle, so
-        // any number of pre-park unparks (e.g. from a race where
-        // setter unparks before we reach park) are absorbed and
-        // make the first park return immediately.
-        while !self.flag.load(std::sync::atomic::Ordering::Acquire) {
+        // A park also returns without an unpark, so the state is read
+        // after each one. An unpark that comes before the park makes the
+        // park return at once.
+        while !self.is_set() {
             std::thread::park();
         }
         if locklatch_diagnose_enabled() {
@@ -602,11 +591,11 @@ impl LockLatch {
     }
 
     /// Test whether the latch is SET without blocking. Single
-    /// Acquire load on the fast-path AtomicBool; does not take
-    /// the mutex. Callers spinning on `is_set` before falling
+    /// Acquire load. Callers spinning on `is_set` before falling
     /// through to `wait` pay no syscall per spin iteration.
+    #[inline]
     pub fn is_set(&self) -> bool {
-        self.flag.load(std::sync::atomic::Ordering::Acquire)
+        self.state.load(Ordering::Acquire) == SET
     }
 
     /// Wait for the latch through the ladder a foreign caller wants:
@@ -616,22 +605,22 @@ impl LockLatch {
     /// has a monitor wait, the ladder gains a middle rung: a short
     /// spin floor, then bounded waits on the flag's own cache line,
     /// then the park. The three rungs are one mechanism rather than
-    /// three choices. A `PAUSE` spin is the fastest wake there is,
+    /// three options. A `PAUSE` spin is the fastest wake there is,
     /// because it never stopped looking, and the most expensive way to
     /// be idle, because it issues into the pipeline the whole time; a
     /// monitor wait ends on the same store and issues nothing, so the
     /// hardware thread's sibling gets the core's pipelines; the park
     /// gives the logical processor back and costs a syscall to wake.
-    /// Which rung a wait ends on is decided by how long it turns out
+    /// Which rung a wait ends on depends on how long it turns out
     /// to be, which is not knowable when it starts.
     ///
     /// Returns without waiting once the flag reads set, on any rung.
     pub fn wait_spin_then_monitor(&self, spin_cycles: usize) {
-        // Decided once, before either ladder starts, and the lever is
+        // Picked once, before either ladder starts, and the lever is
         // read first. A host with no monitor wait, or no published
-        // dispatch cost, takes the spin the caller asked for and the
+        // dispatch cost, takes the spin the caller requested and the
         // park after it, which is what it would take with the lever off;
-        // deciding this per round instead would cut that spin to the
+        // setting this per round instead would cut that spin to the
         // floor and make the lever two changes rather than one.
         let monitor = if crate::sched::levers::latch_monitor()
             && crate::sched::par_iter::installed_dispatch_cost_ns()
@@ -656,8 +645,8 @@ impl LockLatch {
         };
 
         // The floor, sized as the mailbox thief's is: long enough that
-        // a set already in flight lands here, short enough that the
-        // pipeline is not held for a wait that was never going to be
+        // a set already in flight lands here, short enough not to
+        // stall the pipeline on a wait that was never going to be
         // short. It is also timed, and that timing is what sizes the
         // rung below it: a PAUSE costs a different number of cycles on
         // every part, so the only way to spend the same wall time the
@@ -673,8 +662,8 @@ impl LockLatch {
         let per_poll = crate::sched::sleep::cycles_now().saturating_sub(floor_start)
             / MONITOR_SPIN_FLOOR as u64;
         // A floor the scheduler interrupted measures the interruption
-        // rather than a PAUSE, and sizing the rung from it would hold
-        // this thread for far longer than the spin it stands in for. A
+        // rather than a PAUSE, and sizing the rung from it would keep
+        // this thread waiting far longer than the spin it replaces. A
         // poll costs 20 to 140 cycles on the parts here, so a reading
         // past this ceiling is not one, and the wait takes the spin the
         // other arm takes instead of a rung it cannot size.
@@ -705,7 +694,7 @@ impl LockLatch {
         // flag anyway.
         let ladder_cycles =
             (spin_cycles.saturating_sub(MONITOR_SPIN_FLOOR) as u64).saturating_mul(per_poll);
-        let line = (&raw const self.flag).cast::<u8>();
+        let line = (&raw const self.state).cast::<u8>();
         crate::sched::sleep::note_latch_monitor_wait(false);
         let ladder_end = crate::sched::sleep::cycles_now().saturating_add(ladder_cycles);
         loop {
@@ -715,7 +704,7 @@ impl LockLatch {
             if self.is_set() {
                 return;
             }
-            // SAFETY: `line` points at this latch's own flag, which
+            // SAFETY: `line` points at this latch's own state, which
             // lives as long as `self`.
             let step = unsafe { monitor.step(line, ladder_end, || self.is_set()) };
             match step {
@@ -758,27 +747,26 @@ fn locklatch_diagnose_enabled() -> bool {
 impl Latch for LockLatch {
     #[inline]
     unsafe fn set(this: *const Self) {
-        // SAFETY: read the waiter handle BEFORE the publishing
-        // flag.store. After the store, the waiter may observe
-        // is_set=true (in its fast-path or race-recovery check)
-        // and deallocate *this. The Thread handle is itself an
-        // Arc<Inner> heap-allocated cell; cloning it bumps the
-        // refcount on the inner before any race window opens, so
-        // the handle remains valid for the post-store unpark even
-        // after *this is invalidated.
-        let waiter_opt = unsafe { (*this).waiter.get().cloned() };
-        // Publishing store. Release ordering pairs with the
-        // waiter's Acquire load on the flag.
-        unsafe { (*this).flag.store(true, std::sync::atomic::Ordering::Release) };
-        // *this may now be invalidated; use waiter_opt only.
-        if let Some(handle) = waiter_opt {
+        // SAFETY: the trait method's contract keeps `*this` valid up to
+        // the exchange that sets it. Nothing of it is touched after one
+        // that succeeds.
+        let found = unsafe {
+            (*this)
+                .state
+                .compare_exchange(UNSET, SET, Ordering::AcqRel, Ordering::Acquire)
+        };
+        if found == Err(SLEEPING) {
+            // SAFETY: a waiter that announced itself frees the latch only
+            // after it reads `SET`, which is stored below. It stored its
+            // handle before `SLEEPING`, which this thread has read.
+            let handle = unsafe { (*this).waiter.get() }
+                .expect("a sleeping waiter has stored its handle")
+                .clone();
+            // SAFETY: as above. The clone keeps the thread's handle alive
+            // when the waiter frees the latch after this store.
+            unsafe { (*this).state.store(SET, Ordering::Release) };
             handle.unpark();
         }
-        // If waiter_opt is None, the waiter hasn't yet published
-        // its handle (race: waiter passed its fast-path check but
-        // hasn't set the cell yet). The waiter's post-publish
-        // re-check of the flag will observe true and return
-        // immediately without parking.
     }
 }
 
@@ -811,7 +799,7 @@ mod tests {
     fn spin_latch_wakes_parked_thread() {
         // E2E test of the SpinLatch wake-capable wrapper. The Parker
         // is constructed on the waiter thread (captures
-        // thread::current() at construction), then handed to the
+        // thread::current() at construction), then passed to the
         // setter thread via a channel along with the latch. This
         // mirrors the real flynnel usage where each worker's parker
         // is owned by that worker, and a thief on a different
@@ -827,7 +815,7 @@ mod tests {
             // so SpinLatch::set's unpark targets the waiting thread.
             let parker = Arc::new(crate::sched::sleep::Parker::new(0));
             let latch = Arc::new(SpinLatch::new(parker));
-            // Hand a clone of the latch to the setter thread.
+            // Pass a clone of the latch to the setter thread.
             tx.send(latch.clone()).unwrap();
             // Sleep handshake on this thread (the parker's owner).
             assert!(latch.get_sleepy(), "fresh latch must accept get_sleepy");
@@ -844,13 +832,13 @@ mod tests {
 
         // Setter on the test main thread: receive the latch and
         // publish SET after a delay long enough for the waiter to
-        // reach the actual park syscall.
+        // get to the actual park syscall.
         let latch = rx.recv().expect("waiter must send latch");
         thread::sleep(Duration::from_millis(50));
         unsafe { Latch::set(&*latch) };
 
         // Waiter must complete within a generous bound; if it hangs
-        // here the unpark from Latch::set never reached the waiter.
+        // here the unpark from Latch::set never got to the waiter.
         let t0 = Instant::now();
         loop {
             if waiter.is_finished() {
@@ -986,6 +974,64 @@ mod tests {
         }
     }
 
+    /// A set that lands while the waiter is on its way to its park, over
+    /// and over, each round a little later than the last. A lost wake
+    /// leaves the waiter parked, which the deadline turns into a failure.
+    #[test]
+    fn a_set_that_meets_the_wait_on_its_way_to_the_park_wakes_it() {
+        const ROUNDS: usize = if cfg!(miri) { 40 } else { 200_000 };
+        let latches: Arc<Vec<LockLatch>> = Arc::new((0..ROUNDS).map(|_| LockLatch::new()).collect());
+        let entered = Arc::new(AtomicUsize::new(0));
+        let left = Arc::new(AtomicUsize::new(0));
+        let waiter = {
+            let (latches, entered, left) =
+                (Arc::clone(&latches), Arc::clone(&entered), Arc::clone(&left));
+            thread::spawn(move || {
+                for (round, latch) in latches.iter().enumerate() {
+                    entered.store(round + 1, Ordering::Release);
+                    latch.wait();
+                    left.store(round + 1, Ordering::Release);
+                }
+            })
+        };
+        for (round, latch) in latches.iter().enumerate() {
+            while entered.load(Ordering::Acquire) <= round {
+                std::hint::spin_loop();
+            }
+            for _ in 0..round % 256 {
+                std::hint::spin_loop();
+            }
+            // SAFETY: the latch lives in the shared vector.
+            unsafe { Latch::set(latch) };
+            let sent = Instant::now();
+            while left.load(Ordering::Acquire) <= round {
+                assert!(
+                    sent.elapsed() < Duration::from_secs(20),
+                    "the waiter of round {round} sleeps on a latch that is set"
+                );
+                thread::yield_now();
+            }
+        }
+        waiter.join().expect("the waiting thread");
+    }
+
+    #[test]
+    fn a_second_thread_that_waits_on_a_lock_latch_returns_too() {
+        let latch = Arc::new(LockLatch::new());
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let latch = Arc::clone(&latch);
+                thread::spawn(move || latch.wait())
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(20));
+        // SAFETY: the latch lives in the `Arc`.
+        unsafe { Latch::set(&*latch) };
+        for waiter in waiters {
+            waiter.join().expect("a waiting thread");
+        }
+    }
+
     #[test]
     fn lock_latch_wakes_cross_thread_waiter() {
         // External-thread pattern: main thread waits via wait();
@@ -1088,7 +1134,7 @@ mod tests {
         assert!(l.get_sleepy());
         let was_sleeping = unsafe { CoreLatch::set(&l) };
         assert!(!was_sleeping, "set must return false when prior was SLEEPY");
-        // Publisher dodged the park: caller never reached fall_asleep.
+        // Publisher dodged the park: caller never got to fall_asleep.
     }
 
     #[test]
@@ -1141,7 +1187,7 @@ mod tests {
     #[test]
     fn set_synchronizes_publisher_and_observer() {
         // Acquire-Release sanity check: data written by the
-        // publisher BEFORE set must be visible to the observer
+        // publisher before set must be visible to the observer
         // after is_set returns true.
         let l = Arc::new(CoreLatch::new());
         let payload: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));

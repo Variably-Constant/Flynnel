@@ -45,7 +45,7 @@
 //! [`super::super::backend::shared_mem::chase_lev_mmf`]; the
 //! result-publication transport is the MMF latch arena at
 //! [`super::super::backend::shared_mem::latch_mmf`]. The high-level
-//! dispatch API that glues these together lives in
+//! dispatch API that glues these together is in
 //! [`super::super::backend::shared_mem::chase_lev_backend`].
 
 #![allow(clippy::missing_errors_doc)]
@@ -104,7 +104,7 @@ pub trait Marshal {
 /// ```
 ///
 /// Each peer process must call this for every Marshal type it needs
-/// to execute. The originator does NOT need to register the handler
+/// to execute. The originator does not need to register the handler
 /// if it only dispatches and never drains.
 pub fn register_marshal_handler<M: Marshal>(
     handler: impl Fn(&[u8]) -> pass_registry::PassResult + Send + Sync + 'static,

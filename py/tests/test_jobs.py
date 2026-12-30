@@ -1,5 +1,5 @@
 """The job protocol: a kernel's job, driven by its caller on threads of
-its own or by drive_serial, answers what the kernel's function answers, to
+its own or by drive_serial, returns what the kernel's function returns, to
 the bit."""
 
 import array
@@ -24,7 +24,7 @@ def doubles(values):
 
 def drive_on_threads(job, workers=4, phase=0):
     """Runs each phase's blocks from `phase` on a thread pool, ends the
-    phase, and answers the job's answer."""
+    phase, and returns the job's result."""
     with ThreadPoolExecutor(workers) as pool:
         while (count := job.blocks(phase)) is not None:
             list(pool.map(lambda block: job.run(phase, block), range(count)))
@@ -33,7 +33,7 @@ def drive_on_threads(job, workers=4, phase=0):
     return job.finish()
 
 
-def test_array_jobs_driven_on_threads_answer_as_their_kernels():
+def test_array_jobs_driven_on_threads_match_their_kernels():
     assert list(drive_on_threads(kernels.map_job(DATA, MapOp.Square))) == list(
         kernels.map(DATA, MapOp.Square)
     )
@@ -54,7 +54,7 @@ def test_array_jobs_driven_on_threads_answer_as_their_kernels():
     )
 
 
-def test_drive_serial_answers_as_the_kernel():
+def test_drive_serial_matches_the_kernel():
     assert list(kernels.drive_serial(kernels.map_job(DATA, MapOp.Abs))) == list(
         kernels.map(DATA, MapOp.Abs)
     )
@@ -98,12 +98,12 @@ def test_a_job_refuses_blocks_run_outside_its_protocol():
     assert BlockError.__module__ == "flynnel.kernels"
 
 
-def test_a_job_answers_once():
+def test_a_job_returns_its_result_once():
     job = kernels.map_job(DATA, MapOp.Square)
     kernels.drive_serial(job)
-    with pytest.raises(RuntimeError, match="answers once"):
+    with pytest.raises(RuntimeError, match="returns its result only once"):
         job.finish()
-    with pytest.raises(RuntimeError, match="answers once"):
+    with pytest.raises(RuntimeError, match="returns its result only once"):
         job.blocks(0)
     early = kernels.sort_job(DATA)
     with pytest.raises(RuntimeError, match="phase 0 is open"):
@@ -121,7 +121,7 @@ def test_a_refused_argument_raises_when_the_job_is_made(tmp_path):
         kernels.file_hash_check_job([str(path)], [])
 
 
-def test_file_jobs_answer_rows_from_the_callers_route(tmp_path):
+def test_file_jobs_return_rows_from_the_callers_route(tmp_path):
     good = tmp_path / "good.txt"
     good.write_bytes(b"one panic\ntwo\n")
     missing = tmp_path / "missing.txt"
@@ -152,7 +152,7 @@ def test_one_large_files_hash_job_runs_a_second_phase_of_subtrees(tmp_path):
     assert hashed.rows[0].hash == kernels.file_hash([str(big)]).rows[0].hash
 
 
-def test_text_jobs_answer_as_the_text_kernels():
+def test_text_jobs_match_the_text_kernels():
     found = drive_on_threads(kernels.search_text_job(TEXT, "ERROR"))
     expected = kernels.search_text(TEXT, "ERROR")
     assert [(m.index, m.byte_index, m.line_number, m.line) for m in found] == [

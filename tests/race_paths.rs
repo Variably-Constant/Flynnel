@@ -1,10 +1,10 @@
 //! The racing entries, including what each does with nothing to race.
 //!
 //! Racing is non-deterministic by construction, so these assert the
-//! contracts rather than a particular winner: that the value handed
-//! back is the one the reported variant produced, that a quorum is the
+//! contracts rather than a particular winner: that the value
+//! returned is the one the reported variant produced, that a quorum is the
 //! size it promised, that every explorer's vote was counted, and that
-//! an empty race answers rather than panicking. Where a test needs a
+//! an empty race returns rather than panicking. Where a test needs a
 //! deterministic winner it removes the race instead of hoping: every
 //! other arm declines, or cannot finish until a peer cancels it.
 
@@ -23,8 +23,8 @@ fn plan(n: usize) -> JobPlan {
 }
 
 #[test]
-fn race_variants_labels_the_answer_with_the_arm_that_produced_it() {
-    // Three distinguishable answers: whichever wins, the tag and the
+fn race_variants_labels_the_result_with_the_arm_that_produced_it() {
+    // Three distinguishable results: whichever wins, the tag and the
     // value must agree. A mislabeled winner is a silently wrong
     // precision claim.
     let (value, variant) = race_variants(&plan(3), |_| Some(1u32), |_| Some(2u32), |_| 3u32);
@@ -39,10 +39,10 @@ fn race_variants_labels_the_answer_with_the_arm_that_produced_it() {
 #[test]
 fn race_variants_falls_through_to_correct_when_no_tier_is_tolerable() {
     // Both tolerable tiers decline, so there is no race left and the
-    // answer is determined.
+    // result is determined.
     let (value, variant) = race_variants(&plan(3), |_| None::<u32>, |_| None::<u32>, |_| 42u32);
     assert_eq!(value, 42);
-    assert_eq!(variant, Variant::Correct, "only the correct tier answered");
+    assert_eq!(variant, Variant::Correct, "only the correct tier returned a value");
 }
 
 #[test]
@@ -141,7 +141,7 @@ fn race_quorum_returns_exactly_the_quorum_it_was_asked_for() {
 }
 
 #[test]
-fn race_quorum_clamps_a_quorum_larger_than_the_field_and_answers_an_empty_one() {
+fn race_quorum_clamps_a_quorum_larger_than_the_field_and_returns_an_empty_one() {
     let n = 4usize;
     let all = race_quorum(&plan(n), n, 99, |i, _t| i);
     assert_eq!(all.len(), n, "a quorum past the field size is the whole field");
@@ -161,7 +161,7 @@ fn race_refute_reports_which_side_settled_it() {
 }
 
 #[test]
-fn race_agree_reaches_consensus_only_when_the_votes_line_up() {
+fn race_agree_finds_consensus_only_when_the_votes_line_up() {
     let n = 5usize;
     match race_agree(&plan(n), n, n, |_| 99u32) {
         Agreement::Consensus { value, agree, total } => {
@@ -169,7 +169,7 @@ fn race_agree_reaches_consensus_only_when_the_votes_line_up() {
             assert_eq!(agree, n, "every explorer agreed");
             assert_eq!(total, n);
         }
-        other => panic!("unanimous explorers must reach consensus, got {other:?}"),
+        other => panic!("unanimous explorers must come to consensus, got {other:?}"),
     }
 
     // Every explorer disagrees, so the largest bloc is one.
@@ -185,7 +185,7 @@ fn race_agree_reaches_consensus_only_when_the_votes_line_up() {
 #[test]
 fn race_agree_counts_a_majority_that_clears_the_threshold() {
     // Three of five agree on 1; a threshold of three is met, four is
-    // not, and the same votes decide both.
+    // not, and the same votes settle both.
     let n = 5usize;
     let vote = |i: usize| if i < 3 { 1u32 } else { i as u32 };
     match race_agree(&plan(n), n, 3, vote) {
@@ -206,7 +206,7 @@ fn race_agree_counts_a_majority_that_clears_the_threshold() {
 }
 
 #[test]
-fn race_agree_answers_an_empty_field() {
+fn race_agree_handles_an_empty_field() {
     match race_agree(&plan(0), 0, 1, |i| i as u32) {
         Agreement::Split { plurality, total } => {
             assert_eq!(plurality, 0);
@@ -260,7 +260,7 @@ fn race_tournament_keeps_promoting_until_one_candidate_is_left() {
     let got = race_tournament(&plan(n), n, 2, 1, |id, budget| id as u32 * budget, |a, b| a > b);
     let (idx, score) = got.expect("a tournament with candidates has a winner");
     assert_eq!(idx, n - 1, "the candidate that scores highest at every budget wins");
-    assert!(score > 0, "the winner carries the score from its final round");
+    assert!(score > 0, "the winner has the score from its final round");
     assert!(
         race_tournament(&plan(0), 0, 2, 1, |id, _b| id, |a, b| a > b).is_none(),
         "an empty tournament has no winner"
@@ -273,11 +273,11 @@ fn race_tournament_treats_an_eta_below_two_as_two() {
     // what stops the loop.
     let n = 8usize;
     let got = race_tournament(&plan(n), n, 0, 1, |id, _b| id as u32, |a, b| a > b);
-    assert_eq!(got.map(|(i, _)| i), Some(n - 1), "the race terminated and picked the best");
+    assert_eq!(got.map(|(i, _)| i), Some(n - 1), "the race terminated and returned the best");
 }
 
 #[test]
-fn race_statistical_finds_the_dominant_candidate_and_answers_an_empty_field() {
+fn race_statistical_finds_the_dominant_candidate_and_handles_an_empty_field() {
     let n = 4usize;
     let opts = StatOpts {
         value_range: 1.0,
@@ -300,7 +300,7 @@ fn race_statistical_finds_the_dominant_candidate_and_answers_an_empty_field() {
 }
 
 #[test]
-fn race_statistical_minimizes_when_asked_to() {
+fn race_statistical_minimizes_when_requested() {
     let n = 4usize;
     let opts = StatOpts {
         value_range: 1.0,
@@ -315,7 +315,7 @@ fn race_statistical_minimizes_when_asked_to() {
 }
 
 #[test]
-fn a_cancel_token_composed_by_hand_carries_the_signal() {
+fn a_cancel_token_composed_by_hand_passes_the_signal() {
     // The documented use for a caller building its own race on join.
     let token = CancelToken::new();
     assert!(!token.is_canceled(), "a fresh token is not canceled");
@@ -333,7 +333,7 @@ const PEER_WAIT: Duration = Duration::from_secs(5);
 
 /// The budget [`explorers_started_in_time`] gives its explorers: far
 /// past the time a dispatch takes to start them, so only an explorer
-/// held back until the clock ran out misses it.
+/// delayed until the clock ran out misses it.
 const EXPLORE_BUDGET: Duration = Duration::from_secs(1);
 
 /// Waits until a peer cancels `token` or [`PEER_WAIT`] passes, and
@@ -356,7 +356,7 @@ fn probed_plan() -> JobPlan {
     plan
 }
 
-/// A plan the tier pick runs on the calling thread, both halves of
+/// A plan the tier step runs on the calling thread, both halves of
 /// every fork in turn.
 fn inline_plan() -> JobPlan {
     let plan = JobPlan::new(4, 100);
@@ -469,7 +469,7 @@ fn race_refute_runs_both_sides_at_once_under_a_plan_routed_inline() {
 }
 
 /// Whether race_variants' fast tier, which declines only once a peer
-/// cancels it, saw the cancel of the two tiers that answer at once.
+/// cancels it, saw the cancel of the two tiers that return at once.
 #[track_caller]
 fn variants_ran_every_tier_at_once(plan: &JobPlan) -> bool {
     let fast_saw_cancel = AtomicBool::new(false);

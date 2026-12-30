@@ -2,7 +2,7 @@
 //!
 //! Same two-role shape as `examples/chase_lev_mmf_steal.rs` and the
 //! three sibling steal demos, but the originator routes through the
-//! dispatcher so different workload shapes pick different backends.
+//! dispatcher so different workload shapes route to different backends.
 //!
 //! Two backends are wired into the dispatcher in this demo:
 //!
@@ -256,13 +256,13 @@ fn run_worker(
             //
             // We can't directly tell from drain_one whether the
             // slot was exit or add. Instead the originator waits
-            // on the exit handle and only signals child-exit AFTER
+            // on the exit handle and only signals child-exit after
             // the latch is set - so by the time we drain the exit
             // slot, the originator's wait_handle returns and the
             // originator sends SIGCHILD by closing stdin / exiting.
             //
             // Simpler: count drained slots; the exit job is the
-            // LAST one the originator sends, so the count maxing
+            // last one the originator sends, so the count maxing
             // out is our signal. The dispatcher_demo schedule sends
             // N_REQUEST_REPLY add jobs + 1 exit on Chase-Lev.
             match cl_be.drain_one() {

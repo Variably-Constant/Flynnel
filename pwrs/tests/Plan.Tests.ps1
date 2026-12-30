@@ -1,10 +1,10 @@
-# The plan family: that a plan carries what it was told, that a change
-# answers a copy, and that a plan reaches the cmdlets that take one.
+# The plan family: that a plan has what it was given, that a change
+# writes a copy, and that a plan gets to the cmdlets that take one.
 #
 # A plan is a value rather than a fluent object, because the binding
-# cannot pass an object holding Rust-only state back into a cmdlet. So
+# cannot pass an object with Rust-only state back into a cmdlet. So
 # the assertion that matters most is the last group: a plan built here
-# and handed to a kernel actually governs that kernel.
+# and passed to a kernel actually governs that kernel.
 
 BeforeAll {
     . (Join-Path $PSScriptRoot 'Common.ps1')
@@ -23,7 +23,7 @@ Describe 'the types this family exports' {
         foreach ($type in $shape.Keys) {
             $properties = @(Get-FlynnelTypeProperty -TypeName $type | ForEach-Object Name)
             foreach ($wanted in $shape[$type]) {
-                $properties | Should -Contain $wanted -Because "$type must carry $wanted"
+                $properties | Should -Contain $wanted -Because "$type must have $wanted"
             }
         }
     }
@@ -52,7 +52,7 @@ Describe 'the types this family exports' {
 }
 
 Describe 'New-FlynnelPlan' {
-    It 'carries the size and batch it was built with' {
+    It 'has the size and batch it was built with' {
         $p = New-FlynnelPlan -KOuter 8 -BatchSize 100000
         $p.KOuter | Should -Be 8
         $p.BatchSize | Should -Be 100000
@@ -66,7 +66,7 @@ Describe 'New-FlynnelPlan' {
 
     It 'leaves every option it was not given unset' {
         # An option nobody gave must be null and not a zero, or a plan
-        # would silently carry a cost estimate of nought.
+        # would silently have a cost estimate of nought.
         $p = New-FlynnelPlan -KOuter 8 -BatchSize 1000
         foreach ($name in 'Workers', 'NumaHint', 'HwClass', 'Variant', 'LeafShape',
                           'PerItemNs', 'TaskOverheadNs', 'Shape', 'DequeTierHint') {
@@ -98,7 +98,7 @@ Describe 'New-FlynnelPlan' {
         $warnings.Count | Should -Be 0
     }
 
-    It 'answers to its Fly alias' {
+    It 'runs under its Fly alias' {
         (New-FlyPlan -KOuter 4 -BatchSize 16).KOuter | Should -Be 4
     }
 }
@@ -174,7 +174,7 @@ Describe '[Flynnel.JobPlan]::new' {
         $plan[0].TaskOverheadNs | Should -BeNullOrEmpty
     }
 
-    It 'governs a kernel it is handed to' {
+    It 'governs a kernel it is passed to' {
         $data = 1..2000 | ForEach-Object { [double]$_ }
         $pinned = [Flynnel.JobPlan]::new(10, 2000, $null, $false, $null, $null, $null, $false, 1)
         $got = Invoke-FlynnelMap -InputObject $data -Operation Square -Plan $pinned
@@ -184,7 +184,7 @@ Describe '[Flynnel.JobPlan]::new' {
 }
 
 Describe 'Update-FlynnelPlan' {
-    It 'answers a copy and leaves the original alone' {
+    It 'writes a copy and leaves the original alone' {
         $base = New-FlynnelPlan -KOuter 8 -BatchSize 1000
         $changed = Update-FlynnelPlan -Plan $base -Workers 3
         $changed.Workers | Should -Be 3
@@ -204,7 +204,7 @@ Describe 'Update-FlynnelPlan' {
         $next.Variant | Should -Be ([Flynnel.Variant]::Faithful)
     }
 
-    It 'carries every value back out' {
+    It 'returns every value it was given' {
         $p = Update-FlynnelPlan -Plan (New-FlynnelPlan -KOuter 8 -BatchSize 1000) `
             -HwClass Avx2 -Variant Faithful -LeafShape Gather `
             -DequeTierHint IntraCcx -MailboxRouting
@@ -215,7 +215,7 @@ Describe 'Update-FlynnelPlan' {
         $p.MailboxRouting | Should -BeTrue
     }
 
-    It 'composes, each call answering a further copy' {
+    It 'composes, each call writing a further copy' {
         $p = New-FlynnelPlan -KOuter 8 -BatchSize 1000 |
             Update-FlynnelPlan -Smt |
             Update-FlynnelPlan -Workers 4 |
@@ -235,14 +235,14 @@ Describe 'Update-FlynnelPlan' {
         $base.Background | Should -BeFalse
         $background = $base | Update-FlynnelPlan -Background
         $background.Background | Should -BeTrue
-        $base.Background | Should -BeFalse -Because 'the change answers a copy'
+        $base.Background | Should -BeFalse -Because 'the change writes a copy'
         ($background | Update-FlynnelPlan -Background:$false).Background | Should -BeFalse
     }
 
-    It 'runs a kernel under a background plan to its whole answer while nothing is in the foreground' {
+    It 'runs a kernel under a background plan to its whole result while nothing is in the foreground' {
         # The pool's own start-up calibration is a foreground dispatch, and a
         # background kernel that meets one writes FlynnelBackgroundStopped
-        # and answers nothing, so a stop is read and the kernel run again.
+        # and writes nothing else, so a stop is read and the kernel run again.
         $data = 1..2000 | ForEach-Object { [double]$_ }
         $want = $data | ForEach-Object { $_ * $_ }
         $background = New-FlynnelPlan -KOuter 10 -BatchSize 2000 | Update-FlynnelPlan -Background
@@ -256,7 +256,7 @@ Describe 'Update-FlynnelPlan' {
                 $answered = $true
             } else {
                 $stops[0].FullyQualifiedErrorId | Should -BeLike 'FlynnelBackgroundStopped*'
-                @($got).Count | Should -Be 0 -Because 'a stopped kernel answers nothing'
+                @($got).Count | Should -Be 0 -Because 'a stopped kernel writes nothing'
                 Start-Sleep -Milliseconds 50
             }
         }
@@ -280,7 +280,7 @@ Describe 'Invoke-FlynnelBackgroundScope' {
             if ($errors.Count -eq 0) {
                 $out[0] | Should -Be 'before'
                 $out[-1] | Should -Be 'after'
-                $out.Count | Should -BeGreaterThan 2 -Because 'the kernel answered between the two'
+                $out.Count | Should -BeGreaterThan 2 -Because 'the kernel wrote its result between the two'
                 $answered = $true
             } else {
                 $errors[0].FullyQualifiedErrorId | Should -BeLike 'FlynnelBackgroundStopped*'
@@ -291,11 +291,11 @@ Describe 'Invoke-FlynnelBackgroundScope' {
     }
 
     It 'ends the script at the kernel that stopped and writes the stop in place of its output' {
-        # A second runspace holds one foreground dispatch on the pool for its
-        # whole run: an exploration whose every arm runs its declared work to
-        # the end, with nothing crossing into the shell but its report. The
-        # scope's script starts once the pool shows foreground work, so the
-        # kernel's first boundary finds it.
+        # A second runspace keeps one foreground dispatch running on the
+        # pool for its whole run: an exploration whose every arm runs its
+        # declared work to the end, with nothing crossing into the shell but
+        # its report. The scope's script starts once the pool shows
+        # foreground work, so the kernel's first boundary finds it.
         $holder = [powershell]::Create()
         $null = $holder.AddScript({
             param($manifest)
@@ -312,7 +312,7 @@ Describe 'Invoke-FlynnelBackgroundScope' {
             # Counted, not enumerated: the enumerator of a running instance's
             # stream waits for the instance to finish.
             (Get-FlynnelPool).ForegroundWaiting | Should -BeTrue -Because (
-                "the holder's exploration holds the pool, with $($holder.Streams.Error.Count) records on its error stream")
+                "the holder's exploration is running on the pool, with $($holder.Streams.Error.Count) records on its error stream")
             $data = [double[]](1..2000)
             $errors = $null
             $out = @(Invoke-FlynnelBackgroundScope {
@@ -327,7 +327,7 @@ Describe 'Invoke-FlynnelBackgroundScope' {
             $null = $holder.EndInvoke($handle)
             $holder.Dispose()
         }
-        # The pool runs the next kernel, outside any scope, to its answer.
+        # The pool runs the next kernel, outside any scope, to its result.
         $after = Invoke-FlynnelMap -InputObject ([double[]](1..4)) -Operation Square
         (Compare-Object $after @(1.0, 4.0, 9.0, 16.0) -SyncWindow 0).Count | Should -Be 0
     }
@@ -423,7 +423,7 @@ Describe 'workload shapes' {
 }
 
 Describe 'Resolve-FlynnelPlan' {
-    It 'carries the plan''s own inputs through unchanged' {
+    It 'passes the plan''s own inputs through unchanged' {
         $plan = New-FlynnelPlan -KOuter 8 -BatchSize 100000 -PerItemNs 200 -TaskOverheadNs 900
         $r = Resolve-FlynnelPlan -Plan $plan
         $r.KOuter | Should -Be $plan.KOuter
@@ -450,7 +450,7 @@ Describe 'Resolve-FlynnelPlan' {
     }
 
     It 'gives a caller who asks for the siblings the siblings' {
-        # The profile decides SMT for a plan that does not say. A plan
+        # The profile sets SMT for a plan that does not say. A plan
         # that does say is the caller's statement and wins over the
         # profile. Neither wins over the leaves: once the timed leaves
         # read uniform, a plan with no call site gives the siblings up,
@@ -463,7 +463,7 @@ Describe 'Resolve-FlynnelPlan' {
             -Profile Streaming -Smt)).EffectiveUseSmt | Should -BeTrue
     }
 
-    It 'answers nothing for the leaf width until both its inputs are set' {
+    It 'reports nothing for the leaf width until both its inputs are set' {
         (Resolve-FlynnelPlan -Plan (New-FlynnelPlan -KOuter 8 -BatchSize 100000)).OptimalChunkCount |
             Should -BeNullOrEmpty
         $one = New-FlynnelPlan -KOuter 8 -BatchSize 100000 -PerItemNs 200 `
@@ -471,7 +471,7 @@ Describe 'Resolve-FlynnelPlan' {
         (Resolve-FlynnelPlan -Plan $one).OptimalChunkCount | Should -BeNullOrEmpty
     }
 
-    It 'answers a count once both are set' {
+    It 'reports a count once both are set' {
         $both = New-FlynnelPlan -KOuter 8 -BatchSize 100000 -PerItemNs 200 -TaskOverheadNs 900
         (Resolve-FlynnelPlan -Plan $both).OptimalChunkCount | Should -BeGreaterThan 0
     }
@@ -488,8 +488,8 @@ Describe 'Resolve-FlynnelPlan' {
     }
 }
 
-Describe 'a plan reaches the cmdlets that take one' {
-    It 'governs a kernel it is handed to' {
+Describe 'a plan gets to the cmdlets that take one' {
+    It 'governs a kernel it is passed to' {
         # The whole reason a plan is a value. A plan that no cmdlet can
         # accept is a plan nobody can use.
         $data = 1..2000 | ForEach-Object { [double]$_ }
@@ -567,7 +567,7 @@ Describe 'Get-FlynnelDispatchProfile' {
 
 Describe 'a plan capped at one worker' {
     # A worker's counters move only for a job it popped from its own
-    # deque or stole from a peer, so a run that never reaches the pool
+    # deque or stole from a peer, so a run that never gets to the pool
     # leaves their total exactly where it was, whatever else the box is
     # doing. The crate's lib test of the same name checks the thread each
     # body ran on.
@@ -586,7 +586,7 @@ Describe 'a plan capped at one worker' {
         }
     }
 
-    It 'keeps <Primitive> off the pool and answers what the pool answers' -TestCases @(
+    It 'keeps <Primitive> off the pool and returns what the pool returns' -TestCases @(
         @{ Primitive = 'ReduceChunks' }
         @{ Primitive = 'CollectIndexed' }
         @{ Primitive = 'ForEachChunk' }

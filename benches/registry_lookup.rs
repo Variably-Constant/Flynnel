@@ -133,7 +133,7 @@ impl<'a> Team<'a> {
     }
 
     /// One round of body `which`, `iters` calls on every member,
-    /// answering the time from the start signal to the last member
+    /// returning the time from the start signal to the last member
     /// finishing.
     fn run(&self, which: usize, iters: u64) -> Duration {
         self.which.store(which, Ordering::Relaxed);
@@ -293,7 +293,7 @@ fn bench_all(c: &mut Criterion) {
         black_box(dispatch_accel(black_box(&plan), op, 1, &[], &[]));
     };
     let pass_run = || {
-        black_box(execute(black_box(&pass))).expect("the handler answers");
+        black_box(execute(black_box(&pass))).expect("the handler returns");
     };
     let bodies: [&(dyn Fn() + Sync); 3] = [&by_id, &accel, &pass_run];
     let names = ["backend_by_id_cpu", "accel_dispatch_cpu", "pass_execute"];

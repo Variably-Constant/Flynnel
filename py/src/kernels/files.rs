@@ -2,7 +2,7 @@
 //! check, the literal search, and line and byte counts, one block per
 //! file, run on the pool with the GIL released.
 //!
-//! A call over many paths answers a [`FileRows`]: a row for each path that
+//! A call over many paths returns a [`FileRows`]: a row for each path that
 //! read and a [`Refusal`] for each path that did not, both in input order,
 //! so a run over a thousand files reports the nine it could not open rather
 //! than raising at the first. Only an argument the kernel cannot take
@@ -93,7 +93,7 @@ impl Route {
     }
 }
 
-/// What a file kernel answered over its paths: a row for each path that
+/// What a file kernel returns over its paths: a row for each path that
 /// read and a refusal for each that did not, both in input order.
 #[pyclass(module = "flynnel.kernels", frozen)]
 pub struct FileRows {
@@ -103,7 +103,7 @@ pub struct FileRows {
 }
 
 impl FileRows {
-    /// An answer over `paths` paths. With none there was nothing to read,
+    /// A result over `paths` paths. With none there was nothing to read,
     /// so no route ran.
     fn new(rows: Vec<Py<PyAny>>, refusals: Vec<Py<Refusal>>, route: Route, paths: usize) -> Self {
         Self {
@@ -171,11 +171,11 @@ pub struct FileMeasure {
     /// The file this describes.
     #[pyo3(get)]
     path: String,
-    /// How many lines it holds. A final line with no terminator counts.
+    /// How many lines it has. A final line with no terminator counts.
     /// Zero from file_byte, which counts no lines.
     #[pyo3(get)]
     lines: u64,
-    /// How many bytes it holds.
+    /// How many bytes it has.
     #[pyo3(get)]
     bytes: u64,
 }
@@ -262,7 +262,7 @@ fn path_strings(paths: Vec<PathBuf>) -> PyResult<Vec<String>> {
     paths.into_iter().map(path_string).collect()
 }
 
-/// A per-path answer as rows and refusals, each row made into its Python
+/// A per-path result as rows and refusals, each row made into its Python
 /// objects by `each`.
 fn per_path<R>(
     py: Python<'_>,
@@ -273,7 +273,7 @@ fn per_path<R>(
 ) -> PyResult<FileRows> {
     if results.len() != paths.len() {
         return Err(PyRuntimeError::new_err(format!(
-            "the kernel answered {} rows for {} paths; this is a defect in the kernel, not in \
+            "the kernel returned {} rows for {} paths; this is a defect in the kernel, not in \
              the input",
             results.len(),
             paths.len()
@@ -302,14 +302,14 @@ fn hash_row(py: Python<'_>, h: kernels::FileHash) -> PyResult<Vec<Py<PyAny>>> {
 // The IO pool route
 // ---------------------------------------------------------------------
 
-/// The warning a hash asked onto the IO pool gives in a process that has
-/// none, in the module's words.
+/// The warning raised when a hash is requested on the IO pool in a process
+/// that has no IO pool, with the same text as the module's.
 const NO_IO_POOL: &CStr = c"this process has no IO pool, so the reads ran on the scheduler's workers. Set FLYNNEL_SCHED_SMT_AS_IO before the first dispatch to create one";
 
-/// Hashes each file on the process-wide IO pool, or answers None when the
+/// Hashes each file on the process-wide IO pool, or returns None when the
 /// process has none. Each file streams through the crate's one-file hash,
-/// so this route answers the root the kernel does. A file whose task
-/// answered nothing, which only a panic in the task can cause, is a
+/// so this route gives the same root as the kernel. A file whose task
+/// returned no result, which only a panic in the task can cause, is a
 /// refusal naming it.
 fn hash_on_io_pool(paths: &[String]) -> Option<Vec<Result<kernels::FileHash, kernels::Refusal>>> {
     let pool = flynnel::sched::io_pool::global_io_pool()?;
@@ -397,8 +397,8 @@ fn file_line<'py>(
 }
 
 /// The byte length of each file in `paths`, from its metadata rather than
-/// its contents, so it answers for a file too large to hold. The line
-/// count is zero because no line was counted.
+/// its contents, so it works for a file too large to read into memory. The
+/// line count is zero because no line was counted.
 #[pyfunction]
 #[pyo3(signature = (paths, *, plan=None))]
 fn file_byte<'py>(
@@ -418,10 +418,10 @@ fn file_byte<'py>(
 /// standard BLAKE3.
 ///
 /// With `use_io_pool` the reads run on the process-wide IO pool, so a
-/// blocking read holds no worker that compute could use. A process with no
-/// IO pool, which is one started without FLYNNEL_SCHED_SMT_AS_IO set,
-/// hashes on the workers instead, warns with a RuntimeWarning, and says so
-/// in the answer's route.
+/// blocking read does not occupy a worker that compute could use. A process
+/// with no IO pool, which is one started without FLYNNEL_SCHED_SMT_AS_IO
+/// set, hashes on the workers instead, warns with a RuntimeWarning, and
+/// reports it in the result's route.
 #[pyfunction]
 #[pyo3(signature = (paths, *, use_io_pool=false, plan=None))]
 fn file_hash<'py>(
@@ -477,7 +477,7 @@ fn file_hash_check<'py>(
     checked_rows(py, checked, &paths, Route::Workers)
 }
 
-/// A manifest check's answer as rows and refusals: every path a row, and
+/// A manifest check's result as rows and refusals: every path a row, and
 /// each unreadable one a refusal as well.
 fn checked_rows(
     py: Python<'_>,
@@ -498,7 +498,7 @@ fn checked_rows(
 
 /// Hashes one file with BLAKE3, streamed through one hasher on the calling
 /// thread with the GIL released, for a caller that runs its own reads. The
-/// root is the one file_hash answers. Raises OSError when the file cannot
+/// root is the one file_hash returns. Raises OSError when the file cannot
 /// be read.
 #[pyfunction]
 fn file_hash_streamed(py: Python<'_>, path: PathBuf) -> PyResult<FileHash> {
@@ -520,7 +520,7 @@ fn refusal_tally(refused: usize, total: usize) -> Option<String> {
 // The file kernels' jobs
 // ---------------------------------------------------------------------
 
-/// The job behind `search_file`, answering its FileRows.
+/// The job behind `search_file`, which returns its FileRows.
 #[pyfunction]
 #[pyo3(signature = (pattern, paths, *, ignore_case=false))]
 fn search_file_job(pattern: &str, paths: Vec<PathBuf>, ignore_case: bool) -> PyResult<jobs::Job> {
@@ -541,7 +541,7 @@ fn search_file_job(pattern: &str, paths: Vec<PathBuf>, ignore_case: bool) -> PyR
     Ok(jobs::Job::new("search_file", owned))
 }
 
-/// The job behind `file_line`, answering its FileRows.
+/// The job behind `file_line`, which returns its FileRows.
 #[pyfunction]
 fn file_line_job(paths: Vec<PathBuf>) -> PyResult<jobs::Job> {
     let owned = jobs::Owned::new(
@@ -556,7 +556,7 @@ fn file_line_job(paths: Vec<PathBuf>) -> PyResult<jobs::Job> {
     Ok(jobs::Job::new("file_line", owned))
 }
 
-/// The job behind `file_byte`, answering its FileRows.
+/// The job behind `file_byte`, which returns its FileRows.
 #[pyfunction]
 fn file_byte_job(paths: Vec<PathBuf>) -> PyResult<jobs::Job> {
     let owned = jobs::Owned::new(
@@ -588,7 +588,7 @@ fn file_hash_job(paths: Vec<PathBuf>) -> PyResult<jobs::Job> {
     Ok(jobs::Job::new("file_hash", owned))
 }
 
-/// The job behind `file_hash_check`, answering its FileRows.
+/// The job behind `file_hash_check`, which returns its FileRows.
 #[pyfunction]
 fn file_hash_check_job(paths: Vec<PathBuf>, manifest: Vec<String>) -> PyResult<jobs::Job> {
     let owned = jobs::Owned::new(

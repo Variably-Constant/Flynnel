@@ -23,7 +23,7 @@
 //! Single Relaxed atomic load + branch (`if !is_enabled() { return; }`).
 //! Per recorded event when on: one `read_tsc()` (~20 cycles) + one
 //! `Vec::push` on a thread-local buffer (amortized O(1)). The
-//! thread-local sits behind `RefCell` so the borrow is cheap and
+//! thread-local is wrapped in a `RefCell` so the borrow is cheap and
 //! single-threaded; no atomics on the recording path.
 //!
 //! # Why a binary (not the bench harness)
@@ -82,7 +82,7 @@ pub enum TraceEvent {
     SlotJobStart = 12,
     /// The wrapped join returned on the primary. Payload = 0.
     SlotJobEnd = 13,
-    /// A parker is about to wait. Payload = the strategy it chose,
+    /// A parker is about to wait. Payload = the strategy it uses,
     /// 0 kernel park, 1 WAITPKG, 2 MONITORX, plus 16 when this park
     /// is one half of a controller probe and is therefore being
     /// timed.
@@ -259,7 +259,7 @@ pub fn is_enabled() -> bool {
     }
 }
 
-/// What `FLYNNEL_TRACE` asks for: on for `1`, `on` or `true`.
+/// What `FLYNNEL_TRACE` sets: on for `1`, `on` or `true`.
 fn trace_from_env() -> u8 {
     let on = std::env::var("FLYNNEL_TRACE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
@@ -267,8 +267,8 @@ fn trace_from_env() -> u8 {
     u8::from(on)
 }
 
-/// Seeds the unset flag from the environment and answers it; a set or
-/// another seed that lands first stands.
+/// Seeds the unset flag from the environment and returns it; a set or
+/// another seed that lands first is the one used.
 #[cold]
 fn seed_from_env() -> bool {
     let from_env = trace_from_env();
@@ -278,8 +278,9 @@ fn seed_from_env() -> bool {
     }
 }
 
-/// Turns the trace ring on or off, answering what it held before: what
-/// the environment asked for when nothing had read or set the flag yet.
+/// Turns the trace ring on or off, and returns the setting it had
+/// before: what the environment set when nothing had read or set the
+/// flag yet.
 ///
 /// Recording is per thread and the rings are drained by
 /// `dump_to_stderr` or a worker flush, so turning it on mid-process
@@ -347,11 +348,11 @@ pub fn reset_current_thread() {
 ///
 /// The ring is left as it is; [`reset_current_thread`] is what empties
 /// it. Only the calling thread's ring can be read, because each ring is
-/// a thread-local: a worker's events reach stderr through
+/// a thread-local: a worker's events go to stderr through
 /// [`request_worker_flush`] and nowhere else.
 ///
-/// A ring records only while [`is_enabled`] answers true and keeps
-/// what it recorded after tracing is turned off, so an empty answer is
+/// A ring records only while [`is_enabled`] returns true and keeps
+/// what it recorded after tracing is turned off, so an empty result is
 /// a thread that recorded nothing since its ring was last emptied.
 /// Reading a thread's ring for the first time allocates it, as its
 /// first event would.

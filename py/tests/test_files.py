@@ -46,7 +46,7 @@ def test_file_byte_reads_the_length_and_counts_no_lines(tmp_path):
     assert (row.path, row.lines, row.bytes) == (path, 0, 5)
 
 
-def test_an_unreadable_path_is_a_refusal_and_the_rest_still_answer(tmp_path):
+def test_an_unreadable_path_is_a_refusal_and_the_rest_are_still_read(tmp_path):
     good = write(tmp_path, "good.txt", b"x\n")
     missing = str(tmp_path / "missing.txt")
     later = write(tmp_path, "later.txt", b"y\nz\n")
@@ -59,7 +59,7 @@ def test_an_unreadable_path_is_a_refusal_and_the_rest_still_answer(tmp_path):
     assert refusal.message.startswith(f"{missing} could not be read: ")
 
 
-def test_search_file_answers_each_matching_line(tmp_path):
+def test_search_file_returns_each_matching_line(tmp_path):
     first = write(tmp_path, "a.txt", b"one\r\nTwo panic\nthree")
     second = write(tmp_path, "b.txt", b"panic\n")
     answer = kernels.search_file("PANIC", [first, second], ignore_case=True)
@@ -83,12 +83,12 @@ def test_a_path_like_crosses_as_its_str(tmp_path):
     assert row.path == str(path)
 
 
-def test_no_paths_answer_no_rows_and_no_route():
+def test_no_paths_give_no_rows_and_no_route():
     answer = kernels.file_line([])
     assert (answer.rows, answer.refusals, answer.route) == ([], [], None)
 
 
-def test_file_hash_answers_the_published_roots(tmp_path):
+def test_file_hash_returns_the_published_roots(tmp_path):
     paths = [write(tmp_path, "empty.bin", b""), write(tmp_path, "abc.bin", b"abc")]
     rows = kernels.file_hash(paths).rows
     assert [(h.path, h.hash, h.bytes) for h in rows] == [
@@ -117,7 +117,7 @@ def test_file_hash_streamed_raises_for_an_unreadable_file(tmp_path):
         kernels.file_hash_streamed(str(tmp_path / "missing.bin"))
 
 
-def test_a_manifest_check_keeps_an_unreadable_file_as_a_failing_row(tmp_path):
+def test_a_manifest_check_includes_an_unreadable_file_as_a_failing_row(tmp_path):
     good = write(tmp_path, "abc.bin", b"abc")
     wrong = write(tmp_path, "wrong.bin", b"abd")
     missing = str(tmp_path / "missing.bin")
@@ -143,9 +143,9 @@ def test_a_manifest_of_another_length_is_refused(tmp_path):
 
 
 def hash_in_a_child(path, smt_as_io):
-    """file_hash(use_io_pool=True) in a fresh interpreter, which decides once
+    """file_hash(use_io_pool=True) in a fresh interpreter, which checks once
     whether it has an IO pool, with FLYNNEL_SCHED_SMT_AS_IO set or removed.
-    Answers the route, the warnings raised and the root."""
+    Returns the route, the warnings raised and the root."""
     env = dict(os.environ)
     env.pop("FLYNNEL_SCHED_SMT_AS_IO", None)
     if smt_as_io:
@@ -171,12 +171,12 @@ def hash_in_a_child(path, smt_as_io):
     return done.stdout.split("\n")[:3]
 
 
-def test_a_hash_asked_onto_a_missing_io_pool_warns_and_runs_on_the_workers(tmp_path):
+def test_a_hash_requested_on_a_missing_io_pool_warns_and_runs_on_the_workers(tmp_path):
     path = write(tmp_path, "abc.bin", b"abc")
     assert hash_in_a_child(path, smt_as_io=False) == ["workers", "1 RuntimeWarning", ABC_ROOT]
 
 
-def test_a_hash_on_the_io_pool_answers_the_same_root(tmp_path):
+def test_a_hash_on_the_io_pool_returns_the_same_root(tmp_path):
     path = write(tmp_path, "abc.bin", b"abc")
     assert hash_in_a_child(path, smt_as_io=True) == ["io_pool", "0 -", ABC_ROOT]
 
@@ -188,7 +188,7 @@ def test_the_tally_is_the_modules_warning():
     )
 
 
-def test_a_plan_changes_how_the_files_are_read_and_never_the_answer(tmp_path):
+def test_a_plan_changes_how_the_files_are_read_and_never_the_result(tmp_path):
     paths = [write(tmp_path, f"{i}.txt", b"line\n" * i) for i in range(1, 9)]
     plain = [(m.lines, m.bytes) for m in kernels.file_line(paths).rows]
     for plan in (

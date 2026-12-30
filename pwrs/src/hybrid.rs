@@ -1,5 +1,5 @@
 //! The CPU half and the device half of one call, and what the
-//! scheduler learns from running them.
+//! scheduler measures when it runs them.
 //!
 //! # These cmdlets measure a placement; they do not transform your
 //! data
@@ -10,9 +10,9 @@
 //! two ways - the calling thread and one backend thread - so on a host
 //! with no device they are strictly slower than the kernel family at
 //! the same work. What they produce that nothing else does is the
-//! measurement: how long each half took, which half the call site has
-//! learned to prefer at this size, and what share of a divisible range
-//! it now gives the CPU.
+//! measurement: how long each half took, which half the call site sets
+//! at this size from what it has measured, and what share of a
+//! divisible range it now gives the CPU.
 //!
 //! So the work is declared and synthetic: `-Count` items of the
 //! module's own making, put through a declared operation `-Repetitions`
@@ -26,7 +26,7 @@
 //! hint is set or the hinted backend is not registered, and the CPU
 //! backend runs the half on a spawned thread. So both halves really do
 //! run concurrently and the reports are real; what they are not is a
-//! device measurement. Every report carries `BackendIsCpu` so a reading
+//! device measurement. Every report includes `BackendIsCpu` so a reading
 //! taken on a deviceless host can never be mistaken for one taken
 //! against a card.
 //!
@@ -43,15 +43,15 @@
 //!
 //! # One call site for the whole module
 //!
-//! The learned state hangs off the caller's source location, and from
-//! the crate's point of view that location is this file. Every script
-//! in a session shares one site per cmdlet, bucketed by `log2(count)`.
-//! `Reset-FlynnelCallSite` clears it, and a script that wants an
-//! unlearned measurement resets first.
+//! The measured state is keyed by the caller's source location, and
+//! from the crate's point of view that location is this file. Every
+//! script in a session shares one site per cmdlet, bucketed by
+//! `log2(count)`. `Reset-FlynnelCallSite` clears it, and a script that
+//! wants a measurement free of earlier calls resets first.
 //!
 //! `Get-FlynnelCallSite` reads the site-wide half of it: the two arm
 //! ewmas and the overall split share. The per-bucket state that
-//! actually decides a placement at one size is not on that row, and
+//! actually sets a placement at one size is not on that row, and
 //! the only reading of it is the report each of these cmdlets
 //! returns. A caller following one bucket watches the reports rather
 //! than the site.
@@ -105,7 +105,7 @@ fn body(op: MapOp, operands: MapOperands) -> PsResult<Body> {
 }
 
 /// One half's work: build its own range of items, put each through the
-/// declared body `reps` times, and answer a checksum.
+/// declared body `reps` times, and return a checksum.
 ///
 /// The checksum is returned rather than discarded so the optimizer
 /// cannot delete the loop, and so the two halves of a shape whose
@@ -118,9 +118,9 @@ fn run_range(
 ) -> f64 {
     let mut acc = 0.0f64;
     for i in lo..hi {
-        // A value that varies with the index and stays in a range every
-        // declared operation answers finitely for: above zero, so Log
-        // and Sqrt are defined, and small, so Exp does not overflow.
+        // A value that varies with the index and stays in a range where
+        // every declared operation gives a finite result: above zero, so
+        // Log and Sqrt are defined, and small, so Exp does not overflow.
         let mut x = 1.0 + (i % 64) as f64 * 0.125;
         for _ in 0..reps {
             each(&mut x);
@@ -133,10 +133,10 @@ fn run_range(
 /// The plan a hybrid call runs under: the caller's, or a bare plan at
 /// this count when none is given.
 ///
-/// The batch size is overwritten either way. The learned model keys on
-/// its base-2 logarithm, so a plan the caller built for another size
-/// would record this call's timings against the wrong bucket and every
-/// later placement decision at both sizes would read them.
+/// The batch size is overwritten either way. The placement model keys
+/// on its base-2 logarithm, so a plan the caller built for another size
+/// would record this call's timings against the wrong bucket, and every
+/// later placement at both sizes would read them.
 fn hybrid_plan(plan: Option<&crate::plan::Plan>, count: u32) -> PsResult<JobPlan> {
     let mut p = match plan {
         Some(p) => p.to_job_plan()?,
@@ -186,8 +186,8 @@ pub struct HybridJoin {
     /// busy the backend half's thread can wait until the CPU half ends.
     pub overlap_ns: u64,
     /// Whether the backend half ran on a thread other than the calling
-    /// thread, which ran the CPU half: the hand-off that lets the two
-    /// run at once.
+    /// thread, which ran the CPU half. That second thread is what lets
+    /// the two run at once.
     pub backend_on_own_thread: bool,
     /// Wall time of the whole call.
     pub total_ns: u64,
@@ -206,13 +206,13 @@ pub struct HybridJoin {
 /// the calling thread and the second on the plan's backend, and reports
 /// what each cost.
 ///
-/// This is the plain MIMT shape with no learning in it: the split is
+/// This is the plain MIMT shape with no adaptation in it: the split is
 /// fixed at -CpuShare and nothing is recorded against the call site.
 /// Measure-FlynnelHybridPlacement and Measure-FlynnelHybridSplit are
-/// the learning forms.
+/// the adaptive forms.
 ///
-/// BackendOnOwnThread says the backend half was handed to a thread of
-/// its own, and OverlapNs how long the two then ran at once, which is
+/// BackendOnOwnThread says the backend half ran on a thread of its
+/// own, and OverlapNs how long the two then ran at once, which is
 /// above zero whenever the host had a processor for each. On a host
 /// with no registered device BackendIsCpu is true and both halves ran
 /// on host threads: still two threads, still concurrent, but not a
@@ -240,15 +240,16 @@ pub struct MeasureFlynnelHybridJoin {
     #[param(position = 1)]
     pub operation: MapOp,
     /// How many times to apply it per item. The lever for per-item
-    /// weight: at one repetition the call is dominated by the hand-off,
-    /// and a shape's breakeven is where it stops being.
+    /// weight: at one repetition, passing the half to the other thread
+    /// costs most of the call, and a shape's breakeven is where it stops
+    /// doing so.
     #[param(position = 2)]
     pub repetitions: Option<u32>,
     /// The CPU half's share in parts per thousand. Half and half when
     /// unset.
     #[param(validate_with = per_mille)]
     pub cpu_share: Option<u32>,
-    /// The plan whose backend hint chooses the device half. A bare plan
+    /// The plan whose backend hint sets the device half. A bare plan
     /// at this count when unset, which resolves to the CPU backend.
     #[param]
     pub plan: Option<crate::plan::Plan>,
@@ -350,7 +351,7 @@ impl MeasureFlynnelHybridJoin {
 // hybrid_auto
 // ---------------------------------------------------------------------
 
-/// Which side a learned call site chose, and what it cost.
+/// Which side an adaptive call site used, and what it cost.
 #[psclass(name = "Flynnel.HybridPlacement")]
 #[derive(Clone, Default)]
 pub struct HybridPlacement {
@@ -373,8 +374,8 @@ pub struct HybridPlacement {
     pub checksum: f64,
 }
 
-/// Runs one declared operation through the placement the call site has
-/// learned for this size, and reports which side that was.
+/// Runs one declared operation through the placement the call site's
+/// measurements set for this size, and reports which side that was.
 ///
 /// The model: a cold size bucket races both sides and times each, a
 /// warm bucket runs only the cheaper side, and every thirty-second call
@@ -382,14 +383,14 @@ pub struct HybridPlacement {
 /// calibration - the first call in a bucket pays double work once,
 /// instead of an offline calibration pass.
 ///
-/// The learned state belongs to this cmdlet, not to your script: the
+/// The measured state belongs to this cmdlet, not to your script: the
 /// site is this module's source location, so every caller in the
 /// session shares one per size bucket. Reset-FlynnelCallSite clears it
 /// and Get-FlynnelCallSite reads it.
 ///
 /// A run of this on a host with no device will settle on Cpu, because
-/// the backend side is the CPU backend reached through a thread
-/// hand-off and is therefore the slower of two identical bodies. That
+/// the backend side is the CPU backend called through another thread,
+/// and is therefore the slower of two identical bodies. That
 /// is the model working, not the model failing.
 ///
 /// # Examples
@@ -418,7 +419,7 @@ pub struct MeasureFlynnelHybridPlacement {
     /// How many times to apply it per item.
     #[param(position = 2)]
     pub repetitions: Option<u32>,
-    /// The plan whose backend hint chooses the device side.
+    /// The plan whose backend hint sets the device side.
     #[param]
     pub plan: Option<crate::plan::Plan>,
     /// Clamp's lower bound.
@@ -448,7 +449,7 @@ impl CmdletJob for MeasureFlynnelHybridPlacement {
 }
 
 impl MeasureFlynnelHybridPlacement {
-    /// Lets the site choose a placement and writes its report to `out`:
+    /// Lets the site set a placement and writes its report to `out`:
     /// the pipeline, or the command's job under -AsJob.
     fn work(&mut self, out: &impl Streams) -> PsResult<()> {
         let _said = crate::notes::say(out)?;
@@ -489,7 +490,7 @@ impl MeasureFlynnelHybridPlacement {
 // hybrid_auto_split_ranges
 // ---------------------------------------------------------------------
 
-/// How a learned split divided one range, and what each side cost.
+/// How an adaptive split divided one range, and what each side cost.
 #[psclass(name = "Flynnel.HybridSplit")]
 #[derive(Clone, Default)]
 pub struct HybridSplit {
@@ -527,8 +528,8 @@ pub struct HybridSplit {
 /// stays even while both sides cost the same per item. On a host with
 /// no device that is the ordinary case, because the backend side is
 /// the CPU backend running the same body, and each side's clock starts
-/// inside its own half so the thread hand-off is outside both
-/// readings. An even split holding there is the model working.
+/// inside its own half, so passing the half to the other thread is
+/// outside both readings. An even split there is the model working.
 ///
 /// -BackendRepetitions is how to see it move. It applies the body more
 /// times on the backend side than on the CPU side, which is a backend
@@ -546,7 +547,7 @@ pub struct HybridSplit {
 /// difference is. -Repetitions is the lever that lifts a per-item cost
 /// far enough above that floor to be resolved.
 ///
-/// The learned state is this module's, shared by every caller in the
+/// The measured state is this module's, shared by every caller in the
 /// session and keyed by size bucket, the same as
 /// Measure-FlynnelHybridPlacement. Reset-FlynnelCallSite clears it.
 ///
@@ -583,7 +584,7 @@ pub struct MeasureFlynnelHybridSplit {
     /// share has no reason to move.
     #[param]
     pub backend_repetitions: Option<u32>,
-    /// The plan whose backend hint chooses the device side.
+    /// The plan whose backend hint sets the device side.
     #[param]
     pub plan: Option<crate::plan::Plan>,
     /// Clamp's lower bound.
@@ -613,7 +614,7 @@ impl CmdletJob for MeasureFlynnelHybridSplit {
 }
 
 impl MeasureFlynnelHybridSplit {
-    /// Splits the items by the learned share and writes the split's
+    /// Splits the items by the measured share and writes the split's
     /// report to `out`: the pipeline, or the command's job under -AsJob.
     fn work(&mut self, out: &impl Streams) -> PsResult<()> {
         let _said = crate::notes::say(out)?;
@@ -676,7 +677,7 @@ pub struct HybridPipelineRun {
     /// Results it produced. Below Inputs would mean a stage dropped
     /// work, which is why the column is here rather than assumed.
     pub outputs: u32,
-    /// Items each input carries through the three stages.
+    /// Items in each input, the same through all three stages.
     pub width: u32,
     /// Wall time of the whole run, from the first input to the last
     /// result.
@@ -727,7 +728,7 @@ pub struct MeasureFlynnelHybridPipeline {
     /// How many inputs to push through.
     #[param(mandatory, position = 0, validate_with = above_zero_u32)]
     pub count: u32,
-    /// How many items each input carries.
+    /// How many items each input has.
     #[param(position = 1)]
     pub width: Option<u32>,
     /// The declared operation the first CPU stage applies.

@@ -131,7 +131,7 @@ extern "C" __global__ void flynnel_ozaki_colexp_f64(
 }
 
 // The 56-bit integer of |x| aligned to exponent `ref`: bit TOP_BIT is
-// the implicit 1 when x sits at the row / column maximum.
+// the implicit 1 when x is at the row / column maximum.
 __device__ __forceinline__ unsigned long long aligned_int(double x, int ref) {
     const int ex = exp_of(x);
     if (ex == NO_EXP) return 0ull;

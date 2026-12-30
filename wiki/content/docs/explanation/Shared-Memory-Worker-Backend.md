@@ -37,14 +37,17 @@ processes that work on different places therefore do not slow each other
 down.
 
 You choose the number of places when you make the files. Flynnel rounds
-both numbers up to a power of two, and it uses the places again in a
-circle. The second file needs a place for every call whose result you have
-not read yet. With fewer places, a new call overwrites an older result.
+both numbers up to a power of two, and it uses the places again.
+
+A call keeps its result place until you read the result. The second file
+therefore needs a place for every call whose result you have not read yet.
+When all places are taken, the next call returns an error and sends
+nothing. Read every result, also when you do not need it. A result that
+nobody reads keeps its place as long as the file is used.
 
 ## The steps of one call
 
-1. The main program takes the next result place and sets its state to
-   "empty".
+1. The main program takes a free result place. Its state is "empty".
 2. It writes the function number, the arguments and the position of the
    result place into the list. After that, it increases the number of
    calls in the list.
@@ -55,7 +58,8 @@ not read yet. With fewer places, a new call overwrites an older result.
 5. It copies the result into the result place. After that, it changes the
    state to "done" or to "failed".
 6. The main program checks the state until it is no longer "empty". It
-   then reads the result and sets the state back to "empty".
+   then reads the result and sets the state back to "empty". The result
+   place is free again.
 
 In steps 2 and 5, the number of calls and the state change last. The other
 process looks only at these two values, so it never reads a call or a
@@ -88,7 +92,7 @@ process has finished:
 | Which process ends | What happens |
 |---|---|
 | A worker process that is not running a call | The calls stay in the list. The other worker processes run them. |
-| A worker process during a call | This call never gets a result. The other calls are not affected. |
+| A worker process during a call | This call never gets a result and keeps its result place. The other calls are not affected. |
 | The main program | The worker processes find no more calls. They continue to look for calls until your code stops them. |
 
 Your main program therefore needs a time limit when it waits for a result.

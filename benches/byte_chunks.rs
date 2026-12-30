@@ -12,7 +12,7 @@
 //!
 //! The `as_chunks` arms of `f64` and `i32` are copies of the crate's
 //! private loops. Each loop's two forms are checked for bit-identical
-//! answers over the same bytes before anything is timed. Each size runs
+//! results over the same bytes before anything is timed. Each size runs
 //! quiet, then beside threads spinning on half and on all of the logical
 //! processors.
 //!
@@ -192,7 +192,7 @@ struct Inputs {
     f32s: Vec<u8>,
 }
 
-/// Every loop's two forms answer the same bits over the same bytes.
+/// Every loop's two forms return the same bits over the same bytes.
 fn check_forms(n: usize) {
     let f = f64_bytes(n);
     let exact: Vec<u64> = f64_chunks_exact(&f).iter().map(|v| v.to_bits()).collect();

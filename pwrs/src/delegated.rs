@@ -1,4 +1,4 @@
-//! One value reached by one thread at a time, with no thread waiting to
+//! One value used by one thread at a time, with no thread waiting to
 //! acquire it: a free value is taken by compare-exchange and called on
 //! the caller's thread; a held one queues the call for the value's own
 //! thread, and the caller waits only for its reply. A release checks the
@@ -8,6 +8,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering, fence};
 use std::panic::{self, AssertUnwindSafe};
 use std::thread::{self, Thread};
+use std::time::Duration;
 
 use flynnel::sched::injector::{Injector, InjectorSteal};
 
@@ -18,18 +19,22 @@ const CALLER: u8 = 1;
 /// The owning thread holds the value and is running the queue.
 const OWNER: u8 = 2;
 
-/// Calls the queue holds before a queuing caller waits for room.
+/// How many calls the queue takes before a queuing caller waits for room.
 const QUEUE_CAPACITY: usize = 256;
+
+/// How long a queued caller sleeps between two looks while the value has no
+/// owning thread to run its call.
+const OWNERLESS_LOOK: Duration = Duration::from_millis(1);
 
 /// A value, its owning thread and the calls queued for it.
 pub(crate) struct Delegated<T: Send + 'static> {
-    /// [`FREE`], [`CALLER`] or [`OWNER`]: the one thread that may reach
+    /// [`FREE`], [`CALLER`] or [`OWNER`]: the one thread that may use
     /// `value`.
     state: AtomicU8,
     value: UnsafeCell<T>,
     /// Calls for the owning thread, in arrival order: null until the
     /// first queued call builds it. Racing builders each make one, the
-    /// first published stands and the others free theirs.
+    /// first published is the one used and the others free theirs.
     queue: AtomicPtr<Injector<Queued<T>>>,
     /// The owning thread's handle: null until the call that claimed its
     /// start has spawned it.
@@ -46,10 +51,10 @@ pub(crate) struct Delegated<T: Send + 'static> {
     queued: core::sync::atomic::AtomicU64,
 }
 
-// SAFETY: `value` is reached only by the thread `state` names. A thread
+// SAFETY: `value` is used only by the thread `state` names. A thread
 // takes the value with a compare-exchange that acquires and gives it back
 // with a store that releases, so no two threads touch it at once and each
-// sees what the previous holder wrote. A value reached from several
+// sees what the previous holder wrote. A value used from several
 // threads in turn needs only that it can move between them.
 unsafe impl<T: Send + 'static> Sync for Delegated<T> {}
 
@@ -62,7 +67,7 @@ struct Queued<T> {
 
 // SAFETY: the job pointer is followed only by the owning thread, while
 // the caller that owns the job waits on it, and the closure and result it
-// carries are `Send` by the bounds on `Delegated::with`.
+// points to are `Send` by the bounds on `Delegated::with`.
 unsafe impl<T> Send for Queued<T> {}
 
 /// A call waiting for the owning thread, and the slot its outcome goes to.
@@ -85,7 +90,7 @@ where
 {
     // SAFETY: as the function's contract states.
     let job = unsafe { &*(job as *const Job<F, R>) };
-    // SAFETY: the job is reached by this thread alone until `done` is set.
+    // SAFETY: the job is used by this thread alone until `done` is set.
     let call = unsafe { (*job.call.get()).take() };
     let outcome = match call {
         Some(call) => panic::catch_unwind(AssertUnwindSafe(|| call(value))),
@@ -155,7 +160,7 @@ impl<T: Send + 'static> Delegated<T> {
 
     /// Run `call` against the value: on this thread when it is free, or on
     /// the owning thread, in arrival order, when another call holds it. A
-    /// panic in `call` reaches this caller either way, and the value is
+    /// panic in `call` gets to this caller either way, and the value is
     /// let go as the panic left it.
     pub(crate) fn with<R, F>(&'static self, call: F) -> R
     where
@@ -193,15 +198,20 @@ impl<T: Send + 'static> Delegated<T> {
         // Against the fence in `release`: either this thread finds the
         // value free and hands it over, or the holder's release finds this
         // call queued and does. A handle still unpublished after the fence
-        // belongs to a start another call holds; that call publishes it,
-        // then queues and hands over itself, and the owning thread drains
-        // this call with its own.
+        // belongs to a start another call holds, which can fail, so until
+        // there is an owning thread this thread runs the queue itself
+        // whenever it finds the value free.
         fence(Ordering::SeqCst);
         if let Some(owner) = owner.or_else(|| self.published_owner()) {
             self.hand_over(owner);
         }
         while !job.done.load(Ordering::Acquire) {
-            thread::park();
+            if self.published_owner().is_some() {
+                thread::park();
+            } else {
+                self.run_queue_if_free();
+                thread::park_timeout(OWNERLESS_LOOK);
+            }
         }
         // SAFETY: `done` was stored after the one write, and only this
         // thread reads.
@@ -210,6 +220,28 @@ impl<T: Send + 'static> Delegated<T> {
             Some(Err(payload)) => panic::resume_unwind(payload),
             None => panic!("a queued call was marked done with no outcome"),
         }
+    }
+
+    /// Runs the queued calls, in arrival order, on this thread when the
+    /// value is free; does nothing when another thread holds it.
+    fn run_queue_if_free(&'static self) {
+        if self
+            .state
+            .compare_exchange(FREE, CALLER, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let held = Held(self);
+        // SAFETY: CALLER gives this thread the value alone until `held`
+        // releases it.
+        let value = unsafe { &mut *self.value.get() };
+        while let InjectorSteal::Success(queued) = self.queue().steal() {
+            // SAFETY: the job's caller waits on it until this sets `done`,
+            // and a queued call is stolen once.
+            unsafe { (queued.run)(queued.job, value) };
+        }
+        drop(held);
     }
 
     /// The published queue, if any call has built it.
@@ -272,7 +304,7 @@ impl<T: Send + 'static> Delegated<T> {
         Some(unsafe { &*fresh })
     }
 
-    /// Let the value go, and hand it to the owning thread when a call is
+    /// Let the value go, and pass it to the owning thread when a call is
     /// queued.
     fn release(&'static self) {
         self.state.store(FREE, Ordering::Release);
@@ -298,7 +330,7 @@ impl<T: Send + 'static> Delegated<T> {
         }
     }
 
-    /// The owning thread: parked until it is handed the value, then
+    /// The owning thread: parked until it receives the value, then
     /// running queued calls in arrival order, and letting the value go
     /// once the queue is empty; a call queued meanwhile takes the value
     /// straight back.
@@ -402,8 +434,49 @@ mod tests {
         assert!(CELL.direct.load(Ordering::Relaxed) >= 1, "and the holder's went direct");
     }
 
+    /// The claim is taken here and never followed by a start, as when the
+    /// start of the owning thread fails in another call.
     #[test]
-    fn a_panic_in_a_call_reaches_its_caller_and_leaves_the_value_usable() {
+    fn a_queued_call_returns_when_the_owning_thread_never_starts() {
+        static CELL: Delegated<u32> = Delegated::new(0, "delegated-test-ownerless");
+        CELL.owner_claimed.store(true, Ordering::Release);
+        let (entered, let_go) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let holder = {
+            let (entered, let_go) = (Arc::clone(&entered), Arc::clone(&let_go));
+            std::thread::spawn(move || {
+                CELL.with(|v| {
+                    entered.store(true, Ordering::Release);
+                    while !let_go.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    *v += 1;
+                });
+            })
+        };
+        while !entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        let waiter = std::thread::spawn(|| {
+            CELL.with(|v| {
+                *v += 1;
+                *v
+            })
+        });
+        while CELL.published_queue().is_none_or(|queue| queue.is_empty()) {
+            std::thread::yield_now();
+        }
+        let_go.store(true, Ordering::Release);
+        holder.join().expect("the holder");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !waiter.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "the queued call never returned");
+            std::thread::yield_now();
+        }
+        assert_eq!(waiter.join().expect("the waiter"), 2);
+    }
+
+    #[test]
+    fn a_panic_in_a_call_gets_to_its_caller_and_leaves_the_value_usable() {
         static CELL: Delegated<u32> = Delegated::new(1, "delegated-test-panic");
         let outcome = std::thread::spawn(|| {
             CELL.with(|v| {
@@ -412,7 +485,7 @@ mod tests {
             })
         })
         .join();
-        assert!(outcome.is_err(), "the panic reached the caller");
+        assert!(outcome.is_err(), "the panic got to the caller");
         assert_eq!(CELL.with(|v| *v), 2, "the value was let go as the panic left it");
     }
 }

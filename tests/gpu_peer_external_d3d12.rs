@@ -476,7 +476,7 @@ fn fill_signal_and_read_back(
     }
     let unblock = Unblock(fence);
 
-    assert_eq!(completed_value(fence), 0, "the queue is held at the fence");
+    assert_eq!(completed_value(fence), 0, "the queue waits at the fence");
 
     let t = peer.submit_user(OP_FILL, Some(buffer), &seed_args(SEED)).expect("submit the fill");
     assert_eq!(peer.wait(t, Duration::from_secs(10)).expect("the fill retires"), STATUS_DONE);
@@ -581,7 +581,7 @@ fn a_d3d12_queue_waits_on_the_peers_signal_and_reads_its_writes() {
 /// resource of its own: the peer imports the heap and maps the buffer's
 /// range of it, and writes land in the placed buffer.
 #[test]
-fn a_buffer_placed_in_a_shared_heap_is_reached_through_the_heap() {
+fn a_buffer_placed_in_a_shared_heap_is_used_through_the_heap() {
     const OFFSET: u64 = 128 * 1024;
     let _device = common::device();
     let (factory, adapter, device, _luid) = d3d12_on_the_peers_adapter();

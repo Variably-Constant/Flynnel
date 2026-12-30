@@ -14,7 +14,8 @@
 //! - [`register_linalg_accel_ops`] + [`bind_linalg_kernels`]: the
 //!   same kernels as [`crate::backend::accel_op`] ops with the CPU
 //!   references in [`cpu`] as their CPU side, so
-//!   [`crate::backend::accel_op::dispatch_accel`] learns placement.
+//!   [`crate::backend::accel_op::dispatch_accel`] sets placement from
+//!   measurements.
 //!
 //! einsum and gemm match [`cpu`] bit for bit (fma in the same order);
 //! the Jacobi ops agree to rounding (tournament vs cyclic pair order).
@@ -153,12 +154,12 @@ pub const SYEV_BISECT_MIN_N: usize = 32;
 /// Jacobi at n = 32.
 pub const GESVD_BISECT_MIN_N: usize = 64;
 
-/// The measured choice for symmetric eigenvalues of dimension `n`.
+/// The faster method, as measured, for symmetric eigenvalues of dimension `n`.
 pub fn syev_method_for(n: usize) -> LinalgMethod {
     if n >= SYEV_BISECT_MIN_N { LinalgMethod::Bisection } else { LinalgMethod::Jacobi }
 }
 
-/// The measured choice for singular values of `m x n` with `m >= n`.
+/// The faster method, as measured, for singular values of `m x n` with `m >= n`.
 pub fn gesvd_method_for(n: usize) -> LinalgMethod {
     if n >= GESVD_BISECT_MIN_N { LinalgMethod::Bisection } else { LinalgMethod::Jacobi }
 }
@@ -199,7 +200,7 @@ pub struct LinalgKernels {
 }
 
 /// Load one PTX module, compiling `cu` with NVRTC when the driver
-/// rejects the checked-in text, and a driver error carrying the refusal
+/// rejects the checked-in text, and a driver error with the refusal
 /// where the host has no NVRTC.
 fn load_module(
     peer: &GpuPeer,
@@ -256,7 +257,7 @@ pub enum EinsumError {
         /// Rank of the shape given for it.
         rank: usize,
     },
-    /// One letter carries two different extents.
+    /// One letter has two different extents.
     ExtentMismatch {
         /// The subscript letter.
         letter: char,
@@ -265,7 +266,7 @@ pub enum EinsumError {
         /// Conflicting extent at a later appearance.
         second: usize,
     },
-    /// An output letter that no operand carries.
+    /// An output letter that no operand contains.
     UnknownOutputAxis(char),
     /// Rank or contraction count above [`EINSUM_MAX_RANK`].
     RankTooLarge(usize),
@@ -292,7 +293,7 @@ impl std::fmt::Display for EinsumError {
 impl std::error::Error for EinsumError {}
 
 /// A parsed contraction: shapes plus the stride / kind tables the
-/// kernel and the CPU reference walk. The tables live in one `i32`
+/// kernel and the CPU reference walk. The tables are in one `i32`
 /// buffer laid out `[a_strides | b_strides | o_strides | c_extents |
 /// a_kind | b_kind]`; [`Self::table_offsets`] gives the six starts.
 #[derive(Debug, Clone)]
@@ -472,7 +473,7 @@ impl EinsumSpec {
 //
 // The launch and host-buffer wrappers below take one parameter per
 // kernel argument; clippy::too_many_arguments is allowed on each
-// because the signature IS the kernel ABI and a parameter struct would
+// because the signature is the kernel ABI and a parameter struct would
 // only re-spell it.
 
 pub(crate) fn check_dim(cond: bool, what: &'static str) -> Result<(), GpuPeerError> {
@@ -1211,12 +1212,12 @@ unsafe fn scatter(dst: usize, at: usize, src: &[f64]) {
 }
 
 /// Batched GEMM over host buffers with the batch split between the
-/// device and the CPU pool by the call site's learned share
+/// device and the CPU pool by the call site's measured share
 /// ([`hybrid_auto_split_ranges`]): the device part runs
 /// [`gemm_batched`], the CPU part [`cpu::gemm_batched`] in runs of
 /// [`TANDEM_CPU_CHUNK`] matrices on the pool. Every item is the same
 /// bit for bit whichever side computed it. Returns the result and
-/// the split report. The share is learned per calling source
+/// the split report. The share is measured per calling source
 /// location and per log2 batch bucket, starting at 500 per mille:
 /// call from one place.
 #[track_caller]
@@ -1237,7 +1238,7 @@ pub fn gemm_tandem_batched(
     check_dim(a.len() == bu * mu * ku, "gemm: a length")?;
     check_dim(b.len() == bu * ku * nu, "gemm: b length")?;
     let (per_a, per_b, per_c) = (mu * ku, ku * nu, mu * nu);
-    // The caller's K_inner hint, resolved once: the CPU half carries
+    // The caller's K_inner hint, resolved once: the CPU half computes
     // this many output cells per k-iteration and the device half is
     // unaffected, so the two halves stay bit-identical either way.
     let lanes = plan.k_inner_lanes();
@@ -1289,8 +1290,8 @@ pub fn gemm_tandem_batched(
 
 /// Batched symmetric eigendecomposition over host buffers with the
 /// batch split between the device ([`syev_auto_batched`]) and the
-/// CPU pool ([`cpu::syev_jacobi_batched`]) by the call site's learned
-/// share, learned per calling source location and per log2 batch
+/// CPU pool ([`cpu::syev_jacobi_batched`]) by the call site's measured
+/// share, measured per calling source location and per log2 batch
 /// bucket from 500 per mille, so call from one place. Eigenvalues
 /// come back ascending for every item, with eigenvectors as columns
 /// when `want_v`, whichever side computed it.
@@ -1356,8 +1357,8 @@ pub fn syev_tandem_batched(
 
 /// Batched SVD over host buffers with the batch split between the
 /// device ([`gesvd_auto_batched`]) and the CPU pool
-/// ([`cpu::gesvd_jacobi_batched`]) by the call site's learned share.
-/// The share is learned per calling source location and per log2
+/// ([`cpu::gesvd_jacobi_batched`]) by the call site's measured share.
+/// The share is measured per calling source location and per log2
 /// batch bucket from 500 per mille, so call from one place. Singular
 /// values come back descending for every item, with the matching
 /// columns of `U` and `V`, whichever side computed it.
@@ -1747,7 +1748,7 @@ pub mod cpu {
         c
     }
 
-    /// [`gemm_batched`] carrying `lanes` output cells through each
+    /// [`gemm_batched`] with `lanes` output cells per
     /// k-iteration instead of one (BLIS K_inner).
     ///
     /// One row element of `a` is read once and applied to `lanes`
@@ -1756,7 +1757,7 @@ pub mod cpu {
     /// cell still accumulates over `k` in the same order against the
     /// same operands, so every cell is bit-identical to
     /// [`gemm_batched`]; what changes is how many of them are in
-    /// flight, which is what lets a row of them sit in registers or a
+    /// flight, which is what lets a row of them stay in registers or a
     /// SIMD lane group rather than one at a time.
     ///
     /// `lanes` of 0 or 1 is the one-cell loop. Columns past the last
@@ -2042,7 +2043,7 @@ pub struct LinalgAccelOps {
 impl LinalgAccelOps {
     /// Unregister all three, so their slots go back and their bindings
     /// and CPU implementations are dropped once no dispatch holds them.
-    /// Answers whether every one was still registered.
+    /// Returns whether every one was still registered.
     pub fn unregister(&self) -> bool {
         let gemm = unregister_accel_op(self.gemm);
         let syev = unregister_accel_op(self.syev);
@@ -2148,7 +2149,7 @@ pub fn bind_linalg_kernels(ops: &LinalgAccelOps, backend: Backend) -> Result<(),
 }
 
 /// Bind the same kernels to `ops` on `be`, registered or not; a dispatch
-/// reaches them while `be` is registered under its id.
+/// gets to them while `be` is registered under its id.
 pub fn bind_linalg_kernels_on(
     ops: &LinalgAccelOps,
     be: &dyn DispatchBackend,

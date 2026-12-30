@@ -2,11 +2,11 @@
 #
 # Surface.Tests.ps1 already checks the mechanical half: that a synopsis
 # is not the syntax line PowerShell substitutes for an absent one, that
-# every command carries at least one example, and that every parameter
+# every command has at least one example, and that every parameter
 # has a description. Those are pass-or-fail and they belong in a suite.
 #
 # What a suite cannot check is whether the prose is any good, and the
-# thing that makes bad prose visible is reading it ALL AT ONCE rather
+# thing that makes bad prose visible is reading it all at once rather
 # than one command at a time. Eighty synopses in one column show the
 # one written in a different voice, the two that say the same thing
 # about different commands, and the one that describes a parameter
@@ -91,7 +91,7 @@ foreach ($cmd in $commands) {
         $code = ($ex.code -replace '\s+', ' ').Trim()
         if ($Full) { "    $code" }
         if (-not $remark -and -not $code) {
-            $problems.Add("$($cmd.Name): an example carries neither a command nor an explanation")
+            $problems.Add("$($cmd.Name): an example has neither a command nor an explanation")
         }
     }
 

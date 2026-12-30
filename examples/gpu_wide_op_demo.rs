@@ -10,7 +10,7 @@
 //! grid=1 (256 threads, one SM - what a doorbell user-op is capped
 //! at) and grid=full (one thread per pixel, the whole device). Both
 //! must produce the same result as a CPU blur; the wide launch is the
-//! answer for a large data-parallel resident op.
+//! right shape for a large data-parallel resident op.
 
 use std::time::Instant;
 
@@ -127,7 +127,7 @@ fn main() {
         (best, out)
     };
 
-    // grid = 1: 256 threads on ONE SM - the doorbell user-op limit.
+    // grid = 1: 256 threads on one SM - the doorbell user-op limit.
     let (g1_us, out1) = bench(&mut peer, 1);
     // grid = full: one thread per pixel, the whole device.
     let (gf_us, outf) = bench(&mut peer, full_grid);

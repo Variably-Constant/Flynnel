@@ -20,9 +20,9 @@
 //! # The quiet arm and the loaded arm are one process
 //!
 //! A lock costs nothing measurable when it is never contended and the
-//! box is idle, so a reading taken only on a quiet machine answers a
+//! box is idle, so a reading taken only on a quiet machine addresses a
 //! question nobody asked. The last group runs the same roots with
-//! half the host's cores busy, and it runs in THIS process, after the
+//! half the host's cores busy, and it runs in this process, after the
 //! quiet groups, on the same build and the same machine state. That
 //! pairing is what makes the loaded row readable: a loaded number on
 //! its own measures the box.
@@ -79,7 +79,7 @@ impl Drop for Load {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         for t in self.threads.drain(..) {
-            // A load thread that will not join has stopped answering
+            // A load thread that will not join has stopped checking
             // its own flag, which would make every later arm loaded.
             // Better to fail here than to report those as quiet.
             t.join().expect("a load thread panicked");

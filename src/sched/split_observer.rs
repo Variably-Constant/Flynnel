@@ -22,7 +22,7 @@
 //!
 //! It does not cover every dispatch. `for_each_chunk` and
 //! `for_each_chunk_indexed` seed from `adaptive_seed_depth` when the
-//! plan carries an authoritative per-item estimate, and that route
+//! plan has an authoritative per-item estimate, and that route
 //! derives its leaf count from the estimate and from observed steals
 //! without consulting this multiplier at all.
 //!
@@ -61,8 +61,8 @@ use crate::sched::io_pool::global_io_pool;
 /// [`crate::sched::par_iter::for_each_chunk`] to size its initial
 /// split budget. Updated by the observer; read on the hot path.
 ///
-/// Default `2` matches the original constant. The observer picks
-/// from `{1, 2, 4}` per the steal-rate and cv^2 thresholds in
+/// Default `2` matches the original constant. The observer sets it
+/// to one of `{1, 2, 4}` by the steal-rate and cv^2 thresholds in
 /// [`sample_and_compute`], and the final value is clamped to
 /// `[1, 8]` (the max of the two axes, capped at 8). Manual
 /// callers via [`set_split_multiplier`] can set any value in the
@@ -77,7 +77,7 @@ static SPLIT_MULTIPLIER: AtomicU32 = AtomicU32::new(2);
 // idling = peers waiting on long chunks. But it conflates "fewer
 // chunks than workers" with "uneven chunks", and the proxy lags by
 // 200ms (the observer's sample period). Direct per-leaf-time
-// variance is a leading indicator: a single bisect call can pick up
+// variance is a leading indicator: a single bisect call can record
 // leaves taking 10x different time within its own lifetime.
 //
 // Three counters, summed atomically across workers:
@@ -103,8 +103,8 @@ static LEAF_COUNT: AtomicU64 = AtomicU64::new(0);
 // Items the recorded leaves covered, and the summed per-item squared
 // time. A leaf's time divided by its item count is what the classifier
 // can read as a property of the work: leaf times alone move when the
-// scheduler changes how finely it splits, and that split is a decision
-// the classifier's own output drives.
+// scheduler changes how finely it splits, and the classifier's own
+// output sets that split.
 static LEAF_ITEMS: AtomicU64 = AtomicU64::new(0);
 static LEAF_SUMSQ_PER_ITEM: AtomicU64 = AtomicU64::new(0);
 
@@ -114,7 +114,7 @@ static LEAF_SUMSQ_PER_ITEM: AtomicU64 = AtomicU64::new(0);
 ///
 /// `nanos` is the wall-clock elapsed time. Implementations should
 /// bracket the leaf body with `read_tsc()` and convert via the
-/// cpu_topology's measured TSC-to-ns ratio, OR use Instant on
+/// cpu_topology's measured TSC-to-ns ratio, or use Instant on
 /// non-x86 hosts. The conversion need not be exact for the
 /// variance to be useful: relative magnitude across leaves is what
 /// matters.
@@ -129,7 +129,7 @@ pub fn record_leaf_time_ns(nanos: u64) {
     let scaled = nanos >> 8;
     LEAF_TIME_SUMSQ.fetch_add(scaled.saturating_mul(scaled), Ordering::Relaxed);
     LEAF_COUNT.fetch_add(1, Ordering::Relaxed);
-    // A bare time carries no item count, so it feeds the leaf
+    // A bare time has no item count, so it feeds the leaf
     // statistics and leaves the per-item ones untouched rather than
     // entering them as one item costing the whole leaf.
 }
@@ -156,7 +156,7 @@ pub fn record_leaf_batch(
     LEAF_SUMSQ_PER_ITEM.fetch_add(sumsq_per_item, Ordering::Relaxed);
     let prior = LEAF_COUNT.fetch_add(count, Ordering::Relaxed);
     // Drive the auto-classify-and-migrate observer at every
-    // AUTO_CLASSIFY_QUANTUM-th leaf so the routing decision tracks
+    // AUTO_CLASSIFY_QUANTUM-th leaf so the active class tracks
     // the workload's actual shape without the application calling
     // migrate_workload_class. Cheap (~2 atomic loads + a few
     // arithmetic ops + maybe one Release-store when classification
@@ -201,7 +201,7 @@ pub struct LeafStats {
     /// matches the `cv2_fixed` consumer's expected scaling.
     pub sumsq_scaled: u64,
     /// Items the observed leaves covered. Zero when no recorded leaf
-    /// carried a count, which the per-item readings report as no
+    /// had a count, which the per-item readings report as no
     /// reading rather than as zero cost.
     pub items: u64,
     /// Sum over leaves of a leaf's squared time divided by its item
@@ -231,7 +231,7 @@ pub fn snapshot_leaf_stats() -> LeafStats {
 /// per-item ns hint. Observer-driven: the first dispatch on a
 /// fresh process pays the classifier-default min_leaf, but
 /// subsequent dispatches (criterion iter loops, multi-call
-/// batches, NMFD repeated calls) use the observed mean to pick
+/// batches, NMFD repeated calls) use the observed mean to set
 /// a sharper granularity.
 ///
 /// Returns the leaf-level mean rather than the per-item mean: observer
@@ -247,7 +247,7 @@ pub fn observed_mean_leaf_ns() -> Option<u64> {
 }
 
 /// Mean cost of one item across the recorded leaves, in nanoseconds, or
-/// `None` below 4 leaves and when no leaf carried an item count.
+/// `None` below 4 leaves and when no leaf had an item count.
 ///
 /// The process-wide counterpart of
 /// [`crate::sched::call_site::CallSiteState::per_item_ns`], and what
@@ -264,7 +264,7 @@ pub fn observed_per_item_ns(stats: LeafStats) -> Option<u64> {
 /// covered, or `None` on the same terms as [`observed_per_item_ns`].
 ///
 /// Also `None` when the mean item costs under 256 ns. The squares are
-/// kept in units of 2^16 square nanoseconds, so a smaller mean squares
+/// stored in units of 2^16 square nanoseconds, so a smaller mean squares
 /// to zero and no spread about it can be read; zero would say the items
 /// were uniform, which nothing measured.
 ///
@@ -277,7 +277,7 @@ pub fn per_item_cv_squared_per_mille(stats: LeafStats) -> Option<u64> {
     }
     // Squared in 128 bits and scaled once, as the recorder forms each
     // leaf's term: scaling the mean first subtracts a smaller square
-    // than the terms carry, and the difference reads as spread.
+    // than the terms contain, and the difference reads as spread.
     let mean_ns = stats.sum_ns / stats.items;
     let mean_sq = ((mean_ns as u128).saturating_mul(mean_ns as u128) >> 16) as u64;
     if mean_sq == 0 {
@@ -299,14 +299,14 @@ pub fn per_item_cv_squared_per_mille(stats: LeafStats) -> Option<u64> {
 /// the mean leaf is under 256 ns: each leaf's time is squared after a
 /// shift by 8, so leaves that short all scale to the same few units and
 /// their spread cannot be read. Zero would say they were uniform, and a
-/// reader acting on that, such as the SMT decision of a plan with no
+/// reader acting on that, such as the SMT setting of a plan with no
 /// call site, would act on a measurement nobody took.
 ///
 /// It is the spread of whole leaves, so it moves when the same work is
-/// split into leaves of different sizes. That is what the split
-/// multiplier wants to know, and it is what a class must not be decided
-/// on, since the class decides the split;
-/// [`per_item_cv_squared_per_mille`] is the reading that holds still.
+/// split into leaves of different sizes. The split multiplier needs
+/// exactly that, and a class must not be set from it, since the class
+/// sets the split;
+/// [`per_item_cv_squared_per_mille`] is the reading that stays still.
 ///
 /// cv^2 interpretation:
 /// - `0..50` (cv < ~0.22): leaves are nearly uniform. Static SLAW
@@ -397,7 +397,7 @@ const MIN_WINDOW_EVENTS: u64 = 100;
 ///
 /// `cv2` is the leaf spread in parts per mille, absent when fewer than
 /// four leaves were timed or when they were too short for their spread
-/// to be read. A window carrying fewer than `MIN_WINDOW_EVENTS` events
+/// to be read. A window with fewer than `MIN_WINDOW_EVENTS` events
 /// returns `current` unchanged.
 fn multiplier_for_window(
     total_pops: u64,
@@ -622,7 +622,7 @@ mod tests {
 
     #[test]
     fn the_window_multiplier_takes_the_higher_of_its_two_signals() {
-        // No steals, wide leaves: the variance axis carries it.
+        // No steals, wide leaves: the variance axis sets it.
         assert_eq!(multiplier_for_window(1000, 0, Some(900), 1), 4);
         // Half the events stolen, even leaves: the steal axis does.
         assert_eq!(multiplier_for_window(500, 500, Some(0), 1), 4);

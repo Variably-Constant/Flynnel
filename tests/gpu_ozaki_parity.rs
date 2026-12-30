@@ -67,7 +67,7 @@ fn check_within_bound(
                 let bound = error_bound(a_row, &b_col);
                 let idx = (item * m + r) * n + c;
                 let err = (got[idx] - reference[idx]).abs();
-                // The reference carries its own rounding; allow it the
+                // The reference has its own rounding; allow it the
                 // same budget.
                 let ratio = err / (2.0 * bound).max(f64::MIN_POSITIVE);
                 worst = worst.max(ratio);

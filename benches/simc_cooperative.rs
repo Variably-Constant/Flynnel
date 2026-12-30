@@ -21,7 +21,7 @@
 //! can pull a closure that was pushed from a core that shares L1d
 //! with a different sibling - the cache hit-rate is random.
 //!
-//! ## Bench-audit (HARD RULE 3)
+//! ## Bench audit (rule 3)
 //!
 //! - **Same payload**: each closure does the same fixed amount of
 //!   pure CPU work (a 1000-iteration u64 xorshift mixer) so the
@@ -30,7 +30,7 @@
 //! - **Same N within a group**: every arm of a group fans out the same
 //!   number of closures, so a group compares shapes and nothing else.
 //!   The sweep runs fourteen widths - 8 through 1024 - which on a
-//!   24-worker host straddle the mailbox gate at 24 and reach 43x the
+//!   24-worker host straddle the mailbox gate at 24 and go to 43x the
 //!   pool. Widths below the gate are the control: both
 //!   flynnel arms run the same code there, so a group that does not
 //!   show them agreeing is not measuring what it claims.
@@ -62,13 +62,13 @@
 //!
 //! ## The two stall instruments
 //!
-//! Both arm a watchdog that prints what a dispatch reached when it
+//! Both arm a watchdog that prints how far a dispatch got when it
 //! stops advancing and then ends the process. They differ in what they
-//! cost a closure, and that difference decides which one can see this
+//! cost a closure, and that difference sets which one can see this
 //! bench's stall at all.
 //!
 //! `FLYNNEL_BENCH_STALL_REPORT=1` records, in every closure, that it
-//! started and finished. It answers a stall with sets rather than an
+//! started and finished. It reports a stall with sets rather than an
 //! event log: the indices that never started, the ones that started and
 //! never finished, and the threads that ran anything. Those are bounded
 //! by the fan-out width whatever the iteration count, where an event
@@ -93,7 +93,7 @@
 //! and a lock per closure, across 1024 closures and sixteen workers, is
 //! enough to close whatever window this needs. The census writes once
 //! per dispatch instead of once per closure, and touches no worker
-//! thread, so a run carrying it is still a run that can stall.
+//! thread, so a run with it is still a run that can stall.
 //!
 //! Neither is on by default and neither measures: a run with either one
 //! diagnoses. Prefer the census first, because a stall it catches is a
@@ -131,8 +131,8 @@ fn fixed_cost_work(seed: u64) -> u64 {
 
 /// What the stall instrument records.
 ///
-/// Ordered by what it costs a closure, which is the axis that decides
-/// whether a run carrying it can still stall.
+/// Ordered by what it costs a closure, which is the axis that sets
+/// whether a run with it can still stall.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Instrument {
     /// Nothing recorded and no watchdog. What a measuring run uses.
@@ -151,7 +151,7 @@ enum Instrument {
 ///
 /// An unset variable is off, which is the default and not a failure. A
 /// variable set to bytes that are not unicode is neither: it was set
-/// deliberately and cannot be read, so it says so rather than reading
+/// deliberately and cannot be read, so it reports it rather than reading
 /// as unset and leaving a diagnostic run silently unarmed.
 fn env_flag(name: &str) -> bool {
     match std::env::var(name) {
@@ -168,7 +168,7 @@ fn env_flag(name: &str) -> bool {
 ///
 /// Read once. `FLYNNEL_BENCH_STALL_REPORT` wins over
 /// `FLYNNEL_BENCH_STALL_CENSUS` when both are set, because the report
-/// is the census plus the per-closure marking: a run asking for both
+/// is the census plus the per-closure marking: a run with both set
 /// gets the one that records more, and takes the report's timings and
 /// the report's odds of stalling with it.
 fn instrument() -> Instrument {
@@ -272,7 +272,7 @@ impl StallWatch {
     fn record_start(&self, i: usize) {
         let generation = self.generation.load(Ordering::Acquire);
         if i < WIDEST_FAN_OUT {
-            // Stamped before the thread name, so an index carrying this
+            // Stamped before the thread name, so an index with this
             // dispatch with its runner absent from the thread list is a
             // closure that began and whose thread had already announced
             // itself, rather than a lost write.
@@ -304,7 +304,7 @@ impl StallWatch {
         }
     }
 
-    /// Print what the stalled dispatch reached.
+    /// Print how far the stalled dispatch got.
     ///
     /// The index and thread sets are printed only when the report
     /// armed them. Under the census nothing writes them, so printing
@@ -320,7 +320,7 @@ impl StallWatch {
         // Every node rather than this thread's: the watchdog is its own
         // thread and resolves its own node, which need not be the node
         // the stalled fan-out ran on, and a census of the wrong node
-        // prints an empty list that reads as an answer.
+        // prints an empty list that reads as a result.
         let arena = flynnel::sched::arena::global_local_arena();
         let by_node = arena.mailbox_census_by_node();
         let parked_by_node = arena.parked_census_by_node();
@@ -440,7 +440,7 @@ fn summarize(indices: &[usize]) -> String {
 /// Watch for a dispatch that stops advancing, report it, and end the
 /// process.
 ///
-/// It ends the process because a stalled criterion run otherwise sits
+/// It ends the process because a stalled criterion run otherwise waits
 /// until an external watchdog kills it, and a kill arrives after the
 /// report would have been useful and takes the report with it.
 fn spawn_stall_watchdog() {
@@ -472,7 +472,7 @@ fn spawn_stall_watchdog() {
 /// each closure to one worker's mailbox, behind a gate comparing N
 /// against the worker count: below it the fan-out demotes to the
 /// shared deque, so `Deque` and `Mailbox` run the same code there.
-/// `Routed` is the entry point a caller uses, whose `Auto` arm picks
+/// `Routed` is the entry point a caller uses, whose `Auto` arm switches
 /// between the tree and mailbox variants. `Rayon` is the closest
 /// equivalent outside the crate.
 #[derive(Copy, Clone)]
@@ -600,13 +600,13 @@ fn bench_simc_cooperative(c: &mut Criterion) {
             spawn_stall_watchdog();
         }
     }
-    // The sweep straddles the gate, which sits at the worker count.
+    // The sweep straddles the gate, which is at the worker count.
     // Below it both flynnel shape arms run the same deque path.
     bench_n(c, 8);
     bench_n(c, 12);
     bench_n(c, 16);
     // At or above the worker count on hosts up to twenty-four, where
-    // the mailbox arm reaches owner-directed distribution. A wider
+    // the mailbox arm enters owner-directed distribution. A wider
     // pool moves the crossing up and these sizes back below it.
     bench_n(c, 24);
     bench_n(c, 32);
@@ -619,15 +619,15 @@ fn bench_simc_cooperative(c: &mut Criterion) {
     // worker count; these are what say whether there is one.
     bench_n(c, 128);
     bench_n(c, 256);
-    // 256 reached 10.7x the pool with the penalty no smaller than at
+    // 256 was 10.7x the pool with the penalty no smaller than at
     // 64. These are 21x and 43x, where a fan-out is deep enough that
     // random peer-steal has to rediscover a distribution the mailbox
-    // path was handed. If the crossing is anywhere it is here.
+    // path was given. If the crossing is anywhere it is here.
     bench_n(c, 512);
     bench_n(c, 1024);
     // Between the tie at 512 and the 15 percent mailbox win at 1024.
     // A gate wants the width where the two meet, and 512 and 1024 give
-    // only the bracket it lies in.
+    // only the bracket it is in.
     bench_n(c, 640);
     bench_n(c, 768);
     bench_n(c, 896);

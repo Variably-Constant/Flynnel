@@ -1,20 +1,20 @@
 //! Work that crosses a process boundary, and how it is routed there.
 //!
-//! # The wire carries an id, never code
+//! # An id crosses the boundary, never code
 //!
-//! A cross-process job cannot carry a closure: the peer has no way to
-//! dereference a pointer into this process's heap. So the wire carries
-//! `(closure_id, args)` and the peer looks the id up in its own pass
+//! A cross-process job cannot contain a closure: the peer has no way to
+//! dereference a pointer into this process's heap. So what crosses is
+//! `(closure_id, args)`, and the peer looks the id up in its own pass
 //! registry. That is the same id-crosses-not-code shape the
 //! accelerator ops use at the device boundary, and it is what makes
-//! this family reachable from a script at all: a script names a pass
-//! that the peer already holds.
+//! this family usable from a script at all: a script names a pass
+//! that the peer already has.
 //!
 //! # What is bound here so far
 //!
 //! The routing question, the registry reading and the routing
 //! measurement, none of which needs a peer process. Which of the four
-//! deque variants a dispatch of a given shape would use is decided from
+//! deque variants a dispatch of a given shape would use follows from
 //! the shape and the host, and a script sizing a cross-process dispatch
 //! wants it before it starts one. What each variant costs for that
 //! shape is measured the way the crate's calibration measures it, on
@@ -87,7 +87,7 @@ pub struct DequeVariantInfo {
 /// Lists the cross-process deque variants and what each can carry
 /// inline.
 ///
-/// The inline ceiling is the column that decides a routing: a dispatch
+/// The inline ceiling is the column that determines a routing: a dispatch
 /// whose argument payload is larger than a variant's slot cannot use
 /// that variant whatever else recommends it, which is why
 /// Get-FlynnelCrossProcessRoute takes the payload size rather than
@@ -134,22 +134,22 @@ impl Cmdlet for GetFlynnelCrossProcessVariant {
 #[psclass(name = "Flynnel.CrossProcessRoute")]
 #[derive(Clone, Default)]
 pub struct CrossProcessRoute {
-    /// The variant the table picks.
+    /// The variant the table returns.
     pub variant: DequeVariantKind,
     /// Its label.
     pub label: String,
-    /// The variant the fixed heuristic alone would pick. Different
-    /// from Variant means an explicit cell decided this shape.
+    /// The variant the fixed heuristic alone would return. Different
+    /// from Variant means an explicit cell set the route for this shape.
     pub heuristic_variant: DequeVariantKind,
-    /// Whether the routing table holds an explicit cell for this exact
+    /// Whether the routing table has an explicit cell for this exact
     /// shape rather than falling through to the heuristic. A
     /// calibration pins cells, so this says whether a measurement or a
-    /// rule answered.
+    /// rule gave the route.
     pub from_explicit_cell: bool,
-    /// The chosen variant's inline-argument ceiling.
+    /// That variant's inline-argument ceiling.
     pub inline_args_bytes: u32,
-    /// Whether the payload fits that ceiling. False is a real answer
-    /// and means the dispatch would have to carry its arguments out of
+    /// Whether the payload fits that ceiling. False is a real result
+    /// and means the dispatch would have to send its arguments out of
     /// line, which this routing does not account for.
     pub payload_fits: bool,
     /// Drain threads the shape declared.
@@ -158,22 +158,22 @@ pub struct CrossProcessRoute {
     pub args_inline_bytes: u32,
     /// Items in the burst the shape declared.
     pub expected_burst_size: u32,
-    /// Cells the routing table holds explicitly. The table is layered:
+    /// How many explicit cells the routing table has. The table is layered:
     /// a small map of overrides over a fixed rule, so this is the
     /// number of shapes a measurement has pinned.
     pub explicit_cells: u32,
 }
 
 /// One shape field, refused rather than truncated when it will not fit
-/// the byte the shape carries it in.
+/// the byte the shape stores it in.
 ///
-/// A silently wrapped 256 routes as 0 and reads as a correct answer
-/// for a payload that does not exist, so the range is checked and the
+/// A silently wrapped 256 routes as 0 and reads as a correct route for
+/// a payload that does not exist, so the range is checked and the
 /// value is named.
 fn shape_byte(name: &str, value: u32) -> PsResult<u8> {
     if value > u32::from(u8::MAX) {
         return Err(arg_err(format!(
-            "{name} is {value} and the workload shape carries it in one byte, so it must be \
+            "{name} is {value} and the workload shape stores it in one byte, so it must be \
              at most 255"
         ))
         .terminating());
@@ -186,18 +186,18 @@ fn shape_byte(name: &str, value: u32) -> PsResult<u8> {
 ///
 /// The routing table is layered: a small map of explicitly pinned
 /// cells over a fixed heuristic. FromExplicitCell says which of the
-/// two answered, and HeuristicVariant is what the rule alone would
-/// have said, so a cell a calibration pinned is visible as a
-/// disagreement rather than being silently the same answer.
+/// two gave the route, and HeuristicVariant is what the rule alone
+/// would have given, so a cell a calibration pinned is visible as a
+/// disagreement rather than silently looking the same.
 ///
 /// The shape's fields are the call-site parameters the per-variant win
 /// zones depend on: how many peers drain, how many argument bytes each
-/// item carries inline, and how many items a burst holds. A payload
-/// larger than the chosen variant's slot is reported through
+/// item has inline, and how many items a burst contains. A payload
+/// larger than that variant's slot is reported through
 /// PayloadFits rather than changing the routing, because a routing
 /// that quietly moved to a wider variant would hide the reason.
 ///
-/// This needs no peer process. It is the decision alone.
+/// This needs no peer process. It is the routing alone.
 ///
 /// # Examples
 ///
@@ -213,7 +213,7 @@ fn shape_byte(name: &str, value: u32) -> PsResult<u8> {
 )]
 #[derive(Default)]
 pub struct GetFlynnelCrossProcessRoute {
-    /// Argument bytes each item carries inline.
+    /// Argument bytes each item has inline.
     #[param(mandatory, position = 0, validate_with = fits_a_byte)]
     pub args_inline_bytes: u32,
     /// Peer processes or threads draining from this site. One when
@@ -279,13 +279,13 @@ pub struct CrossProcessMeasurement {
     /// Its label.
     pub label: String,
     /// The time over every dispatch timed, divided by their number, in
-    /// nanoseconds. Null when the variant cannot carry the shape's
+    /// nanoseconds. Null when the variant cannot fit the shape's
     /// inline arguments or its backend could not be built here, which is
-    /// a different answer from a cost.
+    /// a different result from a cost.
     pub ns_per_call: Option<f64>,
     /// Whether this variant measured cheapest of those that measured.
     pub fastest: bool,
-    /// The variant Get-FlynnelCrossProcessRoute's table picks for this
+    /// The variant Get-FlynnelCrossProcessRoute's table returns for this
     /// shape, so a script can see whether the measurement agrees with
     /// the rule.
     pub routed_variant: DequeVariantKind,
@@ -301,7 +301,7 @@ pub struct CrossProcessMeasurement {
 
 /// Measures what a cross-process dispatch of one shape costs over each
 /// deque variant on this host, beside the variant the routing table
-/// picks for it.
+/// returns for it.
 ///
 /// Each variant runs the way the crate's calibration runs it: its
 /// backend on temporary mapped files with drain threads of its own in
@@ -313,10 +313,11 @@ pub struct CrossProcessMeasurement {
 ///
 /// Nothing is pinned. The routing table the calibration writes its
 /// winner into is made for this call and dropped, so
-/// Get-FlynnelCrossProcessRoute answers afterward as it did before.
+/// Get-FlynnelCrossProcessRoute writes the same route afterward as it
+/// did before.
 ///
 /// A variant whose inline slot is narrower than ArgsInlineBytes cannot
-/// carry the shape, and its NsPerCall is null rather than a cost.
+/// fit the shape, and its NsPerCall is null rather than a cost.
 ///
 /// This is timing on this machine, one measurement per variant a call,
 /// and a figure taken on a loaded host is that host's figure.
@@ -336,7 +337,7 @@ pub struct CrossProcessMeasurement {
 )]
 #[derive(Default, Clone)]
 pub struct MeasureFlynnelCrossProcessRouting {
-    /// Argument bytes each item carries inline.
+    /// Argument bytes each item has inline.
     #[param(mandatory, position = 0, validate_with = fits_a_byte)]
     pub args_inline_bytes: u32,
     /// Drain threads the shape declares. One when unset.
@@ -426,19 +427,19 @@ impl MeasureFlynnelCrossProcessRouting {
 pub struct PassRegistryRow {
     /// Passes registered in this process.
     pub count: u32,
-    /// The name asked about, when one was.
+    /// The name given, when one was.
     pub name: Option<String>,
     /// The id that name hashes to, which is what travels on the wire.
     pub id: Option<u32>,
     /// Whether that id has a handler here. Null when no name or id was
-    /// asked about, which is a different answer from false.
+    /// given, which is a different result from false.
     pub registered: Option<bool>,
 }
 
 /// Reads the pass registry: how many passes this process will run for
 /// a peer, and whether a named one is among them.
 ///
-/// A cross-process job carries an id and its arguments, never code,
+/// A cross-process job is an id and its arguments, never code,
 /// because the peer cannot dereference a pointer into this process's
 /// heap. The registry is the table that turns an id back into
 /// something to run, and it is per process: a peer's registry is its
@@ -450,8 +451,8 @@ pub struct PassRegistryRow {
 /// to serve passes registers them in its own code before it starts
 /// draining.
 ///
-/// Asking by Name hashes it to the id that travels on the wire, and
-/// the row carries both, so two processes that disagree can be
+/// A Name is hashed to the id that travels on the wire, and the row
+/// includes both, so two processes that disagree can be
 /// compared by number rather than by spelling.
 ///
 /// # Examples
@@ -470,10 +471,10 @@ pub struct PassRegistryRow {
 )]
 #[derive(Default)]
 pub struct GetFlynnelPassRegistry {
-    /// A pass name to ask about, hashed to its wire id.
+    /// A pass name to look up, hashed to its wire id.
     #[param(position = 0)]
     pub name: Option<String>,
-    /// A wire id to ask about directly, for a pass whose name this
+    /// A wire id to look up directly, for a pass whose name this
     /// caller does not have.
     #[param]
     pub id: Option<u32>,
@@ -499,9 +500,9 @@ impl Cmdlet for GetFlynnelPassRegistry {
             count: pass_registry::registered_count() as u32,
             name: self.name.clone(),
             id,
-            // Null rather than false when nothing was asked about: a
+            // Null rather than false when no name or id was given: a
             // caller reading only the count must not see a false here
-            // and take it for an answer about some pass.
+            // and take it for a result about some pass.
             registered: id.map(pass_registry::is_registered),
         })
     }

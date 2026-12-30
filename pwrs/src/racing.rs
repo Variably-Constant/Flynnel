@@ -1,7 +1,7 @@
 //! Racing: several attempts at one piece of work, and what taking the
 //! first of them buys.
 //!
-//! # The two shapes answer opposite questions
+//! # The two shapes measure opposite things
 //!
 //! `Measure-FlynnelRaceAny` fires several attempts and keeps whichever
 //! finishes first, signaling the rest to stop. That is the
@@ -12,11 +12,11 @@
 //! nothing and larger is more trimmed.
 //!
 //! `Measure-FlynnelExploreSelect` runs every attempt to completion and
-//! picks the best by a comparator. Nothing is canceled, because a
-//! slow explorer that finds the best answer is the entire point. What
+//! ranks the attempts by a comparator. Nothing is canceled, because a
+//! slow explorer that finds the best result is the entire point. What
 //! it reports is what exploring costs: every arm is paid for.
 //!
-//! Run both over the same shape and the pair answers whether hedging
+//! Run both over the same shape and the pair shows whether hedging
 //! is worth it here, which is a property of the host and the workload
 //! rather than of the scheduler.
 //!
@@ -27,14 +27,14 @@
 //! with one declared kernel, each under its own plan, all at once on one
 //! pool, and a losing race arm stops at the next block it would start.
 //! The winner is the plan that finished first beside the others, which
-//! is what hedging across plans asks, not what a sweep of each plan alone
-//! answers.
+//! is what hedging across plans needs to know, not what a sweep of each
+//! plan alone measures.
 //!
 //! # The call returns when every arm has returned
 //!
-//! Both of them. Canceling a loser does not hand the call back early;
+//! Both of them. Canceling a loser does not make the call return early;
 //! it stops the loser from spending more. That is the crate's join
-//! contract and the rows say so through `SlowestArmNs`, which is what
+//! contract and the rows report it through `SlowestArmNs`, which is what
 //! the call actually waited for.
 //!
 //! # Cancellation is observed, not imposed
@@ -44,18 +44,18 @@
 //! per item: a token read per item would cost more than the work it
 //! guards. `CanceledEarly` counts the arms that saw it and stopped,
 //! and a race where none did is a race whose arms all finished before
-//! the winner's signal reached them, which is a real answer about how
+//! the winner's signal got to them, which is a real finding about how
 //! even this host is.
 //!
 //! # What is not bound here, and why
 //!
 //! The other seven racing entry points need an arm that can decline,
 //! refute or disagree with another arm. Every body this module can
-//! offer is a declared deterministic kernel: it cannot answer None to
+//! offer is a declared deterministic kernel: it cannot return None for
 //! a contract it failed, it has nothing to refute, and two arms of it
 //! agree by construction. A cmdlet over `race_agree` would always
-//! answer unanimous, which would be a property of the binding rather
-//! than of the work. They carry census entries saying so.
+//! report unanimous, which would be a property of the binding rather
+//! than of the work. They have census entries reporting it.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -104,7 +104,7 @@ pub struct RaceArm {
     pub items_done: u32,
     /// Whether it saw the cancel signal and stopped short. False on
     /// the winner, and false on a loser that finished before the
-    /// signal reached it.
+    /// signal got to it.
     pub canceled_early: bool,
     /// Whether this arm won.
     pub won: bool,
@@ -125,12 +125,12 @@ pub struct RaceOutcome {
     pub winner_ns: u64,
     /// How long the slowest arm took. The call waited for this,
     /// because canceling a loser stops it spending more rather than
-    /// handing the call back.
+    /// making the call return.
     pub slowest_arm_ns: u64,
     /// Wall time of the whole call.
     pub total_ns: u64,
     /// Arms that saw the cancel signal and stopped short. Zero means
-    /// every loser finished before the winner's signal reached it,
+    /// every loser finished before the winner's signal got to it,
     /// which says this host's arms are even rather than that
     /// cancellation is broken.
     pub canceled_early: u32,
@@ -144,7 +144,7 @@ pub struct RaceOutcome {
 /// The slowest arm's time over the winner's, which is what hedging
 /// trimmed.
 ///
-/// One function because two rows carry this field and a ratio is the
+/// One function because two rows have this field and a ratio is the
 /// kind of thing that gets written the other way round: the operands
 /// here already appeared reversed in one place, stated against the
 /// code that produces them.
@@ -181,8 +181,8 @@ fn run_arm(
         }
         let end = (done + POLL_EVERY).min(count);
         for i in done..end {
-            // Above zero and small, so every declared operation
-            // answers finitely: Log and Sqrt are defined and Exp does
+            // Above zero and small, so every declared operation gives
+            // a finite result: Log and Sqrt are defined and Exp does
             // not overflow.
             let mut x = 1.0 + (i % 64) as f64 * 0.125;
             for _ in 0..reps {
@@ -211,13 +211,13 @@ fn run_arm(
 /// winner's, where 1.0 is a race that saved nothing.
 ///
 /// The call returns once every arm has returned. Canceling a loser
-/// stops it spending more; it does not hand the call back early, and
+/// stops it spending more; it does not make the call return early, and
 /// SlowestArmNs is what the call actually waited for. That is the
 /// crate's join contract and this cmdlet does not pretend otherwise.
 ///
 /// CanceledEarly counts the arms that saw the signal and stopped.
-/// Zero is a real answer and the common one at small sizes: it means
-/// every loser finished before the winner's signal reached it, which
+/// Zero is a real result and the common one at small sizes: it means
+/// every loser finished before the winner's signal got to it, which
 /// says the arms on this host are even rather than that cancellation
 /// failed. Raise Count or Repetitions to give the signal time to
 /// arrive.
@@ -288,7 +288,7 @@ fn operands(
 }
 
 /// Attempts, four when unset. Zero is refused while binding: a race of
-/// none has no winner, and the crate answers None rather than erroring,
+/// none has no winner, and the crate returns None rather than erroring,
 /// which a cmdlet must not turn into an empty row.
 fn attempt_count(attempts: Option<u32>) -> usize {
     match attempts {
@@ -310,8 +310,9 @@ impl CmdletJob for MeasureFlynnelRaceAny {
 }
 
 impl MeasureFlynnelRaceAny {
-    /// Races the attempts and writes the outcome, and each arm when asked,
-    /// to `out`: the pipeline, or the command's job under -AsJob.
+    /// Races the attempts and writes the outcome, and each arm when
+    /// IncludeArms is set, to `out`: the pipeline, or the command's job
+    /// under -AsJob.
     fn work(&mut self, out: &impl Streams) -> PsResult<()> {
         let _said = crate::notes::say(out)?;
         let count = self.count as usize;
@@ -325,8 +326,8 @@ impl MeasureFlynnelRaceAny {
         let plan = arms_plan(n);
 
         // The arms write their own rows here rather than through the
-        // race's return, because race_any hands back only the winner
-        // and the spread across the losers is most of the answer.
+        // race's return, because race_any returns only the winner, and
+        // the spread across the losers is most of the result.
         let arms: Arc<Vec<OnceSlot<RaceArm>>> =
             Arc::new((0..n).map(|_| OnceSlot::new()).collect());
         let canceled = Arc::new(AtomicU32::new(0));
@@ -395,7 +396,7 @@ impl MeasureFlynnelRaceAny {
 /// reports the fastest, canceling nothing.
 ///
 /// The complement of Measure-FlynnelRaceAny. Nothing is canceled
-/// because a slow explorer that finds the best answer is the entire
+/// because a slow explorer that finds the best result is the entire
 /// point of this shape, so what this reports is what exploring costs:
 /// every arm is paid for, and TotalNs covers all of them.
 ///
@@ -466,8 +467,8 @@ impl CmdletJob for MeasureFlynnelExploreSelect {
 
 impl MeasureFlynnelExploreSelect {
     /// Runs every attempt to completion and writes the outcome, and each
-    /// arm when asked, to `out`: the pipeline, or the command's job under
-    /// -AsJob.
+    /// arm when IncludeArms is set, to `out`: the pipeline, or the
+    /// command's job under -AsJob.
     fn work(&mut self, out: &impl Streams) -> PsResult<()> {
         let _said = crate::notes::say(out)?;
         let count = self.count as usize;
@@ -481,7 +482,7 @@ impl MeasureFlynnelExploreSelect {
         let plan = arms_plan(n);
 
         // Every arm's row is collected here, because explore_select
-        // hands back only the winner and the spread is the answer.
+        // returns only the winner, and the spread is the result.
         let slots: Arc<Vec<OnceSlot<RaceArm>>> =
             Arc::new((0..n).map(|_| OnceSlot::new()).collect());
         let body = Arc::clone(&each);
@@ -498,7 +499,7 @@ impl MeasureFlynnelExploreSelect {
                 keep[i].put(arm);
                 elapsed
             },
-            // Fastest wins; the crate keeps the earlier index on a tie.
+            // Fastest wins; the crate takes the earlier index on a tie.
             |a, b| a < b,
         );
         let total_ns = t0.elapsed().as_nanos() as u64;
@@ -570,7 +571,7 @@ pub struct PlanArm {
     /// Blocks the kernel cut the input into.
     pub blocks: u32,
     /// Whether it saw the cancel signal and stopped short. False on the
-    /// winner, and on a loser that finished before the signal reached
+    /// winner, and on a loser that finished before the signal got to
     /// it.
     pub canceled_early: bool,
     /// Whether this arm won.
@@ -593,13 +594,13 @@ struct PlanRun {
     /// checksum once the race or exploration is over, outside every
     /// arm's time.
     output: Option<Vec<f64>>,
-    /// A refusal the kernel answered for a reason other than the cancel.
+    /// A refusal the kernel returned for a reason other than the cancel.
     refused: Option<String>,
 }
 
 /// One copy of `input` per arm, each in a slot its arm takes, all made
 /// before any arm starts, so no arm's start waits on copying its input
-/// and a race is decided by the plans alone.
+/// and a race's result depends on the plans alone.
 fn arm_inputs(input: &[f64], n: usize) -> Vec<OnceSlot<Vec<f64>>> {
     (0..n)
         .map(|_| {
@@ -700,8 +701,8 @@ fn plan_race_inputs(plans: &[Plan], count: u32) -> PsResult<(Vec<JobPlan>, Vec<f
     if plans.is_empty() {
         return Err(arg_err("-Plan needs at least one candidate").terminating());
     }
-    // Each candidate learns its dispatch at a keyed site of its own, so
-    // the candidates of one call learn apart.
+    // Each candidate records its dispatch measurements at a keyed site of
+    // its own, so the candidates of one call are measured separately.
     let candidates = plans
         .iter()
         .enumerate()
@@ -710,8 +711,8 @@ fn plan_race_inputs(plans: &[Plan], count: u32) -> PsResult<(Vec<JobPlan>, Vec<f
             p.to_job_plan().map(|plan| plan.with_site_if_none(site))
         })
         .collect::<PsResult<Vec<_>>>()?;
-    // Above zero and small, so every declared operation answers finitely,
-    // as the identical-attempt cmdlets' items are.
+    // Above zero and small, so every declared operation gives a finite
+    // result, as the identical-attempt cmdlets' items are.
     let input = (0..count as usize).map(|i| 1.0 + (i % 64) as f64 * 0.125).collect();
     Ok((candidates, input))
 }
@@ -750,17 +751,17 @@ fn plan_rows(plans: &[Plan], runs: Vec<PlanRun>, winner: usize) -> PsResult<Vec<
 /// each over its own copy, its blocks dispatched under its own plan. The
 /// arms run at the same time on one pool, so each arm's time is taken
 /// beside the others: the winner is the plan that finishes first while
-/// the rest contend for the same workers, which is the question hedging
-/// across plans asks, and not the one a sweep of each plan alone
-/// answers.
+/// the rest contend for the same workers, which is what hedging across
+/// plans needs to know, and not what a sweep of each plan alone
+/// measures.
 ///
 /// A losing arm reads the cancel signal before each block it starts and
 /// stops there, so CanceledEarly counts the arms that stopped short and
 /// BlocksDone says how far each got. The call returns once every arm has
 /// returned, as Measure-FlynnelRaceAny's does.
 ///
-/// Each candidate learns its dispatch at a site of its own, unless its
-/// plan carries one.
+/// Each candidate records its dispatch measurements at a site of its
+/// own, unless its plan has one.
 ///
 /// # Examples
 ///
@@ -817,7 +818,8 @@ impl CmdletJob for MeasureFlynnelPlanRace {
 
 impl MeasureFlynnelPlanRace {
     /// Races the candidate plans and writes the outcome, and each arm when
-    /// asked, to `out`: the pipeline, or the command's job under -AsJob.
+    /// IncludeArms is set, to `out`: the pipeline, or the command's job
+    /// under -AsJob.
     fn work(&mut self, out: &impl Streams) -> PsResult<()> {
         let _said = crate::notes::say(out)?;
         let (candidates, input) = plan_race_inputs(&self.plan, self.count)?;
@@ -943,8 +945,8 @@ impl CmdletJob for MeasureFlynnelPlanExplore {
 
 impl MeasureFlynnelPlanExplore {
     /// Runs every candidate plan to completion and writes the outcome, and
-    /// each arm when asked, to `out`: the pipeline, or the command's job
-    /// under -AsJob.
+    /// each arm when IncludeArms is set, to `out`: the pipeline, or the
+    /// command's job under -AsJob.
     fn work(&mut self, out: &impl Streams) -> PsResult<()> {
         let _said = crate::notes::say(out)?;
         let (candidates, input) = plan_race_inputs(&self.plan, self.count)?;
@@ -967,7 +969,7 @@ impl MeasureFlynnelPlanExplore {
                 runs[i].put(run);
                 elapsed
             },
-            // Fastest wins; the crate keeps the earlier index on a tie.
+            // Fastest wins; the crate takes the earlier index on a tie.
             |a, b| a < b,
         );
         let total_ns = t0.elapsed().as_nanos() as u64;

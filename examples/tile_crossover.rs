@@ -3,7 +3,7 @@
 //! `pick_tier` promotes a declared matrix-extension class out of Inline
 //! at any batch size above one. A consumer measured that as a loss at
 //! four tiles, 0.94x, and a win at sixteen, 2.71x, so the crossover
-//! lies between and is not located. Their sweep steps 1, 4, 16, and the
+//! is between them and is not located. Their sweep steps 1, 4, 16, and the
 //! strip it runs on is not Flynnel's code.
 //!
 //! This locates it in Flynnel's own terms. A tile is a per-item cost
@@ -16,9 +16,9 @@
 //! a batch measured second on a cold pool reads worse for reasons that
 //! belong to neither arm.
 //!
-//! The reported figure is the MEDIAN over repeats of the ratio serial
+//! The reported figure is the median over repeats of the ratio serial
 //! over dispatched. Above one, dispatching wins. The crossover is the
-//! smallest batch where that holds, and it is printed rather than
+//! smallest batch where that is true, and it is printed rather than
 //! turned into a constant here: a threshold belongs where the host
 //! measures it, not where a run happens to see it.
 //!
@@ -36,7 +36,7 @@ use flynnel::{CallSiteState, JobPlan, SiteRef};
 static SITE: CallSiteState = CallSiteState::new();
 
 /// Batch sizes swept. Dense between 2 and 16 because that is where the
-/// consumer's sweep leaves a gap, and carried past it so the shape
+/// consumer's sweep leaves a gap, and extended past it so the shape
 /// after the crossing is visible rather than assumed.
 const SIZES: &[usize] = &[1, 2, 3, 4, 6, 8, 9, 12, 16, 25, 36, 64, 128];
 

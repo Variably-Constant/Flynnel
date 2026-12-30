@@ -1,11 +1,11 @@
 # Accelerator ops from a script: a device context held by an object or by
-# the call, and one dispatch routed by the op's learned placement.
+# the call, and one dispatch routed by the op's measured placement.
 #
 # Two arms, skipped by name rather than passed quietly. On any host the
 # context's lifetime and every dispatch are checked against the CPU
 # reference. On a host with a loadable CUDA driver the context also
 # registers the device's backend, a cold size bucket races both sides,
-# and the device's answer is held to the same reference.
+# and the device's result is checked against the same reference.
 
 BeforeAll {
     . (Join-Path $PSScriptRoot 'Common.ps1')
@@ -123,7 +123,7 @@ Describe 'a device context lives exactly as long as something holds it' {
         { New-FlynnelAccelDevice -DeviceId 4096 } | Should -Throw -ErrorId 'FlynnelNoCudaDevice*'
     }
 
-    It 'refuses a device the host does not have under WhatIf as well, before it asks' {
+    It 'refuses a device the host does not have under WhatIf as well, before ShouldProcess' {
         { New-FlynnelAccelDevice -DeviceId 4096 -WhatIf } | Should -Throw -ErrorId 'FlynnelNoCudaDevice*'
     }
 
@@ -134,11 +134,11 @@ Describe 'a device context lives exactly as long as something holds it' {
     }
 }
 
-Describe 'one dispatch, held to the CPU reference' {
+Describe 'one dispatch, checked against the CPU reference' {
     BeforeAll { $script:Dev = New-FlynnelAccelDevice }
     AfterAll { $script:Dev.Dispose() }
 
-    It 'answers GEMM bit for bit as the CPU reference does, whichever side ran' {
+    It 'gives GEMM results bit for bit as the CPU reference does, whichever side ran' {
         $a = RandomDoubles (8 * 24 * 28) 41
         $b = RandomDoubles (8 * 28 * 20) 42
         $ref = Invoke-FlynnelGpuGemm -A $a -B $b -Batch 8 -M 24 -N 20 -K 28 -OnCpu
@@ -171,7 +171,7 @@ Describe 'one dispatch, held to the CPU reference' {
         }
     }
 
-    It 'runs as a job, the device object reaching the job''s thread, and answers as inline' {
+    It 'runs as a job, the device object passed to the job''s thread, and writes what it writes inline' {
         $a = RandomDoubles (8 * 24 * 28) 43
         $b = RandomDoubles (8 * 28 * 20) 44
         $ref = Invoke-FlynnelGpuGemm -A $a -B $b -Batch 8 -M 24 -N 20 -K 28 -OnCpu
@@ -184,7 +184,7 @@ Describe 'one dispatch, held to the CPU reference' {
         $r.FellBack | Should -BeFalse
     }
 
-    It 'answers eigenvalues ascending, within rounding of the CPU reference, whichever side ran' {
+    It 'gives eigenvalues ascending, within rounding of the CPU reference, whichever side ran' {
         $s = SymmetricBatch 32 8 51
         $ref = Invoke-FlynnelGpuEigen -A $s -Batch 32 -N 8 -Sorted -OnCpu
         $runs = @(1..3 | ForEach-Object {
@@ -200,7 +200,7 @@ Describe 'one dispatch, held to the CPU reference' {
         }
     }
 
-    It 'answers singular values descending, within rounding of the CPU reference, and leaves A as it was' {
+    It 'gives singular values descending, within rounding of the CPU reference, and leaves A as it was' {
         $g = RandomDoubles (16 * 8 * 4) 52
         $copy = [double[]]$g.Clone()
         $ref = Invoke-FlynnelGpuSvd -A $g -Batch 16 -M 8 -N 4 -Sorted -OnCpu
@@ -218,7 +218,7 @@ Describe 'one dispatch, held to the CPU reference' {
         MaxAbsDiff $g $copy | Should -Be 0
     }
 
-    It 'refuses an eigen or SVD over a matrix holding a value that is not finite' {
+    It 'refuses an eigen or SVD over a matrix containing a value that is not finite' {
         $bad = [double[]](1, [double]::NaN, [double]::NaN, 1)
         { Invoke-FlynnelAccelOp $script:Syev -Device $script:Dev -A $bad -N 2 } |
             Should -Throw -ErrorId 'FlynnelArgument*'

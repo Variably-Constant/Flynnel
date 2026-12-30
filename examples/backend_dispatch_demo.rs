@@ -165,7 +165,7 @@ fn main() {
     println!("[5] Route a job via JobPlan::with_backend(stub_id):");
     let plan = JobPlan::new(8, 1024).with_backend(stub_id);
     let routed = plan.pick_backend();
-    println!("    plan picked backend = {}", routed.id().name());
+    println!("    plan routed to backend = {}", routed.id().name());
     routed.dispatch_parallel_for(128, &|_| {});
     println!(
         "    stub.parallel_for_count = {}",

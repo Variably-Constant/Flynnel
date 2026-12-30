@@ -4,9 +4,9 @@
 //! (min_leaf = 1) under a hint-less SMT-off profile
 //! (`set_profile(0, n, PortBound)`: use_smt off, cost estimate
 //! non-explicit), the exact region where the small-batch probe gate
-//! decides between probing and inline serial execution. Each
+//! sets whether a call probes or runs inline serially. Each
 //! invocation of this binary measures exactly one cell in a fresh
-//! process so per-call-site learning from one cell cannot leak into
+//! process so per-call-site measurements from one cell cannot leak into
 //! another; the sweep driver runs it once per (n, weight, repeat).
 //!
 //! Env: `SWEEP_N` (item count), `SWEEP_ITERS` (splitmix64 steps per

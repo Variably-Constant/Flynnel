@@ -45,12 +45,12 @@ pub enum InjectorSteal<T> {
     Success(T),
     /// Injector observed empty.
     Empty,
-    /// Kept for API symmetry with the Chase-Lev owner-deque steal
-    /// protocol. NEVER RETURNED by [`Injector::steal`] because
+    /// It exists for API symmetry with the Chase-Lev owner-deque steal
+    /// protocol. It is never returned by [`Injector::steal`] because
     /// [`crate::sched::flynnel_ring::FlynnelRing::pop`] loops on
     /// CAS contention internally; callers that pattern-match
     /// against the full three-arm shape can still write the
-    /// arm and it stays unreachable.
+    /// arm and it never runs.
     Retry,
 }
 
@@ -189,7 +189,7 @@ mod tests {
     #[test]
     fn mpmc_round_trip() {
         let inj = Arc::new(Injector::<u32>::with_capacity(64));
-        let total = 10_000usize;
+        let total: usize = if cfg!(miri) { 400 } else { 10_000 };
         let n_producers = 4;
         let n_consumers = 4;
         let per_producer = (total / n_producers) as u32;

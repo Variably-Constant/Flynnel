@@ -6,10 +6,10 @@
 //! against the same cores. A library that wants to share this one calls
 //! into it here instead. PWRS loads every native library from a renamed
 //! copy under a per-process temp folder, so an entry cannot be found by
-//! name; `Get-FlynnelNativeEntry` hands out its address from the copy
+//! name; `Get-FlynnelNativeEntry` returns its address from the copy
 //! that is loaded.
 //!
-//! Every symbol carries its ABI version in its name. Once a released
+//! Every symbol has its ABI version in its name. Once a released
 //! library calls an entry, a change to it is a new symbol beside the old
 //! one, never an edit under that caller. Before then an entry changes in
 //! place, and [`NativeEntry`] says which form of it the loaded module
@@ -26,19 +26,19 @@ use crate::kernels::band_for;
 use crate::plan::Plan;
 
 /// The ABI version `Get-FlynnelNativeEntry` reports for the entries it
-/// hands out.
+/// returns.
 pub const NATIVE_ABI_VERSION: u32 = 1;
 
 /// Returned by [`flynnel_run_chunks_v1`] when a panic in this module's
 /// own dispatch code was caught.
 ///
-/// A panic in the caller's body cannot reach this: unwinding out of an
+/// A panic in the caller's body cannot get to this: unwinding out of an
 /// `extern "C"` function aborts the process at that function's own
 /// boundary, before control returns here.
 pub const RUN_CHUNKS_PANIC: i32 = -1;
 
 /// Returned by [`flynnel_run_chunks_plan_v1`] when its plan handle names
-/// no live `Flynnel.NativePlan`: one never handed out, or one whose object
+/// no live `Flynnel.NativePlan`: one never made, or one whose object
 /// has been disposed or collected. No body runs.
 pub const RUN_CHUNKS_NO_PLAN: i32 = -2;
 
@@ -80,10 +80,11 @@ pub type RunChunksPlanV1 = unsafe extern "C" fn(
 /// does not dominate it; heavy per-item work wants one, so a short job
 /// is still split across workers rather than run on one.
 ///
-/// `site` names the kind of work this job is. The pool learns how to
-/// dispatch per site - the class of the work, what an item costs, how
-/// deep to seed the split - so jobs passed the same key learn together
-/// and jobs passed different keys learn apart. A caller running several
+/// `site` names the kind of work this job is. The pool sets how it
+/// dispatches per site from what it measures there: the class of the
+/// work, what an item costs, how deep to seed the split. So jobs passed
+/// the same key are measured together, and jobs passed different keys
+/// are measured separately. A caller running several
 /// kernels passes one key per kernel; a key shared by work of different
 /// costs trains one classifier on a mixture that describes none of it.
 /// Any value is a key, and no key names a site of this module's own
@@ -129,7 +130,8 @@ pub unsafe extern "C" fn flynnel_run_chunks_v1(
 /// `plan` is the `Handle` of a live `Flynnel.NativePlan`, which
 /// `New-FlynnelNativePlan` makes from a `Flynnel.JobPlan`. The dispatch runs
 /// under that plan as the kernel cmdlets run under their `-Plan`, and
-/// learns at the site `site` keys. A handle that names no live plan
+/// records its measurements at the site keyed by `site`. A handle that
+/// names no live plan
 /// returns [`RUN_CHUNKS_NO_PLAN`] and runs no body. Every other argument,
 /// the other returns and the contract are [`flynnel_run_chunks_v1`]'s.
 ///
@@ -160,7 +162,7 @@ pub unsafe extern "C" fn flynnel_run_chunks_plan_v1(
 }
 
 /// Both entries' shared body: inject the dispatch onto a worker, wait for
-/// it, and answer the first nonzero code or [`RUN_CHUNKS_PANIC`]. `plan`
+/// it, and return the first nonzero code or [`RUN_CHUNKS_PANIC`]. `plan`
 /// is the caller's, or `None` for the one sized to `n`. `entry` names the
 /// entry in the message a caught panic prints.
 fn run_chunks(
@@ -203,7 +205,7 @@ fn run_chunks(
                 .downcast_ref::<&str>()
                 .copied()
                 .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("a panic that carried no message");
+                .unwrap_or("a panic with no message");
             eprintln!("{entry} caught a panic in its dispatch: {what}");
             RUN_CHUNKS_PANIC
         }
@@ -214,8 +216,8 @@ fn run_chunks(
 ///
 /// Records into `stop` the first nonzero code a body returns and skips
 /// every chunk that has not started by then. Runs under `plan`, or one
-/// sized to `n` when that is `None`, and learns at the site `site` keys,
-/// not at this function's own source location.
+/// sized to `n` when that is `None`, and records its measurements at the
+/// site keyed by `site`, not at this function's own source location.
 fn dispatch_chunks(
     n: usize,
     min_leaf: usize,
@@ -230,12 +232,12 @@ fn dispatch_chunks(
         None => flynnel::JobPlan::new(band_for(n), n.min(u32::MAX as usize) as u32),
     }
     .with_site(flynnel::site_for_key(site));
-    // v1 answers 0 only when every chunk ran, which a dispatch that stopped
+    // v1 returns 0 only when every chunk ran, which a dispatch that stopped
     // for a foreground one could not keep, so a plan in the background runs
     // here as a foreground one.
     let plan = flynnel::JobPlan { background: false, ..plan };
     // One zero-sized slot per index. The indexed helper splits a slice,
-    // and a slice of unit values carries the range and allocates nothing.
+    // and a slice of unit values covers the range and allocates nothing.
     let mut slots = vec![(); n];
     for_each_chunk_indexed_min_leaf(&plan, &mut slots, min_leaf.max(1), |start, chunk| {
         if stop.load(Ordering::Acquire) != 0 {
@@ -253,10 +255,10 @@ fn dispatch_chunks(
     });
 }
 
-/// The plans `New-FlynnelNativePlan` has handed out, each under the handle
-/// its object carries. An entry lives exactly as long as that object, and
-/// 0 names no plan; a handle whose object is gone names nothing, even
-/// after its slot holds another plan.
+/// The plans `New-FlynnelNativePlan` has made, each under the handle its
+/// object has. An entry lives exactly as long as that object, and 0
+/// names no plan; a handle whose object is gone names nothing, even
+/// after its slot contains another plan.
 static PLANS: HandleTable<flynnel::JobPlan> = HandleTable::new();
 
 /// The plan `handle` names, if its object still lives.
@@ -325,7 +327,7 @@ impl Cmdlet for NewFlynnelNativePlan {
     }
 }
 
-/// Registers `plan` and answers the object that keeps its handle live.
+/// Registers `plan` and returns the object that keeps its handle live.
 fn native_plan(plan: &Plan) -> PsResult<NativePlan> {
     let job = plan.to_job_plan()?;
     let handle = PLANS.insert(job);
@@ -354,8 +356,8 @@ pub struct NativeEntry {
     pub site_key: bool,
     /// The revision of the declared kernels this module's cmdlets run,
     /// `flynnel::kernels::REVISION` in the build that made it. A library
-    /// driving the same kernels from the crate it links answers what
-    /// these cmdlets answer when the two revisions agree.
+    /// driving the same kernels from the crate it links returns what
+    /// these cmdlets write when the two revisions agree.
     pub kernels_revision: u32,
     /// Whether this module's worker pool has started, read without
     /// starting it. The first dispatch starts it, here or through
@@ -377,18 +379,19 @@ pub struct NativeEntry {
 /// For a native library in this process that wants to run work on this
 /// module's worker pool rather than start a pool of its own. The library
 /// PWRS loads is a renamed copy in a per-process temp folder, so an entry
-/// cannot be found by name; this answers from the copy that is loaded.
+/// cannot be found by name; this returns the addresses in the copy that
+/// is loaded.
 ///
 /// An address stays callable for the life of the process, because PWRS
 /// never frees a library it has loaded. It can go stale: a reload after a
 /// rebuild loads a new copy at a new address, with a pool of its own, and
 /// a cached address keeps running work on the old copy's pool. So a
-/// caller may cache the answer, and asks again whenever the process has
-/// loaded a native library since the answer was taken.
+/// caller may cache the result, and calls this again whenever the process
+/// has loaded a native library since the result was taken.
 ///
 /// A rebuild that changes the module's cmdlets gets a load context of its
 /// own, so runspaces that imported the module before it and after it run
-/// different copies. A caller serving several runspaces keeps one answer
+/// different copies. A caller serving several runspaces keeps one result
 /// per runspace, taken in that runspace.
 ///
 /// # Examples
@@ -439,8 +442,8 @@ mod tests {
         0
     }
 
-    /// Returns 7 from the chunk holding index zero and 0 from every other,
-    /// so exactly one chunk asks the run to stop.
+    /// Returns 7 from the chunk that contains index zero and 0 from every
+    /// other, so exactly one chunk returns a code that stops the run.
     extern "C" fn stop_at_zero(_ctx: *const c_void, start: usize, _end: usize) -> i32 {
         if start == 0 { 7 } else { 0 }
     }
@@ -544,7 +547,7 @@ mod tests {
     #[test]
     fn no_body_runs_on_the_calling_thread() {
         // The test harness's thread is not one of the pool's, so it
-        // stands where a foreign caller does. The sizes reach both ways a
+        // acts as a foreign caller does. The sizes cover both ways a
         // dispatch run from here could put a body on this thread: the
         // probe that measures cost on a prefix, and a job small enough
         // to run inline where it started.
@@ -575,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn two_keys_learn_at_two_sites() {
+    fn two_keys_record_measurements_at_two_sites() {
         let n = 100_000;
         let first = 0x7E57_0A11_u64;
         let second = 0x7E57_0B22_u64;
@@ -595,9 +598,9 @@ mod tests {
         }
         let a = flynnel::site_for_key(first);
         let b = flynnel::site_for_key(second);
-        assert_ne!(a, b, "two keys learn apart");
-        assert!(a.get().leaf_count() > 0, "the job passed the first key learned at its site");
-        assert!(b.get().leaf_count() > 0, "the job passed the second key learned at its site");
+        assert_ne!(a, b, "two keys are measured separately");
+        assert!(a.get().leaf_count() > 0, "the job passed the first key recorded measurements at its site");
+        assert!(b.get().leaf_count() > 0, "the job passed the second key recorded measurements at its site");
     }
 
     #[test]
@@ -638,7 +641,7 @@ mod tests {
 
     #[test]
     fn the_callers_plan_is_the_one_the_dispatch_runs() {
-        // Two plans over one range whose stated costs ask for opposite
+        // Two plans over one range whose stated costs call for opposite
         // splits: a task priced far above the work wants one chunk, and a
         // heavy item with a free task wants about one chunk an item. The
         // chunk counts part only if each handle's plan is the one the

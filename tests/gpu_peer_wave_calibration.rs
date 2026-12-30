@@ -64,7 +64,7 @@ fn wave_calibration_measures_keeps_and_stores_the_costs() {
 
     // The calibration runs waves on the device against a deadline, so a
     // process from another project can make it time out. That is a
-    // reading of the neighbor, and the device lock reaches only
+    // reading of the neighbor, and the device lock covers only
     // Flynnel's own test binaries.
     //
     // Sampled either side of the call rather than across it, because

@@ -8,7 +8,7 @@
 //! from Zen2 on; Intel calls it RDT. Neither vendor lets you pin an
 //! address the way Intel pseudo-locking or GPU L2 persistence do -
 //! this reserves ways, it does not map bytes - but it is the honest
-//! CPU-side residency knob, and it is what the scheduler reaches for
+//! CPU-side residency knob, and it is what the scheduler uses
 //! when a hot job must not share its L3 slice.
 //!
 //! The lever is capability-gated the same way the accelerator probes
@@ -120,8 +120,8 @@ impl std::error::Error for CatError {
     }
 }
 
-/// A live L3 reservation: a resctrl class of service holding a set of
-/// L3 ways, with the current process bound to it. Dropping it removes
+/// A live L3 reservation: a resctrl class of service that reserves a set
+/// of L3 ways, with the current process bound to it. Dropping it removes
 /// the class (re-homing the process to the default group).
 pub struct L3Reservation {
     dir: std::path::PathBuf,

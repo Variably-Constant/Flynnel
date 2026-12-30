@@ -1,4 +1,4 @@
-//! What each declared kernel takes and answers, as the module's cmdlet
+//! What each declared kernel takes and returns, as the module's cmdlet
 //! for it declares its parameters, so a library offering the same kernels
 //! takes its parameters from the same source as the cmdlets.
 //!
@@ -26,7 +26,7 @@ pub enum InputKind {
     Text,
 }
 
-/// What a kernel answers.
+/// What a kernel returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AnswerKind {
     /// An array of doubles.
@@ -38,7 +38,7 @@ pub enum AnswerKind {
     /// One `Flynnel.Reduction`.
     Reduction,
     /// A `Flynnel.HistogramBin` row per bin, or one `Flynnel.Histogram`
-    /// when asked for the whole.
+    /// when the whole is requested.
     Histogram,
     /// A `Flynnel.FileHash` row per readable file.
     FileHashes,
@@ -119,7 +119,7 @@ pub struct ParamDescriptor {
 }
 
 /// One declared kernel: its name, the cmdlet that runs it, and what it
-/// takes and answers.
+/// takes and returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct KernelDescriptor {
     /// The kernel's name.
@@ -128,7 +128,7 @@ pub struct KernelDescriptor {
     pub cmdlet: &'static str,
     /// What it takes.
     pub input: InputKind,
-    /// What it answers.
+    /// What it returns.
     pub answer: AnswerKind,
     /// The cmdlet's parameters, in the order it declares them.
     pub params: &'static [ParamDescriptor],
@@ -398,7 +398,7 @@ const UPDATE_TEXT: KernelDescriptor = KernelDescriptor {
     ],
 };
 
-/// Every declared kernel this build carries, in the module's order.
+/// Every declared kernel this build includes, in the module's order.
 #[cfg(feature = "verify-chain")]
 pub static DESCRIPTORS: &[KernelDescriptor] = &[
     MAP,
@@ -420,7 +420,7 @@ pub static DESCRIPTORS: &[KernelDescriptor] = &[
     UPDATE_TEXT,
 ];
 
-/// Every declared kernel this build carries, in the module's order. The
+/// Every declared kernel this build includes, in the module's order. The
 /// two hashing kernels need the `verify-chain` feature.
 #[cfg(not(feature = "verify-chain"))]
 pub static DESCRIPTORS: &[KernelDescriptor] = &[

@@ -1,6 +1,6 @@
 //! Accelerator operations a script registers: a script block as the CPU side,
 //! kernels bound on any registered backend, and dispatches that the op's call
-//! site routes to whichever side it has learned is faster.
+//! site routes to whichever side it has measured as faster.
 //!
 //! A dispatch runs the CPU side on the calling thread, so the script block runs
 //! on the pipeline thread inside the dispatch. The script receives the count
@@ -21,7 +21,7 @@ use crate::backends::BackendKind;
 use crate::host::arg_err;
 use crate::hybrid::PlacementKind;
 
-/// What a dispatch hands the CPU side, by its address in the dispatch's
+/// What a dispatch passes the CPU side, by its address in the dispatch's
 /// arguments: the pipeline the script block runs on, the arguments it
 /// receives, and the first error it raised.
 struct ScriptCall<'a, 'p> {
@@ -56,7 +56,7 @@ impl Drop for UserAccelOp {
 /// cold size bucket, running the kernel and then the script, so the two must
 /// leave the same result and tolerate running one after the other. What the
 /// script writes to its output stream is dropped. A name another registered
-/// operation holds is refused.
+/// operation already uses is refused.
 ///
 /// # Examples
 ///
@@ -77,8 +77,8 @@ pub struct RegisterFlynnelAccelOp {
     /// The name to register under.
     #[param(mandatory, position = 0)]
     pub name: String,
-    /// Bytes each item moves across the bus, which the routing gate reads to
-    /// decide whether a transfer is worth making.
+    /// Bytes each item moves across the bus, which the routing gate reads when
+    /// it checks whether a transfer is worth making.
     #[param(mandatory, position = 1)]
     pub bytes_per_item: u32,
     /// The CPU side, run on the pipeline thread with the count and the CPU
@@ -185,7 +185,7 @@ fn op_named(name: &str) -> PsResult<AccelOpId> {
 /// returns, which Invoke-FlynnelWasmKernel and Invoke-FlynnelJaxKernel write
 /// to the pipeline. -WgpuKernel binds a kernel already
 /// compiled on a wgpu device, which has to be the backend registered under its
-/// id. The kernel receives what the dispatch's -Arguments carry, as the
+/// id. The kernel receives what the dispatch's -Arguments contain, as the
 /// backend's dispatch_kernel_sync does. A binding names a kernel on the backend
 /// registered at the time; after another backend is registered under that id,
 /// bind again.
@@ -277,7 +277,7 @@ impl Cmdlet for SetFlynnelAccelKernel {
 pub struct AccelDispatch {
     /// The operation's name.
     pub name: String,
-    /// Where the call site's learned placement sent it. Race means the kernel
+    /// Where the call site's measured placement sent it. Race means the kernel
     /// ran and then the script, one after the other, and both were timed.
     pub placement: PlacementKind,
     /// Whether a kernel was resolved for this dispatch, whether or not it ran.
@@ -290,7 +290,7 @@ pub struct AccelDispatch {
     pub cpu_ns: Option<u64>,
     /// Wall time of the kernel, empty when it did not run or failed.
     pub backend_ns: Option<u64>,
-    /// The cost gate kept the dispatch on the CPU. Only a plan carrying an
+    /// The cost gate kept the dispatch on the CPU. Only a plan with an
     /// explicit per-item estimate is gated.
     pub gate_blocked: bool,
     /// A kernel launch failed and the script covered it.
@@ -300,15 +300,16 @@ pub struct AccelDispatch {
 }
 
 /// Dispatches a script's accelerator operation once, to its kernel or its
-/// script as the operation's call site has learned is faster for this count.
+/// script as the operation's call site has measured as faster for this count.
 ///
 /// A cold size bucket races: the kernel runs, then the script, and both are
 /// timed. -Arguments are the kernel's, by position as the backend takes them:
 /// for a wgpu kernel, Flynnel.WgpuBuffer objects and byte arrays bind in group,
 /// then binding order, and [int], [uint32], [long], [uint64], [single] and
-/// [double] values fill its immediate data. -CpuArguments reach the script as
-/// its second argument. The placement is learned per operation; a -Plan
-/// carrying its own site learns there, and its backend hint picks the backend.
+/// [double] values fill its immediate data. -CpuArguments get to the script as
+/// its second argument. The placement is measured per operation; a -Plan
+/// with its own site records its measurements there, and its backend hint
+/// sets the backend.
 ///
 /// An error the script raises is raised here after the row is written.
 ///

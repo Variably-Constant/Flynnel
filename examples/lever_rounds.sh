@@ -21,7 +21,7 @@
 # Output goes to this script's stdout, which the launcher redirects to
 # a file on the machine it runs on. Nothing here streams back through a channel: a
 # channel that tears down takes every row printed after it, while the
-# run carries on and finishes looking exactly the same.
+# run continues and finishes looking exactly the same.
 #
 # The batch-weight arm runs its burners on a duty cycle rather than
 # holding them. Every figure that weighting feeds divides a weighted
@@ -111,7 +111,7 @@ echo "HEAD $(cd "$tree" && git rev-parse --short HEAD 2>/dev/null || echo unknow
 #
 # CALIBRATION_REFUSAL: this harness pins the profile with
 # FLYNNEL_HOST_PROFILE_NS, so nothing in it draws a calibration and the
-# publish comparison the switch gates is never reached. That is a
+# publish comparison the switch gates never runs. That is a
 # property of the harness, not of the code. A rotation that wanted this
 # switch would have to let the calibration run, and would then need a
 # stored record old enough to age out, since a fresh draw with nothing
@@ -121,7 +121,7 @@ echo "HEAD $(cd "$tree" && git rev-parse --short HEAD 2>/dev/null || echo unknow
 # cgroup quota. Burner threads move neither, so the pool here is sized
 # against a width that is still correct whatever the load.
 # width_rounds.sh narrows the process instead.
-echo "SKIPPED CALIBRATION_REFUSAL - this harness pins the profile with FLYNNEL_HOST_PROFILE_NS, so no calibration is drawn and the comparison the switch gates is never reached"
+echo "SKIPPED CALIBRATION_REFUSAL - this harness pins the profile with FLYNNEL_HOST_PROFILE_NS, so no calibration is drawn and the comparison the switch gates never runs"
 echo "SKIPPED ALLOWED_WIDTH - load does not move the affinity mask or the cgroup quota; see width_rounds.sh"
 
 order_for() {
@@ -193,10 +193,10 @@ run_arm() {
     fi
 }
 
-# Name, switch, whether the plan carries the SMT prior, and the burner
+# Name, switch, whether the plan has the SMT prior, and the burner
 # duty period. The prior is what effective_use_smt needs before it
-# reads anything else, so the window switch is unreachable without it.
-# A duty of zero holds the burners for the whole window.
+# reads anything else, so the window switch cannot take effect without it.
+# A duty of zero keeps the burners running for the whole window.
 for spec in \
     "ONCORE_SPREAD FLYNNEL_LEVER_ONCORE_SPREAD 0 0" \
     "BATCH_WEIGHT FLYNNEL_LEVER_BATCH_WEIGHT 0 $duty_ms" \

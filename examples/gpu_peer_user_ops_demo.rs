@@ -2,8 +2,8 @@
 //!
 //! (1) A user-written CUDA device function is NVRTC-composed into
 //!     the poller at init and dispatched by doorbell like any
-//!     built-in op - the GPU is a PROGRAMMABLE peer.
-//! (2) `pin_prefetch` front-loads data with NO wait anywhere: lane
+//!     built-in op - the GPU is a programmable peer.
+//! (2) `pin_prefetch` front-loads data with no wait anywhere: lane
 //!     FIFO order is the dependency order, so compute submitted
 //!     immediately after the un-awaited upload is ordered after it
 //!     for free.
@@ -55,7 +55,7 @@ fn main() {
     };
     println!("[1] user op NVRTC-composed into the poller at init: OK");
 
-    // Zero-sync prefetch: upload is submitted and NOT awaited; the
+    // Zero-sync prefetch: upload is submitted and not awaited; the
     // user-op tasks queued right behind it on the same lane are
     // ordered after it by lane FIFO alone.
     let n_f32 = 500usize;

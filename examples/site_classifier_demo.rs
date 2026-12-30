@@ -1,12 +1,12 @@
 //! Per-call-site classifier demo: two interleaved workloads with
-//! opposite shapes each converge to their OWN learned class, with
+//! opposite shapes each converge to their own measured class, with
 //! zero cross-contamination between them.
 //!
 //! Run with:
 //!   cargo run --release --example site_classifier_demo
 //!
 //! The demo attaches caller-owned `CallSiteState` statics via
-//! `JobPlan::with_site` so it can read back what each site learned.
+//! `JobPlan::with_site` so it can read back what each site measured.
 //! Production code normally skips this: every generic dispatch
 //! entry automatically attaches the site resolved from the
 //! caller's source location (`track_caller` chain).
@@ -70,7 +70,7 @@ fn main() {
     );
     assert_ne!(
         light, heavy,
-        "opposite workload shapes must learn different classes"
+        "opposite workload shapes must end in different classes"
     );
     println!("VERIFIED: sites classified independently with no cross-contamination.");
 }

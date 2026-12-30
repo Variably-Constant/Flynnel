@@ -27,7 +27,7 @@ fn open() -> bool {
 
 /// Runs `work`, a command's dispatch that can stop, in the crate's
 /// background scope while a script scope is open on this thread, and
-/// answers what `work` answers, or the stop as an error that ends the
+/// returns what `work` returns, or the stop as an error that ends the
 /// script. A raised flag of any open script scope stops it as foreground
 /// work on the pool does. The crate's scope is caught here, so its unwind
 /// never leaves this call.
@@ -108,7 +108,7 @@ pub struct StopFlag {
 /// The operations of a `Flynnel.StopFlag`.
 #[psmethods]
 impl StopFlag {
-    /// A flag, lowered. A script reaches this as `[Flynnel.StopFlag]::new()`.
+    /// A flag, lowered. A script gets to this as `[Flynnel.StopFlag]::new()`.
     pub fn new() -> PsResult<StopFlag> {
         Ok(StopFlag { raised: Arc::new(AtomicBool::new(false)) })
     }
@@ -140,12 +140,12 @@ impl StopFlag {
 /// The script's output is written once it ends without a stop. When a
 /// dispatch stops, the script ends at that command, its output is
 /// discarded, and the command writes a FlynnelBackgroundStopped error
-/// instead, so nothing a stopped script half made reaches the pipeline. A
+/// instead, so nothing a stopped script half made gets to the pipeline. A
 /// script that catches the stop itself runs on, and its output is written.
 ///
 /// With -Until, a raised flag stops the script's dispatches as foreground
 /// work on the pool does, for foreground work the pool cannot see. Every
-/// open scope's flag reaches the dispatches of the scopes inside it.
+/// open scope's flag gets to the dispatches of the scopes inside it.
 ///
 /// The kernels' dispatches stop: the array, text and file commands and
 /// Measure-FlynnelPrimitive. The racing, accelerator, hybrid and

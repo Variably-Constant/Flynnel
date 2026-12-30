@@ -44,7 +44,7 @@ fn main() {
     let (p, t) = group.submit_resident(OP_ADD1_F32_V, &h).expect("submit");
     assert_eq!(group.wait_reap(p, t, Duration::from_secs(5)).expect("wait"), STATUS_DONE);
 
-    // Migrate to the OTHER peer through the host bridge; data must
+    // Migrate to the other peer through the host bridge; data must
     // survive byte-exact (5.0 + 1 add = 6.0).
     let to = (h.peer + 1) % group.len();
     let h2 = group.migrate(h, to).expect("migrate");

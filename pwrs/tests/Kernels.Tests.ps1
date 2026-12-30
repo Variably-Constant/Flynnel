@@ -1,7 +1,7 @@
 # The kernel family: that the work Flynnel's workers did is the work
 # that was asked for.
 #
-# Every assertion compares against an answer computed here, in
+# Every assertion compares against a result computed here, in
 # PowerShell, by a different route. A kernel checked against itself
 # proves only that it is deterministic, and the defects worth catching
 # in a chunked parallel body are exactly the ones that survive being
@@ -57,7 +57,7 @@ Describe 'the types this family exports' {
         foreach ($type in $shape.Keys) {
             $properties = @(Get-FlynnelTypeProperty -TypeName $type | ForEach-Object Name)
             foreach ($wanted in $shape[$type]) {
-                $properties | Should -Contain $wanted -Because "$type must carry $wanted"
+                $properties | Should -Contain $wanted -Because "$type must have $wanted"
             }
         }
     }
@@ -84,7 +84,7 @@ Describe 'the types this family exports' {
                 default  { @{} }
             }
             $got = Invoke-FlynnelMap -InputObject $x -Operation $op @extra
-            @($got).Count | Should -Be 3 -Because "$op must answer one value per element"
+            @($got).Count | Should -Be 3 -Because "$op must return one value per element"
         }
     }
 
@@ -92,15 +92,15 @@ Describe 'the types this family exports' {
         $a = @(4.0, -9.0, 0.25)
         $b = @(2.0, 3.0, 0.5)
         foreach ($op in [Enum]::GetValues([Flynnel.ZipOp])) {
-            # Not wrapped in @(): a bulk cmdlet answers one array
-            # object, so @() would give an array holding that array
-            # and count one. Assigning takes the array itself.
+            # Not wrapped in @(): a bulk cmdlet writes one array
+            # object, so @() would give an array that contains that
+            # array and count one. Assigning takes the array itself.
             $got = Invoke-FlynnelZip -Left $a -Right $b -Operation $op
             $got.Count | Should -Be 3
         }
     }
 
-    It 'answers one array rather than a stream, for every bulk kernel' {
+    It 'writes one array rather than a stream, for every bulk kernel' {
         # The module's own rule, made testable. A per-item return
         # costs 1712 ns an element in this host; one array costs one
         # crossing. The array is typed, so it is also the fast input
@@ -112,7 +112,7 @@ Describe 'the types this family exports' {
             { Get-FlynnelPrefixSum -InputObject $x },
             { Invoke-FlynnelSort -InputObject $x }) {
             $out = @(& $call)
-            $out.Count | Should -Be 1 -Because 'the pipeline carries one array, not four doubles'
+            $out.Count | Should -Be 1 -Because 'the call writes one array to the pipeline, not four doubles'
             $out[0].Count | Should -Be 4
         }
     }
@@ -143,7 +143,7 @@ Describe 'Invoke-FlynnelMap' {
         (Compare-Object $got $want -SyncWindow 0).Count | Should -Be 0
     }
 
-    It 'refuses Clamp without both bounds rather than picking one' {
+    It 'refuses Clamp without both bounds rather than supplying the missing one' {
         { Invoke-FlynnelMap -InputObject 1,2,3 -Operation Clamp -Min 0 -ErrorAction Stop } |
             Should -Throw -ExpectedMessage '*both Min and Max*'
     }
@@ -153,7 +153,7 @@ Describe 'Invoke-FlynnelMap' {
             Should -Throw -ExpectedMessage '*needs Factor*'
     }
 
-    It 'answers to its Fly alias' {
+    It 'runs under its Fly alias' {
         (Invoke-FlyMap -InputObject 3 -Operation Square) | Should -Be 9
     }
 
@@ -172,7 +172,7 @@ Describe 'Update-FlynnelArray' {
     }
 
     It 'writes nothing to the pipeline' {
-        # The whole point: the answer is the buffer, not a return.
+        # The whole point: the result is the buffer, not a return.
         $x = [double[]]@(1.0, 2.0)
         $out = @(Update-FlynnelArray -InputObject $x -Operation Negate)
         $out.Count | Should -Be 0
@@ -188,7 +188,7 @@ Describe 'Update-FlynnelArray' {
     }
 
     It 'refuses an untyped collection rather than quietly copying it' {
-        # A silent copy would answer correctly and cost exactly what
+        # A silent copy would give the right result and cost exactly what
         # this cmdlet exists to avoid, and the caller's array would
         # not change, which is worse than an error.
         $boxed = 1..4 | ForEach-Object { [double]$_ }
@@ -292,7 +292,7 @@ Describe 'Measure-FlynnelReduce' {
 
     It 'gives an unmeasurable reduction no value, rather than a zero one' {
         # The campaign's recurring defect: a figure that was never
-        # measured arriving as a zero a reader takes for an answer.
+        # measured arriving as a zero a reader takes for a measurement.
         $value = (Get-FlynnelTypeProperty -TypeName 'Flynnel.Reduction' |
             Where-Object Name -eq 'Value')
         $value.PropertyType | Should -Be ([System.Nullable[double]])
@@ -365,7 +365,7 @@ Describe 'Get-FlynnelHistogram' {
             Should -Throw -ExpectedMessage '*at least one*'
     }
 
-    It 'answers one record for the whole histogram with AsArray' {
+    It 'writes one record for the whole histogram with AsArray' {
         $whole = Get-FlynnelHistogram -InputObject $script:Data -Bins 16 -AsArray
         @($whole).Count | Should -Be 1
         $whole.Counts.Count | Should -Be 16
@@ -380,7 +380,7 @@ Describe 'Get-FlynnelHistogram' {
         }
     }
 
-    It 'carries a range that reconstructs the bins it replaced' {
+    It 'has a range that reconstructs the bins it replaced' {
         $bins  = Get-FlynnelHistogram -InputObject $script:Data -Bins 4 -Min 0 -Max 8
         $whole = Get-FlynnelHistogram -InputObject $script:Data -Bins 4 -Min 0 -Max 8 -AsArray
         $whole.Low   | Should -Be 0
@@ -392,9 +392,9 @@ Describe 'Get-FlynnelHistogram' {
         }
     }
 
-    It 'answers a typed array of counts rather than boxed objects' {
+    It 'writes a typed array of counts rather than boxed objects' {
         # The whole point of the shape. An Object[] here would cost the
-        # caller 235.8 ns an element to hand back to another kernel,
+        # caller 235.8 ns an element to pass back to another kernel,
         # against 0.7 for a typed one.
         $whole = Get-FlynnelHistogram -InputObject $script:Data -Bins 16 -AsArray
         $whole.Counts.GetType().IsArray | Should -BeTrue
@@ -617,11 +617,11 @@ Describe 'Measure-FlynnelFileHash' {
         $rows[2].Path | Should -Be $script:Empty
     }
 
-    It 'answers the same roots whichever pool the reads ran on' {
+    It 'gives the same roots whichever pool the reads ran on' {
         # The route changes where a file is read, never what it
-        # hashes to. Compared against the arena answer on the same
+        # hashes to. Compared against the arena result on the same
         # files rather than against a stored constant, so the two
-        # paths are held to each other.
+        # paths are checked against each other.
         $onArena = @(Measure-FlynnelFileHash -Path @($script:A, $script:B, $script:Empty))
         $onPool = @(Measure-FlynnelFileHash -Path @($script:A, $script:B, $script:Empty) -UseIoPool)
         $onPool.Count | Should -Be $onArena.Count
@@ -632,7 +632,7 @@ Describe 'Measure-FlynnelFileHash' {
         }
     }
 
-    It 'says so when it is asked for a pool the process does not have' {
+    It 'reports it when it is asked for a pool the process does not have' {
         # A pool exists only when FLYNNEL_SCHED_SMT_AS_IO was set
         # before the first dispatch, so the default session has none
         # and this is the branch a script actually meets. The warning
@@ -688,7 +688,7 @@ Describe 'Measure-FlynnelFileHash' {
     It 'agrees across the split threshold' {
         # Just under the threshold takes the single-hasher path and
         # just over takes the tree. A file that grows by one byte must
-        # not change which answer is correct, so both are checked
+        # not change which result is correct, so both are checked
         # against the streamed path on the same content.
         foreach ($size in (1MB - 1), (1MB + 1)) {
             $path = Join-Path $script:Work "edge-$size.bin"
@@ -748,7 +748,7 @@ Describe 'Test-FlynnelFileHash' {
         $row.Actual | Should -Be $script:CheckedHash
     }
 
-    It 'gives an unreadable file a row saying so, not an absent row' {
+    It 'gives an unreadable file a row reporting it, not an absent row' {
         # A manifest check whose failure mode is a missing row cannot be
         # used to decide anything, because the caller counting rows
         # cannot tell a pass from an absence.
@@ -932,7 +932,7 @@ Describe 'Search-FlynnelText' {
         $got.Count | Should -Be 20000
     }
 
-    It 'reports offsets that really hold the pattern' {
+    It 'reports offsets where the pattern really occurs' {
         $got = @(Search-FlynnelText -Text $script:Text -Pattern 'ABCD')
         foreach ($i in 0, 1, 9999, 19999) {
             $at = $got[$i].Index
@@ -990,7 +990,7 @@ Describe 'Measure-FlynnelTextCount' {
     }
 
     It 'counts non-overlapping occurrences' {
-        # Four overlapping places hold 'aa' in 'aaaaa'; two survive a
+        # 'aa' occurs at four overlapping places in 'aaaaa'; two survive a
         # left-to-right non-overlapping walk.
         (Measure-FlynnelTextCount -Text 'aaaaa' -Pattern 'aa').Matches | Should -Be 2
     }
@@ -1062,7 +1062,7 @@ Describe 'Update-FlynnelText' {
 
     It 'does not cut a multi-byte character in half' {
         # Chunking by byte count can land inside a UTF-8 sequence. The
-        # answer is checked whole, so a split character shows up as a
+        # result is checked whole, so a split character shows up as a
         # mismatch rather than as a crash nobody notices.
         $text = ('caf' + [char]0xE9 + ' na' + [char]0xEF + 've ') * 20000
         (Update-FlynnelText -Text $text -Operation ToUpper) | Should -Be $text.ToUpper()
@@ -1074,7 +1074,7 @@ Describe 'Update-FlynnelText' {
     }
 }
 
-Describe 'an empty text is answered, not refused' {
+Describe 'an empty text gives a result, not a refusal' {
     It 'searches an empty text and finds nothing, named or piped' {
         @(Search-FlynnelText -Text '' -Pattern 'x').Count | Should -Be 0
         @('' | Search-FlynnelText -Pattern 'x').Count | Should -Be 0
@@ -1182,7 +1182,7 @@ Describe 'the bulk constructors' {
 }
 
 Describe 'Measure-FlynnelPrimitive' {
-    It 'answers the same sum through every primitive' {
+    It 'gives the same sum through every primitive' {
         # Squares of integers stay exact in a double at this size, so
         # every split sums to the same value.
         $x = [double[]](1..$script:N)
@@ -1206,7 +1206,7 @@ Describe 'Measure-FlynnelPrimitive' {
 
 Describe 'every kernel takes its input from the pipeline' {
     # Each parameter that takes pipeline input is piped into here, and the
-    # answer held to the same call with the parameter given by name. An
+    # result checked against the same call with the parameter given by name. An
     # array crosses as one record, ,$x, which is how the bulk kernels are
     # meant to be fed; a file or a text arrives as one record per item.
     BeforeAll {
@@ -1339,7 +1339,7 @@ Describe 'every kernel takes its input from the pipeline' {
 
 Describe 'every kernel runs as a job' {
     # -AsJob runs the whole invocation on a job's own thread and writes the
-    # job; each case holds what Receive-Job gives to the same call made
+    # job; each case compares what Receive-Job gives with the same call made
     # inline. Wait-Job comes first, so a job that has already ended is
     # removed once.
     BeforeAll {
@@ -1364,13 +1364,13 @@ Describe 'every kernel runs as a job' {
         $script:JobText = (1..2000 | ForEach-Object { "row $_ value ABCD" }) -join "`n"
     }
 
-    It 'writes a job rather than an answer under -AsJob' {
+    It 'writes a job rather than a result under -AsJob' {
         $job = Invoke-FlynnelMap -InputObject $script:JobArray -Operation Square -AsJob
         $job | Should -BeOfType ([System.Management.Automation.Job])
         $null = Receive-Done $job
     }
 
-    It 'Invoke-FlynnelMap answers as a job what it answers inline' {
+    It 'Invoke-FlynnelMap writes as a job what it writes inline' {
         $fromJob = Receive-Done (Invoke-FlynnelMap -InputObject $script:JobArray -Operation Square -AsJob)
         $inline = Invoke-FlynnelMap -InputObject $script:JobArray -Operation Square
         Test-SameValues $fromJob $inline | Should -BeTrue
@@ -1385,33 +1385,33 @@ Describe 'every kernel runs as a job' {
         $jobValues.Count | Should -Be ($script:JobArray.Count + $script:JobOther.Count)
     }
 
-    It 'Invoke-FlynnelZip answers as a job what it answers inline' {
+    It 'Invoke-FlynnelZip writes as a job what it writes inline' {
         $fromJob = Receive-Done (Invoke-FlynnelZip -Left $script:JobArray -Right $script:JobOther -Operation Multiply -AsJob)
         $inline = Invoke-FlynnelZip -Left $script:JobArray -Right $script:JobOther -Operation Multiply
         Test-SameValues $fromJob $inline | Should -BeTrue
     }
 
-    It 'Measure-FlynnelReduce answers as a job what it answers inline' {
+    It 'Measure-FlynnelReduce writes as a job what it writes inline' {
         $fromJob = Receive-Done (Measure-FlynnelReduce -InputObject $script:JobArray -Operation Sum -AsJob)
         $inline = Measure-FlynnelReduce -InputObject $script:JobArray -Operation Sum
         $fromJob.Value | Should -Be $inline.Value
         $fromJob.Count | Should -Be $inline.Count
     }
 
-    It 'Invoke-FlynnelSort answers as a job what it answers inline' {
+    It 'Invoke-FlynnelSort writes as a job what it writes inline' {
         $fromJob = Receive-Done (Invoke-FlynnelSort -InputObject $script:JobArray -AsJob)
         $inline = Invoke-FlynnelSort -InputObject $script:JobArray
         Test-SameValues $fromJob $inline | Should -BeTrue
     }
 
-    It 'Measure-FlynnelPrimitive answers as a job what it answers inline' {
+    It 'Measure-FlynnelPrimitive writes as a job what it writes inline' {
         $fromJob = Receive-Done (Measure-FlynnelPrimitive -InputObject $script:JobArray -Primitive CollectIndexed -AsJob)
         $inline = Measure-FlynnelPrimitive -InputObject $script:JobArray -Primitive CollectIndexed
         $fromJob.Count | Should -Be $inline.Count
         $fromJob.Primitive | Should -Be $inline.Primitive
     }
 
-    It 'Measure-FlynnelFileHash and Test-FlynnelFileHash answer as jobs what they answer inline' {
+    It 'Measure-FlynnelFileHash and Test-FlynnelFileHash write as jobs what they write inline' {
         $fromJob = Receive-Done (Measure-FlynnelFileHash -Path $script:JobFile -AsJob)
         $inline = Measure-FlynnelFileHash -Path $script:JobFile
         $fromJob.Hash | Should -Be $inline.Hash
@@ -1419,28 +1419,28 @@ Describe 'every kernel runs as a job' {
         $check.IsMatch | Should -BeTrue
     }
 
-    It 'Search-FlynnelFile answers as a job what it answers inline' {
+    It 'Search-FlynnelFile writes as a job what it writes inline' {
         $fromJob = @(Receive-Done (Search-FlynnelFile -Pattern 'NEEDLE' -Path $script:JobFile -AsJob))
         $inline = @(Search-FlynnelFile -Pattern 'NEEDLE' -Path $script:JobFile)
         $fromJob.Count | Should -Be 2
         Test-SameValues @($fromJob | ForEach-Object LineNumber) @($inline | ForEach-Object LineNumber) | Should -BeTrue
     }
 
-    It 'Measure-FlynnelFileLine and Measure-FlynnelFileByte answer as jobs what they answer inline' {
+    It 'Measure-FlynnelFileLine and Measure-FlynnelFileByte write as jobs what they write inline' {
         (Receive-Done (Measure-FlynnelFileLine -Path $script:JobFile -AsJob)).Lines |
             Should -Be (Measure-FlynnelFileLine -Path $script:JobFile).Lines
         (Receive-Done (Measure-FlynnelFileByte -Path $script:JobFile -AsJob)).Bytes |
             Should -Be (Get-Item -LiteralPath $script:JobFile).Length
     }
 
-    It 'Search-FlynnelText answers as a job what it answers inline' {
+    It 'Search-FlynnelText writes as a job what it writes inline' {
         $fromJob = @(Receive-Done (Search-FlynnelText -Text $script:JobText -Pattern 'ABCD' -AsJob))
         $inline = @(Search-FlynnelText -Text $script:JobText -Pattern 'ABCD')
         $fromJob.Count | Should -Be 2000
         Test-SameValues @($fromJob | ForEach-Object Index) @($inline | ForEach-Object Index) | Should -BeTrue
     }
 
-    It 'Measure-FlynnelTextCount answers as a job what it answers inline' {
+    It 'Measure-FlynnelTextCount writes as a job what it writes inline' {
         $fromJob = Receive-Done (Measure-FlynnelTextCount -Text $script:JobText -Pattern 'ABCD' -AsJob)
         $inline = Measure-FlynnelTextCount -Text $script:JobText -Pattern 'ABCD'
         foreach ($field in 'Bytes', 'Lines', 'Words', 'Matches') {
@@ -1448,7 +1448,7 @@ Describe 'every kernel runs as a job' {
         }
     }
 
-    It 'Split-FlynnelText answers as a job what it answers inline' {
+    It 'Split-FlynnelText writes as a job what it writes inline' {
         $fromJob = Receive-Done (Split-FlynnelText -Text 'a,b,,c' -Separator ',' -AsJob)
         Test-SameValues $fromJob (Split-FlynnelText -Text 'a,b,,c' -Separator ',') | Should -BeTrue
         @($fromJob).Count | Should -Be 4

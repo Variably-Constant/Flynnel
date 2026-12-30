@@ -2,20 +2,20 @@
 //! and copies, against the same kernel over mapped host memory.
 //!
 //! One job is what a caller does per batch: write `n` inputs on the
-//! host, get them to the kernel, run it, and read the `n` answers back
+//! host, get them to the kernel, run it, and read the `n` results back
 //! on the host.
 //!
 //! - `copies`, the baseline: fill a pageable `Vec`, `copy_in` to a
 //!   `DeviceBuffer`, launch over it and a second `DeviceBuffer`, then
-//!   `copy_out` into a pageable `Vec`, which returns once the answers
+//!   `copy_out` into a pageable `Vec`, which returns once the results
 //!   are there.
 //! - `mapped`: fill an input `MappedBuffer`'s host slice, launch over it
 //!   and an output `MappedBuffer`, then read the output's host slice,
 //!   which waits for the launch.
 //!
 //! Both arms keep their buffers across jobs, so neither allocates per
-//! job; both sum the answers, so neither read is skipped; and both are
-//! checked for the right answers before anything is timed. Each size
+//! job; both sum the results, so neither read is skipped; and both are
+//! checked for the right results before anything is timed. Each size
 //! runs quiet, then beside threads spinning on half and on all of the
 //! logical processors.
 //!
@@ -43,7 +43,7 @@ fn fill(out: &mut [f64], seed: f64) {
     }
 }
 
-/// Whether `answers` are the kernel's `2 * x + 1` of `fill(_, seed)`.
+/// Whether `answers`, the kernel's results, are `2 * x + 1` of `fill(_, seed)`.
 fn answers_hold(answers: &[f64], seed: f64) -> bool {
     answers
         .iter()

@@ -383,6 +383,10 @@ mod win {
 /// refuses the call.
 #[cfg(target_os = "windows")]
 fn processor_records(relationship: u32) -> Option<Vec<u8>> {
+    // Miri has no processor records.
+    if cfg!(miri) {
+        return None;
+    }
     // First call: pass null buffer to read the required size.
     let mut required: u32 = 0;
     // SAFETY: `GetLogicalProcessorInformationEx` with a null
@@ -662,6 +666,10 @@ fn sysctl_number(name: &core::ffi::CStr) -> Option<u32> {
 // ---------------------------------------------------------------------------
 
 fn detect_cluster_size_log2() -> (u8, ClusterSource) {
+    // Miri runs no CPUID.
+    if cfg!(miri) {
+        return (0, ClusterSource::None);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         // AMD path: existing CPUID 0x8000_001D L3-sharing leaf.
@@ -864,7 +872,7 @@ fn arm_linux_cluster_size_log2() -> u8 {
 // sysctl. perflevel0 is the highest performance level (P-cores);
 // perflevel1 is the next level (E-cores). For local-cluster
 // partitioning we want the P-cluster size since that's where the
-// hottest L2 group lives.
+// hottest L2 group is.
 // ---------------------------------------------------------------------------
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

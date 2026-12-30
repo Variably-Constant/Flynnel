@@ -1,10 +1,10 @@
 //! The runtime switches, the width this process is allowed, and the
-//! policy that decides which stored calibration may be served.
+//! policy that sets which stored calibration may be served.
 //!
-//! # Every lever is read once and cached, and the cmdlets say so
+//! # Every lever is read once and cached, and the cmdlets report it
 //!
 //! Each switch resolves from its environment variable on first read
-//! and is held in a set-once cell for the life of the process. Setting
+//! and is stored in a set-once cell for the life of the process. Setting
 //! the variable after that changes the variable and not the behavior.
 //!
 //! That is the whole hazard of this family, so `Set-FlynnelLever` does
@@ -19,7 +19,7 @@
 //!
 //! # Reading a lever resolves it
 //!
-//! There is no way to ask a lever's cell whether it is set from
+//! There is no way to check whether a lever's cell is set from
 //! outside the function that owns it, so no cmdlet here can report
 //! "already resolved" directly. What it can report, and does, is
 //! whether the effective value agrees with what the variable says now.
@@ -51,7 +51,7 @@ pub enum ServePolicy {
     Occupancy,
     /// Serve a record whose spread is inside a caller's own bound. The
     /// bound is the SpreadBoundPerMille column rather than part of the
-    /// name, because the crate's own variant carries it.
+    /// name, because the crate's own variant includes it.
     SpreadAt,
 }
 
@@ -59,9 +59,9 @@ const SERVE_VARIABLE: &str = "FLYNNEL_SERVE_POLICY";
 const FLOOR_VARIABLE: &str = "FLYNNEL_OCCUPANCY_FLOOR_PER_MILLE";
 const FLOOR_DEFAULT: u32 = 900;
 
-/// What a variable holds, and what is wrong with it.
+/// What a variable contains, and what is wrong with it.
 ///
-/// An unset variable and one holding bytes that are not text are
+/// An unset variable and one that contains bytes that are not text are
 /// different states, and both read as empty if the error is dropped.
 struct EnvText {
     text: String,
@@ -77,7 +77,7 @@ fn env_text(name: &str) -> EnvText {
         Err(std::env::VarError::NotUnicode(raw)) => EnvText {
             text: String::new(),
             problem: format!(
-                "{name} holds {} byte(s) that are not text, so the crate cannot read it \
+                "{name} contains {} byte(s) that are not text, so the crate cannot read it \
                  either and is using the default",
                 raw.len()
             ),
@@ -192,16 +192,16 @@ const ONCORE_PRICE: &str = "Paired at 4096 reps of uniform work on three hosts, 
     0.9988 at 0.38; 0.9922 at 4.79 on Ubuntu 24.04 in a 16-processor virtual machine on a \
     Ryzen 7 5700G; 0.9917 at 11.15 on FreeBSD in another on the same chip. Not slower on any \
     host and no speed-up claimed on any. It is a correctness \
-    lever and is judged on the class it produces: the learned class differs between the arms in \
+    lever and is judged on the class it produces: the measured class differs between the arms in \
     29 trials of 40 on the Ubuntu virtual machine, 6 of 40 on FreeBSD and 1 of 40 on bare metal, because \
     on-core timing excludes descheduled time and a host that does not deschedule has nothing \
     here to correct.";
 
 const ALLOWED_WIDTH_PRICE: &str = "One affinity query every 250 ms, paid for nothing on a host \
     whose mask never changes. Paired at 4096 reps on a 24-thread Windows bare-metal box, 40 \
-    trials, no decision moving between the arms: 1.0006 at a 0.13 percent bound over 40 clean \
+    trials, no setting changing between the arms: 1.0006 at a 0.13 percent bound over 40 clean \
     pairs, control 1.0000 at 0.10. What it buys is a host that narrows after the pool is \
-    spawned, which tests/affinity_follows_process_mask holds on all three platforms.";
+    spawned, which tests/affinity_follows_process_mask checks on all three platforms.";
 
 const REFUSAL_PRICE: &str = "16 draws at each of three load levels on a 12-core host: the \
     dispatch cost read 1300 to 1500 ns idle and 3.2 to 7.0 million saturated, with no overlap. \
@@ -228,7 +228,7 @@ const JOIN_PARK_OVERSUBSCRIBED_PRICE: &str = "On Ubuntu 24.04 in a 16-processor 
 const SLOT_PARK_PRICE: &str = "Off, and measured to change nothing: in four arms of the \
     oversubscribed caller on a 24-thread Windows bare-metal box and on Ubuntu 24.04 in a \
     16-processor virtual machine on a Ryzen 7 5700G it \
-    sat with the arm that had no switch on, quiet and loaded.";
+    matched the arm that had no switch on, quiet and loaded.";
 
 const WASM_STORE_PRICE: &str = "Off, and measured to lose. On a 24-thread Windows host a store \
     per thread is 4.4x faster with every worker settled on an idle box and 5x slower in the same \
@@ -240,7 +240,7 @@ const NO_PRICE: &str = "";
 fn switch_row(name: &str, variable: &str, value: bool, default: bool, price: &str) -> Lever {
     let raw = env_text(variable);
     // Compared with the crate's own vocabulary rather than with a bare
-    // string, because that is what decides the value in force.
+    // string, because that vocabulary sets the value in force.
     let asked = if !raw.problem.is_empty() {
         default
     } else {
@@ -358,7 +358,7 @@ fn all_levers() -> Vec<Lever> {
         ),
     ];
 
-    // The spin pair lives in the pool rather than here and is reported
+    // The spin pair is in the pool rather than here and is reported
     // anyway, because a row of switches that omits how the pool parks
     // does not say which arm produced a reading. They do not latch:
     // Set-FlynnelSpinAdaptive and Set-FlynnelSpinWindow move them at
@@ -439,7 +439,7 @@ fn lever_named(rows: &[Lever], name: &str) -> PsResult<Lever> {
 /// take. True is not proof of the opposite: a lever can be resolved
 /// and still agree.
 ///
-/// Price carries the measurement and its conditions where one exists,
+/// Price gives the measurement and its conditions where one exists,
 /// and is empty where nothing has been measured yet, which is the
 /// honest state for a switch that stays off until it is.
 ///
@@ -458,7 +458,7 @@ fn lever_named(rows: &[Lever], name: &str) -> PsResult<Lever> {
 )]
 #[derive(Default)]
 pub struct GetFlynnelLever {
-    /// Only the lever with this name, or, when it holds a wildcard
+    /// Only the lever with this name, or, when it contains a wildcard
     /// character, every lever whose name matches it as -like does. A
     /// name no lever has is an error; a pattern no lever matches writes
     /// nothing.
@@ -496,11 +496,11 @@ impl Cmdlet for GetFlynnelLever {
 /// It writes the variable first and reads the effective value after,
 /// in that order on purpose: on a lever nothing has resolved yet, the
 /// read is what resolves it, and it then resolves to the value just
-/// written. On a lever that had already resolved, the read answers the
+/// written. On a lever that had already resolved, the read returns the
 /// old value and this warns by name.
 ///
 /// So the returned row is what is in force, never what was asked for,
-/// and a set that did not take says so rather than looking like one
+/// and a set that did not take reports it rather than looking like one
 /// that did.
 ///
 /// Writing a variable writes to the process environment, which is only
@@ -593,9 +593,9 @@ impl Cmdlet for SetFlynnelLever {
         if !now.effective_matches_variable {
             pwrs::warning!(
                 ps,
-                "{} was already resolved, so the variable now says {:?} and the value in \
-                 force is still {:?}. A lever latches on its first read and holds for the \
-                 life of the process",
+                "{} was already resolved, so the variable is now {:?} and the value in \
+                 force is still {:?}. A lever is read once, on first use, and stays fixed \
+                 for the life of the process",
                 now.name,
                 now.variable_value,
                 now.value
@@ -639,7 +639,7 @@ pub struct AllowedWidth {
 /// after its pool was spawned reports the narrower number.
 ///
 /// The width is reported whether or not the allowed_width lever is on.
-/// The lever decides whether a plan's worker count is capped by it, not
+/// The lever controls whether a plan's worker count is capped by it, not
 /// whether it is read, and LeverOn is what says which.
 ///
 /// # Examples
@@ -679,7 +679,7 @@ impl Cmdlet for GetFlynnelAllowedWidth {
 // The serve policy
 // ---------------------------------------------------------------------
 
-/// The policy and, when it carries one, its bound.
+/// The policy and, when it has one, its bound.
 #[psclass(name = "Flynnel.ServePolicyState")]
 #[derive(Clone, Default)]
 pub struct ServePolicyState {
@@ -710,7 +710,7 @@ pub struct ServePolicyState {
 /// not take.
 ///
 /// SpreadBoundPerMille is meaningful only under SpreadAt; HasBound
-/// says so, because a zero bound and no bound are different states.
+/// reports it, because a zero bound and no bound are different states.
 ///
 /// # Examples
 ///

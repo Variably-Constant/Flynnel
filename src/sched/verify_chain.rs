@@ -21,15 +21,17 @@
 //! that depends on `blake3`), the chain uses BLAKE3. Otherwise it
 //! uses an internal FxHash-style 64-bit accumulator zero-padded to
 //! 32 bytes; this lets the module compile and unit-test on any
-//! build but is NOT cryptographically sound. Production attestation
-//! MUST use the BLAKE3 path (enable `verify-chain`).
+//! build but is not cryptographically sound. Production attestation
+//! must use the BLAKE3 path (enable `verify-chain`).
 //!
 
 use core::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use crate::sched::set_once::SetOnce;
+use crate::sched::take_all::TakeAll;
 
 use crate::sched::io_pool::global_io_pool;
 
@@ -78,7 +80,7 @@ mod blake3_impl {
 pub use blake3_impl::Blake3Hasher;
 
 /// FxHash-style fallback hasher. Fast u64 multiplicative chain
-/// embedded into a 32-byte root by repeated mixing. NOT
+/// embedded into a 32-byte root by repeated mixing. Not
 /// cryptographic; the cycle structure of a u64 multiply lets
 /// crafted inputs produce desired output. Provided so this module
 /// compiles + unit-tests on builds without the `dumpa-experimental`
@@ -148,16 +150,17 @@ struct ChainShared {
     /// thread, because submission order is the order the caller means
     /// and the order the pool runs the tasks in is not.
     submitted: AtomicUsize,
-    /// The thread blocked in `root`, stored once when it starts
-    /// waiting. The task that drives `pending` to zero unparks it.
-    ///
-    /// One waiter: `root` consumes the chain. A second caller would
-    /// find the slot taken and never be woken.
+    /// Set when a chunk was submitted and not hashed, because the hasher
+    /// panicked or the pool dropped the task.
+    incomplete: AtomicBool,
+    /// The first thread that waits in `finalize`, which the task that
+    /// drives `pending` to zero unparks. A clone of the chain that waits
+    /// at the same time looks once per [`SECOND_WAITER_LOOK`].
     waiter: SetOnce<std::thread::Thread>,
     /// Chunks that have arrived and not yet been taken into the fold,
-    /// newest first. A task pushes its own and then tries for the
-    /// fold token; pushing is a compare-exchange and never waits.
-    arrived: AtomicPtr<Arrival>,
+    /// each with the index it was submitted at. A task pushes its own and
+    /// then tries for the fold token.
+    arrived: TakeAll<(usize, Vec<u8>)>,
     /// Held by whichever task is folding. A task that does not get it
     /// returns rather than waiting: what it deposited is already on
     /// `arrived`, so the holder will take it, and the holder rechecks
@@ -171,7 +174,7 @@ struct ChainShared {
     /// tasks finish in whatever order the pool runs them, so folding
     /// each chunk in as its own task completed made the root depend
     /// on completion order. Two runs over the same chunks could root
-    /// differently, and a chain whose purpose is deciding whether two
+    /// differently, and a chain whose purpose is checking whether two
     /// traces are bit-exact would report a mismatch between identical
     /// ones.
     ///
@@ -185,16 +188,43 @@ struct ChainShared {
     fold: UnsafeCell<FoldState>,
 }
 
-// SAFETY: every field is Send, and `fold` is reached only by the
+// SAFETY: every field is Send, and `fold` is used only by the
 // thread that has won `folding`, which exactly one thread holds at a
-// time. `arrived` is a compare-exchange stack of owned boxes.
+// time.
 unsafe impl Sync for ChainShared {}
 
-/// One deposited chunk and the index it was submitted at.
-struct Arrival {
-    index: usize,
-    bytes: Vec<u8>,
-    next: *mut Arrival,
+/// How long a second thread that waits for one chain sleeps between two
+/// looks at the count.
+const SECOND_WAITER_LOOK: Duration = Duration::from_millis(1);
+
+/// One submitted chunk in the count of [`ChainShared::pending`]. Dropping it
+/// takes it off the count, also when the hasher panics or the task never
+/// runs, and wakes the waiting thread after the last one.
+struct Submitted {
+    chain: Arc<ChainShared>,
+    deposited: bool,
+}
+
+impl Drop for Submitted {
+    fn drop(&mut self) {
+        if !self.deposited {
+            self.chain.incomplete.store(true, Ordering::Release);
+        }
+        if self.chain.pending.fetch_sub(1, Ordering::AcqRel) == 1
+            && let Some(waiter) = self.chain.waiter.get()
+        {
+            waiter.unpark();
+        }
+    }
+}
+
+/// The fold token, given back when this drops, also when the hasher panics.
+struct FoldToken<'a>(&'a AtomicBool);
+
+impl Drop for FoldToken<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// The hasher and the chunks still waiting on a predecessor.
@@ -208,7 +238,7 @@ struct FoldState {
     next: usize,
 }
 
-/// Run `act` holding the fold token, or answer `None` when another
+/// Run `act` holding the fold token, or return `None` when another
 /// thread holds it.
 ///
 /// The token is the exclusion an ordered hash needs. What it is not is
@@ -222,12 +252,10 @@ fn with_fold<R>(inner: &ChainShared, act: impl FnOnce(&mut FoldState) -> R) -> O
     {
         return None;
     }
+    let _token = FoldToken(&inner.folding);
     // SAFETY: the compare-exchange above makes this the only thread
-    // reaching the fold state until the store below releases it.
-    let state = unsafe { &mut *inner.fold.get() };
-    let out = act(state);
-    inner.folding.store(false, Ordering::Release);
-    Some(out)
+    // that uses the fold state until the token drops.
+    Some(act(unsafe { &mut *inner.fold.get() }))
 }
 
 /// Put a chunk where the fold will find it and fold whatever unbroken
@@ -240,24 +268,7 @@ fn with_fold<R>(inner: &ChainShared, act: impl FnOnce(&mut FoldState) -> R) -> O
 /// that matters is that the fold order does not depend on arrival
 /// order, and that is testable here directly.
 fn deposit_and_fold(inner: &ChainShared, index: usize, chunk: Vec<u8>) {
-    let node = Box::into_raw(Box::new(Arrival {
-        index,
-        bytes: chunk,
-        next: core::ptr::null_mut(),
-    }));
-    loop {
-        let head = inner.arrived.load(Ordering::Acquire);
-        // SAFETY: this box is not published until the compare-exchange
-        // below succeeds, so nothing else reaches it.
-        unsafe { (*node).next = head };
-        if inner
-            .arrived
-            .compare_exchange(head, node, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            break;
-        }
-    }
+    inner.arrived.push((index, chunk));
     fold_ready_prefix(inner);
 }
 
@@ -270,13 +281,7 @@ fn fold_ready_prefix(inner: &ChainShared) {
         let folded = with_fold(inner, |state| {
             // Take the whole deposit stack in one swap, then order it
             // by the index each chunk was submitted at.
-            let mut chain = inner.arrived.swap(core::ptr::null_mut(), Ordering::AcqRel);
-            while !chain.is_null() {
-                // SAFETY: a node on the stack was built by
-                // deposit_and_fold and is taken exactly once, by the
-                // swap above.
-                let Arrival { index, bytes, next } = *unsafe { Box::from_raw(chain) };
-                chain = next;
+            for (index, bytes) in inner.arrived.take() {
                 if state.waiting.len() <= index {
                     state.waiting.resize_with(index + 1, || None);
                 }
@@ -298,9 +303,9 @@ fn fold_ready_prefix(inner: &ChainShared) {
             return;
         }
         // A deposit that landed while the token was held, whose
-        // depositor found the token taken and returned, would sit here
+        // depositor found the token taken and returned, would stay here
         // until the next submission. Take it now.
-        if inner.arrived.load(Ordering::Acquire).is_null() {
+        if inner.arrived.is_empty() {
             return;
         }
     }
@@ -332,8 +337,9 @@ impl VerifyChain {
             inner: Arc::new(ChainShared {
                 pending: AtomicUsize::new(0),
                 submitted: AtomicUsize::new(0),
+                incomplete: AtomicBool::new(false),
                 waiter: SetOnce::new(),
-                arrived: AtomicPtr::new(core::ptr::null_mut()),
+                arrived: TakeAll::new(),
                 folding: AtomicBool::new(false),
                 fold: UnsafeCell::new(FoldState {
                     hasher: Some(hasher),
@@ -353,17 +359,11 @@ impl VerifyChain {
         // submission order is the order the caller means and the
         // order the pool happens to run the tasks in is not.
         let index = self.inner.submitted.fetch_add(1, Ordering::AcqRel);
-        let inner = Arc::clone(&self.inner);
+        let submitted = Submitted { chain: Arc::clone(&self.inner), deposited: false };
         let task = move || {
-            deposit_and_fold(&inner, index, chunk);
-            // Decrement pending; if we hit zero, notify any
-            // finalize waiter.
-            let prev = inner.pending.fetch_sub(1, Ordering::AcqRel);
-            if prev == 1
-                && let Some(waiter) = inner.waiter.get()
-            {
-                waiter.unpark();
-            }
+            let mut submitted = submitted;
+            deposit_and_fold(&submitted.chain, index, chunk);
+            submitted.deposited = true;
         };
         match global_io_pool() {
             Some(pool) => pool.submit(task),
@@ -378,23 +378,36 @@ impl VerifyChain {
     ///
     /// Returns `[0u8; 32]` if the hasher has already been finalized
     /// (calling finalize twice on the same chain).
+    ///
+    /// # Panics
+    ///
+    /// Panics when a submitted chunk was not hashed, because the hasher
+    /// panicked on it or the IO pool ended before its task ran.
     pub fn finalize(self) -> [u8; 32] {
         // Wait for pending to drop to zero.
+        let this_thread = std::thread::current();
         loop {
             if self.inner.pending.load(Ordering::Acquire) == 0 {
                 break;
             }
-            // Published before the count is re-read. A task that
-            // finishes after this finds the handle and unparks; one
-            // that finished before it left pending at zero, which the
-            // loop condition reads next. park keeps a permit either
-            // way, so a wake between the two is not lost.
-            self.inner.waiter.get_or_build(std::thread::current);
-            if self.inner.pending.load(Ordering::Acquire) == 0 {
+            // The count is read with an exchange that changes nothing,
+            // which has its place among the tasks' decrements. A
+            // decrement after it finds the handle and unparks this
+            // thread; one before it is in the count read here.
+            let woken = self.inner.waiter.get_or_build(|| this_thread.clone());
+            if self.inner.pending.fetch_add(0, Ordering::AcqRel) == 0 {
                 break;
             }
-            std::thread::park();
+            if woken.id() == this_thread.id() {
+                std::thread::park();
+            } else {
+                std::thread::park_timeout(SECOND_WAITER_LOOK);
+            }
         }
+        assert!(
+            !self.inner.incomplete.load(Ordering::Acquire),
+            "a chunk of the chain was not hashed: the hasher panicked, or the IO pool ended"
+        );
         // Every task has run, so every chunk has been deposited; fold
         // in any prefix a task left behind because its own predecessor
         // had not arrived when it held the token. Without this, a chain
@@ -416,23 +429,9 @@ impl VerifyChain {
     }
 
     /// Diagnostic: pending chunk count. Useful for status reporting
-    /// or backpressure decisions in the producer.
+    /// or for backpressure in the producer.
     pub fn pending_count(&self) -> usize {
         self.inner.pending.load(Ordering::Acquire)
-    }
-}
-
-impl Drop for ChainShared {
-    fn drop(&mut self) {
-        // A chain dropped without a finalize can still hold deposits
-        // nothing folded. The stack owns those boxes.
-        let mut chain = *self.arrived.get_mut();
-        while !chain.is_null() {
-            // SAFETY: this is the last owner of the chain, so no task
-            // can be reaching the stack.
-            let node = *unsafe { Box::from_raw(chain) };
-            chain = node.next;
-        }
     }
 }
 
@@ -501,7 +500,7 @@ mod tests {
             chain.submit_chunk(chunk);
         }
         // Since IoPool is disabled in tests, submissions run
-        // inline; pending should be 0 by the time we reach
+        // inline; pending should be 0 by the time we get to
         // finalize.
         assert_eq!(chain.pending_count(), 0);
         let root = chain.finalize();
@@ -510,10 +509,10 @@ mod tests {
 
     #[test]
     fn the_root_does_not_depend_on_the_order_the_chunks_finish() {
-        // The property the whole family rests on, and the one no test
-        // reached: a chain decides whether two traces are bit-exact,
-        // so a root that moves with completion order would report a
-        // mismatch between identical traces.
+        // The property the whole family depends on: a chain checks
+        // whether two traces are bit-exact, so a root that moves with
+        // completion order would report a mismatch between identical
+        // traces.
         //
         // Driven through deposit_and_fold rather than through the IO
         // pool because the pool is behind a set-once cell seeded from an
@@ -577,6 +576,69 @@ mod tests {
         })
         .expect("no task holds the fold token in this test");
         assert_eq!(chain.finalize(), want, "finalize must sweep what is left");
+    }
+
+    /// Runs `call` on a thread and returns its outcome, or fails when it has
+    /// not ended after 20 seconds.
+    fn ends<R: Send + 'static>(call: impl FnOnce() -> R + Send + 'static) -> std::thread::Result<R> {
+        let thread = std::thread::spawn(call);
+        let began = std::time::Instant::now();
+        while !thread.is_finished() {
+            assert!(began.elapsed() < Duration::from_secs(20), "the call never returned");
+            std::thread::yield_now();
+        }
+        thread.join()
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn finalize_panics_when_the_hasher_panicked_and_does_not_wait() {
+        struct Refuses;
+        impl VerifyHasher for Refuses {
+            fn update(&mut self, chunk: &[u8]) {
+                assert_ne!(chunk, b"bad", "this hasher refuses the chunk");
+            }
+            fn finalize(self: Box<Self>) -> [u8; 32] {
+                [1; 32]
+            }
+        }
+        let chain = VerifyChain::with_hasher(Box::new(Refuses));
+        chain.submit_chunk(b"good".to_vec());
+        let submitting = chain.clone();
+        ends(move || submitting.submit_chunk(b"bad".to_vec())).expect_err("the hasher's panic");
+        assert_eq!(chain.pending_count(), 0);
+        ends(move || chain.finalize()).expect_err("a chunk is missing from the root");
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn finalize_panics_when_a_task_never_ran() {
+        let chain = VerifyChain::new();
+        chain.inner.pending.fetch_add(1, Ordering::AcqRel);
+        let task = Submitted { chain: Arc::clone(&chain.inner), deposited: false };
+        let waiting = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(task);
+        });
+        ends(move || chain.finalize()).expect_err("a chunk is missing from the root");
+        waiting.join().expect("the thread that drops the task");
+    }
+
+    #[test]
+    fn two_clones_that_finalize_at_once_both_return() {
+        for _ in 0..if cfg!(miri) { 4 } else { 200 } {
+            let chain = VerifyChain::new();
+            chain.inner.pending.fetch_add(1, Ordering::AcqRel);
+            let mut task = Submitted { chain: Arc::clone(&chain.inner), deposited: false };
+            let clones = [chain.clone(), chain].map(|chain| {
+                std::thread::spawn(move || ends(move || chain.finalize()).expect("a root"))
+            });
+            deposit_and_fold(&task.chain, 0, b"chunk".to_vec());
+            task.deposited = true;
+            drop(task);
+            let roots = clones.map(|clone| clone.join().expect("a waiting clone"));
+            assert_eq!(roots.iter().filter(|root| **root == [0; 32]).count(), 1);
+        }
     }
 
     #[test]

@@ -151,6 +151,7 @@ cargo run --release --bin worker_process & cargo run --release --bin main_progra
 | The arguments are longer than 48 bytes. | `dispatch_marshal` returns an error. | Put the data in a shared file, and send its position. |
 | The function returned more than 56 bytes. | The result is an error with both numbers of bytes. | Write the data to a shared file, and return its position. |
 | The list of calls is full. | `dispatch_marshal` returns an error with the word `Full`. | Wait for some results first, or make the list larger. |
+| Every result place belongs to a call whose result was not read. | `dispatch_marshal` returns an error with the words `every reply cell is taken`. | Read the results that are ready, or give `create` a larger number of results. |
 | The worker process ended before it wrote the result. | `poll_handle` returns `None` every time. | Stop after a time limit, as the program above does. |
 
 ## More worker processes

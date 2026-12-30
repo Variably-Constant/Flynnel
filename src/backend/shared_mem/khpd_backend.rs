@@ -13,12 +13,36 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::chase_lev_backend::DispatchHandle;
+use super::chase_lev_backend::{DispatchHandle, no_cell};
 use super::khpd::{KHPD_ARGS_INLINE_BYTES, KhpdDeque, LINE_ITEMS, LineItem, Steal};
-use super::latch_mmf::{ERR, MmfLatchArena, SET, UNSET, spin_phase};
-use super::pass_registry::{self, Pass};
+use super::latch_mmf::{MmfLatchArena, ReplyCell, spin_phase};
+use super::pass_registry;
 
 use crate::backend::{Backend, BackendCapabilities, BackendError, DispatchBackend, KernelHandle};
+
+/// The item of one call, whose reply goes to `cell`.
+pub(super) fn item(closure_id: u32, cell: ReplyCell, args: &[u8]) -> Result<LineItem, BackendError> {
+    LineItem::new(closure_id, cell.offset, args).map_err(|e| {
+        BackendError::Launch(format!(
+            "args length {} exceeds slot capacity {KHPD_ARGS_INLINE_BYTES}: {e:?}",
+            args.len()
+        ))
+    })
+}
+
+/// Runs the handler of each item and publishes its reply. A reply that
+/// cannot be published does not keep the other items from running, and is
+/// part of the error at the end.
+pub(super) fn run_items(latches: &MmfLatchArena, items: &[LineItem]) -> Result<(), BackendError> {
+    let mut failed = Vec::new();
+    for item in items {
+        let reply = pass_registry::execute_args(item.closure_id, &item.args_inline);
+        if let Err(e) = latches.publish_reply(item.latch_offset, &reply) {
+            failed.push(format!("latch publish for closure_id={}: {e:?}", item.closure_id));
+        }
+    }
+    if failed.is_empty() { Ok(()) } else { Err(BackendError::Launch(failed.join("; "))) }
+}
 
 /// `DispatchBackend` impl over the KHPD deque + MMF latch arena.
 pub struct SharedMemoryKhpdBackend {
@@ -120,53 +144,47 @@ impl SharedMemoryKhpdBackend {
                 KHPD_ARGS_INLINE_BYTES
             )));
         }
-        let latch_offset = self.latches.alloc();
-        let item = LineItem::new(closure_id, latch_offset, args)
-            .map_err(|e| BackendError::Launch(format!("KHPD build item: {e:?}")))?;
-        let pending_count = self
-            .deque
-            .stage(item)
-            .map_err(|e| BackendError::Launch(format!("KHPD stage: {e:?}")))?;
-        if pending_count >= LINE_ITEMS {
-            self.deque
-                .publish()
-                .map_err(|e| BackendError::Launch(format!("KHPD publish: {e:?}")))?;
+        let cell = self.latches.take_cell().map_err(no_cell)?;
+        match item(closure_id, cell, args).and_then(|item| self.send(&[item], LINE_ITEMS)) {
+            Ok(()) => Ok(DispatchHandle { cell }),
+            Err(error) => {
+                self.latches.give_back(&[cell]);
+                Err(error)
+            }
         }
-        self.dispatched.fetch_add(1, Ordering::Relaxed);
-        Ok(DispatchHandle { latch_offset })
     }
 
     /// Owner-side: stage N items, then publish in one call. This is
-    /// the producer-fast entry point.
+    /// the producer-fast entry point. An error means that no item of the
+    /// batch was sent or will be. A batch with more lines of
+    /// [`LINE_ITEMS`] items than the deque has is always an error.
     pub fn dispatch_marshal_batch(
         &self,
         items: &[(u32, &[u8])],
     ) -> Result<Vec<DispatchHandle>, BackendError> {
-        let mut handles = Vec::with_capacity(items.len());
-        for (closure_id, args) in items {
-            if args.len() > KHPD_ARGS_INLINE_BYTES {
-                return Err(BackendError::Launch(format!(
-                    "KHPD args length {} exceeds slot capacity {}",
-                    args.len(),
-                    KHPD_ARGS_INLINE_BYTES
-                )));
+        let cells = self.latches.take_cells(items.len()).map_err(no_cell)?;
+        let built: Result<Vec<_>, _> =
+            items.iter().zip(&cells).map(|((id, args), cell)| item(*id, *cell, args)).collect();
+        // One publish drains the pending buffer into ceil(N / LINE_ITEMS)
+        // lines with one claim on the tail.
+        match built.and_then(|line_items| self.send(&line_items, 1)) {
+            Ok(()) => Ok(cells.into_iter().map(|cell| DispatchHandle { cell }).collect()),
+            Err(error) => {
+                self.latches.give_back(&cells);
+                Err(error)
             }
-            let latch_offset = self.latches.alloc();
-            let item = LineItem::new(*closure_id, latch_offset, args)
-                .map_err(|e| BackendError::Launch(format!("KHPD build item: {e:?}")))?;
-            self.deque
-                .stage(item)
-                .map_err(|e| BackendError::Launch(format!("KHPD stage: {e:?}")))?;
-            handles.push(DispatchHandle { latch_offset });
         }
-        // One publish call drains the pending buffer into multiple
-        // lines (ceil(N / LINE_ITEMS)) with one tail.fetch_add each.
+    }
+
+    /// Stages `items`, publishes the thread's items when they are
+    /// `threshold` or more, and counts them. An error leaves nothing of
+    /// `items` behind.
+    fn send(&self, items: &[LineItem], threshold: usize) -> Result<(), BackendError> {
         self.deque
-            .publish()
+            .send(items, threshold)
             .map_err(|e| BackendError::Launch(format!("KHPD publish: {e:?}")))?;
-        self.dispatched
-            .fetch_add(items.len() as u64, Ordering::Relaxed);
-        Ok(handles)
+        self.dispatched.fetch_add(items.len() as u64, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Owner-side: explicit flush of any pending items.
@@ -188,16 +206,7 @@ impl SharedMemoryKhpdBackend {
                 Steal::Retry => continue,
             }
         };
-        for i in 0..result.n_items {
-            let item = result.items[i];
-            let pass = Pass {
-                closure_id: item.closure_id,
-                args: item.args_inline.to_vec(),
-            };
-            self.latches
-                .publish_reply(item.latch_offset, &pass_registry::execute(&pass))
-                .map_err(|e| BackendError::Launch(format!("KHPD latch publish: {e:?}")))?;
-        }
+        run_items(&self.latches, &result.items[..result.n_items])?;
         Ok(Some(result.n_items))
     }
 
@@ -206,29 +215,9 @@ impl SharedMemoryKhpdBackend {
         &self,
         handle: DispatchHandle,
     ) -> Result<Option<Result<Vec<u8>, String>>, BackendError> {
-        let is_set = self
-            .latches
-            .is_set(handle.latch_offset)
-            .map_err(|e| BackendError::Launch(format!("latch poll: {e:?}")))?;
-        if !is_set {
-            return Ok(None);
-        }
-        let mut buf = Vec::new();
-        let state = self
-            .latches
-            .read_result(handle.latch_offset, &mut buf)
-            .map_err(|e| BackendError::Launch(format!("latch read: {e:?}")))?;
         self.latches
-            .reset(handle.latch_offset)
-            .map_err(|e| BackendError::Launch(format!("latch reset: {e:?}")))?;
-        match state {
-            SET => Ok(Some(Ok(buf))),
-            ERR => Ok(Some(Err(String::from_utf8_lossy(&buf).into_owned()))),
-            UNSET => Ok(None),
-            other => Err(BackendError::Launch(format!(
-                "latch read returned unexpected state: {other}"
-            ))),
-        }
+            .take_reply(handle.cell)
+            .map_err(|e| BackendError::Launch(format!("latch read: {e:?}")))
     }
 
     /// Originator-side blocking wait: [`spin_phase`] over `iter_budget`
@@ -240,7 +229,7 @@ impl SharedMemoryKhpdBackend {
     ) -> Result<Result<Vec<u8>, String>, BackendError> {
         let spun = spin_phase(
             &self.latches,
-            handle.latch_offset,
+            handle.latch_offset(),
             iter_budget,
             crate::sched::levers::backend_spin_monitor(),
             |e| BackendError::Launch(format!("latch line: {e:?}")),
@@ -355,6 +344,40 @@ mod tests {
         unregister(id);
         std::fs::remove_file(&d).ok();
         std::fs::remove_file(&l).ok();
+    }
+
+    /// A call or a batch that a full ring refuses is not staged, so a caller
+    /// that tries again sends it once. The calls staged before it are sent.
+    #[test]
+    fn a_refused_call_runs_once_after_a_retry() {
+        let (d, l) = temp_paths("refused");
+        let be = SharedMemoryKhpdBackend::create(0, &d, &l, 2, 64).expect("create");
+        let id = hash_name("flynnel.test.khpd.refused");
+        let ran: std::sync::Arc<[AtomicU64; 12]> = Default::default();
+        let count = std::sync::Arc::clone(&ran);
+        register(id, move |args| {
+            count[args[0] as usize].fetch_add(1, Ordering::Relaxed);
+            Ok(args.to_vec())
+        });
+        let mut handles: Vec<_> =
+            (0..8u8).map(|n| be.dispatch_marshal(id, &[n; 8]).expect("sent or staged")).collect();
+        let batch: [(u32, &[u8]); 3] = [(id, &[9; 8]), (id, &[10; 8]), (id, &[11; 8])];
+        assert!(be.dispatch_marshal(id, &[8; 8]).is_err(), "two lines are the ring");
+        assert!(be.dispatch_marshal_batch(&batch).is_err());
+        while be.drain_one_line().expect("the calls run").is_some() {}
+        handles.push(be.dispatch_marshal(id, &[8; 8]).expect("sent with the two before it"));
+        handles.extend(be.dispatch_marshal_batch(&batch).expect("sent"));
+        while be.drain_one_line().expect("the calls run").is_some() {}
+        assert!(ran.iter().all(|times| times.load(Ordering::Relaxed) == 1), "{ran:?}");
+        assert_eq!(be.dispatched(), 12);
+        for (n, handle) in handles.into_iter().enumerate() {
+            assert_eq!(be.wait_handle(handle, 1).expect("a cell"), Ok(vec![n as u8; 8]));
+        }
+        assert!(be.latches.take_cells(64).is_ok(), "refused calls keep no reply cell");
+        assert!(unregister(id).is_some(), "the handler was registered");
+        drop(be);
+        std::fs::remove_file(&d).expect("the deque's file is removed");
+        std::fs::remove_file(&l).expect("the arena's file is removed");
     }
 
     #[test]

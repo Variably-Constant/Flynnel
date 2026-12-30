@@ -1,6 +1,6 @@
 //! The cross-process wire and the handler registry.
 //!
-//! These carry a kernel's arguments and its identity between
+//! These move a kernel's arguments and its identity between
 //! processes, which is the one place in this crate where a silent
 //! corruption cannot be caught downstream: the peer has no access to
 //! the values the originator meant to send, so a mis-decoded argument
@@ -70,9 +70,9 @@ fn floats_survive_bit_for_bit_rather_than_approximately() {
 
 #[test]
 fn a_host_slice_is_refused_rather_than_sent_as_a_pointer() {
-    // The bytes live in the originator's address space, so a peer
-    // handed the pointer would read its own memory. Refusing is the
-    // only correct answer.
+    // The bytes are in the originator's address space, so a peer
+    // given the pointer would read its own memory. Refusing is the
+    // only correct response.
     let payload = [1u8, 2, 3, 4];
     match encode_args(&[KernelArg::HostSlice(&payload)]) {
         Err(BackendError::NotSupported) => {}
@@ -96,7 +96,7 @@ fn an_empty_argument_list_round_trips_to_an_empty_one() {
 #[test]
 fn a_truncated_payload_is_refused_rather_than_decoded_short() {
     // A peer that decoded what it could and ran the kernel with fewer
-    // arguments would produce a plausible wrong answer.
+    // arguments would produce a plausible wrong result.
     let blob = encode_args(&[KernelArg::U64(7), KernelArg::U64(9)]).expect("encodable");
     for cut in 1..blob.len() {
         let truncated = &blob[..cut];
@@ -148,10 +148,10 @@ fn the_name_hash_is_stable_and_separates_names() {
     assert_eq!(ids.len(), before, "no two of these names share an id");
 }
 
+/// The one test of this binary that registers handlers, because it counts
+/// the entries of the process-wide table.
 #[test]
-fn the_registry_reports_what_it_holds() {
-    // A unique id per test run, so parallel tests in this binary do
-    // not collide on the process-global table.
+fn the_registry_reports_what_it_holds_and_runs_what_was_registered() {
     let id = hash_name("flynnel_test_registry_lifecycle");
     assert!(!is_registered(id), "the id starts unregistered");
 
@@ -162,7 +162,7 @@ fn the_registry_reports_what_it_holds() {
     assert_eq!(registered_count(), before + 1, "and counted");
 
     // Re-registration is the documented hot-reload path, so it must
-    // hand back the handler it replaced rather than refusing.
+    // return the handler it replaced rather than refusing.
     let displaced = register(id, |_bytes| Ok(vec![1u8]));
     assert!(displaced.is_some(), "re-registering returns the handler it replaced");
     assert_eq!(registered_count(), before + 1, "and does not add a second entry");
@@ -172,10 +172,7 @@ fn the_registry_reports_what_it_holds() {
     assert!(!is_registered(id), "and it is gone");
     assert_eq!(registered_count(), before, "and the count is back");
     assert!(unregister(id).is_none(), "unregistering twice removes nothing the second time");
-}
 
-#[test]
-fn a_registered_handler_is_the_one_that_runs() {
     let id = hash_name("flynnel_test_registry_identity");
     register(id, |bytes| Ok(bytes.iter().map(|b| b.wrapping_add(1)).collect()));
     let handler = unregister(id).expect("just registered");

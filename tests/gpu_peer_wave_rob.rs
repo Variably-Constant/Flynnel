@@ -1,6 +1,6 @@
 //! A wave's ROB commits every row in pre-order over (parent, ordinal),
 //! whatever order its segments finish in, stops a row at its first pending
-//! or refused segment, and carries its rows across device yields and host
+//! or refused segment, and continues its rows across device yields and host
 //! continuation.
 //!
 //! The op walks a binary tree per root. Ids are dense: a root is its row
@@ -268,7 +268,7 @@ fn rows_commit_in_full_across_device_yields() {
 
 /// The device leaves every leaf to the host. Between slices the host gives
 /// row 0's held leaf two children and reports every leaf expanded; a slice
-/// then carries row 0 to the host's first child and finishes the other rows,
+/// then advances row 0 to the host's first child and finishes the other rows,
 /// and once the host reports its children a slice with nothing pending
 /// finishes row 0.
 #[test]
@@ -291,7 +291,7 @@ fn host_run_segments_join_their_rows_between_slices() {
     assert_eq!(leaves.len() as u32, ROWS << LIMIT);
     assert!(leaves.contains(&held));
 
-    // The held leaf's children lie past the depth limit, so the op leaves
+    // The held leaf's children are past the depth limit, so the op leaves
     // them to the host as well.
     let extra = [ROWS + pushed, ROWS + pushed + 1];
     let arena_off = wave.layout().arena_off as usize;

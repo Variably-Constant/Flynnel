@@ -1,18 +1,18 @@
 //! One model for data residence and execution side.
 //!
-//! [`hybrid_auto_resident`] routes each call through the SAME
+//! [`hybrid_auto_resident`] routes each call through the same
 //! per-call-site, per-size-bucket placement EWMAs the crate-level
-//! learned hybrid uses - but over a [`MirrorBuf`], whose bytes live
+//! adaptive hybrid uses - but over a [`MirrorBuf`], whose bytes are
 //! on the host, on the device (resident block), or both. Any
 //! transfer a placement flip requires (fetch before CPU work on a
 //! device-valid mirror, re-upload before device work on a
-//! host-valid mirror) executes INSIDE the timed section, so the
+//! host-valid mirror) executes inside the timed section, so the
 //! model prices data movement and execution together. Sticky
 //! residence is an emergent property of measurement: flip-flopping
 //! pays the transfer every time and loses the EWMA comparison, so
 //! the model parks the data where the work wins. No separate
-//! residency planner exists, and none is needed. [`ProgramSite`] learns
-//! one placement for a whole multi-step run.
+//! residency planner exists, and none is needed. [`ProgramSite`] measures
+//! whole multi-step runs and sets one placement per run.
 
 use std::time::Instant;
 
@@ -21,7 +21,7 @@ use crate::sched::plan::JobPlan;
 
 use super::{GpuPeer, GpuPeerError, ResidentHandle, STATUS_DONE, layout};
 
-/// Which copy of a [`MirrorBuf`] currently holds the truth.
+/// Which copy of a [`MirrorBuf`] is currently authoritative.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirrorState {
     /// Host bytes are authoritative; device copy stale or absent.
@@ -46,7 +46,7 @@ impl MirrorBuf {
         Self { host: data, handle: None, state: MirrorState::Host }
     }
 
-    /// Where the truth currently lives.
+    /// Which copy is currently authoritative.
     pub fn state(&self) -> MirrorState {
         self.state
     }
@@ -100,14 +100,14 @@ impl MirrorBuf {
     }
 }
 
-/// Run one step of a repeated workload over `mirror`, choosing CPU
-/// or device execution - and therefore residence - from the call
-/// site's learned placement model. `cpu_impl` mutates the host bytes
+/// Run one step of a repeated workload over `mirror` on the CPU or the
+/// device, and therefore with the data resident there, as the call
+/// site's measured placement model sets. `cpu_impl` mutates the host bytes
 /// in place; `op` is the equivalent resident opcode (built-in `_V`
 /// or user op). Returns the placement taken.
 ///
 /// Race placements run both sides on equal inputs and keep the CPU
-/// result (matching the crate-level learned hybrid), recording both
+/// result (matching the crate-level adaptive hybrid), recording both
 /// measured costs - transfers included - into the site's EWMAs.
 #[track_caller]
 pub fn hybrid_auto_resident<C>(
@@ -198,7 +198,7 @@ where
 }
 
 /// A multi-step program over resident data whose steps share one
-/// placement, learned on whole runs.
+/// placement, measured on whole runs.
 #[derive(Clone, Copy)]
 pub struct ProgramSite(SiteRef);
 
@@ -214,7 +214,7 @@ impl ProgramSite {
         Self(site_for_key(key))
     }
 
-    /// Start one run of `batch` items; its placement is chosen now.
+    /// Start one run of `batch` items; its placement is set now.
     pub fn begin(&self, batch: u32) -> ProgramRun {
         ProgramRun {
             site: self.0,
@@ -226,7 +226,7 @@ impl ProgramSite {
         }
     }
 
-    /// The site's learned `(cpu_ns, device_ns)` for `batch`; zero is
+    /// The site's measured `(cpu_ns, device_ns)` for `batch`; zero is
     /// unmeasured.
     pub fn placement_ewmas(&self, batch: u32) -> (u64, u64) {
         self.0.get().placement_ewmas(batch)
@@ -242,7 +242,7 @@ pub struct ProgramRun {
     batch: u32,
     placement: Placement,
     /// Taken as the run begins, so a run timed across the pool's start or
-    /// a calibration draw is not learned.
+    /// a calibration draw is not recorded.
     mark: WarmMark,
     cpu_ns: u64,
     device_ns: u64,

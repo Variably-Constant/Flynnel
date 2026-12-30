@@ -17,7 +17,7 @@
 //! ## Where the boundary is, and why this does not have to hunt for it
 //!
 //! The division is integer and the worker floor is the pool width, so
-//! with 24 workers the count is 32 until the quotient reaches 33:
+//! with 24 workers the count is 32 until the quotient is 33:
 //!
 //! ```text
 //! 32 -> 64 leaves when floor(items * est / 1e6) >= 33
@@ -58,12 +58,12 @@ use flynnel::sched::par_iter::for_each_chunk;
 /// another's starting condition.
 static SITES: [CallSiteState; 12] = [const { CallSiteState::new() }; 12];
 
-/// The per-item estimate handed to the plan, in nanoseconds. The work
+/// The per-item estimate passed to the plan, in nanoseconds. The work
 /// below is tuned to cost about this.
 const EST_NS: u32 = 50;
 
 /// Sizes bracketing the 32-to-64 boundary at `EST_NS` on a 24-worker
-/// host, which sits at 660_000.
+/// host, which is at 660_000.
 const SIZES: [usize; 6] = [600_000, 640_000, 655_000, 665_000, 700_000, 760_000];
 
 /// About fifty nanoseconds of dependent work, so the estimate the plan

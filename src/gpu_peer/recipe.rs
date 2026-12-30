@@ -13,7 +13,7 @@
 //! A caller whose host implementation cannot be a Rust closure, such as a
 //! script that must run on its own thread, declares the op with
 //! [`GpuPeer::declare_recipe`] and drives a call as two steps:
-//! [`GpuPeer::begin_recipe`] hands back the host's part of the call, and
+//! [`GpuPeer::begin_recipe`] returns the host's part of the call, and
 //! [`GpuPeer::finish_recipe`] takes the bytes it computed.
 
 use std::collections::HashMap;
@@ -35,7 +35,7 @@ const RECIPE_WAIT: Duration = Duration::from_secs(60);
 /// The most one bus measurement ships.
 const BUS_PROBE_MAX_BYTES: usize = 64 << 20;
 /// Ships in one bus measurement. The faster counts, since the first can
-/// carry the driver's setup.
+/// include the driver's setup.
 const BUS_PROBE_SHIPS: usize = 2;
 
 /// The refusal an op gets once its device and host bytes have differed.
@@ -187,7 +187,7 @@ impl Routing {
     }
 
     /// Whether the host route has to be timed before the calls can route:
-    /// the device is below the bus rate, which is all that decides above it,
+    /// the device is below the bus rate, which is all that matters above it,
     /// and the host route has no rate yet.
     fn wants_host_rate(&self, bus: f64) -> bool {
         self.device.taken >= ROUTE_SAMPLES as u64 && self.host.taken == 0 && self.device.best() < bus
@@ -195,7 +195,7 @@ impl Routing {
 
     /// Whether calls run on the device: the host route ships the bytes, so
     /// a device at the bus rate beats it however it computes them, and below
-    /// that the routes' own rates decide.
+    /// that the routes' own rates set which one runs.
     fn on_device(&self, bus: f64) -> bool {
         let device = self.device.best();
         device >= bus || self.host.taken == 0 || device >= self.host.best()
@@ -531,7 +531,7 @@ impl GpuPeer {
     }
 
     /// The op's first call: its device run timed and reaped, and the host's
-    /// part handed back.
+    /// part returned.
     fn prove_recipe(&mut self, call: &RecipeCall<'_>) -> Result<RecipeStep, GpuPeerError> {
         let handle = call.handle;
         let t0 = Instant::now();
@@ -593,7 +593,7 @@ impl GpuPeer {
         Ok(())
     }
 
-    /// A call of a proven op, on the route its measurements choose.
+    /// A call of a proven op, on the route its measurements set.
     fn route_recipe(&mut self, call: &RecipeCall<'_>, bus: f64) -> Result<RecipeStep, GpuPeerError> {
         let handle = call.handle;
         let key = (call.op, call.class);
@@ -882,7 +882,7 @@ extern "C" __device__ unsigned flynnel_user_op(
         assert!(routing.on_device(28.0));
         for _ in 1..ROUTE_SAMPLES {
             routing.device.record(1.0);
-            assert_eq!(routing.device.best(), 10.0, "one fast run still stands");
+            assert_eq!(routing.device.best(), 10.0, "one fast run is still the best");
             assert!(routing.on_device(28.0));
         }
         routing.device.record(1.0);
@@ -954,8 +954,8 @@ extern "C" __device__ unsigned flynnel_user_op(
 
     /// Requires a CUDA device and NVRTC.
     #[test]
-    fn a_recipe_reaches_inputs_on_either_side_of_its_output() {
-        let Some(mut peer) = peer_with_ops("a_recipe_reaches_inputs_on_either_side_of_its_output") else {
+    fn a_recipe_reads_inputs_on_either_side_of_its_output() {
+        let Some(mut peer) = peer_with_ops("a_recipe_reads_inputs_on_either_side_of_its_output") else {
             return;
         };
         peer.register_recipe(OP_SUM_SCALED, sum_scaled).expect("the op registers");
@@ -973,11 +973,11 @@ extern "C" __device__ unsigned flynnel_user_op(
         peer.unpin(low).expect("the filler unpins");
         let below = peer.pin_recipe(OP_SUM_SCALED, &[&a, &b], &params, want.len()).expect("the recipe pins");
         finish(&mut peer, &below);
-        assert!(below.handle.block < a.block, "this output lies below its inputs");
+        assert!(below.handle.block < a.block, "this output is below its inputs");
         assert!(held(&mut peer, &below.handle) == want);
         let above = peer.pin_recipe(OP_SUM_SCALED, &[&a, &b], &params, want.len()).expect("the recipe pins");
         finish(&mut peer, &above);
-        assert!(above.handle.block > b.block, "this output lies above its inputs");
+        assert!(above.handle.block > b.block, "this output is above its inputs");
         assert!(held(&mut peer, &above.handle) == want);
     }
 

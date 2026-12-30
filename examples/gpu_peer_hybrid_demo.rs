@@ -1,6 +1,6 @@
 //! One model for execution side and data residence.
 //!
-//! Each round, the call site's learned placement model picks CPU or
+//! Each round, the call site's measured placement model sets CPU or
 //! device for the same logical step over a [`MirrorBuf`]; any
 //! transfer a flip requires is executed inside the timed section, so
 //! the model prices residence and compute together and converges to

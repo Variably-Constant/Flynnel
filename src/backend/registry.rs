@@ -40,7 +40,7 @@ const MASK: usize = SLOTS - 1;
 ///
 /// The id is written once, when the entry claims its slot. The
 /// implementation behind it is replaceable and removable, so it is
-/// reached through a pointer a reader protects and a registrar swaps;
+/// accessed through a pointer a reader protects and a registrar swaps;
 /// null means nothing is registered under the id now.
 struct Entry {
     id: Backend,
@@ -67,17 +67,19 @@ static DOMAIN: HazardDomain<BackendRef, READERS, RETIRED> = HazardDomain::new();
 thread_local! {
     /// Where this thread publishes in the domain, read on every lookup.
     static SLOT: ReaderSlot<BackendRef> = const { ReaderSlot::new() };
-    /// This thread's reader slot, claimed on its first lookup and handed
-    /// back when the thread exits.
+    /// This thread's reader slot, claimed on its first lookup and
+    /// released when the thread exits.
     static READER: ReaderLease<BackendRef, READERS, RETIRED> = DOMAIN.lease_with(&SLOT);
 }
 
-/// What `entry` holds, protected until the guard drops: through this
-/// thread's lease, or a slot of the guard's own once the lease is gone
-/// at thread exit, or while [`with_backend_by_id`] has lent the lease's word to
-/// a backend whose caller's code is running.
-fn protect(entry: &Entry) -> HazardGuard<'static, BackendRef, READERS, RETIRED> {
-    DOMAIN.protect_local(&SLOT, &READER, &entry.current)
+/// What `entry` holds, protected until the guard drops. While
+/// [`with_backend_by_id`] runs a caller's code, that thread's lookups get
+/// guards of their own.
+fn protect(entry: &'static Entry) -> HazardGuard<'static, BackendRef, READERS, RETIRED> {
+    // SAFETY: an entry holds null or a box, and `replace` and
+    // `unregister_backend` retire here what they take out of it. The guards
+    // of this module are locals.
+    unsafe { DOMAIN.protect_local(&SLOT, &READER, &entry.current) }
 }
 
 /// Put `fresh` in `entry` and retire what it replaced.
@@ -85,14 +87,14 @@ fn replace(entry: &Entry, fresh: *mut BackendRef) {
     // SeqCst because this unlink is one of the four operations in the
     // hazard domain's Dekker pair; see HazardDomain::retire.
     let previous = entry.current.swap(fresh, Ordering::SeqCst);
-    // SAFETY: the swap removed it from the only source a lookup reaches,
+    // SAFETY: the swap removed it from the only source a lookup reads,
     // and it is retired once.
     unsafe { DOMAIN.retire(previous) };
 }
 
 /// Set once the CPU backend's default is installed. First accesses that
 /// meet each install it only where nothing is installed under
-/// [`Backend::Cpu`], so one default stands and a backend registered under
+/// [`Backend::Cpu`], so only one default is installed and a backend registered under
 /// that id first is never replaced by it.
 static CPU_READY: FlagOnce = FlagOnce::new();
 
@@ -253,7 +255,7 @@ fn install_if_absent(id: Backend, b: BackendRef) {
         };
         if existing.id == id {
             // SeqCst for the reason given in `replace`. A failure means a
-            // backend is installed under `id` already, and it stands.
+            // backend is installed under `id` already, and it stays installed.
             if existing
                 .current
                 .compare_exchange(core::ptr::null_mut(), fresh, Ordering::SeqCst, Ordering::Acquire)
@@ -272,7 +274,7 @@ fn install_if_absent(id: Backend, b: BackendRef) {
 
 /// Register a backend implementation with the process-global
 /// registry. If a backend with the same [`Backend`] id is already
-/// registered, this call REPLACES it. Replacement is the documented
+/// registered, this call replaces it. Replacement is the documented
 /// hot-swap path for consumer crates that want to install a more
 /// capable backend over the default.
 pub fn register_backend(b: BackendRef) {
@@ -282,7 +284,7 @@ pub fn register_backend(b: BackendRef) {
 }
 
 /// Remove `b` from the registry, if it is still the backend registered
-/// under its id. Answers whether it was removed: false when another
+/// under its id. Returns whether it was removed: false when another
 /// backend has replaced it, when it was removed already, or when it is
 /// the CPU backend, which is never removed.
 ///
@@ -320,7 +322,7 @@ pub fn unregister_backend(b: &BackendRef) -> bool {
     match exchanged {
         Ok(removed) => {
             // SAFETY: the exchange removed it from the only source a
-            // lookup reaches, and it is retired once.
+            // lookup reads, and it is retired once.
             unsafe { DOMAIN.retire(removed) };
             true
         }
@@ -339,7 +341,8 @@ pub fn unregister_backend(b: &BackendRef) -> bool {
 pub fn with_backend_by_id<R>(id: &Backend, f: impl FnOnce(&BackendRef) -> R) -> Option<R> {
     ensure_cpu();
     let entry = find(id)?;
-    DOMAIN.with_local(&SLOT, &READER, &entry.current, |held| held.map(f))
+    // SAFETY: as in `protect`.
+    unsafe { DOMAIN.with_local(&SLOT, &READER, &entry.current, |held| held.map(f)) }
 }
 
 /// Look up a backend by id. Returns `None` if no backend with that
@@ -351,12 +354,12 @@ pub fn backend_by_id(id: &Backend) -> Option<BackendRef> {
 }
 
 /// Snapshot every registered backend. Useful for telemetry and
-/// for the `JobPlan::pick_backend` fallback path that picks the
+/// for the `JobPlan::pick_backend` fallback path that returns the
 /// best-available backend when no explicit hint is set.
 ///
-/// Slot order carries no meaning, and a registration landing in an
+/// Slot order has no meaning, and a registration landing in an
 /// earlier slot after the walk has passed it is not in the snapshot,
-/// nor is one removed before the walk reaches it. A backend the walk
+/// nor is one removed before the walk gets to it. A backend the walk
 /// reports was registered at the moment it was read.
 pub fn backends() -> Vec<BackendRef> {
     ensure_cpu();
@@ -459,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn with_backend_by_id_lends_a_registered_backend_and_answers_none_for_a_missing_one() {
+    fn with_backend_by_id_lends_a_registered_backend_and_returns_none_for_a_missing_one() {
         register_backend(Arc::new(StubBackend(Backend::Custom(0x5103))));
         assert_eq!(with_backend_by_id(&Backend::Custom(0x5103), |b| b.id()), Some(Backend::Custom(0x5103)));
         assert_eq!(with_backend_by_id(&Backend::Custom(999_998), |b| b.id()), None);
@@ -534,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn unregister_removes_only_the_backend_it_was_handed() {
+    fn unregister_removes_only_the_backend_it_was_given() {
         let (installed, drops) = counted(0x5102);
         register_backend(Arc::clone(&installed));
         let (stranger, _) = counted(0x5102);

@@ -7,9 +7,9 @@
 #
 #   direct   the transform's Transform method on a number, against a no-op
 #            ArgumentTransformationAttribute called the same way
-#   number   a function whose parameter carries the transform, bound to a
-#            number, against the same function whose parameter carries none,
-#            and a third carrying the no-op transform, which splits what the
+#   number   a function whose parameter has the transform, bound to a
+#            number, against the same function whose parameter has none,
+#            and a third with the no-op transform, which splits what the
 #            binder charges for any transform from what this one adds
 #   text     the same two functions bound to '64KB'. Windows PowerShell 5.1
 #            refuses that text without the transform, so there the text
@@ -96,7 +96,7 @@ $carried = @((Get-Command New-FlynnelPlan).Parameters['BatchSize'].Attributes | 
     $null -ne $_.GetType().BaseType -and $_.GetType().BaseType.FullName -eq 'Pwrs.TransformBase'
 })
 if ($carried.Count -ne 1) {
-    throw "New-FlynnelPlan -BatchSize carries $($carried.Count) PWRS transforms, not one"
+    throw "New-FlynnelPlan -BatchSize has $($carried.Count) PWRS transforms, not one"
 }
 $transform = $carried[0]
 Write-Host ("STEP transform {0}" -f $transform.GetType().FullName)
@@ -115,9 +115,9 @@ $noop = New-Object FlynnelBenchNoopTransform
 $engine = $ExecutionContext
 Write-Host 'STEP no-op transform compiled'
 $direct = $transform.Transform($engine, 100000)
-Write-Host ("STEP direct transform answered {0} as {1}" -f $direct, $direct.GetType().Name)
+Write-Host ("STEP direct transform returned {0} as {1}" -f $direct, $direct.GetType().Name)
 
-# A function with one dynamic parameter N of type long, carrying the given
+# A function with one dynamic parameter N of type long, with the given
 # transform, or none when it is $null. Both functions build the parameter
 # the same way, so they differ by the transform alone.
 function New-Probe {
@@ -140,7 +140,7 @@ function New-Probe {
 # The probes are plain parameter blocks when this host resolves the
 # generated attribute's type by name, which costs a bind far less than a
 # dynamic parameter does, and dynamic parameters otherwise. The form is
-# printed, because the two carry different overheads around the same
+# printed, because the two have different overheads around the same
 # transform.
 $typeName = $transform.GetType().FullName
 $probeForm = 'static'
@@ -179,7 +179,7 @@ Write-Host ("STEP plain probe on 64KB: {0}" -f $(if ($textWithoutTransform) { 'b
 # The cells
 # ----------------------------------------------------------------------
 #
-# Each cell is one loop of $Batch calls, so the per-call figure carries
+# Each cell is one loop of $Batch calls, so the per-call figure includes
 # no invocation of the cell itself.
 
 $cells = [ordered]@{

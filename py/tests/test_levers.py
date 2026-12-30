@@ -24,7 +24,7 @@ SWITCHES = [
 ]
 
 
-def test_every_switch_answers_a_bool():
+def test_every_switch_returns_a_bool():
     for name in SWITCHES:
         assert isinstance(getattr(levers, name)(), bool), name
     assert isinstance(levers.occupancy_floor_per_mille(), int)
@@ -47,7 +47,7 @@ def test_describe_names_every_switch_on_one_line():
 
 def read_in_a_child(settings, expression):
     """`expression` over flynnel.sched.levers in a fresh interpreter whose
-    environment carries `settings` and no other lever variable, since a
+    environment has `settings` and no other lever variable, since a
     switch is read once in a process."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("FLYNNEL_LEVER_")}
     env.update(settings)

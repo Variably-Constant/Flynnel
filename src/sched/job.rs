@@ -17,7 +17,7 @@
 //!
 //! ## The "execute exactly once" contract
 //!
-//! Every `JobRef` MUST be executed exactly once. Executing twice
+//! Every `JobRef` must be executed exactly once. Executing twice
 //! double-drops the captured data (use-after-free). Not executing
 //! leaks the captured data (closure destructor never runs). The
 //! scheduler upholds this invariant by convention - the type system
@@ -45,8 +45,8 @@ pub const NUMA_HINT_ANY: u8 = 0xFF;
 /// originally produced by `JobRef::new::<Self>(...)` and must be
 /// called exactly once per `JobRef`.
 pub(crate) trait Job {
-    /// Execute this job. `this` is the type-erased pointer carried
-    /// by the corresponding `JobRef`.
+    /// Execute this job. `this` is the type-erased pointer stored
+    /// in the corresponding `JobRef`.
     ///
     /// # Safety
     ///
@@ -69,7 +69,7 @@ pub struct JobRef {
     pointer: *const (),
     execute_fn: unsafe fn(*const ()),
     /// `K_outer = log2(n_limbs)` for the job's operands. Read by
-    /// thieves without dereferencing `pointer` so they can decide
+    /// thieves without dereferencing `pointer` so they can check
     /// whether to take this job before paying the cache miss on
     /// `pointer`.
     pub k_outer: u8,
@@ -167,8 +167,8 @@ impl JobRef {
     /// Decode the variant tag back into a [`Variant`].
     ///
     /// Currently called only from in-module tests; production
-    /// thieves access [`Self::variant`] directly. Kept here as the
-    /// canonical decoder so the field encoding stays in one place.
+    /// thieves access [`Self::variant`] directly. It is the
+    /// canonical decoder, so the field encoding stays in one place.
     #[cfg(test)]
     #[inline]
     pub fn variant_decoded(&self) -> Variant {
@@ -209,7 +209,7 @@ impl JobRef {
     /// Project this `JobRef` to a `CompactJobRef` (16 bytes: just
     /// the pointer + execute fn). Used by K_inner=3 slot variants
     /// (Fcl/KHL) where the per-slot metadata (k_outer / numa_hint /
-    /// variant) is carried in the slot header rather than repeated
+    /// variant) is stored in the slot header rather than repeated
     /// per-job. The handoff trade-off: a slot's three jobs share
     /// metadata (which is true for the common recursive-split case
     /// where children inherit the parent's k_outer / variant); the
@@ -230,7 +230,7 @@ impl JobRef {
 /// `CompactJobRef`s fit in a 48-byte block, leaving 16 bytes for
 /// slot bookkeeping in a 64-byte cache line.
 ///
-/// The execute-exactly-once contract from [`JobRef`] carries over:
+/// The execute-exactly-once contract from [`JobRef`] applies here too:
 /// each `CompactJobRef` produced by [`JobRef::compact`] must be
 /// executed (via [`CompactJobRef::execute`]) exactly once, sharing
 /// the same captured-state pointer as the source `JobRef`. In
@@ -252,7 +252,7 @@ unsafe impl Send for CompactJobRef {}
 unsafe impl Sync for CompactJobRef {}
 
 impl CompactJobRef {
-    /// Sentinel compact ref carrying a never-fires execute fn. Used
+    /// Sentinel compact ref with a never-fires execute fn. Used
     /// to pad partial-batch slots in Fcl/KHL.
     pub const fn null() -> Self {
         // SAFETY: pointer is null and execute_fn is a never-called
@@ -260,7 +260,7 @@ impl CompactJobRef {
         // must never be passed to `execute()`. The Fcl/KHL pop path
         // honors `n_items` to avoid touching slack entries.
         unsafe fn never_called(_: *const ()) {
-            // Reached only if someone calls execute on a padding
+            // Run only if someone calls execute on a padding
             // slot, which the slot's `n_items` discipline forbids.
             panic!("CompactJobRef::null() must never be executed");
         }
@@ -307,7 +307,7 @@ impl CompactJobRef {
     pub unsafe fn execute(self) {
         // SAFETY: by contract, `self.pointer` was paired with
         // `self.execute_fn` at `JobRef::compact` time, and the
-        // caller's once-only invariant carries the original
+        // caller's once-only invariant upholds the original
         // execute-once contract.
         unsafe { (self.execute_fn)(self.pointer) }
     }
@@ -384,7 +384,7 @@ impl<T> JobResult<T> {
 /// Stack-resident job used by `join`. The caller allocates this on
 /// its own stack frame, submits a `JobRef` for the right half, runs
 /// the left half inline, then waits on the embedded latch. Because
-/// the data lives on the caller's stack, **the caller MUST NOT
+/// the data is on the caller's stack, **the caller must not
 /// return until the latch is set** - that would invalidate the
 /// memory the worker thread is still reading.
 ///
@@ -562,7 +562,7 @@ where
 /// # Lifetime + invalidation
 ///
 /// The Arc field in `*this` keeps L alive through Latch::set. The
-/// parent ALSO holds an Arc<L> clone (the one passed to wait), so
+/// parent also holds an Arc<L> clone (the one passed to wait), so
 /// even if the parent drops this StackJobShared the moment it
 /// observes is_set, refcount stays >= 1 and L is not freed while
 /// the setter is still inside Latch::set. The latch's own set-impl
@@ -752,17 +752,17 @@ mod tests {
         // Execute first: outstanding -> 2, still not set.
         let r0 = unsafe { jobs[0].as_job_ref(8, NUMA_HINT_ANY, Variant::Faithful) };
         unsafe { r0.execute() };
-        assert!(!latch.is_set(), "latch must NOT set after 1/3 decrements");
+        assert!(!latch.is_set(), "latch must not set after 1/3 decrements");
         assert_eq!(latch.outstanding(), 2);
         // Execute second: outstanding -> 1, still not set.
         let r1 = unsafe { jobs[1].as_job_ref(8, NUMA_HINT_ANY, Variant::Faithful) };
         unsafe { r1.execute() };
-        assert!(!latch.is_set(), "latch must NOT set after 2/3 decrements");
+        assert!(!latch.is_set(), "latch must not set after 2/3 decrements");
         assert_eq!(latch.outstanding(), 1);
         // Execute third: outstanding -> 0, latch fires.
         let r2 = unsafe { jobs[2].as_job_ref(8, NUMA_HINT_ANY, Variant::Faithful) };
         unsafe { r2.execute() };
-        assert!(latch.is_set(), "latch MUST set on final decrement");
+        assert!(latch.is_set(), "latch must set on final decrement");
         assert_eq!(latch.outstanding(), 0);
         // Results retrievable in caller order, each from its own
         // StackJobShared's result slot.

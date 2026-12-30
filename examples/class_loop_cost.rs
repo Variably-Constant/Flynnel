@@ -1,8 +1,8 @@
 //! What a class that cannot return costs: one site's dispatch time before
 //! a load burst and after it, with the load gone in both measured windows.
 //!
-//! A site whose learned class moves under load keeps the routing that class
-//! selects, and that routing splits later dispatches differently. The
+//! A site whose measured class moves under load uses the routing that class
+//! sets, and that routing splits later dispatches differently. The
 //! quantity here is what the routing costs once the load is gone, so the
 //! burst runs between the two measured windows and in neither of them.
 //!
@@ -10,15 +10,15 @@
 //!
 //! This runs exactly one arm and prints one row. The observer counters, the
 //! split multiplier and the process-wide class are process-global, so arms
-//! sharing a process hand each other a starting condition: five profile
+//! sharing a process pass each other a starting condition: five profile
 //! arms in one process spread 1.6x and agreed within 3 percent one arm per
 //! process. The driver runs this once per shape, routing and trial, and
-//! each row carries the process-wide class at both window ends, so a reader
+//! each row records the process-wide class at both window ends, so a reader
 //! can see whether it moved rather than assume it did not.
 //!
 //! # The arms
 //!
-//! - `adaptive` builds each plan with `JobPlan::new`, so the site's learned
+//! - `adaptive` builds each plan with `JobPlan::new`, so the site's measured
 //!   class re-derives the routing of every later dispatch;
 //! - `streaming` pins the Streaming profile, so the site still classifies
 //!   but its class routes nothing;
@@ -50,7 +50,7 @@ const MIN_LEAF: usize = 1_024;
 static SITE: CallSiteState = CallSiteState::new();
 
 /// Leaves the op ran in the current window: how many, their summed items,
-/// and the smallest and largest it was handed.
+/// and the smallest and largest it was given.
 static LEAF_CALLS: AtomicU64 = AtomicU64::new(0);
 static LEAF_ITEMS: AtomicU64 = AtomicU64::new(0);
 static LEAF_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -72,7 +72,7 @@ fn leaf_record(items: usize) {
 }
 
 /// The window's leaves per dispatch, and the smallest and largest leaf, as
-/// `min-max`. A window with no leaf says so rather than reporting zero.
+/// `min-max`. A window with no leaf shows that rather than reporting zero.
 fn leaf_stats(dispatches: u64) -> (f64, String) {
     let calls = LEAF_CALLS.load(Ordering::Relaxed);
     if calls == 0 || dispatches == 0 {
@@ -84,7 +84,7 @@ fn leaf_stats(dispatches: u64) -> (f64, String) {
 }
 
 /// An argument that was not supplied takes the default. One that was
-/// supplied and does not parse stops the run and says so.
+/// supplied and does not parse stops the run and reports it.
 fn arg<T>(n: usize, default: T) -> T
 where
     T: std::str::FromStr,
@@ -102,7 +102,7 @@ where
     }
 }
 
-/// The box's CPU accounting, so a timed window carries what else the host
+/// The box's CPU accounting, so a timed window records what else the host
 /// was doing while it ran.
 #[cfg(target_os = "linux")]
 mod host {
@@ -313,7 +313,7 @@ mod host {
     }
 }
 
-/// No box-wide CPU accounting on other platforms: a window says so rather
+/// No box-wide CPU accounting on other platforms: a window reports it rather
 /// than reporting a number that reads as a quiet host.
 #[cfg(not(any(target_os = "linux", windows)))]
 mod host {
@@ -514,7 +514,7 @@ impl Routing {
     }
 }
 
-/// The class a site holds, or `none` before it has classified.
+/// The class a site has, or `none` before it has classified.
 fn class_name(class: Option<WorkloadClass>) -> String {
     match class {
         Some(c) => format!("{c:?}"),
@@ -685,10 +685,10 @@ fn main() {
         SITE.per_item_ns(),
         SITE.per_item_cv2_per_mille(),
     );
-    // Whether the on-core clock reached this site at all, beside what it
+    // Whether the on-core clock got to this site at all, beside what it
     // read. Only the sampled path takes those readings, so a routing or
     // a shape that never goes through it leaves the spread measured on
-    // wall time - and a row that did not say so would report a mechanism
+    // wall time, and a row that did not show that would report a mechanism
     // as ineffective when it was never engaged.
     let oncore_pre = (SITE.oncore_items(), SITE.per_item_oncore_cv2_per_mille());
 
@@ -753,12 +753,12 @@ fn main() {
     };
 
     let ratio = if pre_ms > 0.0 { post_ms / pre_ms } else { f64::NAN };
-    // Trailing columns: what the site's latest classifier tick decided
-    // from (window mean per-item ns, window cv^2 per mille) and the
+    // Trailing columns: the figures the site's latest classifier tick
+    // read (window mean per-item ns, window cv^2 per mille) and the
     // site's lifetime per-item figures, after each window. A "-" is a
     // figure the site could not yet report.
     //
-    // The last four are the on-core reading: items carried and per-item
+    // The last four are the on-core reading: items covered and per-item
     // cv^2, before and after. Items of zero means no leaf at this site
     // went through the sampled path, so the spread beside it was taken
     // on wall time and reading it as the work's own irregularity would

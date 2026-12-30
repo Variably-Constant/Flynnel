@@ -3,13 +3,14 @@
 //!
 //! Every matrix is row-major and a batch is its matrices packed back to
 //! back, as the crate takes them. Shapes are checked here before anything
-//! reaches the device, because the device path pins every operand into
+//! gets to the device, because the device path pins every operand into
 //! the peer's resident pool before it checks a dimension, and a refusal
 //! after pinning leaves those blocks held.
 //!
 //! -OnCpu runs the crate's single-threaded reference for the same
 //! operation, which needs no device and no peer: the device kernels are
-//! held to it, so it is also the answer to compare a device result with.
+//! tested against it, so it is also the reference to compare a device
+//! result with.
 
 use pwrs::prelude::*;
 
@@ -44,7 +45,7 @@ pub(crate) fn check_max(name: &str, v: u32) -> PsResult<()> {
     .terminating())
 }
 
-/// The Jacobi shape a call names, or the one the crate picks for it.
+/// The Jacobi shape a call names, or the crate's default for it.
 fn jacobi_shape(asked: Option<JacobiShapeKind>, n: u32, batch: u32) -> PsResult<JacobiShape> {
     let shape = match asked {
         Some(s) => s.into(),
@@ -75,11 +76,11 @@ pub enum GpuGemmMethodKind {
     /// -ErrorBound reports how far it may be from the exact product.
     Ozaki,
     /// The batch split between the device and Flynnel's CPU workers by a
-    /// share this call site learns, the same bits on either side.
+    /// share this call site measures, the same bits on either side.
     Tandem,
 }
 
-/// One batched GEMM's answer.
+/// One batched GEMM's result.
 #[psclass(name = "Flynnel.GpuGemm")]
 #[derive(Clone, Default)]
 pub struct GpuGemm {
@@ -112,8 +113,8 @@ pub struct GpuGemm {
 ///
 /// A is Batch by M by K and B is Batch by K by N, row-major and packed.
 /// Ozaki needs M and N multiples of 32 and K a multiple of 32 up to
-/// 16,384. Tandem learns its split per call site and batch size, starting
-/// half and half.
+/// 16,384. Tandem sets its split per call site and batch size from what
+/// it measures, starting half and half.
 ///
 /// # Examples
 ///
@@ -158,8 +159,8 @@ pub struct InvokeFlynnelGpuGemm {
     /// Under Ozaki, also report the error bound.
     #[param]
     pub error_bound: bool,
-    /// The plan whose call site learns the Tandem split. A bare plan at
-    /// the batch's size when unset.
+    /// The plan whose call site records the measurements for the Tandem
+    /// split. A bare plan at the batch's size when unset.
     #[param]
     pub plan: Option<crate::plan::Plan>,
 }
@@ -177,7 +178,7 @@ impl CmdletJob for InvokeFlynnelGpuGemm {
 }
 
 impl InvokeFlynnelGpuGemm {
-    /// Multiplies the batch and writes the answer to `out`: the pipeline,
+    /// Multiplies the batch and writes the result to `out`: the pipeline,
     /// or the command's job under -AsJob.
     fn work(&mut self, out: &impl Streams) -> PsResult<()> {
         let _said = crate::notes::say(out)?;
@@ -292,7 +293,7 @@ pub enum GpuSolverKind {
     /// singular values descending.
     Bisection,
     /// The batch split between the device and Flynnel's CPU workers by a
-    /// learned share, every item sorted.
+    /// measured share, every item sorted.
     Tandem,
 }
 
@@ -321,7 +322,7 @@ pub struct GpuEigen {
 /// Computes the eigenvalues, and optionally eigenvectors, of a batch of
 /// symmetric matrices on the running GPU peer.
 ///
-/// A is Batch by N by N; only symmetric input has a meaningful answer.
+/// A is Batch by N by N; only symmetric input has a meaningful result.
 /// N is at most 64 on the device. -Sorted puts every item's eigenvalues
 /// ascending with their vectors permuted to match, whatever order the
 /// kernel left them in.
@@ -361,13 +362,14 @@ pub struct InvokeFlynnelGpuEigen {
     /// Jacobi sweeps; the crate's default for N when unset.
     #[param]
     pub sweeps: Option<u32>,
-    /// The Jacobi shape; the crate's choice for N and Batch when unset.
+    /// The Jacobi shape; the crate's default for N and Batch when unset.
     #[param]
     pub shape: Option<JacobiShapeKind>,
     /// Compute it with the CPU reference instead.
     #[param]
     pub on_cpu: bool,
-    /// The plan whose call site learns the Tandem split.
+    /// The plan whose call site records the measurements for the Tandem
+    /// split.
     #[param]
     pub plan: Option<crate::plan::Plan>,
 }
@@ -385,7 +387,7 @@ impl CmdletJob for InvokeFlynnelGpuEigen {
 }
 
 impl InvokeFlynnelGpuEigen {
-    /// Solves the batch's eigenproblems and writes the answer to `out`:
+    /// Solves the batch's eigenproblems and writes the result to `out`:
     /// the pipeline, or the command's job under -AsJob.
     fn work(&mut self, out: &impl Streams) -> PsResult<()> {
         let _said = crate::notes::say(out)?;
@@ -512,13 +514,14 @@ pub struct InvokeFlynnelGpuSvd {
     /// Jacobi sweeps; the crate's default for N when unset.
     #[param]
     pub sweeps: Option<u32>,
-    /// The Jacobi shape; the crate's choice for M and Batch when unset.
+    /// The Jacobi shape; the crate's default for M and Batch when unset.
     #[param]
     pub shape: Option<JacobiShapeKind>,
     /// Compute it with the CPU reference instead.
     #[param]
     pub on_cpu: bool,
-    /// The plan whose call site learns the Tandem split.
+    /// The plan whose call site records the measurements for the Tandem
+    /// split.
     #[param]
     pub plan: Option<crate::plan::Plan>,
 }
@@ -536,7 +539,7 @@ impl CmdletJob for InvokeFlynnelGpuSvd {
 }
 
 impl InvokeFlynnelGpuSvd {
-    /// Decomposes the batch and writes the answer to `out`: the pipeline,
+    /// Decomposes the batch and writes the result to `out`: the pipeline,
     /// or the command's job under -AsJob.
     fn work(&mut self, out: &impl Streams) -> PsResult<()> {
         let _said = crate::notes::say(out)?;
@@ -632,7 +635,7 @@ pub struct GpuLu {
 /// Factors a batch of square matrices as P A = L U with partial pivoting
 /// on the running GPU peer, and reports each determinant.
 ///
-/// N is at most 64 on the device. The answer is bit-identical to the CPU
+/// N is at most 64 on the device. The result is bit-identical to the CPU
 /// reference.
 ///
 /// # Examples
@@ -710,9 +713,9 @@ impl InvokeFlynnelGpuLu {
 /// Solves A X = B for a batch, or inverts every A, from an LU
 /// factorization Invoke-FlynnelGpuLu made.
 ///
-/// B is Batch by N by Rhs and its answer replaces it. -Inverse takes no
-/// B and answers every inverse, Batch by N by N. An item whose Info is
-/// not zero has an exactly zero pivot and no meaningful answer.
+/// B is Batch by N by Rhs and the solution replaces it. -Inverse takes no
+/// B and writes every inverse, Batch by N by N. An item whose Info is
+/// not zero has an exactly zero pivot and no meaningful result.
 ///
 /// # Examples
 ///
@@ -738,7 +741,7 @@ pub struct InvokeFlynnelGpuSolve {
     /// Right-hand sides per item.
     #[param(validate_with = above_zero_u32)]
     pub rhs: Option<u32>,
-    /// Answer every inverse instead.
+    /// Write every inverse instead.
     #[param]
     pub inverse: bool,
     /// Compute it with the CPU reference instead.
@@ -759,7 +762,7 @@ impl CmdletJob for InvokeFlynnelGpuSolve {
 }
 
 impl InvokeFlynnelGpuSolve {
-    /// Solves or inverts from the factorization and writes the answer to
+    /// Solves or inverts from the factorization and writes the result to
     /// `out`: the pipeline, or the command's job under -AsJob.
     fn work(&mut self, out: &impl Streams) -> PsResult<()> {
         let _said = crate::notes::say(out)?;
@@ -805,7 +808,7 @@ impl InvokeFlynnelGpuSolve {
 // Einsum
 // ---------------------------------------------------------------------
 
-/// One batched einsum's answer.
+/// One batched einsum's result.
 #[psclass(name = "Flynnel.GpuEinsum")]
 #[derive(Clone, Default)]
 pub struct GpuEinsum {
@@ -835,7 +838,7 @@ fn parse_spec(spec: &str, a_shape: &[u64], b_shape: Option<&[u64]>) -> PsResult<
 /// The spec names its output explicitly with `->`, uses ASCII letters,
 /// and takes a diagonal where a letter repeats within one operand;
 /// letters missing from the output are summed over. AShape and BShape are
-/// one item's operand shapes. The answer is bit-identical to the CPU
+/// one item's operand shapes. The result is bit-identical to the CPU
 /// reference.
 ///
 /// # Examples
@@ -890,7 +893,7 @@ impl CmdletJob for InvokeFlynnelGpuEinsum {
 }
 
 impl InvokeFlynnelGpuEinsum {
-    /// Evaluates the spec over the batch and writes the answer to `out`:
+    /// Evaluates the spec over the batch and writes the result to `out`:
     /// the pipeline, or the command's job under -AsJob.
     fn work(&mut self, out: &impl Streams) -> PsResult<()> {
         let _said = crate::notes::say(out)?;

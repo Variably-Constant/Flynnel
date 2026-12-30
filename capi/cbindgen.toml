@@ -27,7 +27,7 @@ sys_includes = ["stdint.h", "stddef.h", "stdbool.h"]
 no_includes = true
 
 [export]
-# Every item that reaches the header is named in C style at its definition.
+# Every item that gets to the header is named in C style at its definition.
 prefix = ""
 # The census's table of what each entry exposes is Rust data with no C form.
 exclude = ["BINDS", "BOUNDARY"]

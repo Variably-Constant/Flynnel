@@ -6,18 +6,18 @@
 //! entirely at TDR level 0. Its level and delay are registry values with
 //! documented defaults. No other platform has an equivalent read here.
 //!
-//! Reading is separate from deciding: [`detect`] reads the driver model
+//! Reading is separate from applying the rules: [`detect`] reads the driver model
 //! and the TDR settings, and [`decide`] turns what was read into a
 //! [`WatchdogState`], so every rule is testable without a device.
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt;
 
-/// Windows' TDR level when the registry carries no `TdrLevel` value:
+/// Windows' TDR level when the registry has no `TdrLevel` value:
 /// recover the adapter.
 pub const TDR_DEFAULT_LEVEL: u32 = 3;
 
-/// Windows' TDR delay in seconds when the registry carries no `TdrDelay`
+/// Windows' TDR delay in seconds when the registry has no `TdrDelay`
 /// value.
 pub const TDR_DEFAULT_DELAY_S: u32 = 2;
 
@@ -32,7 +32,7 @@ pub enum DriverModel {
     Mcdm,
 }
 
-/// The watchdog that applies to one device, and what was read to decide.
+/// The watchdog that applies to one device, and the readings it is based on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchdogState {
     /// How long one piece of device work may run before the watchdog
@@ -62,7 +62,7 @@ pub type TdrSettings = (u32, u32);
 /// The watchdog state for what was read.
 ///
 /// `tdr` is `None` on a platform without TDR. A TDR read that failed
-/// takes the documented default delay, and the basis says so: a
+/// takes the documented default delay, and the basis reports it: a
 /// watchdog that is probably present and treated as absent ends in a
 /// device reset, while one treated as present only shortens slices.
 /// An unreadable driver model is treated as covered, for the same
@@ -108,7 +108,7 @@ pub fn decide(
 }
 
 /// Read the driver model and the TDR settings for CUDA device `ordinal`
-/// and decide which watchdog applies.
+/// and find which watchdog applies.
 ///
 /// Read once per device per process. Both reads describe hardware and a
 /// driver configuration that a running process cannot change, and the
@@ -121,13 +121,13 @@ pub fn detect(ordinal: usize) -> WatchdogState {
 /// The driver model and the watchdog state for `ordinal`, from one
 /// reading.
 ///
-/// [`detect`] answers the state alone, which is what sizing a quantum
+/// [`detect`] returns the state alone, which is what sizing a quantum
 /// needs. A caller reporting both takes them together: the model read
-/// loads NVML, initializes it and shuts it down, so asking twice pays
+/// loads NVML, initializes it and shuts it down, so calling twice pays
 /// that twice for one fact that cannot change while the process runs.
 ///
 /// The model is a `Result` because an unreadable model is a different
-/// answer from a known one, and [`decide`] treats it as covered rather
+/// result from a known one, and [`decide`] treats it as covered rather
 /// than as absent. A reader shown only the state cannot tell those
 /// apart.
 pub fn detect_with_model(ordinal: usize) -> (Result<DriverModel, String>, WatchdogState) {
@@ -145,7 +145,7 @@ pub fn detect_with_model(ordinal: usize) -> (Result<DriverModel, String>, Watchd
     match CACHE.get(ordinal) {
         Some(slot) => slot.get_or_build(|| read_watchdog(ordinal)).clone(),
         // Past the cache. Reading it uncached is right rather than
-        // refusing: the answer is the same, it is just paid for again.
+        // refusing: the result is the same, it is just paid for again.
         None => read_watchdog(ordinal),
     }
 }
@@ -386,7 +386,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_settings_take_the_documented_delay_and_say_so() {
+    fn unreadable_settings_take_the_documented_delay_and_report_it() {
         let state = decide(&Ok(DriverModel::Wddm), Some(&Err("denied".to_string())));
         assert_eq!(state.delay_ns, Some(u64::from(TDR_DEFAULT_DELAY_S) * 1_000_000_000));
         assert!(state.basis.contains("unreadable (denied)"), "{}", state.basis);
@@ -400,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn the_model_returned_beside_a_state_is_the_one_that_state_was_decided_from() {
+    fn the_model_returned_beside_a_state_is_the_one_that_state_was_built_from() {
         // Runs on a host with a card and on one without: the pair has
         // to agree either way, and the deviceless case is the one where
         // a mismatch would be invisible because both halves are an
@@ -420,10 +420,10 @@ mod tests {
     }
 
     #[test]
-    fn detect_answers_the_state_half_of_the_pair() {
+    fn detect_returns_the_state_half_of_the_pair() {
         // The two entry points read the same cache, so a caller that
         // uses both never pays the NVML load twice and never sees two
-        // different answers for one device.
+        // different results for one device.
         assert_eq!(detect(0), detect_with_model(0).1);
     }
 }

@@ -5,7 +5,7 @@
 //! can re-pin a running process, so a width read once describes the
 //! machine at that moment and not the one the next dispatch will get.
 //! Sizing work against a width the process no longer has divides it
-//! among workers that cannot reach a core.
+//! among workers that cannot get to a core.
 //!
 //! This is a different quantity from how busy the machine is. A
 //! neighbor's load is continuous and contested, with no cutoff that
@@ -14,22 +14,22 @@
 //! fact: the process may use these CPUs and not those, it changed or it
 //! did not, and there is no threshold to choose.
 //!
-//! `std::thread::available_parallelism` answers this question on Linux
+//! `std::thread::available_parallelism` returns this count on Linux
 //! and FreeBSD, honoring the process affinity mask and the cgroup CPU
-//! quota. It does not answer it on Windows: its documented limitation
+//! quota. It does not return it on Windows: its documented limitation
 //! is that it "may overcount the amount of parallelism available on
 //! systems limited by process-wide affinity masks, or job object
 //! limitations", and on a 24-thread Windows host a mask narrowed to two
 //! CPUs read 24 through it.
 //!
-//! So Windows reads `GetProcessAffinityMask` and counts its set bits,
-//! and the three hosts answer the same question by the route each one
-//! answers it on.
+//! So on Windows this module reads `GetProcessAffinityMask` and counts
+//! its set bits, and each of the three hosts gets the same count by its
+//! own route.
 //!
 //! # The cadence is the design
 //!
-//! The answer costs a syscall, and on Linux a cgroup read, which is more
-//! than a dispatch decision can spend. So it is re-read on a cadence and
+//! Reading it costs a syscall, and on Linux a cgroup read, which is more
+//! than a dispatch can afford. So it is re-read on a cadence and
 //! cached in between, long enough that the cost disappears against the
 //! work and short enough that a throttled process re-sizes within a few
 //! dispatches.
@@ -39,7 +39,7 @@
 //! The query can fail, and its failure means the count is unknown. One
 //! is a count a genuinely pinned process has, so an error resolving to
 //! one would silence the pool on every host where the query is
-//! unsupported. A failed read says so once, naming the error, and keeps
+//! unsupported. A failed read reports it once, naming the error, and keeps
 //! the last width that was read successfully.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -55,7 +55,7 @@ const RECHECK_INTERVAL_MS: u64 = 250;
 
 /// Milliseconds against a monotonic origin fixed at first use.
 ///
-/// An `Instant` carries no absolute epoch, so one origin is captured and
+/// An `Instant` has no absolute epoch, so one origin is captured and
 /// every reading is taken against it.
 fn now_ms() -> u64 {
     static ORIGIN: crate::sched::set_once::SetOnce<Instant> = crate::sched::set_once::SetOnce::new();
@@ -95,7 +95,7 @@ fn report_probe_failure(err: &std::io::Error, keeping: usize) {
     }
 }
 
-/// The CPUs this process may currently use, asked of the platform.
+/// The CPUs this process may currently use, read from the platform.
 ///
 /// [`std::thread::available_parallelism`] everywhere but Windows, where
 /// its documented limitation is that it "may overcount the amount of
@@ -112,17 +112,17 @@ fn report_probe_failure(err: &std::io::Error, keeping: usize) {
 /// On Linux, the thread-group leader's affinity mask, floored by the
 /// cgroup quota.
 ///
-/// Not [`std::thread::available_parallelism`], which asks
-/// `sched_getaffinity` about the calling thread. That distinction is
+/// Not [`std::thread::available_parallelism`], which calls
+/// `sched_getaffinity` for the calling thread. That distinction is
 /// the whole of this function: the scheduler pins its workers, so a
-/// probe that happened to run on a pinned worker answers one, and the
-/// answer is kept in a process-wide cache every later caller reads.
+/// probe that happened to run on a pinned worker returns one, and that
+/// value is stored in a process-wide cache every later caller reads.
 /// One pinned thread would cap the whole pool at a single worker. The
 /// Windows arm has always read the process rather than the thread;
 /// this makes the two agree.
 ///
 /// `Cpus_allowed_list` in `/proc/self/status` is the thread-group
-/// leader's mask, which is the process-level answer and follows a live
+/// leader's mask, which is the process-level value and follows a live
 /// change to it. Read through `/proc` rather than the syscall because
 /// this crate takes no libc dependency of its own.
 ///
@@ -151,7 +151,7 @@ fn proc_status_allowed_cpus() -> std::io::Result<usize> {
         .lines()
         .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
         .ok_or_else(|| {
-            std::io::Error::other("/proc/self/status carries no Cpus_allowed_list")
+            std::io::Error::other("/proc/self/status has no Cpus_allowed_list")
         })?;
     count_cpu_list(list.trim())
 }
@@ -159,7 +159,7 @@ fn proc_status_allowed_cpus() -> std::io::Result<usize> {
 /// How many CPUs a Linux CPU list such as `0-3,8,12-15` names.
 ///
 /// A part that does not parse is an error rather than a part skipped:
-/// skipping would answer a smaller width than the host allows, which
+/// skipping would return a smaller width than the host allows, which
 /// is indistinguishable from a genuinely narrowed process and would
 /// cap the pool silently.
 #[cfg(target_os = "linux")]
@@ -206,7 +206,7 @@ fn cgroup_quota_cpus() -> Option<usize> {
 /// could not be read.
 ///
 /// A missing file is how a host with no cgroup limit presents, and is
-/// the answer rather than a failure. Any other error is named, because
+/// a valid result rather than a failure. Any other error is named, because
 /// a quota that exists and cannot be read is a limit the pool is about
 /// to ignore, and staying quiet there would size the pool for the
 /// whole machine inside a container.
@@ -254,7 +254,7 @@ fn read_cgroup_quota_cpus() -> Option<usize> {
         };
         return quota_to_cpus(cgroup_number(V2, quota)?, cgroup_number(V2, period)?);
     }
-    // cgroup v1 keeps them apart, and a quota at or below zero is no
+    // cgroup v1 has them in two files, and a quota at or below zero is no
     // limit rather than a limit of nothing.
     const QUOTA_V1: &str = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us";
     const PERIOD_V1: &str = "/sys/fs/cgroup/cpu/cpu.cfs_period_us";
@@ -314,6 +314,10 @@ fn process_width() -> std::io::Result<std::num::NonZeroUsize> {
             system_mask: *mut usize,
         ) -> i32;
     }
+    // Miri has no affinity mask.
+    if cfg!(miri) {
+        return std::thread::available_parallelism();
+    }
     let mut process_mask: usize = 0;
     let mut system_mask: usize = 0;
     // SAFETY: both pointers address locals that outlive the call, and
@@ -337,11 +341,11 @@ fn process_width() -> std::io::Result<std::num::NonZeroUsize> {
 /// How many logical CPUs this process is allowed to run on, re-read at
 /// most once per [`RECHECK_INTERVAL_MS`].
 ///
-/// A failed read keeps the previous answer and leaves the timestamp
+/// A failed read returns the previous value and leaves the timestamp
 /// alone, so the next call retries rather than waiting out the interval
 /// on a reading that never happened.
 ///
-/// Asks [`process_width`], which is
+/// Calls [`process_width`], which is
 /// [`std::thread::available_parallelism`] on Linux and FreeBSD and
 /// `GetProcessAffinityMask` on Windows, so a narrowed process reads its
 /// own share on all three.
@@ -359,13 +363,13 @@ pub fn allowed_parallelism() -> usize {
 /// caller-supplied probe.
 ///
 /// Split out because the behavior worth testing is what happens when
-/// the allowed width CHANGES, and narrowing a live process needs a
+/// the allowed width changes, and narrowing a live process needs a
 /// platform call this crate makes nowhere else - `SetProcessAffinityMask`
 /// on Windows, `sched_setaffinity` on Linux, a third thing on FreeBSD.
-/// A test that cannot narrow the process can still hand this a probe
-/// that answers differently on successive calls, which is the same
-/// question without three platform arms and a test that skips itself on
-/// two of them.
+/// A test that cannot narrow the process can still pass this a probe
+/// that returns different widths on successive calls, which tests the
+/// same thing without three platform arms and a test that skips itself
+/// on two of them.
 fn resolve<P>(
     allowed: &AtomicUsize,
     last_read_ms: &AtomicU64,
@@ -402,7 +406,7 @@ where
 mod tests {
     use super::*;
 
-    /// A probe answering a fixed width, as the OS would after a quota
+    /// A probe returning a fixed width, as the OS would after a quota
     /// change.
     fn says(n: usize) -> impl FnOnce() -> std::io::Result<std::num::NonZeroUsize> {
         move || Ok(std::num::NonZeroUsize::new(n).expect("a width is at least one"))
@@ -422,7 +426,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_cpu_list_that_does_not_parse_is_an_error_not_a_smaller_width() {
-        // Skipping a part would answer fewer cpus than the host
+        // Skipping a part would return fewer cpus than the host
         // allows, which reads exactly like a narrowed process and
         // would cap the pool with nothing said.
         for bad in ["0-", "-3", "x", "0-x", "7-3"] {
@@ -445,7 +449,7 @@ mod tests {
         assert_eq!(quota_to_cpus(100_000, 0), None, "a period of zero is no quota");
     }
 
-    /// A probe that cannot answer, as an unsupported host would.
+    /// A probe that returns an error, as an unsupported host would.
     fn cannot_answer() -> impl FnOnce() -> std::io::Result<std::num::NonZeroUsize> {
         || {
             Err(std::io::Error::new(
@@ -462,8 +466,8 @@ mod tests {
         let allowed = AtomicUsize::new(0);
         let last = AtomicU64::new(0);
         assert_eq!(resolve(&allowed, &last, 1_000, 250, says(16)), 16);
-        // Inside the interval the cached answer stands and the probe is
-        // not consulted, which is what makes this affordable per
+        // Inside the interval the cached width is used and the probe is
+        // not called, which is what makes this affordable per
         // dispatch.
         assert_eq!(resolve(&allowed, &last, 1_100, 250, says(4)), 16);
         // Past it, the narrower machine is what the caller gets.

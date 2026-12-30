@@ -1,9 +1,9 @@
 # The host family against this machine.
 #
-# Every assertion here is an ORDERING or a shape, never a host
+# Every assertion here is an ordering or a shape, never a host
 # absolute. A threshold chosen by feel passes on the hosts you happen
-# to try and fails on the one you did not; an ordering that holds by
-# construction holds everywhere.
+# to try and fails on the one you did not; an ordering that is true by
+# construction is true everywhere.
 
 BeforeAll {
     . (Join-Path $PSScriptRoot 'Common.ps1')
@@ -16,7 +16,7 @@ Describe 'the types this family exports' {
     It 'shapes each type the way its cmdlet documents' {
         foreach ($type in 'Flynnel.NodeCpus', 'Flynnel.HwClassInfo', 'Flynnel.Constant') {
             @(Get-FlynnelTypeProperty -TypeName $type).Count |
-                Should -BeGreaterThan 0 -Because "$type must carry something"
+                Should -BeGreaterThan 0 -Because "$type must have something"
         }
     }
 }
@@ -70,8 +70,8 @@ Describe 'Get-FlynnelCpuInfo' {
 
     It 'reports the monitor-wait features as booleans' {
         # None can be asserted to a value: this suite runs on hosts
-        # that have one pair, the other or neither, and pinning an
-        # answer would pin the machine. What is asserted is that each
+        # that have one pair, the other or neither, and pinning a
+        # result would pin the machine. What is asserted is that each
         # column exists and is a boolean, which is what a script
         # branches on.
         $script:cpu.HasWaitpkg | Should -BeOfType [bool]
@@ -87,13 +87,13 @@ Describe 'Get-FlynnelCpuInfo' {
         }
     }
 
-    It 'answers the same twice, because it is probed once and cached' {
+    It 'writes the same row twice, because it is probed once and cached' {
         (Get-FlynnelCpuInfo).LogicalThreads | Should -Be $script:cpu.LogicalThreads
         (Get-FlynnelCpuInfo).HasMonitorx | Should -Be $script:cpu.HasMonitorx
         (Get-FlynnelCpuInfo).WaitpkgRuns | Should -Be $script:cpu.WaitpkgRuns
     }
 
-    It 'answers to its Fly alias' {
+    It 'runs under its Fly alias' {
         (Get-FlyCpuInfo).PhysicalCores | Should -Be $script:cpu.PhysicalCores
     }
 }
@@ -115,7 +115,7 @@ Describe 'Get-FlynnelTopology' {
         }
     }
 
-    It 'carries a square distance matrix' {
+    It 'has a square distance matrix' {
         $n = $script:topo.NodeCount
         $script:topo.Distances.Count | Should -Be ($n * $n)
     }
@@ -187,7 +187,7 @@ Describe 'Get-FlynnelLatencyTable' {
         $table = Get-FlynnelLatencyTable -WarningVariable warnings -WarningAction SilentlyContinue
         if ($null -eq $table) {
             # A host that cannot pin threads has no table. That is a
-            # fact about the host and the cmdlet must say so rather
+            # fact about the host and the cmdlet must report it rather
             # than write a table of zeros.
             $warnings.Count | Should -BeGreaterThan 0
         } else {
@@ -231,7 +231,7 @@ Describe 'Get-FlynnelHwClass' {
 }
 
 Describe 'Get-FlynnelCacheAllocation' {
-    It 'answers on every host, supported or not' {
+    It 'writes a row on every host, supported or not' {
         $cap = Get-FlynnelCacheAllocation
         $cap | Should -Not -BeNullOrEmpty
         if (-not $cap.Supported) {
@@ -274,7 +274,7 @@ Describe 'New-FlynnelCacheReservation' {
             Should -Throw
     }
 
-    It 'reserves nothing and answers nothing under WhatIf' {
+    It 'reserves nothing and writes nothing under WhatIf' {
         @(New-FlynnelCacheReservation -Name flynnel_pester_whatif -FirstWay 0 -NumWays 1 -WhatIf).Count |
             Should -Be 0
     }
@@ -282,7 +282,7 @@ Describe 'New-FlynnelCacheReservation' {
     It 'reserves or refuses through its constructor as the cmdlet does' {
         # New-FlynnelCacheReservation reserves through this constructor,
         # so the two routes are one piece of code; this checks the route
-        # a script reaches directly.
+        # a script calls directly.
         $cap = Get-FlynnelCacheAllocation
         if (-not $cap.Supported) {
             { [Flynnel.CacheReservation]::new('pester', 0, 1) } |
@@ -307,14 +307,14 @@ Describe 'Get-FlynnelConstant' {
         $script:constants = @(Get-FlynnelConstant)
     }
 
-    It 'answers each constant once, as a number or as text' {
+    It 'writes each constant once, as a number or as text' {
         $script:constants.Count | Should -BeGreaterThan 0
         ($script:constants.Name | Sort-Object -Unique).Count | Should -Be $script:constants.Count
         foreach ($row in $script:constants) {
             $row | Should -BeOfType 'Flynnel.Constant'
             $row.Module | Should -BeLike 'flynnel::*'
             (($null -eq $row.Value) -xor ($null -eq $row.Text)) |
-                Should -BeTrue -Because "$($row.Name) carries a value or a text, not both"
+                Should -BeTrue -Because "$($row.Name) has a value or a text, not both"
         }
     }
 
@@ -323,7 +323,7 @@ Describe 'Get-FlynnelConstant' {
         (Get-FlynnelConstant -Name LAYOUT_VERSION).Value | Should -BeGreaterThan 0
     }
 
-    It 'answers the six embedded kernel texts by wildcard' {
+    It 'writes the six embedded kernel texts by wildcard' {
         $kernels = @(Get-FlynnelConstant -Name 'LINALG_*')
         $kernels.Count | Should -Be 6
         foreach ($row in $kernels) {

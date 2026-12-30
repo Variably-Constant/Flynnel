@@ -4,8 +4,8 @@
 # covers the item and everything beneath it, with one of the six reasons
 # the tool accepts (generic-over-caller-type, takes-a-rust-closure,
 # unsafe-or-structural, internal-to-another-surface,
-# not-in-the-shipped-feature-set, pending-on-main) and an optional
-# reaches, commit and note:
+# not-in-the-shipped-feature-set, pending-on-main) and the optional
+# fields `reaches`, `commit` and `note`:
 #
 # [[entry]]
 # item = "crate::a::b"
@@ -28,12 +28,12 @@ note = "the same hook for a batch of leaves, on the same reasoning and under the
 [[entry]]
 item = "crate::sched::split_observer::sample_and_compute"
 reason = "unsafe-or-structural"
-note = "one step of the observer's own loop: it closes the current window and retunes the split multiplier from it. Called out of band it would end a window the observer is midway through, so the next sample describes part of one window and part of another. Internal with the observer's hooks, as the module's entry keeps it"
+note = "one step of the observer's own loop: it closes the current window and retunes the split multiplier from it. Called out of band it would end a window the observer is midway through, so the next sample describes part of one window and part of another. Internal with the observer's hooks, as in the module's entry"
 
 [[entry]]
 item = "crate::sched::trace::emit"
 reason = "unsafe-or-structural"
-note = "the pool's recording hook, which writes the calling thread's ring. A Python caller emitting would mix events no dispatch produced among the ones its dispatches did, which snapshot_current_thread then answers as recorded"
+note = "the pool's recording hook, which writes the calling thread's ring. A Python caller emitting would mix events no dispatch produced among the ones its dispatches did, which snapshot_current_thread then returns as recorded"
 
 [[entry]]
 item = "crate::sched::trace::register_thread"
@@ -43,7 +43,7 @@ note = "the pool registers each worker at spawn; a registration from a Python th
 [[entry]]
 item = "crate::sched::trace::worker_loop_maybe_flush"
 reason = "unsafe-or-structural"
-note = "the worker loop's own flush check, run between steals. From a Python thread it would answer a flush request meant for the pool's workers and count a worker dump no worker made, which worker_flushes_done then reports to the requester waiting on it"
+note = "the worker loop's own flush check, run between steals. From a Python thread it would act on a flush request meant for the pool's workers and count a worker dump no worker made, which worker_flushes_done then reports to the requester waiting on it"
 
 [[entry]]
 item = "crate::sched::numa_latency::force_calibrate"

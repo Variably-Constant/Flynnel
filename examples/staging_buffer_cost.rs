@@ -2,7 +2,7 @@
 //!
 //! `khpd`, `urd_backend` and `lcrq_lifo` each hold a `Mutex<Vec<_>>`
 //! that an owner pushes into and a publish drains. Every other lock
-//! removed in this campaign was on a read path many threads reach at
+//! removed in this campaign was on a read path many threads take at
 //! once, and the call-site registry measured at 1.27 us on Ubuntu in a
 //! virtual machine on a Ryzen 7 5700G and 2.51 us on Windows on a Ryzen 9
 //! 7900X under that shape. These three are different: khpd
@@ -10,7 +10,7 @@
 //! may stage") and its `unsafe impl Sync` names the mutex as part of
 //! the soundness argument. So the question is not whether a lock-free
 //! staging buffer can be written. It is whether this lock costs
-//! anything, because the standing criterion forbids a change that
+//! anything, because the project's rule forbids a change that
 //! makes something slower and a rewrite here would have to restate a
 //! safety argument to buy it.
 //!
@@ -29,7 +29,7 @@
 //!   thread   the item pushed into a thread-local `Vec`, drained the
 //!            same way. Not a candidate, because the buffer is shared
 //!            by contract; it is here as the floor a staging buffer
-//!            could reach if nothing were shared at all, so the other
+//!            could get if nothing were shared at all, so the other
 //!            two can be read against something rather than only
 //!            against each other.
 //!   khpd     the shipped path, `KhpdDeque::stage` into a real deque
@@ -51,7 +51,7 @@
 //! into the same buffer. The quiet row is the one the design contract
 //! predicts, since the buffer is documented owner-side. The loaded row
 //! is what happens if that contract is ever broken by a caller
-//! reaching a backend through an `Arc<dyn DispatchBackend>`, which the
+//! getting to a backend through an `Arc<dyn DispatchBackend>`, which the
 //! `&self` signature permits. For the khpd cell the timed thread stays
 //! the deque's one publisher and every sibling steals from its ring,
 //! which is the contention the deque is built for, and the cell
@@ -59,7 +59,7 @@
 //!
 //! Each cell is read as its median over `REPEATS`, and the control is
 //! subtracted. The control is interleaved with the other three rather
-//! than sampled at the ends, so it is not sitting on the extremes of
+//! than sampled at the ends, so it is not at the extremes of
 //! the warm-up curve while everything measured against it averages
 //! over the whole of it. A figure smaller than the control's own span
 //! across its repeats was not resolved by the run.
@@ -116,7 +116,7 @@ const REAL_LOADED_CAPACITY: usize = 4096;
 /// middle.
 const REPEATS: usize = 7;
 
-/// A staged item, sized to what these buffers actually carry rather
+/// A staged item, sized to what these buffers actually contain rather
 /// than to a real LineItem.
 #[derive(Clone, Copy)]
 struct Item {
@@ -150,7 +150,7 @@ impl Staging {
         loop {
             let head = self.head.load(Ordering::Acquire);
             // SAFETY: not published until the compare-exchange below
-            // succeeds, so nothing else reaches it.
+            // succeeds, so nothing else gets to it.
             unsafe { (*node).next = head };
             if self
                 .head
@@ -162,7 +162,7 @@ impl Staging {
         }
     }
 
-    /// Take everything staged and answer how many there were.
+    /// Take everything staged and return how many there were.
     fn drain(&self) -> usize {
         let mut chain = self.head.swap(core::ptr::null_mut(), Ordering::AcqRel);
         let mut taken = 0usize;
@@ -277,7 +277,7 @@ fn measure(calls: u64, shared_mutex: &Mutex<Vec<Item>>, shared_stack: &Staging) 
 }
 
 /// Publish the calling thread's staged items, waiting out a full ring
-/// one yield at a time. Answers how many times the ring was full.
+/// one yield at a time. Returns how many times the ring was full.
 fn publish_or_wait(deque: &KhpdDeque) -> u64 {
     let mut full = 0u64;
     loop {
@@ -301,8 +301,8 @@ fn line_item(i: u64) -> LineItem {
 /// auto-publish, which is the sequence `dispatch_marshal` runs.
 ///
 /// This is here because the four cells above are replicas of the three
-/// shapes, written in this file. They answer which shape is fastest.
-/// They cannot answer whether the shape shows through the real path's
+/// shapes, written in this file. They show which shape is fastest.
+/// They cannot tell whether the shape shows through the real path's
 /// other costs, and `LINE_ITEMS` is 3, so the real path publishes every
 /// third stage and the publish may well dominate the push the shapes
 /// differ on. A harness pointed away from the code that changed prints

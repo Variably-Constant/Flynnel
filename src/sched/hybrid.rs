@@ -35,7 +35,7 @@
 //!   thread and does not start one.
 //! - The CPU half runs on the calling thread (so the caller can
 //!   inline it through any in-flight closure context).
-//! - A bounded notify ring carries the GPU result back to
+//! - A bounded notify ring passes the GPU result back to
 //!   the calling thread, where it pairs with the CPU result.
 //!
 //! ## Panic propagation
@@ -71,7 +71,7 @@ use crate::sched::spare_threads;
 ///
 /// Those knobs belong on the plan of whatever the CPU half dispatches
 /// internally, which is a separate call with a plan of its own. A shape
-/// set here reads as a routing decision and reaches nothing.
+/// set here looks like a routing setting but has no effect.
 ///
 /// # Panics
 ///
@@ -130,7 +130,7 @@ where
 /// [`crate::backend::DispatchBackend::dispatch_one`], blocking the
 /// calling thread until the result arrives. Returns the result plus
 /// the end-to-end wall time in nanoseconds (queueing + execution +
-/// hand-back: the cost a placement decision actually pays).
+/// return: the full cost of placing work on that side).
 fn run_on_backend<R, G>(plan: &JobPlan, work: G) -> (R, u64)
 where
     R: Send + 'static,
@@ -153,22 +153,21 @@ where
     }
 }
 
-/// Learned-placement hybrid dispatch: run one of two equivalent
-/// implementations of the same computation, choosing the side this
-/// call site has measured to be faster at this batch size.
+/// Measured-placement hybrid dispatch: run one of two equivalent
+/// implementations of the same computation: the side this call site
+/// has measured to be faster at this batch size.
 ///
-/// `cpu_impl` and `gpu_impl` MUST compute the same result; which one
-/// executes is a performance decision, not a semantic one. The
-/// model:
+/// `cpu_impl` and `gpu_impl` must compute the same result; which one
+/// runs changes only the speed, not the result. The model:
 ///
 /// - **Cold size bucket** (either side measured fewer than twice for
 ///   `log2(plan.batch_size)`): run both concurrently in the
-///   [`join_hybrid`] shape and time each. Racing IS the
+///   [`join_hybrid`] shape and time each. Racing is the
 ///   calibration: a bucket's first two calls pay double work instead
 ///   of an offline calibration pass, and each side's first estimate
 ///   is the cheaper of its two, so one cold run does not set the
 ///   crossover. A race timed across the pool's start or a calibration
-///   draw is not learned, and the bucket races again. The CPU side's
+///   draw is not recorded, and the bucket races again. The CPU side's
 ///   result is returned (deterministic winner selection; both results
 ///   are equal by contract). A bucket this site warmed on this host in
 ///   an earlier process, on the same device, is stored and seeds from
@@ -182,19 +181,19 @@ where
 ///   the bucket's own time whatever the ratio, and two equal sides race
 ///   every 32nd call.
 ///
-/// The EWMAs live on a per-call-site
+/// The EWMAs are in a per-call-site
 /// [`crate::sched::call_site::CallSiteState`] (or the caller's own
 /// via [`JobPlan::with_site`]), keyed by log2 size bucket, and
 /// measure end-to-end wall time: whatever transfer work the closure
 /// performs is inside its own measurement, so no separate transfer
 /// model or data-residency tracking exists or is needed. The
 /// corresponding boundary: dispatches whose transfer cost depends
-/// on buffer reuse ACROSS calls (DAG-style residency) are outside
-/// this model's vocabulary; placement there stays a caller decision
-/// via [`join_hybrid`] and [`JobPlan::backend_hint`].
+/// on buffer reuse across calls (DAG-style residency) are not
+/// covered by this model; for those the caller sets the placement
+/// through [`join_hybrid`] and [`JobPlan::backend_hint`].
 ///
 /// Returns the result plus the [`Placement`] that was executed,
-/// so callers can log the learned routing.
+/// so callers can log the measured routing.
 ///
 /// # Panics
 ///
@@ -272,8 +271,8 @@ pub struct SplitReport {
 /// update the site's split model for the next call, bucketed by
 /// `log2(items.len())`.
 ///
-/// `cpu_fn` and `gpu_fn` MUST apply the same per-item
-/// transformation; the split boundary is a performance decision.
+/// `cpu_fn` and `gpu_fn` must apply the same per-item
+/// transformation; where the split falls changes only the speed.
 ///
 /// # Panics
 ///
@@ -352,19 +351,19 @@ where
     }
 }
 
-/// Learned-ratio split of `n` divisible items into two index ranges:
+/// Measured-ratio split of `n` divisible items into two index ranges:
 /// `cpu_fn` gets `0..mid` and `gpu_fn` gets `mid..n`, with `mid` set
 /// by the per-item throughputs this call site has measured for
 /// batches of this size (even split until both sides have data,
 /// then the faster side takes the larger share). Neither side is
-/// handed a slice, so the backend side may operate on data resident
+/// passed a slice, so the backend side may operate on data resident
 /// on the device and addressed by index, and the CPU side on host
 /// data the caller owns. Both halves run concurrently in the
 /// [`join_hybrid`] shape and the measured per-item costs update the
 /// site's model for the next call, bucketed by `log2(n)`.
 ///
-/// `cpu_fn` and `gpu_fn` MUST apply the same per-item
-/// transformation; the split boundary is a performance decision.
+/// `cpu_fn` and `gpu_fn` must apply the same per-item
+/// transformation; where the split falls changes only the speed.
 ///
 /// # Panics
 ///
@@ -438,8 +437,8 @@ where
 /// Inter-stage channels are bounded at depth 2: pipeline-fill
 /// costs one stage time, steady state is bounded by the slowest
 /// stage. `_plan.backend_hint` is informational only; the `gpu`
-/// closure decides which backend it invokes (move an
-/// `Arc<YourBackend>` into it).
+/// closure calls the backend you move into it (an
+/// `Arc<YourBackend>`).
 ///
 /// # Panics
 ///
@@ -651,7 +650,7 @@ mod tests {
 
     #[test]
     fn hybrid_with_no_hint_falls_back_to_cpu_backend() {
-        // No backend_hint: routing picks the CPU backend. The
+        // No backend_hint: routing goes to the CPU backend. The
         // closures still run; correctness is the same as the
         // hinted case.
         let plan = JobPlan::new(8, 64);
@@ -761,8 +760,8 @@ mod tests {
 
         // Start and end of every (stage, item), nanoseconds after t0.
         // Overlap is read from these rather than from the wall time, so
-        // a host that keeps the stage threads waiting for a processor
-        // still answers whether two stages ran at once.
+        // they still show whether two stages ran at once on a host that
+        // leaves the stage threads waiting for a processor.
         let spans: Arc<Vec<AtomicU64>> =
             Arc::new((0..STAGES * N * 2).map(|_| AtomicU64::new(0)).collect());
         let t0 = Instant::now();

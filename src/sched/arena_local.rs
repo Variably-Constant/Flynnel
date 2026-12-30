@@ -42,7 +42,7 @@
 
 use core::cell::Cell;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering, fence};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
@@ -58,6 +58,7 @@ use crate::sched::adaptive_worker::{
 use crate::sched::deque_tier::{DequeTier, N_TIERS, peer_distance};
 use crate::sched::job::JobRef;
 use crate::sched::k_gating::KGating;
+use crate::sched::prefetch::prefetch_hint_l2;
 use crate::sched::sleep::Parker;
 
 /// Per-worker mailbox capacity. Bounded because mailbox is a
@@ -80,20 +81,19 @@ const MAILBOX_CAPACITY: usize = 16;
 // microseconds because of contention with thieves.
 //
 // We expose a `*const WorkerCtx` in a `thread_local!` so any code path
-// reaching `arena::join` can answer "am I currently on a Flynnel
-// scheduler worker?" without touching atomic state. The pointer is
+// calling `arena::join` can check whether it is running on a Flynnel
+// scheduler worker without touching atomic state. The pointer is
 // valid only on the owner thread; we register it during worker startup
 // and clear it during worker shutdown.
 // ---------------------------------------------------------------------------
 
 /// Per-worker context exposed through a thread-local pointer. Owned by
-/// the worker thread; lives on its stack inside `worker_loop`.
+/// the worker thread; it is on that thread's stack inside `worker_loop`.
 ///
-/// `worker` (the Chase-Lev owner half) is `!Send + !Sync`. We only
-/// ever access fields on the owner thread (the same thread that
-/// created the WorkerCtx), so the raw-pointer thread-local hand-off is
-/// sound: every dereference happens from the thread that initialized
-/// it.
+/// The owner halves of the deques in it are not `Sync`. The fields are
+/// used only on the owner thread (the same thread that created the
+/// WorkerCtx), so the raw-pointer thread-local hand-off is sound: every
+/// dereference happens from the thread that initialized it.
 pub(crate) struct WorkerCtx {
     /// Owner-side handles to this worker's per-coherence-tier
     /// adaptive K_inner=3 deques. Index 0 = [`DequeTier::SmtLocal`]
@@ -102,7 +102,7 @@ pub(crate) struct WorkerCtx {
     /// read via the corresponding `AdaptiveStealer` in
     /// [`Self::stealers`].
     ///
-    /// Each [`AdaptiveWorker`] carries both K_gating backings
+    /// Each [`AdaptiveWorker`] has both K_gating backings
     /// (KHL PerSlot + Fcl CounterOnly) and routes per-push via an
     /// AtomicU32 active tag - per-op overhead measured at 0 ns
     /// (the AtomicU32 Acquire load on x86 lowers to a plain MOV;
@@ -144,13 +144,13 @@ pub(crate) struct WorkerCtx {
     ///
     /// Any peer may write via [`Self::push_to_mailbox`] when the
     /// splitter knows this worker is cache-warm for similar work
-    /// (e.g. a recursive-split parent handing the right-half to its
+    /// (e.g. a recursive-split parent passing the right-half to its
     /// SMT sibling). Bounded at [`MAILBOX_CAPACITY`]; on overflow
     /// the caller falls back to a regular tiered push.
     pub(crate) mailbox: Arc<FlynnelRing<JobRef>>,
     /// Mailbox handles for every peer worker (including self at
     /// `peer_mailboxes[index]`). Lets any worker push directly to
-    /// any OTHER worker's mailbox without going through the deque
+    /// any other worker's mailbox without going through the deque
     /// substrate. Indexed by peer worker idx.
     pub(crate) peer_mailboxes: Arc<[Arc<FlynnelRing<JobRef>>]>,
     /// Shared injector for cross-arena / external submissions.
@@ -166,7 +166,7 @@ pub(crate) struct WorkerCtx {
     /// pushes (which never call `submit` and thus never touch the
     /// burst-wake path).
     pub(crate) parkers: Arc<Vec<Arc<SetOnce<Arc<Parker>>>>>,
-    /// Rotated index for picking the next peer to unpark on a
+    /// Rotated index of the next peer to unpark on a
     /// transition-to-non-empty push. `Cell` because only owner reads/writes.
     pub(crate) wake_rotor: Cell<usize>,
     /// Shared per-worker stat counters. Owner increments via
@@ -183,29 +183,29 @@ pub(crate) struct WorkerCtx {
     /// Used by push()'s wake path and by the idle phase of the
     /// worker_loop.
     pub(crate) sleep: Arc<crate::sched::jec_sleep::Sleep>,
-    /// The K_gating the arena last asked its workers and slots to take,
+    /// The K_gating the arena last requested its workers and slots take,
     /// or [`GATING_REQUEST_NONE`]; this context's owner applies it in
     /// [`Self::apply_gating_request`].
     pub(crate) gating_request: Arc<AtomicU32>,
     /// Index of the most recent victim from which we successfully stole a
     /// job. `usize::MAX` sentinel = no previous steal. Adaptive
     /// victim selection probes this victim ahead of the rest, falling
-    /// back to the xorshift-random pick. Rationale: victims that
+    /// back to an xorshift-random victim. Rationale: victims that
     /// recently had jobs to steal are more likely to have more
     /// (work tends to come in bursts from a single producer like a
     /// recursive split), and the victim's deque buffer is already
     /// warm in our L2/L3 from the prior successful steal - the
     /// steal CAS lands without an L3 miss on the deque head index.
     /// Source: arxiv 2401.04494 (Adaptive Asynchronous Work-
-    /// Stealing) - measures ~10% gain over uniform-random victim
-    /// pick.
+    /// Stealing) - measures ~10% gain over a uniform-random
+    /// victim.
     pub(crate) last_victim: Cell<usize>,
     /// True if this WorkerCtx belongs to a pre-allocated external
     /// slot (one of `EXTERNAL_SLOT_COUNT` per LocalArena), false
     /// if it is a real spawned-thread worker.
     ///
     /// Governs the join_in_worker push routing: when an external
-    /// caller (sitting in a slot ctx) pushes a right-half during a
+    /// caller (running in a slot ctx) pushes a right-half during a
     /// join, the push goes to the injector instead of the slot's
     /// own deque. Every worker's find_work checks the injector
     /// before any peer probe (step 5), and probes the held slots'
@@ -251,7 +251,7 @@ impl WorkerCtx {
     }
 }
 
-// NOTE: WorkerCtx deliberately carries no `PrivateLifoDeque`
+// NOTE: WorkerCtx deliberately has no `PrivateLifoDeque`
 // per-worker fast cache. Measured on Zen+ with that
 // cache wired in (`FLYNNEL_SCHED_PRIVATE_DEQUE=on`):
 //   spmv_parallel/sched_1000  = 1.63 ms  (vs 290 µs Chase-Lev: 5.6x slower)
@@ -260,12 +260,12 @@ impl WorkerCtx {
 // lock+unlock per push and per pop. Chase-Lev pays one
 // Acquire/Release atomic pair (~30ns) per operation. The Mutex path
 // is ~200ns minimum - well above the entire push/pop budget.
-// The PrivateLifoDeque type and tests live in
+// The PrivateLifoDeque type and tests are in
 // src/sched/private_deque.rs as a documented negative result; a
 // lock-free SPSC redesign is the path forward if the Chase-Lev
 // atomic overhead ever becomes the bottleneck.
 
-/// Per-worker scheduler statistics. Owned by the LocalArena AS
+/// Per-worker scheduler statistics. Owned by the LocalArena as
 /// `Vec<Arc<WorkerStats>>` and shared with each worker's
 /// `WorkerCtx::stats`. The observer thread
 /// ([`crate::sched::split_observer`]) reads all the WorkerStats
@@ -277,7 +277,7 @@ impl WorkerCtx {
 /// (steal rate going up or down). Cheap on x86 (single uop add).
 ///
 /// `#[repr(align(128))]` pads every WorkerStats to a 128-byte
-/// boundary - Intel L1 hardware prefetcher fetches in PAIRS of
+/// boundary - Intel L1 hardware prefetcher fetches in pairs of
 /// 64-byte lines (so the effective false-sharing unit is 128, not
 /// 64). Aligning to 128 guarantees that two adjacent workers'
 /// counters never share a 128-byte block, eliminating false-sharing
@@ -293,7 +293,7 @@ pub struct WorkerStats {
     pub peer_steal_hits: core::sync::atomic::AtomicU64,
     /// Peer-probe rounds (in worker_loop step 3) that returned no
     /// work from any probed peer. High value -> low contention;
-    /// workers are sitting idle. Low value -> high contention.
+    /// workers are idle. Low value -> high contention.
     pub peer_steal_misses: core::sync::atomic::AtomicU64,
     /// Times this worker's own deque was stolen from by a peer. Incremented
     /// by the thief side at the steal site. Used by the default
@@ -380,17 +380,17 @@ impl WorkerCtx {
         //
         // Not the deque protocol, because this is not a deque. A deque
         // push may wake any worker, since whichever one wakes can steal
-        // the job. This job is reachable only by `target_idx`, so the
+        // the job. This job can be taken only by `target_idx`, so the
         // generic notification is wrong twice over: it walks from index
         // zero and wakes workers that cannot run this job, and it can
-        // return having woken its quota without ever reaching the one
+        // return having woken its quota without ever getting to the one
         // worker that matters.
         //
         // The scope is still honored for the burst accumulator, whose
         // jobs land on a deque and do have other takers. It is not
         // honored here: suppressing a targeted wake leaves the job
         // behind a wake that never comes, and the batched broadcast
-        // afterward reaches only whoever is parked at that instant.
+        // afterward wakes only whoever is parked at that instant.
         //
         // Cost is one plain load of the target's state, and a
         // compare-exchange only when that load says the target is
@@ -417,8 +417,8 @@ impl WorkerCtx {
     /// Increments the burst counter so flush_all can fire a single JEC
     /// wake covering the entire burst (per-push wake is skipped).
     /// Also increments the WorkerStats burst-vs-single profile
-    /// counter for observability / shape-aware downstream
-    /// decisions.
+    /// counter, which observers and shape-aware code downstream
+    /// read.
     #[inline]
     pub(crate) fn push_tier_burst(&self, job: JobRef, tier: DequeTier) {
         self.workers[tier.idx()].push_burst(job);
@@ -517,7 +517,7 @@ impl WorkerCtx {
     ///
     /// Not wired into `push` (that path wakes through the JEC
     /// coordinator; the broadcast measured no improvement on
-    /// Heavy/100k Zen+ there). Kept as a documented alternative
+    /// Heavy/100k Zen+ there). It is a documented alternative
     /// wake primitive for sites that want maximal fanout, e.g.
     /// cross-arena leader-driven balancing.
     #[inline]
@@ -652,12 +652,7 @@ impl WorkerCtx {
             return None;
         }
         if let Steal::Success(job) = self.injector.steal() {
-            // SAFETY: best-effort prefetch over a 64-byte window
-            // around the captured-state pointer; the hint never
-            // traps even on a dangling pointer.
-            crate::sched::prefetch::prefetch_into_l2_inline(unsafe {
-                core::slice::from_raw_parts(job.data_ptr() as *const u8, 64)
-            });
+            prefetch_hint_l2(job.data_ptr().cast());
             return Some(job);
         }
         let n = self.stealers.len();
@@ -665,8 +660,8 @@ impl WorkerCtx {
             return None;
         }
         // Held external slots: each holds at most one caller's
-        // wrapped join, and a random pick over the whole stealer
-        // table would reach it only once in n rounds.
+        // wrapped join, and a random draw over the whole stealer
+        // table would get to it only once in n rounds.
         let n_workers = self.sleep.worker_count();
         let mut claimed = self.sleep.claimed_slots();
         while claimed != 0 {
@@ -768,7 +763,7 @@ impl WorkerCtx {
             return None;
         }
         // SAFETY: owner-private steal_stash; the find_work caller
-        // drains the stash before reaching peer steal, so the
+        // drains the stash before trying peer steal, so the
         // stash is guaranteed empty here (the debug_assert inside
         // steal_via_stash enforces this).
         let stash = unsafe { &mut *self.steal_stash.get() };
@@ -776,12 +771,7 @@ impl WorkerCtx {
         for tier_idx in distance.idx()..N_TIERS {
             match steal_via_stash(&self.stealers[peer][tier_idx], stash) {
                 AdaptiveSteal2::Success(job) => {
-                    // SAFETY: prefetch hint is no-side-effect even
-                    // if the 64-byte read window extends past the
-                    // actual captured-state size.
-                    crate::sched::prefetch::prefetch_into_l2_inline(unsafe {
-                        core::slice::from_raw_parts(job.data_ptr() as *const u8, 64)
-                    });
+                    prefetch_hint_l2(job.data_ptr().cast());
                     if peer < self.peer_stats.len() {
                         self.peer_stats[peer]
                             .times_stolen_from
@@ -897,7 +887,7 @@ pub(crate) unsafe fn run_as_worker(ctx: &WorkerCtx, job: JobRef) -> Option<JobRe
     }
 }
 
-/// `true` when CPU pinning should be SKIPPED. Default is `true`
+/// `true` when CPU pinning should be skipped. Default is `true`
 /// (no pinning) because the rayon-crossover benches showed pinning
 /// hurts wall-clock perf when the bench machine has any
 /// concurrent system load: pinned workers cannot migrate to an
@@ -905,8 +895,8 @@ pub(crate) unsafe fn run_as_worker(ctx: &WorkerCtx, job: JobRef) -> Option<JobRe
 /// Unpinned workers let the OS scheduler place them on whichever
 /// CPU has slack at the moment - on Zen+'s 8c/16t this means SMT
 /// siblings of busy cores get used productively rather than
-/// sitting idle. The cache-locality argument for pinning (worker
-/// L1d stays resident across job executions) holds on dedicated
+/// staying idle. The cache-locality argument for pinning (worker
+/// L1d stays resident across job executions) is true on dedicated
 /// hardware with zero competing load; on any real machine it
 /// loses.
 ///
@@ -943,7 +933,7 @@ fn pin_disabled_env() -> bool {
 /// because spinning workers compete with productive workers for
 /// CPU cycles on a 16-thread host. 8 rounds is below the park-
 /// amortization floor. The hot-window vs CPU-share trade-off
-/// optimum sits between those bounds on this silicon class.
+/// optimum is between those bounds on this silicon class.
 pub(crate) const LOCAL_SPIN_ROUNDS: u32 = 64;
 
 /// Adaptive peer-probe cap. For small pools (n <= PROBE_FULL_CUTOFF)
@@ -994,7 +984,7 @@ pub struct LocalArena {
     stats: Vec<Arc<WorkerStats>>,
     /// How many workers the arena was built with.
     worker_total: usize,
-    /// The workers' starts, kept from [`Self::held`] until
+    /// The workers' starts, stored from [`Self::held`] until
     /// [`Self::release_workers`] takes them to spawn the workers, or
     /// `Drop` frees them with none spawned. Taken only by a swap.
     deferred_starts: AtomicPtr<Vec<WorkerStart>>,
@@ -1029,17 +1019,17 @@ pub struct LocalArena {
     /// producer skip the wake syscall when enough workers are
     /// already spinning.
     pub(crate) sleep: Arc<crate::sched::jec_sleep::Sleep>,
-    /// The K_gating [`Self::migrate_all_workers_k_gating`] last asked
-    /// for, shared with every worker and slot context, each of which
+    /// The K_gating [`Self::migrate_all_workers_k_gating`] last
+    /// requested, shared with every worker and slot context, each of which
     /// applies it to its own deques.
     pub(crate) gating_request: Arc<AtomicU32>,
     /// Every worker's and slot's mailbox, indexed as the workers are.
     ///
-    /// Held so a stalled dispatch can be asked what is left where. A
-    /// mailbox is drained only by the worker it belongs to, so work
-    /// sitting in one while every worker is parked is not reachable by
-    /// peer-steal, and that is a different condition from work left on
-    /// a deque. Read by [`Self::mailbox_census`] and by nothing on a
+    /// Stored so that, when a dispatch stalls, a reader can see what
+    /// work is left and where. A mailbox is drained only by the worker
+    /// it belongs to, so work in one while every worker is parked is
+    /// not visible to peer-steal, and that is a different condition
+    /// from work left on a deque. Read by [`Self::mailbox_census`] and by nothing on a
     /// dispatch path.
     mailboxes: Vec<Arc<FlynnelRing<JobRef>>>,
     /// External-worker slot pool. Pre-allocated at arena
@@ -1087,7 +1077,7 @@ pub(crate) static MAILBOX_EVER_USED: AtomicBool = AtomicBool::new(false);
 
 /// RAII guard that sets `DISPATCH_USE_JEC_WAKE` on construction
 /// and restores the prior value on drop. Used by `for_each_chunk`
-/// to scope the hybrid JEC-vs-skip decision to one dispatch
+/// to limit the hybrid JEC-vs-skip setting to one dispatch
 /// without leaking the flag to subsequent calls.
 pub(crate) struct DispatchScope {
     prev: bool,
@@ -1096,7 +1086,7 @@ pub(crate) struct DispatchScope {
 impl DispatchScope {
     /// Construct a DispatchScope that unconditionally sets the per-
     /// thread `DISPATCH_USE_JEC_WAKE` to `use_jec_wake`. Use this
-    /// when you KNOW the value differs from the current cell value
+    /// when you know the value differs from the current cell value
     /// (rare). Most callers should prefer [`Self::new_if_change`].
     ///
     /// The unconditional-set variant: for callers that explicitly
@@ -1381,7 +1371,7 @@ impl LocalArena {
                 shutdown: Arc::clone(&shutdown_flag),
                 parkers: Arc::clone(&parkers_handle),
                 stats: Arc::clone(&stats_vec[idx]),
-                // Each worker carries a parallel array of every worker's
+                // Each worker has a parallel array of every worker's
                 // stats so the thief code can increment the victim's
                 // `times_stolen_from` counter at the steal site.
                 peer_stats: Arc::clone(&peer_stats),
@@ -1474,12 +1464,12 @@ impl LocalArena {
 
     /// Which mailboxes still hold work, by index.
     ///
-    /// For asking a dispatch that has stopped making progress where
-    /// its work went. A mailbox is drained only by its own worker, so
+    /// For finding where the work of a dispatch that has stopped making
+    /// progress went. A mailbox is drained only by its own worker, so
     /// an index here while every worker is parked names work that
-    /// peer-steal cannot reach; an empty result says the remaining
+    /// peer-steal cannot see; an empty result says the remaining
     /// work is somewhere a thief could have taken, or that none
-    /// remains and something else is holding the caller.
+    /// remains and something else is blocking the caller.
     ///
     /// Reads `is_empty` on each ring and nothing else. No dispatch
     /// path calls this, so it adds nothing to one.
@@ -1497,7 +1487,7 @@ impl LocalArena {
     /// Read beside [`Self::mailbox_census`] it separates two failures
     /// that look identical from outside. A worker whose index is in
     /// both lists is parked on top of work only it can take, so
-    /// whatever should have woken it did not. A worker holding a
+    /// whatever should have woken it did not. A worker with work in its
     /// mailbox and absent from this list is awake and not looking,
     /// which is a different defect with a different fix.
     ///
@@ -1592,12 +1582,12 @@ impl LocalArena {
     }
 
 
-    /// Asks every worker and external slot of this arena to move its
-    /// deques to `gating`. Each worker moves its own the next time it
+    /// Requests that every worker and external slot of this arena move
+    /// its deques to `gating`. Each worker moves its own the next time it
     /// goes idle, and a slot when a caller next claims it, through
     /// [`AdaptiveWorker::migrate_to`], so nothing is ever pushed to a
     /// backing that has gone dormant and every item already there
-    /// drains. A busy worker keeps its backing until then. Per-op cost
+    /// drains. A busy worker uses its current backing until then. Per-op cost
     /// on pushes, pops and steals is unchanged.
     pub fn migrate_all_workers_k_gating(&self, gating: KGating) {
         let request = match gating.resolved() {
@@ -1612,7 +1602,7 @@ impl LocalArena {
     /// went through `push_burst` (cooperative fan-out pattern);
     /// 0.0 means every push went through `push` (join right-half
     /// pattern). Used by an application's workload-shift detector
-    /// to decide when to call [`Self::migrate_all_workers_k_gating`].
+    /// to tell when to call [`Self::migrate_all_workers_k_gating`].
     pub fn global_burst_ratio(&self) -> f32 {
         use core::sync::atomic::Ordering;
         let mut bursts: u64 = 0;
@@ -1769,12 +1759,12 @@ const EXTERNAL_SLOT_DEQUE_CAPACITY: usize = 64;
 /// [`JOBS_PER_SLOT`] jobs each: 256 slots is 768 jobs per tier per
 /// worker, about 16 KB.
 ///
-/// Sized to absorb producer bursts without reaching the spin-on-publish
+/// Sized to absorb producer bursts without getting to the spin-on-publish
 /// back-pressure path in `SchedKhlDeque::publish`, and small enough to
 /// keep the buffer's cold-page footprint bounded.
 ///
 /// A fan-out wider than `ADAPTIVE_SLOT_CAPACITY * JOBS_PER_SLOT` does
-/// reach that path, which is why the cooperative deque fan-out switches
+/// get to that path, which is why the cooperative deque fan-out switches
 /// to the refusing push past its first burst instead of waiting on a
 /// consumer it has not woken yet.
 pub(crate) const ADAPTIVE_SLOT_CAPACITY: usize = 256;
@@ -1791,7 +1781,7 @@ pub(crate) const fn built_workers(primary_count: usize, smt_extension: usize) ->
     (primary, primary + smt_extension)
 }
 
-/// One pre-allocated external-worker slot. The deques + ctx live on
+/// One pre-allocated external-worker slot. The deques + ctx are on
 /// the heap for the lifetime of the arena. Peers can steal from
 /// this slot's deques via their registered stealer in
 /// arena.stealers (at index `slot.index_in_arena`).
@@ -1817,7 +1807,7 @@ pub(crate) struct ExternalSlot {
     /// correctness.
     ctx: core::cell::UnsafeCell<WorkerCtx>,
     /// Index in arena.stealers (and parkers / stats / mailboxes)
-    /// where this slot's own stealer/mailbox/stats live. Workers
+    /// where this slot's own stealer/mailbox/stats are. Workers
     /// stealing from this slot use index = self.index_in_arena.
     index_in_arena: usize,
 }
@@ -1860,8 +1850,8 @@ impl ExternalSlotGuard {
     /// re-fetching from TLS.
     #[inline]
     pub(crate) fn ctx_ref(&self) -> &WorkerCtx {
-        // SAFETY: ctx_box lives in the slot for the arena's
-        // lifetime (Arc<ExternalSlot> held in arena.external_slots).
+        // SAFETY: ctx_box is in the slot for the arena's
+        // lifetime (Arc<ExternalSlot> stored in arena.external_slots).
         // The claim CAS prevents other threads from accessing the
         // same ctx concurrently. The reference is valid for the
         // lifetime of this guard.
@@ -1944,23 +1934,17 @@ impl LocalArena {
     /// either drives the pool forward by one job or returns
     /// quickly so the caller can re-check its latch.
     ///
-    /// `rng_state` is a caller-owned xorshift state used to pick
+    /// `rng_state` is a caller-owned xorshift state used to draw
     /// the victim. Each waiter should pass its own state so
     /// different waiters don't all converge on the same victim.
     pub fn try_run_one(&self, rng_state: &mut u64) -> bool {
         // Try the global injector first - this is where external
         // submissions land and where most fork-half right-jobs
-        // live.
+        // are.
         if let Steal::Success(job) = self.injector.steal() {
             // Prefetch the job's captured state into L2 before
             // `execute()` dispatches through the vtable.
-            //
-            // SAFETY: the prefetch hint is no-side-effect even
-            // if the 64-byte window extends past the captured
-            // state (see `prefetch::prefetch_hint_l2`).
-            crate::sched::prefetch::prefetch_into_l2_inline(unsafe {
-                core::slice::from_raw_parts(job.data_ptr() as *const u8, 64)
-            });
+            prefetch_hint_l2(job.data_ptr().cast());
             // SAFETY: `JobRef::execute` requires single-call and
             // data-validity; we got `job` from the injector
             // which was produced by a matching `submit` call
@@ -1998,9 +1982,7 @@ impl LocalArena {
         // Drain any prior batch's leftovers first.
         let drained = EXTERNAL_STEAL_STASH.with(|s| s.borrow_mut().drain_one());
         if let Some(job) = drained {
-            crate::sched::prefetch::prefetch_into_l2_inline(unsafe {
-                core::slice::from_raw_parts(job.data_ptr() as *const u8, 64)
-            });
+            prefetch_hint_l2(job.data_ptr().cast());
             // SAFETY: the drained item came from a completed
             // successful steal that absorbed its captured-state
             // contract.
@@ -2012,9 +1994,7 @@ impl LocalArena {
             steal_via_stash(&self.stealers[idx][DequeTier::Public.idx()], &mut s.borrow_mut())
         });
         if let AdaptiveSteal2::Success(job) = steal_result {
-            crate::sched::prefetch::prefetch_into_l2_inline(unsafe {
-                core::slice::from_raw_parts(job.data_ptr() as *const u8, 64)
-            });
+            prefetch_hint_l2(job.data_ptr().cast());
             // SAFETY: same data-validity contract as the in-pool
             // peer steal path.
             unsafe { job.execute() };
@@ -2045,8 +2025,8 @@ impl LocalArena {
     }
 
     /// Block until the injector is empty. Used by tests that need
-    /// to ensure all submitted jobs have been picked up. Note:
-    /// "picked up" does not mean "completed" because per-worker
+    /// to ensure all submitted jobs have been taken. Note:
+    /// "taken" does not mean "completed" because per-worker
     /// deques are not visible from here; the caller must own its
     /// own completion signal (typically a latch in each StackJob).
     pub fn wait_injector_drained(&self) {
@@ -2064,6 +2044,9 @@ impl Drop for LocalArena {
         // mid-init exit cleanly via the pre/post-init checks in
         // their spawn closure.
         self.shutdown_flag.store(true, Ordering::Release);
+        // Pairs with the fence after a worker sets its Parker: either
+        // step 2 finds the Parker, or the worker reads the flag set.
+        fence(Ordering::SeqCst);
         // Step 2: also shutdown each Parker (sets per-Parker flag
         // + unparks). This wakes workers that have already
         // entered `worker_loop` and may be parked.
@@ -2073,7 +2056,7 @@ impl Drop for LocalArena {
             }
         }
         // Step 2b: JEC sleep coordinator broadcast-wake. Workers
-        // sitting on the JEC condvar do not observe
+        // waiting on the JEC condvar do not observe
         // Parker.shutdown(); they need the condvar notify_one in
         // wake_all_for_shutdown.
         self.sleep.wake_all_for_shutdown();
@@ -2109,7 +2092,7 @@ impl Drop for LocalArena {
     }
 }
 
-/// [`LocalArena::gating_request`]: no migration asked for.
+/// [`LocalArena::gating_request`]: no migration requested.
 const GATING_REQUEST_NONE: u32 = u32::MAX;
 /// [`LocalArena::gating_request`]: every deque to KHL.
 const GATING_REQUEST_KHL: u32 = 0;
@@ -2117,8 +2100,8 @@ const GATING_REQUEST_KHL: u32 = 0;
 const GATING_REQUEST_FCL: u32 = 1;
 
 impl WorkerCtx {
-    /// Moves this context's deques to the K_gating its arena last asked
-    /// for, through each deque's own [`AdaptiveWorker::migrate_to`].
+    /// Moves this context's deques to the K_gating its arena last
+    /// requested, through each deque's own [`AdaptiveWorker::migrate_to`].
     /// Called by the context's owner only, at points where it has
     /// nothing in flight: a worker as it goes idle, a slot as a caller
     /// claims it.
@@ -2217,6 +2200,8 @@ impl WorkerStart {
         self.park_slot
             .set(Arc::clone(&parker))
             .expect("park_slot must only be set once per worker");
+        // Pairs with the fence in the arena's drop.
+        fence(Ordering::SeqCst);
         // Re-check shutdown after parker init: it is possible (race) for
         // Drop to fire between the pre-check and parker-slot-set. The
         // shared flag is independent of Parker so this is the canonical
@@ -2299,7 +2284,7 @@ fn start_workers(
 ///      a predicate that re-checks own local + injector; the
 ///      producer's `Sleep::new_internal_jobs` wakes us on push.
 ///
-/// On entry: stack-allocates a [`WorkerCtx`] holding (my_deque,
+/// On entry: stack-allocates a [`WorkerCtx`] containing (my_deque,
 /// stealers, injector, per-worker rng) and registers a `*const
 /// WorkerCtx` in this thread's `WORKER_CTX` thread-local. That
 /// pointer is consumed by `arena::join`'s fast path: when `join` is
@@ -2311,7 +2296,7 @@ fn start_workers(
 ///
 /// Exits as soon as either `parker.is_shutdown()` (individual
 /// signal, used by ordinary shutdown) or `arena_shutdown.load`
-/// (shared flag, used by `Drop` to reach workers that may not
+/// (shared flag, used by `Drop` to signal workers that may not
 /// yet be parked) returns true. The thread-local pointer is
 /// cleared before this function returns.
 #[allow(clippy::too_many_arguments)]
@@ -2360,7 +2345,7 @@ fn worker_loop(
         )),
         claimant_parker: AtomicPtr::new(ptr::null_mut()),
     };
-    // SAFETY: ctx lives on this stack frame until clear_current_worker_ctx()
+    // SAFETY: ctx is on this stack frame until clear_current_worker_ctx()
     // runs at the bottom of the function. No other thread reads our
     // thread-local, so the *const WorkerCtx is only dereferenced from
     // this owner thread.
@@ -2421,7 +2406,7 @@ fn worker_loop(
         // A sibling in the sleep rounds is awake, so the unpark that
         // acquire_smt sends on the next request is a flag store rather
         // than a wake syscall, and the sibling notices the request at
-        // the end of its current sleep. The rounds ask for
+        // the end of its current sleep. The rounds request
         // SMT_SIBLING_SLEEP_US, and what a sleep delivers is the host's
         // floor, not the request: 0.19 to 0.22 ms on Ubuntu and FreeBSD in
         // virtual machines on a Ryzen 7 5700G, 0.53 to 0.57 ms on Windows on
@@ -2546,8 +2531,8 @@ fn worker_loop(
         //     allows from our distance. Cilk's `THE` protocol +
         //     KHPD-style per-tier filtering.
         // Held external slots first: each holds at most one caller's
-        // wrapped join, and a random pick over the whole stealer
-        // table would reach it only once in n rounds.
+        // wrapped join, and a random draw over the whole stealer
+        // table would get to it only once in n rounds.
         {
             let mut claimed = ctx.sleep.claimed_slots();
             let mut found = false;
@@ -2653,7 +2638,7 @@ fn worker_loop(
         // does not need covering, because a job left on one has
         // other thieves and one of them takes it. A mailbox does,
         // because it has exactly one consumer, so a wake that misses
-        // its owner reaches nobody else and the job is stranded.
+        // its owner wakes nobody else and no thread takes the job.
         //
         // Wakes still come from the producer side as well:
         // `WorkerCtx::push_tier` calls
@@ -2769,7 +2754,7 @@ mod tests {
         assert_eq!(ran.load(Ordering::SeqCst), 1);
         let slot_index = slot.index;
         drop(guard);
-        // Idle workers take the asked-for backing, and a slot takes it at
+        // Idle workers take the requested backing, and a slot takes it at
         // its next claim.
         while (0..n).any(|w| {
             arena.stealers[w].iter().any(|stealer| stealer.active_gating() != other)
@@ -2781,7 +2766,7 @@ mod tests {
         assert_eq!(guard.ctx_ref().index, slot_index, "the first free slot is claimed again");
         assert!(
             arena.stealers[slot_index].iter().all(|stealer| stealer.active_gating() == other),
-            "a slot takes the asked-for backing when it is claimed"
+            "a slot takes the requested backing when it is claimed"
         );
     }
 
@@ -2816,7 +2801,7 @@ mod tests {
         arena.release_workers();
         let deadline = Instant::now() + Duration::from_secs(10);
         while arena.parkers[..3].iter().any(|slot| slot.get().is_none()) {
-            assert!(Instant::now() < deadline, "a worker never reached its loop");
+            assert!(Instant::now() < deadline, "a worker never got to its loop");
             thread::yield_now();
         }
     }
@@ -2858,7 +2843,7 @@ mod tests {
         let n = arena.worker_total;
         assert_eq!(arena.sleep.worker_count(), n,
             "sleep coordinator counts the workers the slots index from");
-        assert_eq!(arena.sleep.claimed_slots(), 0, "no slot held at rest");
+        assert_eq!(arena.sleep.claimed_slots(), 0, "no slot held while idle");
         let first = arena.try_claim_external_slot(false).expect("a free slot");
         let second = arena.try_claim_external_slot(false).expect("a second free slot");
         assert_eq!(arena.sleep.claimed_slots(), 0b11, "both held slots in the mask");
@@ -2876,7 +2861,7 @@ mod tests {
     #[test]
     fn a_background_claim_is_a_held_slot_and_not_a_foreground_dispatch() {
         let arena = LocalArena::with_smt_extension(2, 0, None);
-        assert!(!arena.sleep.foreground_held(), "nothing is held at rest");
+        assert!(!arena.sleep.foreground_held(), "nothing is held while idle");
         let background = arena.try_claim_external_slot(true).expect("a free slot");
         assert_eq!(arena.sleep.claimed_slots(), 0b01, "a thief probes a background claim's slot");
         assert!(!arena.sleep.foreground_held(), "a background claim is not a foreground dispatch");
@@ -2890,7 +2875,7 @@ mod tests {
         let reclaimed = arena.try_claim_external_slot(false).expect("the first slot is free again");
         assert!(
             arena.sleep.foreground_held(),
-            "a slot a background dispatch held carries no kind into its next claim"
+            "a slot a background dispatch held has no kind at its next claim"
         );
         drop(reclaimed);
         {
@@ -2903,13 +2888,9 @@ mod tests {
     #[test]
     fn new_arena_spawns_workers() {
         // Built and dropped on a worker thread so this one can bound
-        // the wait. Measured: this test hung a whole pass once in 5000
-        // runs of the suite on Ubuntu in a virtual machine, and a hang here stops the
-        // harness reporting anything at all - the original instance sat
-        // for over four hours with 16 sched threads and the harness
-        // main thread in futex_wait_queue, and what identified it was
-        // the harness printing "has been running for over 60 seconds"
-        // rather than any failure.
+        // the wait. Without the bound a hang here stops the harness
+        // from reporting anything at all; with it, a hang fails the test
+        // after 30 seconds.
         //
         // Both halves are inside the thread because either can be the
         // one that blocks: `new` waits for workers to come up and
@@ -3033,7 +3014,7 @@ mod tests {
             let v = pick_victim(&mut state, self_idx, 8);
             hits[v] += 1;
         }
-        assert_eq!(hits[self_idx], 0, "self never picked");
+        assert_eq!(hits[self_idx], 0, "self never targeted");
         // Other 7 buckets should all have non-trivial counts.
         for (i, &h) in hits.iter().enumerate() {
             if i != self_idx {
@@ -3093,11 +3074,11 @@ mod tests {
             // the worker_loop holds the WorkerCtx on its stack frame
             // and only clears the thread-local after job execution.
             let ctx = unsafe { &*ctx_ptr };
-            // Always push to the OTHER worker's mailbox.
+            // Always push to the other worker's mailbox.
             let target = if ctx.index == 0 { 1 } else { 0 };
             for addr in &addrs.0 {
                 // SAFETY: addr originated from Box::as_ref above.
-                // The Box still lives in the outer Vec for the
+                // The Box is still in the outer Vec for the
                 // test's duration.
                 let sj_ptr = *addr as *const ChildJob;
                 let job = unsafe {
@@ -3191,7 +3172,7 @@ mod tests {
         });
         let parent = StackJob::new(parent_body, CoreLatch::new());
 
-        // SAFETY: parent + children live on this stack until the
+        // SAFETY: parent + children are on this stack until the
         // wait loop drains them.
         unsafe {
             arena.submit(parent.as_job_ref(2, NUMA_HINT_ANY, Variant::Faithful));
@@ -3225,7 +3206,7 @@ mod tests {
 
         for _ in 0..16 {
             let c = Arc::clone(&counter);
-            // Use a HEAP-allocated job since StackJob lifetime
+            // Use a heap-allocated job since StackJob lifetime
             // requires the parent stack frame to outlive the job.
             // For this drop-test we want the arena to be able to
             // drop without waiting on every job; the JobRef

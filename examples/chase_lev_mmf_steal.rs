@@ -26,7 +26,7 @@
 //! through the MMF latch arena back to the originator with no
 //! response ring at all.
 //!
-//! What this example does NOT do: replace the in-process scheduler
+//! What this example does not do: replace the in-process scheduler
 //! or wire up the dual-deque worker pool. Those integrations build
 //! on this same substrate; the substrate's correctness is the
 //! demonstration here.
@@ -107,7 +107,7 @@ fn run_originator() -> std::io::Result<()> {
         let a = i as u32;
         let b = (i as u32) * 7 + 1;
         expected.push(a + b);
-        let latch_off = latches.alloc();
+        let latch_off = latches.alloc().expect("a free reply cell");
         latch_offsets.push(latch_off);
         let mut args = [0u8; 8];
         args[..4].copy_from_slice(&a.to_le_bytes());
@@ -175,7 +175,7 @@ fn run_originator() -> std::io::Result<()> {
     }
 
     // Tell the worker to drain remaining + exit.
-    let exit_latch = latches.alloc();
+    let exit_latch = latches.alloc().expect("a free reply cell");
     let exit_slot = RemoteJobSlot::new(exit_id, exit_latch, &[]).expect("build exit");
     loop {
         match deque.push(exit_slot) {
@@ -244,7 +244,7 @@ fn run_worker(deque_path: &str, latches_path: &str) -> std::io::Result<()> {
                     println!("worker: drained {drained} total; exit received, shutting down");
                     break;
                 }
-                // Add path: hand the args to the registered handler
+                // Add path: pass the args to the registered handler
                 // and publish the reply.
                 let pass = flynnel::backend::shared_mem::Pass {
                     closure_id: slot.closure_id,

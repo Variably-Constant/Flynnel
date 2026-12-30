@@ -42,7 +42,7 @@ fn the_pool_is_compressible_where_the_device_offers_it_and_keeps_its_bytes() {
     peer.unpin(handle).expect("unpin");
     drop(peer);
 
-    // A 512 MiB pool is plain unless it asks, and compressible when it does.
+    // A 512 MiB pool is plain unless compression is requested, and compressible when it is.
     let large = |compress_large_pool| GpuPeerConfig {
         vram_block_bytes: 1 << 20,
         vram_blocks: 512,
@@ -50,7 +50,7 @@ fn the_pool_is_compressible_where_the_device_offers_it_and_keeps_its_bytes() {
         ..GpuPeerConfig::default()
     };
     let plain = GpuPeer::init(large(false)).expect("a 512 MiB pool");
-    assert!(!plain.pool_compressed(), "over the size bound and not asked");
+    assert!(!plain.pool_compressed(), "over the size bound and not requested");
     drop(plain);
     let asked = GpuPeer::init(large(true)).expect("a 512 MiB pool");
     assert_eq!(asked.pool_compressed(), device_offers_compression(0));
@@ -84,7 +84,7 @@ fn a_shared_pin_of_the_same_bytes_holds_one_block_until_its_last_holder_unpins()
 
     peer.write_resident_bulk(&first, &b).expect("a sole holder's write lands");
     let fresh = peer.pin_bulk_shared(&a).expect("pin a after the write");
-    assert_ne!(fresh, first, "a written block no longer answers for the bytes it held");
+    assert_ne!(fresh, first, "a written block no longer matches the bytes it held");
 
     let small = [7u8; 64];
     let slot = peer.pin_shared(&small).expect("pin small on the slot path");

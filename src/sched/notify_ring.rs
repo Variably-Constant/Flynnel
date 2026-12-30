@@ -95,6 +95,7 @@ use crate::sched::set_once::SetOnce;
 
 use crate::sched::flynnel_ring::{FlynnelRing, PopResult, PushResult};
 use crate::sched::sleep::{Parker, WaitStrategy};
+use crate::sched::take_all::linked;
 
 /// How long a sender with a full ring, or a receiver of an
 /// oversubscribed process, polls the ring before it parks: this host's
@@ -163,6 +164,10 @@ fn spin_until(budget_ns: Option<u64>, mut ready: impl FnMut() -> bool) -> bool {
 /// of that pop, and no other pop follows ([`NotifyInner::wake_senders`]).
 const SENDER_SLEEP: Duration = Duration::from_millis(10);
 
+/// The longest time that a receiver past the hub's slot count sleeps before
+/// it looks at the ring and at the shutdown flag again. No send wakes it.
+const SLOTLESS_LOOK: Duration = Duration::from_millis(10);
+
 /// Yields a receiver spends looking at an empty ring before it parks,
 /// while the process is not oversubscribed.
 const RECV_YIELD_ROUNDS: u32 = 8;
@@ -213,7 +218,8 @@ struct SendWaiter {
     /// Raised by the receiver that takes this entry off the stack, so the
     /// sender can tell that wake from a spurious return of its park.
     woken: AtomicBool,
-    /// The entry pushed before this one.
+    /// The entry pushed before this one. Only its address counts, as in
+    /// [`crate::sched::take_all`].
     next: AtomicPtr<SendWaiter>,
 }
 
@@ -372,13 +378,17 @@ impl<T: Send> NotifyHub<T> {
         let raw = self.inner.register_next.fetch_add(1, Ordering::Relaxed);
         let idx = raw % n;
         // A slot keeps the parker set first. A caller that registers
-        // more consumers than the hub has slots gets a receiver whose
-        // parker no producer wakes, so that receiver holds no slot and
-        // never announces itself.
+        // more consumers than the hub has slots gets a receiver that no
+        // send wakes. It holds no slot, never announces itself, and looks
+        // at the ring once per `SLOTLESS_LOOK`.
         let slot = self.inner.parker_slots[idx]
             .set(Arc::clone(&parker))
             .is_ok()
             .then_some(idx);
+        // Pairs with the fences in `wake_one` and `wake_all`: either they
+        // find this parker, or this receiver's next look finds the item or
+        // the shutdown they were called for.
+        fence(Ordering::SeqCst);
         NotifyReceiver {
             inner: Arc::clone(&self.inner),
             parker,
@@ -615,6 +625,10 @@ impl<T: Send> NotifyReceiver<T> {
             if seen {
                 continue;
             }
+            if self.slot.is_none() {
+                std::thread::park_timeout(SLOTLESS_LOOK);
+                continue;
+            }
             if !self.parker.park_until(ready) {
                 return inner.take();
             }
@@ -662,10 +676,10 @@ impl<T: Send> NotifyInner<T> {
         let mut next = self.send_waiters.swap(core::ptr::null_mut(), Ordering::AcqRel);
         while !next.is_null() {
             // SAFETY: every entry on the stack came from `Arc::into_raw`
-            // in `add_send_waiter`, and the swap gave this call the only
-            // pointer to each entry it took, so each becomes its `Arc`
-            // again exactly once.
-            let waiter = unsafe { Arc::from_raw(next.cast_const()) };
+            // in `add_send_waiter`, which exposes its address, and the
+            // swap gave this call the only pointer to each entry it took,
+            // so each becomes its `Arc` again exactly once.
+            let waiter = unsafe { Arc::from_raw(linked(next)) };
             next = waiter.next.load(Ordering::Relaxed);
             waiter.woken.store(true, Ordering::Release);
             waiter.thread.unpark();
@@ -704,6 +718,7 @@ impl<T: Send> NotifyInner<T> {
             next: AtomicPtr::new(core::ptr::null_mut()),
         });
         let entry = Arc::into_raw(Arc::clone(&waiter)).cast_mut();
+        entry.expose_provenance();
         let mut head = self.send_waiters.load(Ordering::Relaxed);
         loop {
             waiter.next.store(head, Ordering::Relaxed);
@@ -811,7 +826,13 @@ fn wake_one<T: Send>(inner: &Arc<NotifyInner<T>>) {
         return;
     }
     if n == 1 {
-        if let Some(p) = inner.parker_slots[0].get() {
+        let slot = &inner.parker_slots[0];
+        let parker = slot.get().or_else(|| {
+            // Pairs with the fence in `register_consumer`.
+            fence(Ordering::SeqCst);
+            slot.get()
+        });
+        if let Some(p) = parker {
             p.unpark();
         }
         return;
@@ -829,6 +850,9 @@ fn wake_one<T: Send>(inner: &Arc<NotifyInner<T>>) {
 /// ring. Used by shutdown.
 #[inline]
 fn wake_all<T: Send>(inner: &Arc<NotifyInner<T>>) {
+    // Between the caller's store to `shutdown` and the reads of the slots.
+    // Pairs with the fence in `register_consumer`.
+    fence(Ordering::SeqCst);
     for slot in inner.parker_slots.iter() {
         if let Some(p) = slot.get() {
             p.unpark();
@@ -847,7 +871,7 @@ impl<T: Send> Drop for NotifyInner<T> {
             // SAFETY: as in `unpark_senders`, each entry came from
             // `Arc::into_raw`, and while the hub drops nothing else
             // gets to the stack.
-            let waiter = unsafe { Arc::from_raw(next.cast_const()) };
+            let waiter = unsafe { Arc::from_raw(linked(next)) };
             next = waiter.next.load(Ordering::Relaxed);
         }
     }
@@ -1009,6 +1033,74 @@ mod tests {
         assert_eq!(rx.recv(), None, "the refused item got into the ring");
     }
 
+    /// Waits for `thread` and fails when it has not ended after 20 seconds.
+    fn join_in_time<R>(thread: thread::JoinHandle<R>, what: &str) -> R {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !thread.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "{what} never returned");
+            thread::yield_now();
+        }
+        match thread.join() {
+            Ok(value) => value,
+            Err(panicked) => std::panic::resume_unwind(panicked),
+        }
+    }
+
+    #[test]
+    fn a_receiver_past_the_slot_count_gets_an_item_and_the_shutdown() {
+        let hub = NotifyHub::<u32>::new(4, 1);
+        let _slotted = hub.register_consumer();
+        let got = Arc::new(AtomicUsize::new(0));
+        let past = {
+            let (hub, got) = (hub.clone(), Arc::clone(&got));
+            thread::spawn(move || {
+                let rx = hub.register_consumer();
+                while let Some(item) = rx.recv() {
+                    got.store(item as usize, O::Release);
+                }
+            })
+        };
+        thread::sleep(Duration::from_millis(30));
+        assert!(hub.sender().send(7).is_ok(), "the hub is open");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while got.load(O::Acquire) != 7 {
+            assert!(std::time::Instant::now() < deadline, "the item was never received");
+            thread::yield_now();
+        }
+        hub.shutdown();
+        join_in_time(past, "the receiver past the slot count");
+    }
+
+    /// Receivers that register while the hub sends its one item, and shuts
+    /// down, each return.
+    #[test]
+    fn a_receiver_that_registers_during_a_send_or_a_shutdown_is_woken() {
+        const ROUNDS: usize = if cfg!(miri) { 6 } else { 400 };
+        for round in 0..ROUNDS {
+            let slots = 1 + round % 2;
+            let hub = NotifyHub::<u32>::new(4, slots);
+            let receivers: Vec<_> = (0..slots)
+                .map(|_| {
+                    let hub = hub.clone();
+                    thread::spawn(move || {
+                        let rx = hub.register_consumer();
+                        core::iter::from_fn(|| rx.recv()).count()
+                    })
+                })
+                .collect();
+            for _ in 0..round * 8 {
+                std::hint::spin_loop();
+            }
+            assert!(hub.sender().send(1).is_ok(), "the hub is open");
+            hub.shutdown();
+            let received: usize = receivers
+                .into_iter()
+                .map(|receiver| join_in_time(receiver, "a receiver"))
+                .sum();
+            assert_eq!(received, 1, "round {round}: the item is received once");
+        }
+    }
+
     /// Many items through a ring of two slots, the receiver pausing every
     /// 64 items so the sender meets a full ring and parks over and over.
     /// Every item arrives once and in order, so no wake was lost; a lost
@@ -1016,7 +1108,7 @@ mod tests {
     /// failure instead of a hang.
     #[test]
     fn a_two_slot_ring_loses_no_wake_between_a_parked_sender_and_its_receiver() {
-        const ITEMS: u32 = 20_000;
+        const ITEMS: u32 = if cfg!(miri) { 300 } else { 20_000 };
         let hub = NotifyHub::<u32>::new(2, 1);
         let finished = Arc::new(AtomicUsize::new(0));
         let received = Arc::new(AtomicUsize::new(0));

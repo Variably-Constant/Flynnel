@@ -133,7 +133,11 @@ where
         for (stage_idx, stage) in stages.iter().enumerate() {
             let in_hub = hubs[stage_idx].clone();
             let out_tx: NotifySender<(usize, T)> = hubs[stage_idx + 1].sender();
+            // Shuts the output down when this stage ends, by a panic too, so
+            // the next stage ends as well.
+            let ends_output = hubs[stage_idx + 1].clone().shutdown_on_drop();
             scope.spawn(move || {
+                let _ends_output = ends_output;
                 let in_rx = in_hub.register_consumer();
                 while let Some((idx, item)) = in_rx.recv() {
                     let out = stage.process(item);
@@ -143,8 +147,6 @@ where
                         return;
                     }
                 }
-                // Upstream signaled end; propagate.
-                out_tx.shutdown();
             });
         }
 
@@ -303,6 +305,9 @@ where
             let _ = result_tx.send(acc); // @hook-allow:no-let-underscore - caller may have unwound
         });
 
+        // Ends the combine thread when the parallel stage has ended, by a
+        // panic in `op` too. The thread first takes what was sent before.
+        let _ends_combine = done_hub.clone().shutdown_on_drop();
         let mut indices: Vec<usize> = (0..n).collect();
         let op_ref = &op;
         let done_tx: NotifySender<usize> = done_hub.sender();
@@ -319,10 +324,6 @@ where
                 let _ = done_tx_ref.send(i); // @hook-allow:no-let-underscore - combine may have shut down
             }
         });
-        // Signal end-of-stream on the done channel so the combine
-        // thread exits cleanly even if a panic interrupted the
-        // parallel stage.
-        done_hub.shutdown();
     });
 
     let result_rx = result_hub.register_consumer();
@@ -334,6 +335,69 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The message of the panic that ends `call`, which runs on a thread of
+    /// its own. The test fails when the call has not ended after a minute.
+    fn panic_message(call: impl FnOnce() + Send + 'static) -> String {
+        let caller = std::thread::spawn(call);
+        let since = std::time::Instant::now();
+        while !caller.is_finished() {
+            assert!(since.elapsed().as_secs() < 60, "the call waits for ever");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let payload = caller.join().expect_err("the call panics");
+        match payload.downcast::<&'static str>() {
+            Ok(message) => (*message).to_string(),
+            Err(payload) => *payload.downcast::<String>().expect("a message"),
+        }
+    }
+
+    #[test]
+    fn a_stage_that_panics_ends_the_pipeline() {
+        for bad in 0..3 {
+            let message = panic_message(move || {
+                let stages: Vec<Box<dyn PipelineStage<u32, u32>>> = (0..3)
+                    .map(|stage| {
+                        Box::new(FnStage::new(move |x: u32| {
+                            assert!(stage != bad || x != 5, "stage {stage} refuses 5");
+                            x
+                        })) as Box<dyn PipelineStage<u32, u32>>
+                    })
+                    .collect();
+                run(&stages, (0..20).collect());
+            });
+            assert!(message.contains("panicked"), "{message}");
+        }
+    }
+
+    #[test]
+    fn an_op_that_panics_ends_the_reduction() {
+        let message = panic_message(|| {
+            let (mut lhs, rhs) = (vec![1u64; 64], vec![1u64; 64]);
+            lhs[20] = 7;
+            let plan = crate::sched::JobPlan::new(6, 64);
+            let op = |a: &mut u64, b: &u64| {
+                assert!(*a != 7, "the op refuses 7");
+                *a += b;
+            };
+            par_map_serial_reduce(&plan, &mut lhs, &rhs, 0, op, |sum, a| sum + a);
+        });
+        assert_eq!(message, "the op refuses 7");
+    }
+
+    #[test]
+    fn a_combine_that_panics_ends_the_reduction() {
+        let message = panic_message(|| {
+            let (mut lhs, rhs) = (vec![1u64; 64], vec![1u64; 64]);
+            let plan = crate::sched::JobPlan::new(6, 64);
+            let combine = |sum: u64, a: &u64| {
+                assert!(sum < 40, "the sum is too big");
+                sum + a
+            };
+            par_map_serial_reduce(&plan, &mut lhs, &rhs, 0, |a, b| *a += b, combine);
+        });
+        assert!(message.contains("panicked"), "{message}");
+    }
 
     #[test]
     #[should_panic(expected = "at least one stage")]

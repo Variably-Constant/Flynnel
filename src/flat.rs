@@ -9,7 +9,7 @@
 //! numa_hint / SMT activation / oversubscription) can call into
 //! flynnel with the same shape rayon uses.
 //!
-//! When per-call tuning IS needed, use the typed
+//! When per-call tuning is needed, use the typed
 //! [`crate::sched::JobPlan`] surface directly (it is the same
 //! scheduler underneath; the flat surface is purely an ergonomic
 //! wrapper).

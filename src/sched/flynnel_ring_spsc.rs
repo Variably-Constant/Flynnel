@@ -33,7 +33,8 @@
 
 #![allow(clippy::missing_errors_doc)]
 
-use core::cell::UnsafeCell;
+use core::cell::{Cell, UnsafeCell};
+use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -43,8 +44,8 @@ use std::sync::Arc;
 pub enum SpscPushResult<T> {
     /// Item enqueued.
     Ok,
-    /// Ring is at capacity; caller decides whether to retry or
-    /// drop.
+    /// Ring is at capacity; it is up to the caller whether to retry
+    /// or drop.
     Full(T),
 }
 
@@ -63,11 +64,11 @@ pub enum SpscPopResult<T> {
 #[repr(C, align(64))]
 struct SpscHeader<T> {
     /// Producer-written count. Producer Release-stores this on
-    /// publish; consumer Acquire-loads to learn what's available.
+    /// publish; consumer Acquire-loads to read what's available.
     tail: AtomicU64,
     _pad_tail: [u8; 56],
     /// Consumer-written count. Consumer Release-stores this on
-    /// consume; producer Acquire-loads to learn what's free.
+    /// consume; producer Acquire-loads to read what's free.
     head: AtomicU64,
     _pad_head: [u8; 56],
     capacity: u64,
@@ -80,23 +81,22 @@ struct SpscHeader<T> {
 unsafe impl<T: Send> Send for SpscHeader<T> {}
 unsafe impl<T: Send> Sync for SpscHeader<T> {}
 
-/// Single-producer handle. Only one thread may hold this; the
-/// `&self` API does NOT make `Producer` safely shareable across
-/// producer threads. Sharing violates the SPSC invariant.
+/// Single-producer handle. It is `Send` and not `Sync`: it can move to
+/// another thread, and the compiler refuses to share it between two. So
+/// a ring has one producer.
 pub struct Producer<T> {
     inner: Arc<SpscHeader<T>>,
+    /// Keeps the handle from being `Sync`.
+    _one_thread: PhantomData<Cell<()>>,
 }
 
-/// Single-consumer handle. Only one thread may hold this.
+/// Single-consumer handle. It is `Send` and not `Sync`, as the
+/// [`Producer`] is, so a ring has one consumer.
 pub struct Consumer<T> {
     inner: Arc<SpscHeader<T>>,
+    /// Keeps the handle from being `Sync`.
+    _one_thread: PhantomData<Cell<()>>,
 }
-
-// Send so producer/consumer can be moved to a different thread
-// at construction. !Sync (default) so they can't be shared
-// between threads (would violate single-owner).
-unsafe impl<T: Send> Send for Producer<T> {}
-unsafe impl<T: Send> Send for Consumer<T> {}
 
 /// Construct a new SPSC ring with `capacity` slots (rounded up to
 /// next power of two; minimum 2). Returns a (producer, consumer)
@@ -119,8 +119,9 @@ pub fn new_spsc<T: Send>(capacity: usize) -> (Producer<T>, Consumer<T>) {
     (
         Producer {
             inner: Arc::clone(&inner),
+            _one_thread: PhantomData,
         },
-        Consumer { inner },
+        Consumer { inner, _one_thread: PhantomData },
     )
 }
 

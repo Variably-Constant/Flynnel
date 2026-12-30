@@ -8,13 +8,13 @@
 //! uniform therefore reads as one class on a quiet host and can read as
 //! another on a busy one, without its own work having changed.
 //!
-//! Both the process-global class and the site's own learned class are
-//! printed, because they are separate state reached by separate paths.
-//! The site's class is decided per classifier tick from the mean and
+//! Both the process-global class and the site's own measured class are
+//! printed, because they are separate state read by separate paths.
+//! The site's class is set per classifier tick from the mean and
 //! cv^2 of the delta window that tick classified, and those two are
 //! printed beside it so a classification can be reproduced from what
 //! produced it rather than trusted. The lifetime cv^2 is printed as well;
-//! it drifts with every leaf the site has run and does not decide the
+//! it drifts with every leaf the site has run and does not set the
 //! class.
 //!
 //! A migration needs at least 64 leaves in one delta window to take the
@@ -33,8 +33,8 @@
 //! the time any one size took, which is the shape this example was
 //! built to catch.
 //!
-//! The ninth argument picks the routing. `adaptive` builds each plan with
-//! `JobPlan::new`, so the site's learned class re-derives the routing of
+//! The ninth argument sets the routing. `adaptive` builds each plan with
+//! `JobPlan::new`, so the site's measured class re-derives the routing of
 //! every later dispatch; `pinned` builds it with `JobPlan::set_profile` on
 //! Streaming, so the site still classifies but its class routes nothing.
 //! Running both separates what the load did to the leaves from what the
@@ -44,7 +44,7 @@
 //! seconds for `load_for` seconds. Every row reports, over its interval,
 //! the cores the whole box was busy, the cores this process used, and the
 //! difference: load that no part of this run produced. A row whose CPU
-//! context cannot be read says so, and the reason is logged with the row's
+//! context cannot be read reports it, and the reason is logged with the row's
 //! time. The closing report takes every foreign-load level the run saw, in
 //! half-core steps, and for the rows at or below each level says whether
 //! the site left Streaming before the load, whether it left under the
@@ -148,7 +148,7 @@ fn read_leaf_sizes() -> [LeafSizeReading; LEAF_BUCKETS] {
 
 /// The leaves each size ran between two readings, smallest first, as
 /// `items:count:mean_ms:cv2_per_mille` joined by commas, or `none` when no
-/// leaf ran. A size whose window lost a square to overflow carries
+/// leaf ran. A size whose window lost a square to overflow has
 /// `:square_overflows=N` and its cv^2 is printed as `unknown`.
 fn leaf_sizes_between(
     earlier: &[LeafSizeReading; LEAF_BUCKETS],
@@ -186,7 +186,7 @@ fn leaf_sizes_between(
 /// How each dispatch's plan is built.
 #[derive(Clone, Copy)]
 enum Routing {
-    /// `JobPlan::new`: on every dispatch the site's learned class re-derives
+    /// `JobPlan::new`: on every dispatch the site's measured class re-derives
     /// the plan's SMT activation, oversubscription and per-item estimate.
     Adaptive,
     /// `JobPlan::set_profile` with Streaming: the caller named the profile,
@@ -220,7 +220,7 @@ fn item_work(seed: u64, rounds: u32) -> u64 {
 }
 
 /// An argument that was not supplied takes the default. One that was
-/// supplied and does not parse stops the run and says so, because the
+/// supplied and does not parse stops the run and reports it, because the
 /// alternative is a typo silently selecting the default and a reader
 /// attributing the result to the value they thought they passed.
 fn arg<T>(n: usize, default: T) -> T
@@ -249,7 +249,7 @@ struct SiteView {
     window_cv2: Option<u64>,
     /// Extremes of the window cv^2 over every tick. `window_cv2` is the
     /// latest tick of what is often thousands, and that figure does not
-    /// reproduce between runs of one configuration, so a row carrying
+    /// reproduce between runs of one configuration, so a row with
     /// only it cannot say which regimes the interval covered.
     window_cv2_range: Option<(u64, u64)>,
     learned: Option<WorkloadClass>,
@@ -453,7 +453,7 @@ enum CpuContext {
     Unavailable(String),
 }
 
-/// The CPU context between a row's two samples, carrying the reason each
+/// The CPU context between a row's two samples, with the reason each
 /// failed sample or failed difference gave.
 fn row_context(earlier: &Result<cpu::Sample, String>, later: &Result<cpu::Sample, String>) -> CpuContext {
     match earlier {
@@ -473,7 +473,7 @@ fn row_context(earlier: &Result<cpu::Sample, String>, later: &Result<cpu::Sample
     }
 }
 
-/// Where a row's interval lies against the load window.
+/// Where a row's interval is against the load window.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Before,
@@ -498,7 +498,7 @@ struct Row {
     cpu: CpuContext,
 }
 
-/// "-" when no row stands at a level, and otherwise whether any did.
+/// "-" when no row is at a level, and otherwise whether any did.
 fn yes_no(rows: usize, any: bool) -> &'static str {
     if rows == 0 {
         "-"
@@ -509,12 +509,12 @@ fn yes_no(rows: usize, any: bool) -> &'static str {
     }
 }
 
-/// Print whether an answer holds at every level, at none, or at which.
+/// Print whether a verdict is true at every level, at none, or at which.
 fn verdict(name: &str, yes: &str, no: &str, answers: &[(f64, bool)]) {
     let holds: Vec<f64> = answers.iter().filter(|answer| answer.1).map(|answer| answer.0).collect();
     let fails: Vec<f64> = answers.iter().filter(|answer| !answer.1).map(|answer| answer.0).collect();
     if answers.is_empty() {
-        println!("{name}: no level had the rows to answer it");
+        println!("{name}: no level had the rows to settle it");
     } else if fails.is_empty() {
         println!(
             "{name}: {yes} at every level with rows, foreign <= {:.1} to {:.1} cores ({} levels)",
@@ -553,7 +553,7 @@ fn report(rows: &[Row]) {
         println!("{count} rows had no CPU context: {reason}");
     }
     if measured.is_empty() {
-        println!("no row carried CPU context, so no level can be reported");
+        println!("no row had CPU context, so no level can be reported");
         return;
     }
     let mut highest = f64::MIN;
@@ -563,7 +563,7 @@ fn report(rows: &[Row]) {
         lowest = lowest.min(entry.1);
     }
     println!(
-        "foreign load across the {} rows with CPU context: {lowest:.2} to {highest:.2} cores; levels below {lowest:.2} hold no rows",
+        "foreign load across the {} rows with CPU context: {lowest:.2} to {highest:.2} cores; levels below {lowest:.2} have no rows",
         measured.len()
     );
     println!("foreign_le  before_rows  before_left  load_rows  load_left  after_rows  after_last_class");
@@ -619,7 +619,7 @@ fn report(rows: &[Row]) {
 fn main() {
     // Every knob is an argument with its default printed below. A run
     // that reports nothing is usually a run whose leaf count never
-    // reached the window the classifier needs, and that is only visible
+    // got to the window the classifier needs, and that is only visible
     // if the numbers are on the page.
     let seconds: u64 = arg(1, 120);
     let report_every: u64 = arg(2, 4);
@@ -661,10 +661,10 @@ fn main() {
     );
     // leaf_sizes is the precondition: this experiment needs leaves whose
     // own variance is near zero, and a run whose leaves came out at mixed
-    // or few-item sizes cannot answer it however clean the class column
+    // or few-item sizes cannot settle it however clean the class column
     // looks.
     // Every switch's resolved state. Two of them default on, so a row
-    // taken with a variable left unset carries that lever on.
+    // taken with a variable left unset has that lever on.
     eprintln!("levers: {}", flynnel::sched::levers::describe());
     println!(
         "elapsed_s  phase   dispatches  sampled_leaves  cv2_per_mille  window_mean_ns  window_cv2  \

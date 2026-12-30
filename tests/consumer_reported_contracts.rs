@@ -31,7 +31,7 @@ fn require_more_than_one_worker() {
     let workers = global_local_arena().total_workers();
     assert!(
         workers > 1,
-        "these tests observe how many threads a dispatch reached and need \
+        "these tests observe how many threads a dispatch used and need \
          more than one worker; the arena has {workers}"
     );
 }
@@ -63,7 +63,7 @@ fn heavy(seed: u64) -> u64 {
 /// cellblock kernel on `workers <= 16`, not merely as a capacity hint.
 /// Siblings park unless an SMT request is live, so a reasonable person
 /// could implement this either way; a host with 8 physical cores
-/// answers 8 under one reading and 16 under the other, which silently
+/// gives 8 under one reading and 16 under the other, which silently
 /// selects a different kernel with a 1.5x swing between them.
 ///
 /// Callers wanting the narrower figure have `primary_count()`. What
@@ -153,7 +153,7 @@ fn the_default_floor_splits_a_heavy_batch_at_both_sizes() {
 /// How one dispatch of heavy items ran: the leaves the entry cut the
 /// batch into, and the threads those leaves ran on.
 ///
-/// The leaf count is the split, which the entry decides. The thread
+/// The leaf count is the split, which the entry sets. The thread
 /// count is also how promptly the operating system ran the workers the
 /// leaves were offered to, so on a host with every processor busy it can
 /// read 1 for a batch that was split.
@@ -186,9 +186,9 @@ fn spread_of(n: usize, min_leaf: Option<usize>) -> Spread {
         None => for_each_chunk_indexed(&plan, &mut items, body),
     }
 
-    // The answers are checked on every route, so a spread count can
+    // The results are checked on every route, so a spread count can
     // never come from a run that computed the wrong thing.
-    assert_eq!(items, expected, "n={n} min_leaf={min_leaf:?} computed the wrong answers");
+    assert_eq!(items, expected, "n={n} min_leaf={min_leaf:?} computed the wrong results");
     let spread = Spread {
         leaves: leaves.into_inner(),
         threads: threads

@@ -1,10 +1,10 @@
-# The native entry points: that Get-FlynnelNativeEntry hands out an
+# The native entry points: that Get-FlynnelNativeEntry writes an
 # address and an ABI version another native library can call, in the
 # types that library reads them as.
 #
 # What the entry does when called is covered in Rust, in native.rs,
 # because a script cannot call a native function pointer. What only a
-# script can check is the hand-off: that the object comes through the
+# script can check is the output: that the object comes through the
 # engine at all, and that its numbers keep the widths the ABI needs.
 
 BeforeAll {
@@ -17,7 +17,7 @@ Describe 'Get-FlynnelNativeEntry' {
         $script:Entry = Get-FlynnelNativeEntry
     }
 
-    It 'answers one Flynnel.NativeEntry' {
+    It 'writes one Flynnel.NativeEntry' {
         @($script:Entry).Count | Should -Be 1
         $script:Entry.GetType().FullName | Should -Be 'Flynnel.NativeEntry'
     }
@@ -29,7 +29,7 @@ Describe 'Get-FlynnelNativeEntry' {
         $script:Entry.AbiVersion.GetType().FullName | Should -Be 'System.UInt32'
     }
 
-    It 'reports the kernels revision this build carries as a UInt32' {
+    It 'reports the kernels revision of this build as a UInt32' {
         # A library linking the crate compares its own kernels revision
         # with this one before it runs a kernel's blocks on this pool.
         $script:Entry.KernelsRevision | Should -BeGreaterOrEqual 1
@@ -53,14 +53,14 @@ Describe 'Get-FlynnelNativeEntry' {
         $script:Entry.SiteKey.GetType().FullName | Should -Be 'System.Boolean'
     }
 
-    It 'answers the same address twice in one session' {
-        # One loaded copy of the library, one address. A caller that asks
-        # per dispatch sees a change only when a reload loads a new copy.
+    It 'writes the same address twice in one session' {
+        # One loaded copy of the library, one address. A caller that reads
+        # it per dispatch sees a change only when a reload loads a new copy.
         (Get-FlynnelNativeEntry).RunChunksV1 | Should -Be $script:Entry.RunChunksV1
     }
 
     It 'reports whether the pool has started, and a started pool as started' {
-        # Read without starting the pool, so the first answer depends on
+        # Read without starting the pool, so the first result depends on
         # what ran before it in this session; once Start-FlynnelPool has
         # run it can only be true.
         $script:Entry.PoolStarted | Should -BeOfType [bool]
@@ -80,7 +80,7 @@ Describe 'Get-FlynnelNativeEntry' {
 }
 
 Describe 'New-FlynnelNativePlan' {
-    It 'writes a Flynnel.NativePlan carrying a nonzero UInt64 handle and the plan it names' {
+    It 'writes a Flynnel.NativePlan with a nonzero UInt64 handle and the plan it names' {
         $native = New-FlynnelPlan -KOuter 8 -BatchSize 100000 | New-FlynnelNativePlan
         $native.GetType().FullName | Should -Be 'Flynnel.NativePlan'
         $native.Handle | Should -Not -Be 0

@@ -1,8 +1,8 @@
 //! Cold-workload bench harness.
 //!
 //! Standalone binary (not criterion). Measures real one-off dispatch
-//! latency by forcing primaries to PARK between samples. Criterion's
-//! iter-back-to-back pattern keeps the worker pool HOT, which masks
+//! latency by forcing primaries to park between samples. Criterion's
+//! iter-back-to-back pattern keeps the worker pool hot, which masks
 //! the wake-on-push + steal latency that dominates real one-off
 //! workloads (a CLI tool processing one input, a service handling
 //! one request, a notebook cell running an NMFD batch).
@@ -98,10 +98,10 @@ const SHAPES: &[Shape] = &[
         desc: "16384 items x 10us",
     },
     // Three cells bracketing the inline-collapse threshold. Every shape
-    // above sits orders over it - the smallest is 32 ms of work against
+    // above is orders over it - the smallest is 32 ms of work against
     // a threshold measured at 14.4 us on a Ryzen 9 7900X and 16.0 to
     // 30.2 us across six processes on a Ryzen 7 2700 - so none of them
-    // reaches the decision that `inline_collapse_threshold_ns` makes,
+    // gets to the check that `inline_collapse_threshold_ns` makes,
     // and a change to that threshold moves none of them.
     //
     // These are placed by what the collapse consults, which is the
@@ -110,8 +110,8 @@ const SHAPES: &[Shape] = &[
     // the 12 ns figure is calibrated on the millions-of-iterations
     // shapes above and a ten-iteration chain pipelines better - 55 us
     // hinted measures about 9 us run inline. The hint is what the
-    // decision reads, so the cells sit where they are meant to sit in
-    // the decision, and the labels say hinted rather than claiming a
+    // check reads, so the cells are where they are meant to be in
+    // the check, and the labels say hinted rather than claiming a
     // duration these cells do not have.
     //
     // The outer two are controls, either side of the threshold in both

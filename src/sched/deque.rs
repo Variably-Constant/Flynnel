@@ -68,7 +68,7 @@ impl ArenaDeque {
 
 /// Steal-with-retry helper: walks `Steal::Retry` outcomes until
 /// either a job is acquired or the deque is observed empty. Used by
-/// arena leaders that want a definitive yes/no answer.
+/// arena leaders that need a definite yes-or-no result.
 ///
 /// Returns `Some(job)` on success, `None` when the deque is empty.
 ///
@@ -95,7 +95,7 @@ pub(crate) fn steal_retry(stealer: &Stealer<JobRef>) -> Option<JobRef> {
 ///
 /// The flynnel Chase-Lev implementation does not yet expose a
 /// batched steal entrypoint; this helper falls back to a single
-/// steal call into the destination worker. Kept for API parity
+/// steal call into the destination worker. It exists for API parity
 /// with the per-call site that wants a Worker-typed parameter.
 ///
 /// For uniform-cost workloads (Heavy 100-sqrt chain) this amortizes

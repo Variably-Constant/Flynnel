@@ -1,11 +1,11 @@
 //! Per-call dispatcher composition over the four cross-process deque
-//! backends. Given a workload-shape descriptor, picks the deque
+//! backends. Given a workload-shape descriptor, it looks up the deque
 //! variant that wins on that shape, then delegates to that backend's
 //! native `dispatch_marshal*` entry point.
 //!
 //! ## What this does
 //!
-//! Four backends now live in [`super`]:
+//! Four backends are in [`super`]:
 //!
 //! | Variant   | Win zone (measured on Zen+ R7 2700)                  |
 //! |-----------|------------------------------------------------------|
@@ -33,7 +33,7 @@
 //!   in place by [`super::dispatch_calibration`].
 //! - [`CrossProcessDispatcher`]: the facade. Holds one optional
 //!   backend per variant + the routing table; `dispatch_marshal` /
-//!   `dispatch_marshal_batch` pick the variant by shape, dispatch
+//!   `dispatch_marshal_batch` look up the variant by shape, dispatch
 //!   through the matching backend, and return a tagged
 //!   [`DispatchedHandle`] the caller waits on through the same facade.
 
@@ -76,7 +76,7 @@ pub enum DequeVariant {
 impl DequeVariant {
     /// Per-variant inline-args ceiling in bytes. Used by the
     /// dispatcher to reject routings whose payload would overflow
-    /// the chosen variant's slot.
+    /// that variant's slot.
     pub const fn inline_args_bytes(self) -> usize {
         match self {
             Self::ChaseLev => CHASE_LEV_INLINE_BYTES,
@@ -172,7 +172,7 @@ impl WorkloadShape {
 }
 
 /// Mutable per-host routing table. `pick(shape)` returns the variant
-/// chosen for that shape; `update_cell(shape, variant)` overrides one
+/// for that shape; `update_cell(shape, variant)` overrides one
 /// cell (used by [`super::dispatch_calibration`] when a measured cell
 /// disagrees with the heuristic seed).
 ///
@@ -224,7 +224,7 @@ impl DispatcherRoutingTable {
     }
 
     /// Look up a cell, returning the variant the dispatcher should
-    /// pick. Falls through to [`Self::pick_heuristic`] when the cell
+    /// use. Falls through to [`Self::pick_heuristic`] when the cell
     /// is not explicitly stored.
     pub fn pick(&self, shape: &WorkloadShape) -> DequeVariant {
         if let Some(&v) = self.cells.get(shape) {
@@ -234,7 +234,7 @@ impl DispatcherRoutingTable {
     }
 
     /// Default heuristic for shapes not in the explicit cells map.
-    /// The decision flow mirrors the description in
+    /// The selection order mirrors the description in
     /// `docs/handoff_designs_d_and_e.md`.
     pub fn pick_heuristic(shape: &WorkloadShape) -> DequeVariant {
         // Multi-thief with WAITPKG available: URD WAITPKG path wakes
@@ -288,7 +288,7 @@ impl DispatcherRoutingTable {
     }
 
     /// Read-only view of the explicit cells. Used by diagnostics + the
-    /// bench harness to enumerate the routing decisions.
+    /// bench harness to list the routing cells.
     pub fn cells(&self) -> &HashMap<WorkloadShape, DequeVariant> {
         &self.cells
     }
@@ -301,18 +301,18 @@ impl DispatcherRoutingTable {
 pub struct DispatchedHandle {
     /// Which backend's latch arena holds the result cell.
     pub variant: DequeVariant,
-    /// The variant-native handle; carries the latch offset.
+    /// The variant-native handle; contains the latch offset.
     pub handle: DispatchHandle,
 }
 
 /// Top-level dispatcher facade. Owns one optional backend per variant
-/// plus the routing table; routes per-call to the chosen variant +
+/// plus the routing table; routes each call to the table's variant and
 /// returns a tagged handle the caller waits on through the facade.
 ///
 /// The four backend slots are independent. A caller that only ships
 /// Chase-Lev workloads can omit the other three; the dispatcher
-/// returns [`BackendError::NotSupported`] when a routing decision
-/// names a variant whose backend slot is `None`.
+/// returns [`BackendError::NotSupported`] when the routing table
+/// returns a variant whose backend slot is `None`.
 pub struct CrossProcessDispatcher {
     table: DispatcherRoutingTable,
     chase_lev: Option<Arc<SharedMemoryChaseLevBackend>>,
@@ -358,8 +358,8 @@ impl CrossProcessDispatcher {
         self.dispatched.load(Ordering::Relaxed)
     }
 
-    /// Pick the variant the table chooses for `shape`, falling back
-    /// to ChaseLev when the chosen variant's backend slot is `None`
+    /// The variant the table returns for `shape`, falling back
+    /// to ChaseLev when that variant's backend slot is `None`
     /// (and ChaseLev is installed) so callers can configure a strict
     /// subset of the four backends without crashing on cross-shape
     /// requests.
@@ -423,9 +423,9 @@ impl CrossProcessDispatcher {
         Ok(DispatchedHandle { variant, handle })
     }
 
-    /// Batched dispatch. The variant is picked once for the whole
+    /// Batched dispatch. The variant is looked up once for the whole
     /// batch (the burst size + thief count are batch-level
-    /// properties); every item ships through the chosen backend's
+    /// properties); every item ships through that backend's
     /// `dispatch_marshal_batch`. ChaseLev falls back to per-item
     /// `dispatch_marshal` because the Chase-Lev backend has no
     /// native batch entry point.
@@ -752,7 +752,7 @@ mod tests {
 
     #[test]
     fn fallback_to_chase_lev_when_primary_variant_absent() {
-        // Routing table picks URD; URD slot empty; falls back to ChaseLev.
+        // Routing table returns URD; URD slot empty; falls back to ChaseLev.
         let (d, l) = temp_pair("fallback");
         let cl =
             Arc::new(SharedMemoryChaseLevBackend::create(0, &d, &l, 4, 8).expect("create"));

@@ -1,7 +1,7 @@
 //! Waves built from the `flw_` helpers run every segment exactly once,
 //! whichever way the frontier is kept and however the slices are paced.
 //!
-//! The op walks a binary tree of segments. A segment's id carries its depth
+//! The op walks a binary tree of segments. A segment's id stores its depth
 //! in the top byte and a serial in the low 24 bits, and a segment above the
 //! depth limit pushes two children. Every segment counts itself and adds
 //! its id to a checksum, both in the slot payload, so a segment run twice
@@ -298,11 +298,11 @@ fn a_partition_that_rebalances_runs_every_segment_once_and_records_imbalance() {
     peer.release_wave(wave).expect("release the span");
 }
 
-/// A global frontier narrower than one block's threads reaches only the
+/// A global frontier narrower than one block's threads covers only the
 /// first block, so that block holding every child is the whole of what
 /// could have happened, and reads as balanced.
 ///
-/// The share is taken over the blocks a generation could reach. Taken
+/// The share is taken over the blocks a generation could cover. Taken
 /// over the team instead, this read the maximum - a thousand times the
 /// team's width - for every wave whose first generation is narrower than
 /// a block, which is every wave with fewer roots than a block has
@@ -325,7 +325,7 @@ fn a_narrow_global_frontier_is_not_reported_as_imbalance() {
         .expect("create the wave");
     // The generations run 3, 6, 12, 24, 48, 96 and 192 ids, every one of
     // them inside the 256 threads of a single block, so one block is all
-    // any of them could reach and the figure is 1000 whatever the team
+    // any of them could cover and the figure is 1000 whatever the team
     // size turns out to be on this device.
     let (status, count, sum) = slice(&mut peer, &wave, OP_TREE, &args(6, NO_FAIL, 0));
     let stats = peer.wave_stats(&wave).expect("read the wave");
@@ -333,14 +333,14 @@ fn a_narrow_global_frontier_is_not_reported_as_imbalance() {
     assert_eq!((count, sum), expected(&r, 6));
     assert_eq!(
         stats.imbalance_per_mille, 1000,
-        "every generation reached one block and that block took all of it: {stats:?}"
+        "every generation covered one block and that block took all of it: {stats:?}"
     );
     peer.release_wave(wave).expect("release the span");
 }
 
 /// A peer whose lanes run teams of different widths serves a wave from
 /// each lane at that lane's width, and refuses to size a wave that names
-/// no lane, since the lane the pool would pick may not run the width the
+/// no lane, since the lane the pool would assign may not run the width the
 /// wave was laid out for.
 #[test]
 fn lanes_of_different_teams_each_run_a_wave_sized_for_them() {
@@ -358,7 +358,7 @@ fn lanes_of_different_teams_each_run_a_wave_sized_for_them() {
     let wide = peer.lane_team_size(1).expect("lane 1 exists");
     assert!(
         (1..=4).contains(&wide),
-        "lane 1 runs at most the four blocks it asked for, clamped to the device: {wide}"
+        "lane 1 runs at most the four blocks it requested, clamped to the device: {wide}"
     );
     assert_eq!(peer.lane_team_size(2), None, "the region has two lanes");
     assert_eq!(peer.team_size(), 1, "team_size is lane 0's");
@@ -446,7 +446,7 @@ fn a_host_continued_wave_runs_every_segment_once_across_submissions() {
 /// A segment that fails on a team retires the slot as an error, and the
 /// wave names the failing segment and its code.
 #[test]
-fn a_failing_segment_is_carried_to_the_slot_status_and_named() {
+fn a_failing_segment_sets_the_slot_status_and_is_named() {
     let _device = common::device();
     let mut peer = peer(4);
     let fail_at = (2u32 << 24) | 3;

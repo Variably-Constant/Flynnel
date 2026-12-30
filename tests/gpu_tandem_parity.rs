@@ -1,5 +1,5 @@
 //! The tandem helpers split a batch between the device and the CPU
-//! pool by the call site's learned share; every item must come back
+//! pool by the call site's measured share; every item must come back
 //! the same as the reference whichever side computed it, in the
 //! uniform order (eigenvalues ascending, singular values descending),
 //! and the share must move toward the measured balance over repeated

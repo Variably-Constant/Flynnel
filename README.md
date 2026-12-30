@@ -163,7 +163,7 @@ All features are on by default. You can build with all of them on any computer, 
 This dependency builds Flynnel for the processor only:
 
 ```toml
-flynnel = { version = "0.8", default-features = false, features = ["verify-chain"] }
+flynnel = { version = "0.9", default-features = false, features = ["verify-chain"] }
 ```
 
 ## Platforms

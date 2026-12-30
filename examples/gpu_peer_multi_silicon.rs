@@ -6,7 +6,7 @@
 //! Phases per round:
 //!   1. pin a pattern block on peer A, compute on A
 //!   2. migrate A -> B through the host bridge, compute on B
-//!   3. verify EVERY element carries the full cross-device history
+//!   3. verify every element has the full cross-device history
 //!
 //! Both peers also run a parallel doorbell burst each round so the
 //! two devices are demonstrably live simultaneously.

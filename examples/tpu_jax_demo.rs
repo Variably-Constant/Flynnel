@@ -10,7 +10,7 @@
 //! a tiny JAX-jitted kernel and dispatches it through Flynnel's
 //! routing fabric. On any other host (no Python, no JAX, no TPU)
 //! construction returns `DeviceUnavailable` and the demo prints the
-//! diagnosis - which IS the graceful-degradation contract Flynnel
+//! diagnosis - which is the graceful-degradation contract Flynnel
 //! advertises.
 
 use flynnel::backend::detect;
@@ -28,7 +28,7 @@ fn main() {
     println!(
         "    (probe checks TPU_NAME env + /dev/accel* device files;"
     );
-    println!("     it does NOT verify python/jax are installed)\n");
+    println!("     it does not verify python/jax are installed)\n");
 
     println!("[2] Try to construct TpuJaxBackend:");
     let backend = match TpuJaxBackend::new() {
@@ -76,14 +76,14 @@ fn main() {
     register_backend(backend);
     println!("    registered.");
 
-    println!("\n[4] JobPlan with TPU hint -> picks the TPU backend:");
+    println!("\n[4] JobPlan with TPU hint -> routes to the TPU backend:");
     let plan = JobPlan::new(8, 4096).with_backend(Backend::Tpu { device_id: 0 });
     let routed = plan.pick_backend();
     println!("    routed backend = {}", routed.id().name());
     assert_eq!(
         routed.id(),
         Backend::Tpu { device_id: 0 },
-        "routing should pick the registered TPU backend"
+        "routing should get to the registered TPU backend"
     );
 
     println!("\n[5] Register a tiny JAX kernel:");

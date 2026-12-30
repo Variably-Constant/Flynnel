@@ -1,8 +1,10 @@
-//! The split observer, at `flynnel.sched.split_observer` as the crate keeps
-//! it: the multiplier the pool's split budget scales by, the leaf-time
-//! counters the observer derives it from, and the readings taken from them.
-//! The pool's recording hooks and the observer's sampling step are left to
-//! the pool, as the census records.
+//! The Python form of the crate's `sched::split_observer` module, imported
+//! as `flynnel.sched.split_observer`. The split budget is the number of
+//! pieces, or leaves, the pool splits a dispatch into, and it scales with a
+//! multiplier. The observer sets that multiplier from counters of how long
+//! leaves take. This module has the multiplier, the counters and the
+//! statistics computed from them. The pool's recording hooks and the
+//! observer's sampling step are not bound; the census lists why.
 
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
@@ -11,11 +13,11 @@ use flynnel::sched::split_observer;
 
 use crate::module_at;
 
-/// Where the family sits under the package root.
+/// The family's path under the package root.
 const AT: &str = "sched.split_observer";
 
-/// A snapshot of the leaf-time counters: the leaves timed, their summed and
-/// squared times, and the items they covered.
+/// A snapshot of the leaf-time counters: how many leaves were timed, their
+/// summed and squared times, and the items they covered.
 #[pyclass(module = "flynnel.sched.split_observer", frozen)]
 pub struct LeafStats {
     inner: split_observer::LeafStats,
@@ -25,7 +27,8 @@ const _: () = crate::fits_python::<LeafStats>();
 
 #[pymethods]
 impl LeafStats {
-    /// A snapshot from its five counters, as the crate's struct is built.
+    /// Builds a snapshot from its five counters, the same fields as the
+    /// crate's struct.
     #[new]
     fn new(count: u64, sum_ns: u64, sumsq_scaled: u64, items: u64, sumsq_per_item: u64) -> Self {
         Self {
@@ -57,15 +60,15 @@ impl LeafStats {
         self.inner.sumsq_scaled
     }
 
-    /// Items the observed leaves covered; zero when no leaf carried a count,
-    /// which the per-item readings answer as None.
+    /// Items the observed leaves covered. Zero when no leaf recorded an item
+    /// count, and then the per-item statistics return None.
     #[getter]
     fn items(&self) -> u64 {
         self.inner.items
     }
 
-    /// Each leaf's squared time over its item count, summed over the leaves,
-    /// in the scale of sumsq_scaled.
+    /// Each leaf's squared time divided by its item count, summed over the
+    /// leaves, in the scale of sumsq_scaled.
     #[getter]
     fn sumsq_per_item(&self) -> u64 {
         self.inner.sumsq_per_item
@@ -80,8 +83,8 @@ impl LeafStats {
     }
 }
 
-/// The leaf-time counters as one snapshot; an update made while it is taken
-/// lands in the next.
+/// Returns the leaf-time counters as one snapshot. An update made while the
+/// snapshot is taken appears in the next one.
 #[pyfunction]
 fn snapshot_leaf_stats() -> LeafStats {
     LeafStats {
@@ -89,58 +92,62 @@ fn snapshot_leaf_stats() -> LeafStats {
     }
 }
 
-/// Zeroes the leaf-time counters.
+/// Sets the leaf-time counters to zero.
 #[pyfunction]
 fn reset_leaf_stats() {
     split_observer::reset_leaf_stats()
 }
 
-/// Mean leaf time in nanoseconds over the recorded leaves, or None below
-/// four leaves.
+/// The mean leaf time in nanoseconds over the recorded leaves, or None with
+/// fewer than four leaves.
 #[pyfunction]
 fn observed_mean_leaf_ns() -> Option<u64> {
     split_observer::observed_mean_leaf_ns()
 }
 
-/// Mean cost of one item in nanoseconds across the leaves of `stats`, or
-/// None below four leaves and when no leaf carried an item count.
+/// The mean cost of one item in nanoseconds across the leaves of `stats`, or
+/// None with fewer than four leaves or when no leaf recorded an item count.
 #[pyfunction]
 fn observed_per_item_ns(stats: PyRef<'_, LeafStats>) -> Option<u64> {
     split_observer::observed_per_item_ns(stats.inner)
 }
 
-/// cv^2 per mille of per-item cost, weighted by the items each leaf covered,
-/// or None on observed_per_item_ns's terms and when the mean item costs
-/// under 256 ns, where the squares cannot resolve a spread.
+/// The squared coefficient of variation (cv^2, a measure of spread) of the
+/// cost per item, weighted by the items each leaf covered, in parts per
+/// thousand. None when observed_per_item_ns returns None, or when the mean
+/// item costs under 256 ns, because the stored squares are too coarse to
+/// show a spread that small.
 #[pyfunction]
 fn per_item_cv_squared_per_mille(stats: PyRef<'_, LeafStats>) -> Option<u64> {
     split_observer::per_item_cv_squared_per_mille(stats.inner)
 }
 
-/// cv^2 per mille of whole-leaf times, or None below four leaves and when
-/// the mean leaf is under 256 ns. It moves when the same work is split into
-/// leaves of other sizes, which per_item_cv_squared_per_mille does not.
+/// The squared coefficient of variation of whole-leaf times, in parts per
+/// thousand, or None with fewer than four leaves or a mean leaf under
+/// 256 ns. It changes when the same work is split into leaves of other
+/// sizes; per_item_cv_squared_per_mille does not.
 #[pyfunction]
 fn leaf_cv_squared_per_mille(stats: PyRef<'_, LeafStats>) -> Option<u64> {
     split_observer::leaf_cv_squared_per_mille(stats.inner)
 }
 
-/// The multiplier, in units of workers, the pool's split budget scales by.
+/// The multiplier, in units of workers, that the pool's split budget scales
+/// with.
 #[pyfunction]
 fn split_multiplier() -> u32 {
     split_observer::split_multiplier()
 }
 
-/// Sets the split multiplier, clamped to 1 through 8.
+/// Sets the split multiplier, limited to the range 1 to 8.
 #[pyfunction]
 fn set_split_multiplier(value: u32) {
     split_observer::set_split_multiplier(value)
 }
 
-/// Starts the observer, which sleeps 200 ms between samples on the IO pool
-/// and sets the split multiplier from each sample's steal rate and leaf
-/// spread. Only the first call starts it, and in a process with no IO pool
-/// it does nothing.
+/// Starts the observer on the IO pool. It sleeps 200 ms between samples and
+/// sets the split multiplier from each sample's steal rate and leaf spread.
+/// Only the first call starts it, and in a process with no IO pool it does
+/// nothing.
 #[pyfunction]
 fn spawn_observer() {
     split_observer::spawn_observer()

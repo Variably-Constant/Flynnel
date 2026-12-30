@@ -29,7 +29,7 @@ extern "C" __global__ void inc(float* d, unsigned n) {
 // Memory-bandwidth-bound streaming kernel over a buffer larger than L2,
 // re-read `iters` times. This is the RBM-shaped workload: it needs
 // enough warps in flight across the SMs to saturate HBM, so blocks the
-// poller holds are blocks this op cannot use to hide memory latency.
+// poller occupies are blocks this op cannot use to hide memory latency.
 const STREAM: &str = r#"
 extern "C" __global__ void stream_read(float* d, unsigned n, unsigned iters) {
     float acc = 0.0f;
@@ -115,9 +115,8 @@ fn main() {
 
     // --- B. a wide op does not stall behind a resident poller ---
     // Kick the poller so a quantum is resident and busy-polling for
-    // idle_exit_ns (40 ms). On the OLD shared-stream design a wide op
-    // queued behind it and waited that long; on the dedicated wide
-    // stream it runs immediately.
+    // idle_exit_ns (40 ms). A wide op runs on its own stream, so it
+    // starts at once instead of waiting behind the poller.
     println!("\n[B] wide op launched with a 40 ms-idle poller resident:");
     reset(&mut peer);
     let t = peer.submit(OP_NOP, &[]).expect("nop");
@@ -127,12 +126,12 @@ fn main() {
     peer.launch_wide(&inc_k, 1, 256, &[ptr], &[n_small]).expect("small wide op");
     let no_stall_ms = t0.elapsed().as_secs_f64() * 1e3;
     println!("    small wide op ran in {no_stall_ms:.2} ms (idle_exit is 40 ms)");
-    assert!(no_stall_ms < 10.0, "wide op must NOT wait for the poller quantum");
-    println!("    -> dedicated wide stream: NO serialization behind the poller");
+    assert!(no_stall_ms < 10.0, "wide op must not wait for the poller quantum");
+    println!("    -> dedicated wide stream: no serialization behind the poller");
 
     // --- C. pause_poller frees SMs for a memory-bound wide op ---
     // A memory-bound op needs warps across every SM to saturate HBM.
-    // The poller's resident blocks hold SMs it could use, so pausing
+    // The poller's resident blocks occupy SMs it could use, so pausing
     // the poller returns them. This is the RBM-shaped case.
     let grid = 512u32;
     let iters = 120u32;

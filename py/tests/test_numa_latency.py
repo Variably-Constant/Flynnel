@@ -12,7 +12,7 @@ PINS = sys.platform in ("win32", "linux")
 
 
 def check_table(table, iters):
-    """What any table answers, whatever this host measured."""
+    """Checks what every table returns, whatever this host measured."""
     assert isinstance(table, TopologyLatencyTable)
     n = table.n()
     assert n >= 1
@@ -30,7 +30,7 @@ def check_table(table, iters):
     assert repr(table) == f"TopologyLatencyTable(n={n}, iters={iters})"
 
 
-def test_the_iteration_bounds_hold_the_default():
+def test_the_iteration_bounds_contain_the_default():
     assert (
         numa_latency.MIN_PING_PONG_ITERS
         <= numa_latency.DEFAULT_PING_PONG_ITERS
@@ -43,7 +43,7 @@ def test_the_calibration_budget_is_a_duration():
     assert numa_latency.CALIBRATION_BUDGET > timedelta(0)
 
 
-def test_a_fresh_table_answers_for_every_pair():
+def test_a_fresh_table_has_a_latency_for_every_pair():
     table = numa_latency.calibrate_table(numa_latency.MIN_PING_PONG_ITERS)
     if PINS:
         assert table is not None
@@ -51,7 +51,7 @@ def test_a_fresh_table_answers_for_every_pair():
         check_table(table, numa_latency.MIN_PING_PONG_ITERS)
 
 
-def test_the_process_table_is_measured_once_and_kept():
+def test_the_process_table_is_measured_once_and_stored():
     first = numa_latency.topology_latency_table()
     second = numa_latency.topology_latency_table()
     if PINS:

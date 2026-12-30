@@ -1,11 +1,11 @@
 //! The fork-join entries and their determinism contracts.
 //!
 //! The documented promise of every one of these is that the caller's
-//! ordering survives the scheduling: `join` hands back the left half
+//! ordering survives the scheduling: `join` returns the left half
 //! first whichever thread ran it, and the cooperative entries return
 //! results in the order the closures were supplied rather than the
 //! order they finished. A scheduler that got this wrong would produce
-//! a different answer for a non-commutative reduction depending on
+//! a different result for a non-commutative reduction depending on
 //! machine load, which is the kind of wrong that does not reproduce.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,7 +24,7 @@ fn tiny() -> JobPlan {
     JobPlan::new(2, 100)
 }
 
-/// Large enough to reach the pool.
+/// Large enough to get to the pool.
 fn wide() -> JobPlan {
     JobPlan::new(8, 1_000_000)
 }
@@ -72,7 +72,7 @@ fn join_propagates_a_panic_from_either_half() {
         let left_panicked = std::panic::catch_unwind(|| {
             join(&p, || panic!("left half"), || 1u32);
         });
-        assert!(left_panicked.is_err(), "a panic in the left half reaches the caller");
+        assert!(left_panicked.is_err(), "a panic in the left half gets to the caller");
 
         let right_panicked = std::panic::catch_unwind(|| {
             join(&p, || 1u32, || panic!("right half"));
@@ -93,7 +93,7 @@ fn the_inline_tier_reports_neither_injection_nor_a_steal() {
 }
 
 #[test]
-fn join_context_flags_do_not_change_the_answer() {
+fn join_context_flags_do_not_change_the_result() {
     // Whatever the flags read, the results and their order are fixed.
     for p in [tiny(), wide()] {
         let (a, b) = join_context(&p, |_| "left", |_| "right");

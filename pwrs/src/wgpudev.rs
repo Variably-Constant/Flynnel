@@ -42,7 +42,7 @@ fn refused(doing: &str, e: &BackendError) -> PsError {
 // The device
 // ---------------------------------------------------------------------
 
-/// How launches that do not wait reach a device's queue.
+/// How launches that do not wait get to a device's queue.
 #[psenum(name = "Flynnel.WgpuSubmitMode")]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum WgpuSubmitMode {
@@ -80,7 +80,7 @@ pub struct WgpuDevice {
     pub device_id: u32,
     /// The adapter's name.
     pub name: String,
-    /// The graphics API wgpu reaches it through: Vulkan, Metal, Dx12 or Gl.
+    /// The graphics API wgpu gets to it through: Vulkan, Metal, Dx12 or Gl.
     pub api: String,
     /// What kind of device it is: DiscreteGpu, IntegratedGpu, VirtualGpu,
     /// Cpu or Other.
@@ -118,7 +118,7 @@ pub struct WgpuDevice {
 /// The state of a `Flynnel.WgpuDevice`.
 #[psmethods]
 impl WgpuDevice {
-    /// How launches that do not wait reach the queue now.
+    /// How launches that do not wait get to the queue now.
     pub fn submit_mode(&self) -> PsResult<WgpuSubmitMode> {
         Ok(self.backend.submit_mode().into())
     }
@@ -200,11 +200,11 @@ impl Cmdlet for NewFlynnelWgpuDevice {
     }
 }
 
-/// Sets how a device's launches that do not wait reach its queue, in place of
+/// Sets how a device's launches that do not wait get to its queue, in place of
 /// what opening it measured.
 ///
-/// Launches already handed to the submission thread are submitted first. A
-/// host that cannot start the thread stays Inline, and a warning says so.
+/// Launches already passed to the submission thread are submitted first. A
+/// host that cannot start the thread stays Inline, and a warning reports it.
 ///
 /// # Examples
 ///
@@ -225,7 +225,7 @@ pub struct SetFlynnelWgpuDevice {
     /// The device to change.
     #[param(mandatory, position = 0, value_from_pipeline)]
     pub device: PsProxy<WgpuDevice>,
-    /// How its launches that do not wait reach its queue.
+    /// How its launches that do not wait get to its queue.
     #[param(mandatory, position = 1)]
     pub submit_mode: WgpuSubmitMode,
     /// Write the device after setting it.
@@ -254,7 +254,7 @@ impl Cmdlet for SetFlynnelWgpuDevice {
 
 /// Puts a device in the process's backend registry under its id, replacing any
 /// backend registered there, so a plan's hint and an accelerator op's dispatch
-/// can reach it.
+/// can get to it.
 ///
 /// The registration lasts until Unregister-FlynnelWgpuDevice or until the
 /// device object is disposed or collected.
@@ -488,7 +488,7 @@ pub struct WgpuBuffer {
     pub device_id: u32,
     /// Its size in bytes.
     pub bytes: u64,
-    /// Whether it can hold the counts of an indirect launch.
+    /// Whether it can store the counts of an indirect launch.
     pub indirect: bool,
     #[psfield(skip)]
     buffer: Arc<DeviceBuffer>,
@@ -728,8 +728,8 @@ impl WgpuKernel {
 ///
 /// -Name is the compute entry point in the source. The device takes the source
 /// as written, and a kernel that faults or hangs the device can lose it. A
-/// kernel stays compiled until the device closes, and a device holds 1024 of
-/// them.
+/// kernel stays compiled until the device closes, and a device has room for
+/// 1024 of them.
 ///
 /// # Examples
 ///
@@ -805,7 +805,7 @@ pub struct WgpuLaunch {
     pub kernel: String,
     /// The workgroups dispatched in x, y and z, all 0 for an indirect launch.
     pub workgroups: Vec<u32>,
-    /// Nanoseconds the device spent in the pass, when -Timed asked and the
+    /// Nanoseconds the device spent in the pass, when -Timed was given and the
     /// device has timestamp queries. Null otherwise.
     pub device_ns: Option<f64>,
     /// Whether the call waited for the work to finish.
@@ -914,7 +914,7 @@ fn bound_of(key: &str, value: &PsObject, backend: &Arc<WgpuBackend>) -> PsResult
 
 /// What the `-Arguments` entry at `position` passes. A buffer is refused when
 /// `backend` is given and did not make it; without one, the backend a dispatch
-/// reaches refuses a buffer it did not make.
+/// goes to refuses a buffer it did not make.
 pub(crate) fn positional_of(
     position: usize,
     value: &PsObject,
@@ -970,7 +970,7 @@ fn three<T: Copy + From<u8>>(given: &[T], parameter: &str) -> PsResult<[T; 3]> {
 /// group:binding, to a Flynnel.WgpuBuffer, to a table of Buffer, Offset and Size
 /// for part of one, or to a byte array copied to the device for this launch. The
 /// size is -Invocations, rounded up to whole workgroups, or -Workgroups, or
-/// -IndirectBuffer, whose buffer holds three u32 counts and was made with
+/// -IndirectBuffer, whose buffer contains three u32 counts and was made with
 /// -Indirect. Fewer than three numbers leave the other axes at 1. -Immediates is
 /// the immediate data the kernel reads, from its first byte; zeros fill the rest.
 ///
@@ -1016,8 +1016,8 @@ pub struct InvokeFlynnelWgpuKernel {
     /// Workgroups in x, y and z.
     #[param(mandatory, set = "Workgroups")]
     pub workgroups: Vec<u32>,
-    /// A buffer made with -Indirect, holding the workgroups in x, y and z as
-    /// three u32 the device reads.
+    /// A buffer made with -Indirect, which contains the workgroups in x, y
+    /// and z as three u32 the device reads.
     #[param(mandatory, set = "Indirect")]
     pub indirect_buffer: PsProxy<WgpuBuffer>,
     /// The byte in -IndirectBuffer the counts start at, a multiple of 4.
@@ -1051,13 +1051,13 @@ where
     }
     match PsProxy::from_ps(object) {
         Ok(proxy) => proxy,
-        // from_ps refuses a null object, answered above, and a class not
+        // from_ps refuses a null object, checked above, and a class not
         // declared as a proxy, and the two classes this takes are declared so.
         Err(refused) => unreachable!("a proxy's own object converts back to one: {refused}"),
     }
 }
 
-/// Each record reaches a job's thread as a clone, and a proxy and a table have
+/// Each record gets to a job's thread as a clone, and a proxy and a table have
 /// no clone of their own, so the copy holds second handles to the same objects.
 impl Clone for InvokeFlynnelWgpuKernel {
     fn clone(&self) -> Self {
@@ -1152,7 +1152,7 @@ impl InvokeFlynnelWgpuKernel {
         Ok(bound)
     }
 
-    /// One launch by name, answering the workgroups and the device's time.
+    /// One launch by name, which returns the workgroups and the device's time.
     fn launch_named(
         &self,
         handle: KernelHandle,

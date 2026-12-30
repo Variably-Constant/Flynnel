@@ -1,9 +1,11 @@
-//! How a thread sleeps, at `flynnel.sched.sleep` as the crate keeps it: the
-//! parker one thread waits on and others wake, the wait strategies a parker
-//! chooses between, the process's wait controller, which races them in the
-//! parks taken anyway, and the count of waits whose monitor did not hold.
-//! The counts of monitor waits and armings the crate re-exports at its root
-//! sit at the package's root.
+//! The Python form of the crate's `sched::sleep` module, imported as
+//! `flynnel.sched.sleep`. A parker lets one thread wait until another thread
+//! wakes it. A wait strategy says how a parker waits. The wait controller
+//! compares the two strategies during the parks that happen in normal work,
+//! and switches parkers to the faster one. monitor_doubts counts the waits
+//! in which the host's monitor wait did not work. The counts of monitor
+//! waits and armings are at the package's root, because the crate re-exports
+//! them at its root.
 
 use std::ffi::CStr;
 use std::thread::{self, ThreadId};
@@ -18,34 +20,34 @@ use crate::module_at;
 use crate::types::mirror_enum;
 
 mirror_enum! {
-    /// How a parker waits once its spin floor is spent.
+    /// How a parker waits after its spin rounds.
     WaitStrategy mirrors flynnel::sched::sleep::WaitStrategy
         in "flynnel.sched.sleep" at "sched.sleep" {
-        /// The kernel park: works on every host, and is the wait each parker
-        /// starts on.
+        /// The kernel park. It works on every host, and every parker starts
+        /// with it.
         StdPark,
-        /// `UMONITOR` and `UMWAIT`, which halt the logical processor until a
-        /// store to the watched line, an interrupt or a deadline, without a
-        /// system call. Runs where the host runs `WAITPKG`.
+        /// `UMONITOR` and `UMWAIT`, which stop the logical processor until a
+        /// store to the watched cache line, an interrupt or a deadline,
+        /// without a system call. Used where the host runs `WAITPKG`.
         Waitpkg,
-        /// `MONITORX` and `MWAITX`: a user-mode monitor wait with the same
-        /// wake on a store. Runs where the host reports `MONITORX`.
+        /// `MONITORX` and `MWAITX`: a user-mode monitor wait that also wakes
+        /// on a store. Used where the host reports `MONITORX`.
         Monitorx,
     }
 }
 
 #[pymethods]
 impl WaitStrategy {
-    /// The strategy a parker built by Parker() starts on, and returns to
-    /// whenever the controller has no verdict: the kernel park, on every
-    /// host.
+    /// The strategy a parker built by Parker() starts with, and goes back to
+    /// whenever the controller has not measured a faster one: the kernel
+    /// park, on every host.
     #[staticmethod]
     fn baseline() -> Self {
         sleep::WaitStrategy::baseline().into()
     }
 
     /// The strategy the next park on this host would use: the baseline until
-    /// the controller has measured something cheaper.
+    /// the controller has measured a cheaper one.
     #[staticmethod]
     fn pick() -> Self {
         sleep::WaitStrategy::pick().into()
@@ -53,8 +55,9 @@ impl WaitStrategy {
 }
 
 /// What the wait controller has measured: each wait's mean wake cost and how
-/// many timed wakes made it, the strategy in use, how often that has changed,
-/// and the running score that decides it.
+/// many timed wakes it is based on, the strategy in use, how often that has
+/// changed, and the running score of which wait was faster in each timed
+/// pair.
 #[pyclass(module = "flynnel.sched.sleep", frozen, eq)]
 #[derive(PartialEq)]
 pub struct WaitControllerReport {
@@ -75,13 +78,13 @@ impl WaitControllerReport {
         self.inner.challenger_ns
     }
 
-    /// Timed wakes folded into baseline_ns.
+    /// Timed wakes included in baseline_ns.
     #[getter]
     fn baseline_samples(&self) -> u32 {
         self.inner.baseline_samples
     }
 
-    /// Timed wakes folded into challenger_ns.
+    /// Timed wakes included in challenger_ns.
     #[getter]
     fn challenger_samples(&self) -> u32 {
         self.inner.challenger_samples
@@ -93,24 +96,26 @@ impl WaitControllerReport {
         self.inner.in_use.into()
     }
 
-    /// Times the verdict changed which strategy is in use.
+    /// How many times the strategy in use has changed.
     #[getter]
     fn switches(&self) -> u64 {
         self.inner.switches
     }
 
-    /// Parks a thread takes between probes: the controller's floor while the
-    /// answer is unsettled, widening toward its ceiling once the answer stops
-    /// changing.
+    /// Parks a thread takes between probes, a probe being one pair of timed
+    /// parks. It is at the controller's minimum while the faster wait still
+    /// changes, and rises toward its maximum once the faster wait stays the
+    /// same.
     #[getter]
     fn probe_every(&self) -> u32 {
         self.inner.probe_every
     }
 
-    /// Pairs the monitor wait has won less those the baseline has won,
-    /// saturating either way. This is what decides; the two means are what
-    /// each wait cost, and they can disagree, since a mean answers to its
-    /// largest draws and the score does not.
+    /// Timed pairs the monitor wait won, minus those the baseline won, capped
+    /// at a fixed limit either way. The controller switches strategy by this
+    /// score. The two means are what each wait cost, and they can disagree
+    /// with the score: one very slow wake moves a mean a lot and moves the
+    /// score by one pair.
     #[getter]
     fn score(&self) -> i32 {
         self.inner.score
@@ -134,10 +139,10 @@ impl WaitControllerReport {
     }
 }
 
-/// The process's wait controller, which races the host's monitor wait
-/// against the kernel park in parks taken anyway and moves the parkers that
-/// follow it to whichever wakes faster here. There is one per process, which
-/// wait_controller() answers.
+/// The process's wait controller. It times the host's monitor wait against
+/// the kernel park during the parks that happen in normal work, and switches
+/// the parkers that follow it to whichever wakes faster on this host. There
+/// is one per process; wait_controller() returns it.
 #[pyclass(module = "flynnel.sched.sleep", frozen)]
 pub struct WaitController {
     inner: &'static sleep::WaitController,
@@ -145,9 +150,9 @@ pub struct WaitController {
 
 #[pymethods]
 impl WaitController {
-    /// What the controller has measured. Zero samples on a side means that
-    /// wait has never been tried, which differs from having been tried and
-    /// found slow.
+    /// What the controller has measured so far. Zero samples on one side
+    /// means that wait has never been tried, which is different from a wait
+    /// that was tried and found slow.
     fn report(&self) -> WaitControllerReport {
         WaitControllerReport {
             inner: self.inner.report(),
@@ -155,7 +160,7 @@ impl WaitController {
     }
 }
 
-/// The process-wide wait controller.
+/// Returns the process-wide wait controller.
 #[pyfunction]
 fn wait_controller() -> WaitController {
     WaitController {
@@ -163,21 +168,24 @@ fn wait_controller() -> WaitController {
     }
 }
 
-/// Waits that found the host's monitor not holding, since process start, and
-/// how long the judged arms took in the most recent of them in `RDTSC`
-/// cycles, as a pair. Each such wait ended in its own fallback, and none
-/// changes how the waits after it start.
+/// Returns two numbers. The first is how many waits, since the process
+/// started, found that the host's monitor wait did not work. The second is
+/// how long the checked arms of the most recent such wait took, in `RDTSC`
+/// cycles (time-stamp counter ticks); an arm is one setup of the monitor
+/// wait. Each such wait fell back to its own slower path, and none changes
+/// how the waits after it start.
 #[pyfunction]
 fn monitor_doubts() -> (u32, u64) {
     sleep::monitor_doubts()
 }
 
-/// What a call of monitor_wait_held warns, in the crate's words.
-const MONITOR_WAIT_HELD: &CStr = c"monitor_wait_held is deprecated: no wait gives the monitor up for the process; read monitor_doubts(), which counts the waits that found it not holding";
+/// The warning a call of monitor_wait_held raises.
+const MONITOR_WAIT_HELD: &CStr = c"monitor_wait_held is deprecated: no wait turns the monitor wait off for the whole process. Call monitor_doubts(), which counts the waits in which the monitor wait did not work";
 
-/// Always True: no wait gives the monitor up for the process. The crate
-/// deprecates it, so a call warns with DeprecationWarning; monitor_doubts()
-/// counts the waits that found the monitor not holding.
+/// Always returns True: no wait turns the monitor wait off for the whole
+/// process. The crate marks this function deprecated, so a call raises a
+/// DeprecationWarning; monitor_doubts() counts the waits in which the monitor
+/// wait did not work.
 #[pyfunction]
 fn monitor_wait_held(py: Python<'_>) -> PyResult<bool> {
     let category = py.get_type::<PyDeprecationWarning>();
@@ -188,18 +196,18 @@ fn monitor_wait_held(py: Python<'_>) -> PyResult<bool> {
 }
 
 /// A park and unpark primitive for one thread. The thread that builds it
-/// waits on it with park_until; any thread wakes it with unpark or ends its
+/// waits on it with park_until; any thread wakes it with unpark, or ends its
 /// waits with shutdown.
 ///
-/// A wait polls its predicate spin_rounds times, yielding between polls, and
-/// then waits by its strategy until it is woken or shut down. A kernel park
-/// has no deadline, so a park that nothing wakes does not return.
+/// A wait checks its predicate spin_rounds times, yielding between checks,
+/// and then waits by its strategy until it is woken or shut down. A kernel
+/// park has no deadline, so a park that nothing wakes does not return.
 #[pyclass(module = "flynnel.sched.sleep", frozen)]
 pub struct Parker {
-    /// Boxed, since the crate aligns a parker to its own cache line and
-    /// Python places an instance at 16 bytes.
+    /// In a Box, because the crate aligns a parker to its own 64-byte cache
+    /// line and Python aligns an instance to only 16 bytes.
     inner: Box<sleep::Parker>,
-    /// The thread that built the parker, the only one its unpark wakes.
+    /// The thread that built the parker, the only thread its unpark wakes.
     owner: ThreadId,
 }
 
@@ -209,8 +217,9 @@ const _: () = crate::fits_python::<Parker>();
 
 #[pymethods]
 impl Parker {
-    /// A parker for the calling thread that follows the wait controller, so a
-    /// verdict reached after it was built applies to its next park.
+    /// Builds a parker for the calling thread that follows the wait
+    /// controller, so a strategy the controller switches to after the parker
+    /// is built applies to its next park.
     #[new]
     fn new(spin_rounds: u32) -> Self {
         Self {
@@ -219,10 +228,10 @@ impl Parker {
         }
     }
 
-    /// A parker for the calling thread pinned to one wait strategy, which the
-    /// controller will not move. Raises ValueError for a strategy this host
-    /// cannot execute: Waitpkg where the host does not run `WAITPKG`, Monitorx
-    /// where it does not report `MONITORX`.
+    /// Builds a parker for the calling thread that always uses one wait
+    /// strategy, which the controller does not change. Raises ValueError for
+    /// a strategy this host cannot run: Waitpkg where the host does not run
+    /// `WAITPKG`, Monitorx where it does not report `MONITORX`.
     #[staticmethod]
     fn with_strategy(spin_rounds: u32, wait_strategy: WaitStrategy) -> PyResult<Self> {
         let (runs, needs) = match wait_strategy {
@@ -232,7 +241,7 @@ impl Parker {
         };
         if !runs {
             return Err(PyValueError::new_err(format!(
-                "this host does not run {needs}, which the {wait_strategy:?} wait executes"
+                "this host does not run {needs}, which the {wait_strategy:?} wait uses"
             )));
         }
         Ok(Self {
@@ -241,30 +250,30 @@ impl Parker {
         })
     }
 
-    /// The strategy a park starting now would use: the pinned one, or the
-    /// controller's current verdict, which can differ between two calls.
+    /// The strategy a park starting now would use: the fixed one, or the
+    /// controller's current setting, which can differ between two calls.
     fn wait_strategy(&self) -> WaitStrategy {
         self.inner.wait_strategy().into()
     }
 
-    /// Waits, with the GIL released, until is_ready() answers true, the
+    /// Waits, with the GIL released, until is_ready() returns true, the
     /// parker is woken, or it is shut down. is_ready is called on this thread
-    /// with the GIL held. Answers False on shutdown and True otherwise, a wake
-    /// that found is_ready() false included, so the caller re-checks its own
-    /// condition. An exception from is_ready ends the wait and is raised here.
-    /// Raises RuntimeError on any thread but the one that built the parker,
-    /// the only one its unpark wakes.
+    /// with the GIL held. Returns False on shutdown and True otherwise,
+    /// including a wake where is_ready() was false, so the caller checks its
+    /// own condition again. An exception from is_ready ends the wait and is
+    /// raised here. Raises RuntimeError on any thread but the one that built
+    /// the parker, because unpark wakes only that thread.
     fn park_until(&self, py: Python<'_>, is_ready: Py<PyAny>) -> PyResult<bool> {
         if thread::current().id() != self.owner {
             return Err(PyRuntimeError::new_err(
-                "park_until runs on the thread that built the parker, the only thread its unpark wakes",
+                "park_until must run on the thread that built the parker, because unpark wakes only that thread",
             ));
         }
         let mut raised = None;
         let woken = py.detach(|| {
             self.inner.park_until(|| {
                 Python::attach(|py| {
-                    match is_ready.bind(py).call0().and_then(|answer| answer.is_truthy()) {
+                    match is_ready.bind(py).call0().and_then(|value| value.is_truthy()) {
                         Ok(ready) => ready,
                         Err(err) => {
                             raised = Some(err);
@@ -280,14 +289,14 @@ impl Parker {
         }
     }
 
-    /// Wakes the parker's thread. Under the kernel park a wake sent while the
-    /// thread is not parked is kept for its next park; a monitor wait sees the
-    /// wakes sent after its park_until began.
+    /// Wakes the parker's thread. Under the kernel park, a wake sent while
+    /// the thread is not parked is stored for its next park; a monitor wait
+    /// sees only the wakes sent after its park_until began.
     fn unpark(&self) {
         self.inner.unpark()
     }
 
-    /// Signals shutdown and wakes the thread, whose park_until then answers
+    /// Signals shutdown and wakes the thread; its park_until then returns
     /// False.
     fn shutdown(&self) {
         self.inner.shutdown()

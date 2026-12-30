@@ -49,8 +49,7 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering, fence};
 
-use memmap2::{MmapMut, MmapOptions};
-
+use super::map::{MmapMut, map_file};
 use super::stager::StagingTable;
 
 /// Magic byte sequence marking a valid KHPD file. ASCII "FKHP".
@@ -71,7 +70,7 @@ pub const KHPD_ARGS_INLINE_BYTES: usize = 8;
 const STATE_EMPTY: u64 = 0;
 const CLAIM_BIT: u64 = 1;
 
-/// Header sits at file offset 0; cache-line aligned. `head` and
+/// Header is at file offset 0; cache-line aligned. `head` and
 /// `tail` each get their own cache line to prevent producer and
 /// consumer counters from invalidating each other.
 #[repr(C, align(64))]
@@ -98,7 +97,7 @@ pub struct KhpdHeader {
     pub _pad_head: [u8; 56],
 }
 
-/// One item carried in a publication line. 16 bytes.
+/// One item stored in a publication line. 16 bytes.
 #[repr(C, align(8))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineItem {
@@ -167,7 +166,7 @@ pub enum PushError {
 /// Outcome of [`KhpdDeque::steal_line`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Steal {
-    /// Got a publication line; carries up to LINE_ITEMS items.
+    /// Got a publication line with up to LINE_ITEMS items.
     Success(StealResult),
     /// Ring was empty (head >= tail).
     Empty,
@@ -207,7 +206,7 @@ pub struct KhpdDeque {
 
 // SAFETY: All fields are Send. Mmap handle is Send+Sync per memmap2.
 // Every line access goes through the per-line state-atomic protocol.
-// `pending` is a StagingTable, whose buffers are each reached only by
+// `pending` is a StagingTable, whose buffers are each used only by
 // the one thread that owns their index, so owner-side accesses need no
 // linearizing: there is nothing to linearize them against.
 unsafe impl Send for KhpdDeque {}
@@ -235,7 +234,7 @@ impl KhpdDeque {
         // through the KHPD per-line state-atomic protocol; file
         // size is fixed by `set_len` above and never shrunk for the
         // lifetime of any mapping.
-        let mut mmap = unsafe { MmapOptions::new().len(size).map_mut(&file)? };
+        let mut mmap = unsafe { map_file(&file, size)? };
 
         let header_ptr = mmap.as_mut_ptr() as *mut KhpdHeader;
         // SAFETY: mmap is page-aligned (well above the 64-byte
@@ -290,7 +289,7 @@ impl KhpdDeque {
             ));
         }
         // SAFETY: same protocol-only-access justification as `create`.
-        let mmap = unsafe { MmapOptions::new().len(size).map_mut(&file)? };
+        let mmap = unsafe { map_file(&file, size)? };
         let header_ptr = mmap.as_ptr() as *const KhpdHeader;
         // SAFETY: map size verified to cover header.
         let (magic, capacity) =
@@ -357,10 +356,10 @@ impl KhpdDeque {
     /// Snapshot `(head, tail, ring_size_lines, pending_items)`.
     ///
     /// The pending count totals every thread's staging buffer, so it
-    /// answers what the deque is holding rather than what the caller
+    /// reports what the deque is holding rather than what the caller
     /// has staged. It is a total taken while threads may be staging,
-    /// not an instant; [`Self::stage`] answers the caller's own count,
-    /// which is what a flush decision uses.
+    /// not an instant; [`Self::stage`] returns the caller's own count,
+    /// which is the count a caller flushes on.
     pub fn snapshot_size(&self) -> (i64, i64, i64, usize) {
         let h = self.header();
         let head = h.head.load(Ordering::Acquire);
@@ -370,10 +369,10 @@ impl KhpdDeque {
 
     /// Owner-side stage. Adds one item to the calling thread's pending
     /// buffer. Returns that thread's running pending count, so the
-    /// caller can decide to flush at LINE_ITEMS.
+    /// caller can flush at LINE_ITEMS.
     ///
     /// Each staging thread accumulates and publishes its own items, so
-    /// a count here is a local decision and never moves because some
+    /// a count here is local and never moves because some
     /// other thread staged.
     pub fn stage(&self, item: LineItem) -> Result<usize, PushError> {
         Ok(self.pending.with_mine(|buffer| {
@@ -399,6 +398,27 @@ impl KhpdDeque {
         self.pending.with_mine(|buffer| self.publish_staged(buffer))
     }
 
+    /// Stages `items`, and publishes all that the calling thread has staged
+    /// when that is `threshold` items or more. When the ring has no room for
+    /// them, `items` are taken back, so an error means that none of them was
+    /// sent or will be.
+    pub(super) fn send(&self, items: &[LineItem], threshold: usize) -> Result<(), PushError> {
+        self.pending.with_mine(|buffer| {
+            let before = buffer.len();
+            buffer.extend_from_slice(items);
+            if buffer.len() < threshold {
+                return Ok(());
+            }
+            match self.publish_staged(buffer) {
+                Ok(_lines) => Ok(()),
+                Err(no_room) => {
+                    buffer.truncate(before);
+                    Err(no_room)
+                }
+            }
+        })
+    }
+
     /// Drain `staged` into publication lines. Separated from
     /// [`Self::publish`] so the borrow of the staging buffer is one
     /// argument rather than a closure wrapped around the whole body.
@@ -414,7 +434,7 @@ impl KhpdDeque {
         // are one compare-exchange on tail, so two publishers that read
         // the same head cannot both pass the check and together reserve
         // past capacity. A reservation past capacity waits below on a
-        // slot whose line the consumer at head has not reached, and
+        // slot whose line the consumer at head has not gotten to, and
         // when head is a line another publisher reserved and is itself
         // waiting to fill, neither side moves.
         let h = self.header();
@@ -699,8 +719,8 @@ mod tests {
         // Stress: 5000 items via repeated stage+publish; 2 thieves
         // race to drain. Every item must be consumed exactly once.
         let path = temp_path("stress");
-        let d = Arc::new(KhpdDeque::create(&path, 64).expect("create"));
-        let n = 5_000usize;
+        let (ring, n) = if cfg!(miri) { (4, 90) } else { (64, 5_000usize) };
+        let d = Arc::new(KhpdDeque::create(&path, ring).expect("create"));
         let consumed = Arc::new(AtomicUsize::new(0));
         let sum = Arc::new(AtomicUsize::new(0));
 

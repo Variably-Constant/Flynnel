@@ -1,8 +1,8 @@
 //! `FLYNNEL_LEVER_JOIN_PARK_OVERSUBSCRIBED` on, with the unconditional
-//! `FLYNNEL_LEVER_JOIN_PARK` held off: in a process holding more
-//! runnable threads than cores, a yield comes back late, the process
+//! `FLYNNEL_LEVER_JOIN_PARK` off: in a process with more runnable
+//! threads than cores, a yield comes back late, the process
 //! reads that as oversubscription, and a join waiter whose stolen half
-//! outlasts its spin budget parks in the kernel. The joins answer as
+//! outlasts its spin budget parks in the kernel. The joins return what
 //! they would without the switch.
 //!
 //! What a quiet host does with the switch on is not asserted here. A
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use flynnel::JobPlan;
 
-/// Spins for about `d`, answering how many rounds that took.
+/// Spins for about `d`, returning how many rounds that took.
 fn busy_for(d: Duration) -> u64 {
     let t0 = Instant::now();
     let mut n = 0u64;
@@ -46,7 +46,7 @@ fn an_oversubscribed_process_parks_its_join_waiters_and_the_joins_stay_correct()
     assert!(!flynnel::sched::levers::join_park(), "the unconditional park reads on");
 
     // Twice as many spinners as the host has logical processors, so a
-    // worker that yields hands its core to one of them.
+    // worker that yields gives its core to one of them.
     let cores = std::thread::available_parallelism()
         .expect("the host reports how many logical processors it has")
         .get();
